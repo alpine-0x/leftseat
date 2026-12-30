@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from leftseat.core.airport import Airport
 from leftseat.core.bus import CockpitActuatorBus, FuelSelector, MagnetoPosition
-from leftseat.core.geo import distance_m
+from leftseat.core.geo import distance_m, heading_diff_deg
 from leftseat.core.radio import RadioIntent
 from leftseat.core.terrain import TerrainGrid
 from leftseat.pilot.control.glide import DeadStickGlideController
@@ -181,6 +181,12 @@ class EngineOutEmergencyNode(BTNode):
         self._securing_fuel_mags_done = False
         self._securing_master_done = False
         self._mayday_sent = False
+        self._recovered_via_restart = False
+
+    @property
+    def recovered_via_restart(self) -> bool:
+        """True if the most recent completed engine-out episode ended via in-flight restart."""
+        return self._recovered_via_restart
 
     def tick(self, bb: PilotBlackboard) -> Status:
         est = self.estimator.state
@@ -188,6 +194,7 @@ class EngineOutEmergencyNode(BTNode):
 
         if not self._initialized:
             self._initialized = True
+            self._recovered_via_restart = False
             self._restart_node.reset()
             self._restart_done = False
             self._securing_flaps_done = False
@@ -266,7 +273,7 @@ class EngineOutEmergencyNode(BTNode):
         if (
             h_above_tgt_ft > 300.0
             and (not self._efato_mode)
-            and (not self._glide_ctrl._orbiting)
+            and (not self._glide_ctrl.orbiting)
             and est.valid_position
             and not self._securing_fuel_mags_done
         ):
@@ -327,6 +334,7 @@ class EngineOutEmergencyNode(BTNode):
                 self._restart_done = True
                 bb.log_event("ENGINE_RESTART_RECOVERY_COMPLETE")
                 self.reset()
+                self._recovered_via_restart = True
                 self.last_status = Status.SUCCESS
                 return Status.SUCCESS
             if rst == Status.FAILURE:
@@ -394,6 +402,7 @@ class EngineOutEmergencyNode(BTNode):
             bb.flight_completed = True
             bb.log_event(f"EMERGENCY_STOPPED_SAFE_{target.site_id}")
             self.reset()
+            self._recovered_via_restart = False
             self.last_status = Status.SUCCESS
             return Status.SUCCESS
 
@@ -412,6 +421,7 @@ class EngineOutEmergencyNode(BTNode):
         self._securing_fuel_mags_done = False
         self._securing_master_done = False
         self._mayday_sent = False
+        self._recovered_via_restart = False
 
 
 class WeatherDiversionAndIlsNode(BTNode):
@@ -557,7 +567,6 @@ class WeatherDiversionAndIlsNode(BTNode):
 
         if st.exit_ready:
             if self.stop_after_landing:
-                from leftseat.core.geo import heading_diff_deg
                 act.throttle = 0.0
                 act.aileron = 0.0
                 act.elevator = 0.05
@@ -589,7 +598,6 @@ class WeatherDiversionAndIlsNode(BTNode):
 
         # Periodic POH wings-level DG-to-compass sync during long diversion/ILS intercept
         if (not est.partial_panel_active) and (not est.weight_on_wheels) and self._ils_ctrl.subphase in ("IAF_ENROUTE", "LOC_CAPTURE", "ILS_TRACK"):
-            from leftseat.core.geo import heading_diff_deg
             steady = (
                 abs(est.roll_deg) < 2.0
                 and abs(est.yaw_rate_dps) < 1.0

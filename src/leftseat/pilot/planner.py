@@ -29,7 +29,7 @@ from leftseat.core.geo import (
     wrap_360,
 )
 from leftseat.core.nav import IlsApproach
-from leftseat.core.terrain import EmergencyField, TerrainGrid
+from leftseat.core.terrain import TerrainGrid
 
 
 @dataclass(frozen=True, slots=True)

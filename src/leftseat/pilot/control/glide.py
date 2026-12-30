@@ -85,6 +85,11 @@ class DeadStickGlideController:
         self.high_key_orbit_used = False
         self.touchdown_detected = False
 
+    @property
+    def orbiting(self) -> bool:
+        """True while executing high-key S-turn energy dissipation."""
+        return self._orbiting
+
     def reset(self, initial_agl_ft: float = 1000.0) -> None:
         self.initial_agl_ft = initial_agl_ft
         self.is_efato = initial_agl_ft < 700.0
@@ -287,8 +292,6 @@ class DeadStickGlideController:
         if self._subphase == "HIGH_KEY_ORBIT":
             # Centerline-bounded S-turns (+-55 deg across extended runway centerline, |cross| <= 500 m)
             # Bleeds excess altitude rapidly without ever turning away from the runway!
-            if not hasattr(self, "_sturn_side"):
-                self._sturn_side = -1.0
             if cross_m <= -280.0:
                 self._sturn_side = 1.0
             elif cross_m >= 280.0:
@@ -348,7 +351,7 @@ class DeadStickGlideController:
                 )
             else:
                 # Construct lightweight local tracking call using project_onto_segment
-                al, cr, _, seg_hdg = project_onto_segment_m(e_ac, n_ac, e1, n1, e2, n2)
+                al, cr, _, _ = project_onto_segment_m(e_ac, n_ac, e1, n1, e2, n2)
                 la_m = max(140.0, min(320.0, 1.45 * abs(cr) + 140.0))
                 la_e = e1 + (al + la_m) * ue
                 la_n = n1 + (al + la_m) * un

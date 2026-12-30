@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
-import math
-
 from leftseat.core.airport import build_kpao_airport, load_norcal_airports
 from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus, FisbMetar
 from leftseat.core.terrain import load_norcal_terrain
+from leftseat.pilot.control.ils import IlsApproachController
+from leftseat.pilot.control.lateral import L1LateralController
+from leftseat.pilot.control.tecs import TECSController
 from leftseat.pilot.estimator import (
+    EstimatedState,
     StateEstimator,
     c172p_aero_model_ias_kt,
     c172p_trim_alpha_deg,
 )
-from leftseat.pilot.control.lateral import L1LateralController
-from leftseat.pilot.control.tecs import TECSController
 from leftseat.pilot.executive.blackboard import PilotBlackboard
 from leftseat.pilot.executive.bt import Status
 from leftseat.pilot.executive.emergencies import (
     AlternatorFailureSupervisor,
+    EngineOutEmergencyNode,
     WeatherDiversionAndIlsNode,
 )
+from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.pilot.planner import (
     GlideFootprintSolver,
     compute_effective_glide_ratio,
@@ -444,3 +446,225 @@ def test_non_ils_diversion_fallback_and_below_ils_minimums_helper() -> None:
     assert not is_metar_below_ils_minimums(
         FisbMetar("KSJC", 310.0, 4.0, 0.0, visibility_sm=1.0, ceiling_agl_ft=400.0, oat_c=12.0, dewpoint_c=12.0, altimeter_inhg=29.92)
     )
+
+
+def test_second_engine_failure_after_restart_finishes_mission_dead_stick() -> None:
+    """After an earlier in-flight restart, a later permanent failure must finish dead-stick, not resume Climb."""
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    kpao = airports["KPAO"]
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        start_airborne=True,
+        enable_emergencies=True,
+        terrain=terrain,
+        airports_catalog=airports,
+    )
+    dt = 1.0 / 60.0
+    t = 0.0
+
+    # 1. Establish healthy airborne cruise at 2,000 ft MSL near KPAO
+    for _ in range(60):
+        t += dt
+        _, done = pilot.step(_airborne_sensors(t, ias_kt=88.0, gps_gs_kt=90.0, alt_ft=2000.0), dt)
+        assert not done
+
+    # 2. First engine failure (recoverable) -> triggers EngineOutEmergencyNode
+    for _ in range(40):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=70.0, gps_gs_kt=72.0, alt_ft=1950.0, rpm=0.0)
+        s.engine_audible_firing = False
+        _, done = pilot.step(s, dt)
+        assert not done
+    assert pilot.bb.engine_failure_detected
+    assert isinstance(pilot._active_emergency_node, EngineOutEmergencyNode)
+
+    # 3. Engine restarts cleanly in flight -> resumes powered flight
+    for _ in range(120):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=72.0, gps_gs_kt=74.0, alt_ft=1850.0, rpm=1650.0)
+        s.engine_audible_firing = True
+        _, done = pilot.step(s, dt)
+        assert not done
+        if pilot.bb.engine_restarted and pilot._active_emergency_node is None:
+            break
+    assert pilot.bb.engine_restarted
+    assert not pilot.bb.engine_failure_detected
+    assert not pilot.bb.flight_completed
+    assert pilot.bb.phase == "Climb"
+    assert pilot.last_status == Status.RUNNING
+
+    # 4. Second engine failure (permanent) -> must preempt again, glide, touch down, and finish mission!
+    for _ in range(40):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=68.0, gps_gs_kt=70.0, alt_ft=1600.0, rpm=0.0)
+        s.engine_audible_firing = False
+        _, done = pilot.step(s, dt)
+        assert not done
+    assert pilot.bb.engine_failure_detected
+    assert isinstance(pilot._active_emergency_node, EngineOutEmergencyNode)
+
+    # Keep engine permanently dead through touchdown & rollout to full stop
+    done = False
+    lat = 37.4611
+    for k in range(300):
+        t += dt
+        gs_kt = max(0.0, 30.0 - 0.5 * k)
+        lat += max(1e-7, gs_kt * 0.514444 * dt / 111320.0)
+        s = _airborne_sensors(t, ias_kt=gs_kt, gps_gs_kt=gs_kt, alt_ft=kpao.elevation_ft + 4.4, rpm=0.0, lat=lat)
+        s.engine_audible_firing = False
+        s.weight_on_wheels = True
+        s.radar_alt_valid = True
+        s.radar_alt_agl_ft = 4.4
+        _, done = pilot.step(s, dt)
+        if done:
+            break
+
+    assert done, "Mission should complete after dead-stick landing following an earlier restart"
+    assert pilot.last_status == Status.SUCCESS
+    assert pilot.bb.flight_completed
+    assert pilot.bb.outcome in ("DEAD_STICK_LANDING_SAFE", "EFATO_LANDING_SAFE")
+    assert pilot.bb.phase != "Climb"
+    assert pilot.bb.engine_failure_detected
+    assert pilot.bb.engine_restarted
+    assert pilot.bb.events.count("RESUMING_POWERED_FLIGHT_AFTER_RESTART") == 1
+
+    # Subsequent step after completion stays finished
+    t += dt
+    s_post = _airborne_sensors(t, ias_kt=0.0, gps_gs_kt=0.0, alt_ft=kpao.elevation_ft + 4.4, rpm=0.0)
+    s_post.engine_audible_firing = False
+    s_post.weight_on_wheels = True
+    _, done_post = pilot.step(s_post, dt)
+    assert done_post
+    assert pilot.bb.phase != "Climb"
+
+
+def test_ils_approach_controller_go_around_resequences_to_iaf() -> None:
+    """When allow_go_around=True triggers a go-around, IlsApproachController re-sequences cleanly to IAF."""
+    airports = load_norcal_airports()
+    ksjc = airports["KSJC"]
+    rwy, thr, _ = ksjc.get_runway_by_end("30L")
+    assert thr.ils is not None
+
+    iaf_e, iaf_n = rwy.enu_from_local("30L", -12000.0, 0.0, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+    iaf_lat, iaf_lon = ksjc.enu_to_latlon(iaf_e, iaf_n)
+    iaf_alt_ft = ksjc.elevation_ft + 2100.0
+
+    ctrl = IlsApproachController(
+        airport=ksjc,
+        runway_end_id="30L",
+        ils=thr.ils,
+        tecs=TECSController(),
+        lateral=L1LateralController(),
+        iaf_lat_deg=iaf_lat,
+        iaf_lon_deg=iaf_lon,
+        iaf_alt_msl_ft=iaf_alt_ft,
+    )
+    act = CockpitActuatorBus(
+        master_bat=True,
+        master_alt=True,
+        avionics_master=True,
+        throttle=0.45,
+        flaps_detent_deg=30,
+    )
+    dt = 1.0 / 60.0
+
+    def _make_est(
+        along_m: float,
+        cross_m: float,
+        wheel_agl_ft: float,
+        ias_kt: float = 68.0,
+        vsi_fpm: float = -350.0,
+        flaps_deg: float = 30.0,
+        loc_dots: float = 0.0,
+        gs_dots: float = 0.0,
+        hdg_deg: float | None = None,
+    ) -> EstimatedState:
+        e_ac, n_ac = rwy.enu_from_local("30L", along_m, cross_m, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+        lat_ac, lon_ac = ksjc.enu_to_latlon(e_ac, n_ac)
+        crs = thr.ils.course_true_deg if hdg_deg is None else hdg_deg
+        return EstimatedState(
+            sim_time_s=10.0,
+            valid_position=True,
+            lat_deg=lat_ac,
+            lon_deg=lon_ac,
+            east_m=e_ac,
+            north_m=n_ac,
+            groundspeed_kt=ias_kt,
+            groundspeed_mps=ias_kt * 0.514444,
+            track_true_deg=crs,
+            heading_true_deg=crs,
+            heading_mag_deg=(crs - ksjc.mag_variation_deg) % 360.0,
+            alt_msl_ft=thr.elevation_ft + 4.4 + wheel_agl_ft,
+            wheel_agl_ft=wheel_agl_ft,
+            radar_alt_valid=(wheel_agl_ft < 2500.0),
+            vsi_fpm=vsi_fpm,
+            vs_mps=vsi_fpm * 0.00508,
+            flare_vs_fpm=vsi_fpm,
+            ias_kt=ias_kt,
+            ias_mps=ias_kt * 0.514444,
+            flaps_deg=flaps_deg,
+            ils_valid=True,
+            ils_loc_dots=loc_dots,
+            ils_gs_valid=True,
+            ils_gs_dots=gs_dots,
+            avionics_powered=True,
+        )
+
+    # 1. Establish localizer/glideslope inside approach sector, then hand off to FINAL_LANDING
+    st = ctrl.step(_make_est(along_m=-5000.0, cross_m=0.0, wheel_agl_ft=900.0), act, dt, allow_go_around=True)
+    assert st.subphase == "ILS_TRACK"
+    assert st.loc_captured and st.gs_captured
+    st = ctrl.step(_make_est(along_m=-1500.0, cross_m=0.0, wheel_agl_ft=300.0), act, dt, allow_go_around=True)
+    assert st.subphase == "FINAL_LANDING"
+    assert st.loc_captured and st.gs_captured
+
+    # 2. Trigger go-around at <= 200 ft stabilized gate via large lateral offset (45 m > 22 m)
+    st = ctrl.step(_make_est(along_m=-900.0, cross_m=45.0, wheel_agl_ft=180.0, flaps_deg=30.0), act, dt, allow_go_around=True)
+    assert st.subphase == "GO_AROUND"
+    assert ctrl.subphase == "GO_AROUND"
+    assert st.go_around_triggered
+    assert st.approach_status is not None
+    assert not st.approach_status.go_around_complete
+
+    # 3. Mid-climbout below 450 ft AGL -> remains in GO_AROUND while retracting flaps
+    st = ctrl.step(_make_est(along_m=-200.0, cross_m=10.0, wheel_agl_ft=260.0, ias_kt=68.0, vsi_fpm=500.0, flaps_deg=20.0), act, dt, allow_go_around=True)
+    assert st.subphase == "GO_AROUND"
+    assert st.go_around_triggered
+
+    # 4. Climb past 450 ft AGL with positive climb and clean flaps -> cleanly re-sequences to IAF_ENROUTE
+    for _ in range(4):
+        st = ctrl.step(
+            _make_est(
+                along_m=400.0,
+                cross_m=0.0,
+                wheel_agl_ft=480.0,
+                ias_kt=72.0,
+                vsi_fpm=550.0,
+                flaps_deg=float(act.flaps_detent_deg),
+            ),
+            act,
+            dt,
+            allow_go_around=True,
+        )
+        if st.subphase == "IAF_ENROUTE":
+            break
+    assert st.subphase == "IAF_ENROUTE"
+    assert ctrl.subphase == "IAF_ENROUTE"
+    assert not st.loc_captured
+    assert not st.gs_captured
+    assert not st.go_around_triggered
+    assert st.approach_status is not None
+    assert st.approach_status.go_around_complete
+
+    # 5. Does NOT prematurely re-capture localizer inside approach sector before reaching the IAF
+    st = ctrl.step(_make_est(along_m=-3000.0, cross_m=0.0, wheel_agl_ft=1200.0, ias_kt=88.0, vsi_fpm=200.0, flaps_deg=0.0), act, dt, allow_go_around=True)
+    assert st.subphase == "IAF_ENROUTE"
+
+    # 6. Reaching the IAF cleanly re-enters LOC_CAPTURE -> ILS_TRACK -> FINAL_LANDING
+    st = ctrl.step(_make_est(along_m=-11500.0, cross_m=0.0, wheel_agl_ft=2100.0, ias_kt=80.0, vsi_fpm=0.0, flaps_deg=0.0), act, dt, allow_go_around=True)
+    assert st.subphase == "ILS_TRACK"
+    assert st.loc_captured and st.gs_captured
+    st = ctrl.step(_make_est(along_m=-1500.0, cross_m=0.0, wheel_agl_ft=300.0, ias_kt=68.0, vsi_fpm=-350.0, flaps_deg=20.0), act, dt, allow_go_around=True)
+    assert st.subphase == "FINAL_LANDING"

@@ -14,7 +14,6 @@ from leftseat.core.bus import AdsbTarget
 from leftseat.core.geo import (
     FT_PER_M,
     KT_TO_MPS,
-    M_PER_FT,
     distance_m,
     heading_diff_deg,
     wrap_360,

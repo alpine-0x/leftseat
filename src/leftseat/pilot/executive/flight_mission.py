@@ -1,13 +1,18 @@
-"""Full Nominal Gate-to-Gate & Cross-Country Flight Executive (Phases 2 & 3).
+"""Full Nominal Gate-to-Gate, Cross-Country & Emergency Flight Executive (Phases 2, 3 & 4).
 
 Connects Phase 1 cold-and-dark startup & run-up diagnostics with 60 Hz GNC,
 high-altitude takeoff leaning, cross-country Peak-EGT cruise navigation,
-rule-based ATC / CTAF coordination, and ADS-B pattern spacing / go-arounds:
+rule-based ATC / CTAF coordination, ADS-B pattern spacing / go-arounds, and
+Phase 4 GA Accident-Killer emergency autonomy (fault-isolating pitot/vacuum
+voters, partial-panel flight, 2 Hz glide-footprint & EFATO solver, parallel
+in-flight engine restart & dead-stick forced landings, VFR-into-IMC ILS weather
+diversions, alternator load-shedding, and airborne carb-ice clearing):
 ColdAndDark -> EngineStart -> PostStartCheck -> (ATC Taxi) -> TaxiToRunup
 -> RunupDiagnostics -> (High-DA Takeoff Lean) -> HoldShort (ATC + ADS-B Traffic)
 -> Lineup -> TakeoffRoll -> Climb -> [CrossCountryEnroute w/ Peak-EGT Leaning]
 -> PatternAndLanding (Downwind Spacing, Stabilized Gate, Go-Around, De-Crab Flare)
--> RolloutAndExit -> TaxiToParking -> ShutdownAndSecure.
+-> RolloutAndExit -> TaxiToParking -> ShutdownAndSecure
+[Preemptable by EngineOutEmergency / EFATOForcedLanding / WeatherDiversionILS].
 
 ZERO-CHEAT INVARIANT: Imports ONLY `leftseat.core` and `leftseat.pilot`.
 """
@@ -2377,7 +2382,12 @@ class GateToGatePilot:
         if self._active_emergency_node is not None:
             em_status = self._active_emergency_node.tick(self.bb)
             if em_status != Status.RUNNING:
-                if isinstance(self._active_emergency_node, EngineOutEmergencyNode) and self.bb.engine_restarted:
+                if (
+                    em_status == Status.SUCCESS
+                    and isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+                    and self._active_emergency_node.recovered_via_restart
+                    and not self.bb.flight_completed
+                ):
                     # Engine restarted cleanly in flight! Restore any suspended IMC diversion
                     # (never drop back into coastal fog!) and restore pre-outage ENU reference!
                     self.bb.engine_failure_detected = False

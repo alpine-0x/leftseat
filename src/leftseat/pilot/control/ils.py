@@ -82,6 +82,7 @@ class IlsApproachController:
         self._iaf_e, self._iaf_n = airport.latlon_to_enu(iaf_lat_deg, iaf_lon_deg)
 
         self._subphase = "IAF_ENROUTE"
+        self._missed_approach_outbound = False
         self._loc_captured = False
         self._gs_captured = False
         self._prev_loc_dots = 0.0
@@ -95,8 +96,21 @@ class IlsApproachController:
     def subphase(self) -> str:
         return self._subphase
 
+    def _resequence_after_go_around(self) -> None:
+        """Reset ILS capture state and re-sequence to IAF after missed-approach climbout."""
+        self._subphase = "IAF_ENROUTE"
+        self._missed_approach_outbound = True
+        self._loc_captured = False
+        self._gs_captured = False
+        self._prev_loc_dots = 0.0
+        self._loc_dot_rate = 0.0
+        self._loc_int = 0.0
+        self._final_ctrl = None
+        self.lateral.reset()
+
     def reset(self) -> None:
         self._subphase = "IAF_ENROUTE"
+        self._missed_approach_outbound = False
         self._loc_captured = False
         self._gs_captured = False
         self._prev_loc_dots = 0.0
@@ -148,7 +162,10 @@ class IlsApproachController:
             if app_st.exit_ready:
                 self._subphase = "EXIT_READY"
             elif app_st.subphase == "GO_AROUND":
-                self._subphase = "GO_AROUND"
+                if app_st.go_around_complete:
+                    self._resequence_after_go_around()
+                else:
+                    self._subphase = "GO_AROUND"
             return IlsApproachStatus(
                 subphase=self._subphase,
                 along_m=along_m,
@@ -163,7 +180,7 @@ class IlsApproachController:
                 approach_status=app_st,
             )
 
-        if self._subphase in ("EXIT_READY", "GO_AROUND"):
+        if self._subphase == "EXIT_READY":
             assert self._final_ctrl is not None
             app_st = self._final_ctrl.step(
                 est=est,
@@ -183,7 +200,33 @@ class IlsApproachController:
                 gs_captured=self._gs_captured,
                 wheel_agl_ft=est.wheel_agl_ft,
                 exit_ready=app_st.exit_ready,
-                go_around_triggered=(app_st.subphase == "GO_AROUND"),
+                go_around_triggered=False,
+                approach_status=app_st,
+            )
+
+        if self._subphase == "GO_AROUND":
+            assert self._final_ctrl is not None
+            app_st = self._final_ctrl.step(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                adsb_targets=adsb_targets,
+                allow_go_around=allow_go_around,
+                atc_go_around=atc_go_around,
+            )
+            if app_st.go_around_complete:
+                self._resequence_after_go_around()
+            return IlsApproachStatus(
+                subphase=self._subphase,
+                along_m=along_m,
+                cross_m=cross_m,
+                loc_dots=est.ils_loc_dots,
+                gs_dots=est.ils_gs_dots,
+                loc_captured=self._loc_captured,
+                gs_captured=self._gs_captured,
+                wheel_agl_ft=est.wheel_agl_ft,
+                exit_ready=False,
+                go_around_triggered=(self._subphase == "GO_AROUND"),
                 approach_status=app_st,
             )
 
@@ -196,13 +239,16 @@ class IlsApproachController:
         in_approach_sector = (-26000.0 <= along_m <= -2200.0) and (abs(cross_m) <= 2800.0)
 
         if self._subphase == "IAF_ENROUTE":
-            if (
-                est.ils_valid
+            early_loc_intercept = (
+                (not self._missed_approach_outbound)
+                and est.ils_valid
                 and abs(est.ils_loc_dots) < 3.2
                 and in_approach_sector
                 and hdg_diff_to_crs < 75.0
-            ) or (dist_iaf_m <= 1400.0):
+            )
+            if early_loc_intercept or (dist_iaf_m <= 1400.0):
                 self._subphase = "LOC_CAPTURE"
+                self._missed_approach_outbound = False
                 self._prev_loc_dots = est.ils_loc_dots
                 self._loc_dot_rate = 0.0
                 self._loc_int = 0.0
