@@ -69,6 +69,8 @@ def _extract_highlights(
             marks.append(ReplayHighlight(sim_time_s=round(sim_time_s, 1), label=label, kind=kind))
 
     prev_wow: bool | None = None
+    ever_on_ground = False
+    started_cold_and_dark = bool(frames and frames[0].checkride.started_cold_and_dark)
     has_lifted_off = False
     has_touched_down = False
     prev_td_count = 0
@@ -79,7 +81,10 @@ def _extract_highlights(
         t = fr.sim_time_s
         evs = set(fr.events)
 
-        if t > 0.5 and fr.checkride.engine_started and fr.rpm > 650.0:
+        if fr.weight_on_wheels:
+            ever_on_ground = True
+
+        if started_cold_and_dark and t > 0.5 and fr.checkride.engine_started and fr.rpm > 650.0:
             _add_once("engine_start", t, "Engine Start", "milestone")
 
         if "CARB_ICE_DETECTED_CLEARING" in evs or "CRUISE_CARB_ICE_DETECTED_HEAT_ON" in evs:
@@ -100,7 +105,12 @@ def _extract_highlights(
         if fr.pilot_phase == "TakeoffRoll":
             _add_once("takeoff_roll", t, "Takeoff Roll", "milestone")
 
-        if prev_wow is True and not fr.weight_on_wheels and fr.alt_agl_ft > 5.0:
+        if (
+            ever_on_ground
+            and (not has_lifted_off)
+            and (not fr.weight_on_wheels)
+            and fr.alt_agl_ft > 3.0
+        ):
             has_lifted_off = True
             _add_once("liftoff", t, "Liftoff", "milestone")
 

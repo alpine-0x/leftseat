@@ -152,11 +152,44 @@ export function interpolateTelemetryFrame(
         alpha
       ),
       tach_rpm: lerp(frameA.instruments.tach_rpm, frameB.instruments.tach_rpm, alpha),
+      oil_pressure_psi: lerp(
+        frameA.instruments.oil_pressure_psi,
+        frameB.instruments.oil_pressure_psi,
+        alpha
+      ),
+      oil_temp_f: lerp(frameA.instruments.oil_temp_f, frameB.instruments.oil_temp_f, alpha),
+      cht_f: lerp(frameA.instruments.cht_f, frameB.instruments.cht_f, alpha),
+      egt_f: lerp(frameA.instruments.egt_f, frameB.instruments.egt_f, alpha),
+      fuel_left_gal: lerp(frameA.instruments.fuel_left_gal, frameB.instruments.fuel_left_gal, alpha),
+      fuel_right_gal: lerp(
+        frameA.instruments.fuel_right_gal,
+        frameB.instruments.fuel_right_gal,
+        alpha
+      ),
+      fuel_flow_gph: lerp(frameA.instruments.fuel_flow_gph, frameB.instruments.fuel_flow_gph, alpha),
+      bus_voltage_v: lerp(frameA.instruments.bus_voltage_v, frameB.instruments.bus_voltage_v, alpha),
+      ammeter_a: lerp(frameA.instruments.ammeter_a, frameB.instruments.ammeter_a, alpha),
       flaps_position_deg: lerp(
         frameA.instruments.flaps_position_deg,
         frameB.instruments.flaps_position_deg,
         alpha
       ),
+      gps_groundspeed_kt:
+        frameA.instruments.gps_valid && frameB.instruments.gps_valid
+          ? lerp(
+              frameA.instruments.gps_groundspeed_kt,
+              frameB.instruments.gps_groundspeed_kt,
+              alpha
+            )
+          : frameA.instruments.gps_groundspeed_kt,
+      gps_track_deg:
+        frameA.instruments.gps_valid && frameB.instruments.gps_valid
+          ? lerpAngleDeg(frameA.instruments.gps_track_deg, frameB.instruments.gps_track_deg, alpha)
+          : frameA.instruments.gps_track_deg,
+      radar_alt_agl_ft:
+        frameA.instruments.radar_alt_valid && frameB.instruments.radar_alt_valid
+          ? lerp(frameA.instruments.radar_alt_agl_ft, frameB.instruments.radar_alt_agl_ft, alpha)
+          : frameA.instruments.radar_alt_agl_ft,
       ils_loc_dots: lerp(frameA.instruments.ils_loc_dots, frameB.instruments.ils_loc_dots, alpha),
       ils_gs_dots: lerp(frameA.instruments.ils_gs_dots, frameB.instruments.ils_gs_dots, alpha),
     },
@@ -165,8 +198,68 @@ export function interpolateTelemetryFrame(
       aileron: lerp(frameA.actuators.aileron, frameB.actuators.aileron, alpha),
       elevator: lerp(frameA.actuators.elevator, frameB.actuators.elevator, alpha),
       rudder: lerp(frameA.actuators.rudder, frameB.actuators.rudder, alpha),
+      elevator_trim: lerp(frameA.actuators.elevator_trim, frameB.actuators.elevator_trim, alpha),
+      left_brake: lerp(frameA.actuators.left_brake, frameB.actuators.left_brake, alpha),
+      right_brake: lerp(frameA.actuators.right_brake, frameB.actuators.right_brake, alpha),
       throttle: lerp(frameA.actuators.throttle, frameB.actuators.throttle, alpha),
       mixture: lerp(frameA.actuators.mixture, frameB.actuators.mixture, alpha),
+    },
+    pilot: {
+      ...frameA.pilot,
+      voter: {
+        ...frameA.pilot.voter,
+        raw_pitot_ias_kt: lerp(
+          frameA.pilot.voter.raw_pitot_ias_kt,
+          frameB.pilot.voter.raw_pitot_ias_kt,
+          alpha
+        ),
+        aero_ias_kt: lerp(frameA.pilot.voter.aero_ias_kt, frameB.pilot.voter.aero_ias_kt, alpha),
+        gps_wind_ias_kt: lerp(
+          frameA.pilot.voter.gps_wind_ias_kt,
+          frameB.pilot.voter.gps_wind_ias_kt,
+          alpha
+        ),
+        estimated_ias_kt: lerp(
+          frameA.pilot.voter.estimated_ias_kt,
+          frameB.pilot.voter.estimated_ias_kt,
+          alpha
+        ),
+        estimated_pitch_deg: lerp(
+          frameA.pilot.voter.estimated_pitch_deg,
+          frameB.pilot.voter.estimated_pitch_deg,
+          alpha
+        ),
+        estimated_roll_deg: lerp(
+          frameA.pilot.voter.estimated_roll_deg,
+          frameB.pilot.voter.estimated_roll_deg,
+          alpha
+        ),
+        estimated_heading_true_deg: lerpAngleDeg(
+          frameA.pilot.voter.estimated_heading_true_deg,
+          frameB.pilot.voter.estimated_heading_true_deg,
+          alpha
+        ),
+        estimated_alt_msl_ft: lerp(
+          frameA.pilot.voter.estimated_alt_msl_ft,
+          frameB.pilot.voter.estimated_alt_msl_ft,
+          alpha
+        ),
+        estimated_vsi_fpm: lerp(
+          frameA.pilot.voter.estimated_vsi_fpm,
+          frameB.pilot.voter.estimated_vsi_fpm,
+          alpha
+        ),
+        wind_from_true_deg: lerpAngleDeg(
+          frameA.pilot.voter.wind_from_true_deg,
+          frameB.pilot.voter.wind_from_true_deg,
+          alpha
+        ),
+        wind_speed_kt: lerp(
+          frameA.pilot.voter.wind_speed_kt,
+          frameB.pilot.voter.wind_speed_kt,
+          alpha
+        ),
+      },
     },
     adsb_targets: interpolateAdsbTargets(frameA.adsb_targets, frameB.adsb_targets, alpha),
   };

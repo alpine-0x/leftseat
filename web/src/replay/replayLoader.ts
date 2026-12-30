@@ -51,11 +51,53 @@ export async function decodeReplayArrayBuffer(buffer: ArrayBuffer): Promise<Flig
     throw new Error("Invalid FlightReplayArchive structure (missing meta, world, or frames).");
   }
 
-  const archive = parsed as FlightReplayArchive;
-  if (archive.frames.length === 0) {
+  const candidate = parsed as Record<string, unknown>;
+  const meta = candidate.meta as Record<string, unknown> | null;
+  const world = candidate.world as Record<string, unknown> | null;
+  const frames = candidate.frames as unknown[];
+
+  if (!meta || typeof meta !== "object" || typeof meta.id !== "string" || !meta.id) {
+    throw new Error("Invalid FlightReplayArchive metadata (missing meta.id).");
+  }
+  if (
+    !world ||
+    typeof world !== "object" ||
+    !world.origin ||
+    typeof world.origin !== "object" ||
+    !Array.isArray(world.airports) ||
+    !world.flight_plan ||
+    typeof world.flight_plan !== "object"
+  ) {
+    throw new Error("Invalid FlightReplayArchive world payload (missing origin, airports, or flight_plan).");
+  }
+  if (frames.length === 0) {
     throw new Error("FlightReplayArchive contains zero telemetry frames.");
   }
-  return archive;
+
+  const firstFrame = frames[0] as Record<string, unknown> | null;
+  if (
+    !firstFrame ||
+    typeof firstFrame !== "object" ||
+    typeof firstFrame.sim_time_s !== "number" ||
+    !firstFrame.instruments ||
+    typeof firstFrame.instruments !== "object" ||
+    !firstFrame.actuators ||
+    typeof firstFrame.actuators !== "object" ||
+    !firstFrame.pilot ||
+    typeof firstFrame.pilot !== "object" ||
+    !firstFrame.checkride ||
+    typeof firstFrame.checkride !== "object" ||
+    !firstFrame.active_faults ||
+    typeof firstFrame.active_faults !== "object"
+  ) {
+    throw new Error("Invalid FlightReplayArchive telemetry frame structure.");
+  }
+
+  if (!Array.isArray(meta.highlights)) {
+    meta.highlights = [];
+  }
+
+  return parsed as FlightReplayArchive;
 }
 
 export async function fetchReplayManifest(baseUrl?: string): Promise<ReplayManifest> {

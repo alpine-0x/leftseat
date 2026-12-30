@@ -643,7 +643,8 @@ class CheckrideExaminer:
         score = max(0.0, 100.0 - 20.0 * fail_count - 5.0 * warn_count)
         if m.touchdowns:
             td = m.touchdowns[0]
-            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - abs(td.cross_m) * 0.5)
+            cl_penalty = 0.0 if td.runway_end_id == "OFF_FIELD" else abs(td.cross_m) * 0.5
+            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - cl_penalty)
         score = max(0.0, min(100.0, score))
         return CheckrideReport(
             passed=(fail_count == 0),
@@ -738,7 +739,8 @@ class CheckrideExaminer:
         # Deduct small precision bonus points based on touchdown & taxi smoothness
         if m.touchdowns:
             td = m.touchdowns[0]
-            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - abs(td.cross_m) * 0.5)
+            cl_penalty = 0.0 if td.runway_end_id == "OFF_FIELD" else abs(td.cross_m) * 0.5
+            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - cl_penalty)
         score = max(0.0, min(100.0, score))
 
         return CheckrideReport(

@@ -329,11 +329,8 @@ def create_app(
     # Optionally serve static `.flightreplay.json.gz` archive directory for Replay Mode
     repo_root = Path(__file__).resolve().parents[3]
     web_dist = repo_root / "web" / "dist"
-    replays_dir = (
-        web_dist / "replays"
-        if (web_dist / "replays").is_dir()
-        else repo_root / "web" / "public" / "replays"
-    )
+    public_replays = repo_root / "web" / "public" / "replays"
+    replays_dir = public_replays if public_replays.is_dir() else web_dist / "replays"
     if replays_dir.is_dir():
         app.mount("/replays", StaticFiles(directory=str(replays_dir)), name="replays")
 

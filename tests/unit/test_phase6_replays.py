@@ -87,14 +87,21 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert any(f.pilot.cruise_mixture_leaned for f in nom.frames)
     assert nom.frames[-1].checkride.touchdowns[0].runway_end_id == "30"
     assert nom.frames[-1].checkride.shutdown_secured is True
+    nom_labels = {h.label for h in nom.meta.highlights}
+    assert "Engine Start" in nom_labels
+    assert "Liftoff" in nom_labels
 
     efato = archives["efato_kpao_save"]
     assert efato.meta.outcome == "EFATO_LANDING_SAFE"
+    assert efato.meta.checkride_score >= 95.0  # Off-field landing must not incur runway CL penalty
     assert any(f.pilot.efato_triggered for f in efato.frames)
     assert any(f.pilot.efato_turnback_rejected for f in efato.frames)
     assert efato.frames[-1].actuators.fuel_selector == "OFF"
     assert efato.frames[-1].actuators.magneto_switch == "OFF"
     assert efato.frames[-1].actuators.flaps_detent_deg == 30
+    efato_labels = {h.label for h in efato.meta.highlights}
+    assert "Engine Start" in efato_labels
+    assert "Liftoff" in efato_labels
 
     imc = archives["imc_vacuum_out_ksjc_ils"]
     assert imc.meta.destination_icao == "KSJC"
@@ -103,12 +110,17 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert any(f.pilot.ils_loc_captured for f in imc.frames)
     assert any(f.pilot.ils_gs_captured for f in imc.frames)
     assert imc.frames[-1].checkride.touchdowns[0].runway_end_id == "30L"
+    imc_labels = {h.label for h in imc.meta.highlights}
+    assert "Engine Start" not in imc_labels  # Airborne start must not emit bogus Engine Start
 
     runbook = archives["carb_ice_fouled_mag_runbook"]
     assert runbook.meta.outcome == "FLIGHT_COMPLETE"
     assert any("CARB_ICE_CLEARED_HEAT_OFF" in f.events for f in runbook.frames)
     assert any("PLUG_BURNOFF_STARTED" in f.events for f in runbook.frames)
     assert runbook.frames[-1].checkride.shutdown_secured is True
+    runbook_labels = {h.label for h in runbook.meta.highlights}
+    assert "Engine Start" in runbook_labels
+    assert "Liftoff" in runbook_labels
 
 
 def test_write_and_read_replay_gz_deterministic_and_plain_json_fallback(tmp_path: Path) -> None:

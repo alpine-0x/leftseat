@@ -1,6 +1,6 @@
 {
   "format_version": "1.0",
-  "generated_at_utc": "2026-12-30T20:48:30Z",
+  "generated_at_utc": "2026-12-30T21:06:08Z",
   "replays": [
     {
       "id": "nominal_kpao_khaf_xc",
@@ -9,7 +9,7 @@
       "description": "Complete autonomous ramp-to-ramp flight from Palo Alto (KPAO RWY 31) across the Santa Cruz Mountains at 4,500 ft MSL to non-towered Half Moon Bay (KHAF RWY 30) with Peak-EGT cruise leaning, Tower/CTAF radio coordination, active ADS-B traffic, stabilized landing, taxi to parking, and shutdown.",
       "category": "Nominal",
       "file": "nominal_kpao_khaf_xc.flightreplay.json.gz",
-      "size_bytes": 989551,
+      "size_bytes": 989561,
       "duration_s": 1795.9,
       "frame_count": 2702,
       "departure_icao": "KPAO",
@@ -25,14 +25,14 @@
       "description": "Total Lycoming O-320 engine seizure injected at 350 ft AGL climbing out of Palo Alto RWY 31 in an 8 kt gusting crosswind. LeftSeat's 2 Hz glide-footprint solver rejects the fatal 180\u00b0 impossible turnback, holds 65 KIAS best glide, attempts the POH restart checklist, secures Mixture ICO / Fuel OFF / Mags OFF / Flaps 30\u00b0 / Master OFF, and touches down safely in the forward sector with zero stall.",
       "category": "Emergency",
       "file": "efato_kpao_save.flightreplay.json.gz",
-      "size_bytes": 240089,
+      "size_bytes": 240104,
       "duration_s": 384.08,
       "frame_count": 906,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "EFATO_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 79.0
+      "checkride_score": 98.5
     },
     {
       "id": "imc_vacuum_out_ksjc_ils",
@@ -41,7 +41,7 @@
       "description": "Approaching San Jose International (KSJC ILS 30L) in 400 ft IMC overcast with a failed engine dry vacuum pump causing the Attitude Indicator and Directional Gyro to tumble. LeftSeat's zero-cheat fault voter isolates the gyro failure, switches to 28V electric Turn Coordinator partial-panel estimation, captures the localizer and 3.0\u00b0 glideslope, and executes a precision centerline touchdown.",
       "category": "IMC / Partial-Panel",
       "file": "imc_vacuum_out_ksjc_ils.flightreplay.json.gz",
-      "size_bytes": 346170,
+      "size_bytes": 346160,
       "duration_s": 384.03,
       "frame_count": 963,
       "departure_icao": "KSJC",
@@ -57,7 +57,7 @@
       "description": "Cold-and-dark departure at Palo Alto (KPAO) with simultaneous carburetor venturi icing (70%) and lead-fouled right-magneto spark plugs (80%). At the KPAO run-up pad, LeftSeat detects RPM sag on carb heat, holds heat until melted, detects excessive right-magneto drop (>125 RPM), performs the POH 2100 RPM leaned peak-EGT burnoff, passes the magneto re-test, and completes the full traffic pattern to shutdown.",
       "category": "Ground Runbook",
       "file": "carb_ice_fouled_mag_runbook.flightreplay.json.gz",
-      "size_bytes": 470689,
+      "size_bytes": 470697,
       "duration_s": 842.47,
       "frame_count": 1694,
       "departure_icao": "KPAO",

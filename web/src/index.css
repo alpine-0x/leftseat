@@ -1038,6 +1038,17 @@ body,
   color: #f87171;
 }
 
+.replay-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  background: rgba(127, 29, 29, 0.45);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.55);
+  font-size: 12px;
+}
+
 .cockpit-toggle:disabled,
 .segmented-btn button:disabled {
   cursor: default;

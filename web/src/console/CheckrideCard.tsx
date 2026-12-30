@@ -57,9 +57,18 @@ export function CheckrideCard({ checkride }: CheckrideCardProps) {
         <div className="touchdown-box">
           {checkride.touchdowns.slice(0, 2).map((td, idx) => (
             <div key={idx} className="td-line">
-              TD RWY {td.runway_end_id}: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> ·{" "}
-              CL {td.cross_m >= 0 ? "+" : ""}
-              {td.cross_m.toFixed(1)}m · Crab {td.crab_deg.toFixed(1)}°
+              {td.runway_end_id === "OFF_FIELD" ? (
+                <>
+                  TD OFF-FIELD: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> · Crab{" "}
+                  {td.crab_deg.toFixed(1)}° (Emergency Forced Landing)
+                </>
+              ) : (
+                <>
+                  TD RWY {td.runway_end_id}: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> ·{" "}
+                  CL {td.cross_m >= 0 ? "+" : ""}
+                  {td.cross_m.toFixed(1)}m · Crab {td.crab_deg.toFixed(1)}°
+                </>
+              )}
             </div>
           ))}
         </div>

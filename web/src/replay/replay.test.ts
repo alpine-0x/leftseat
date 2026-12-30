@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatClock } from "../console/ReplayTimelineBar";
 import type { FlightTelemetryFrame } from "../types/telemetry";
 import {
   buildTrailUpToTime,
@@ -250,12 +251,28 @@ describe("replayInterpolator", () => {
     expect(mid.alpha).toBeCloseTo(0.5, 6);
   });
 
-  it("interpolates pose, gauges, actuators, and ADS-B targets smoothly", () => {
+  it("interpolates pose, gauges, engine cluster, voter, actuators, and ADS-B targets smoothly", () => {
     const f0 = makeFrame(0, { heading_true_deg: 350, pitch_deg: 0, roll_deg: -10 });
     const f1 = makeFrame(2, {
       heading_true_deg: 10,
       pitch_deg: 8,
       roll_deg: 10,
+      instruments: {
+        ...makeFrame(2).instruments,
+        oil_pressure_psi: 85,
+        egt_f: 1420,
+        fuel_left_gal: 18.5,
+        bus_voltage_v: 27.0,
+        radar_alt_agl_ft: 296,
+      },
+      pilot: {
+        ...makeFrame(2).pilot,
+        voter: {
+          ...makeFrame(2).pilot.voter,
+          estimated_ias_kt: 94,
+          estimated_heading_true_deg: 10,
+        },
+      },
       adsb_targets: [
         {
           icao_hex: "A17201",
@@ -276,8 +293,22 @@ describe("replayInterpolator", () => {
     expect(mid.heading_true_deg).toBeCloseTo(0.0, 5);
     expect(mid.pitch_deg).toBeCloseTo(4.0, 5);
     expect(mid.roll_deg).toBeCloseTo(0.0, 5);
+    expect(mid.instruments.oil_pressure_psi).toBeCloseTo(80, 5);
+    expect(mid.instruments.egt_f).toBeCloseTo(1370, 5);
+    expect(mid.instruments.fuel_left_gal).toBeCloseTo(19.0, 5);
+    expect(mid.instruments.bus_voltage_v).toBeCloseTo(27.5, 5);
+    expect(mid.instruments.radar_alt_agl_ft).toBeCloseTo(196, 5);
+    expect(mid.pilot.voter.estimated_ias_kt).toBeCloseTo(89, 5);
+    expect(mid.pilot.voter.estimated_heading_true_deg).toBeCloseTo(0.0, 5);
     expect(mid.adsb_targets[0].track_deg).toBeCloseTo(0.0, 5);
     expect(mid.adsb_targets[0].alt_msl_ft).toBeCloseTo(1100, 5);
+  });
+
+  it("formats replay timecodes without IEEE-754 tenth truncation artifacts", () => {
+    expect(formatClock(341.2)).toBe("05:41.2");
+    expect(formatClock(384.08)).toBe("06:24.1");
+    expect(formatClock(59.96)).toBe("01:00.0");
+    expect(formatClock(-2)).toBe("00:00.0");
   });
 
   it("reconstructs 3D flight trail up to scrubbed timestamp", () => {
@@ -344,9 +375,23 @@ describe("replayLoader", () => {
     expect(decodedGz.meta.checkride_passed).toBe(true);
     expect(decodedGz.frames.length).toBe(1);
 
-    // 3. Rejects empty and invalid buffers cleanly
+    // 3. Rejects empty, malformed nested payloads, and zero-frame buffers cleanly
     await expect(decodeReplayArrayBuffer(new ArrayBuffer(0))).rejects.toThrow(/empty/i);
-    const bad = new TextEncoder().encode('{"meta":{},"world":{},"frames":[]}');
-    await expect(decodeReplayArrayBuffer(bad.buffer)).rejects.toThrow(/zero telemetry frames/i);
+    const badNullMeta = new TextEncoder().encode('{"meta":null,"world":{},"frames":[{}]}');
+    await expect(decodeReplayArrayBuffer(badNullMeta.buffer)).rejects.toThrow(/metadata/i);
+    const badWorld = new TextEncoder().encode('{"meta":{"id":"x"},"world":{},"frames":[{}]}');
+    await expect(decodeReplayArrayBuffer(badWorld.buffer)).rejects.toThrow(/world payload/i);
+    const badZeroFrames = new TextEncoder().encode(
+      JSON.stringify({ meta: sample.meta, world: sample.world, frames: [] })
+    );
+    await expect(decodeReplayArrayBuffer(badZeroFrames.buffer)).rejects.toThrow(
+      /zero telemetry frames/i
+    );
+    const badFrameShape = new TextEncoder().encode(
+      JSON.stringify({ meta: sample.meta, world: sample.world, frames: [{ sim_time_s: 0 }] })
+    );
+    await expect(decodeReplayArrayBuffer(badFrameShape.buffer)).rejects.toThrow(
+      /telemetry frame structure/i
+    );
   });
 });

@@ -49,6 +49,12 @@ export function App() {
   const handleModeChange = useCallback((nextMode: AppMode) => {
     if (STATIC_REPLAY_ONLY) return;
     setMode(nextMode);
+    if (nextMode === "live" && typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("mode");
+      url.searchParams.delete("replay");
+      window.history.replaceState(null, "", url.toString());
+    }
   }, []);
 
   const handleSelectReplay = useCallback(
@@ -126,8 +132,23 @@ export function App() {
         </div>
       )}
 
+      {isReplay && replay.error && (
+        <div className="replay-error-banner" role="alert">
+          <span className="replay-error-text">Replay Error: {replay.error}</span>
+          <button
+            type="button"
+            className="ctrl-btn"
+            onClick={replay.clearError}
+            aria-label="Dismiss Replay Error"
+          >
+            ✕ Dismiss
+          </button>
+        </div>
+      )}
+
       {isReplay && replay.archive && (
         <ReplayTimelineBar
+          startTimeS={replay.startTimeS}
           currentTimeS={replay.currentTimeS}
           durationS={replay.durationS}
           paused={replay.paused}

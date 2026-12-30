@@ -21,12 +21,14 @@ export interface ReplayPlayerState {
   frame: FlightTelemetryFrame | null;
   world: WorldData | null;
   trail: [number, number, number][];
+  startTimeS: number;
   currentTimeS: number;
   durationS: number;
   paused: boolean;
   playbackSpeed: number;
   selectReplay: (replayId: string) => Promise<void>;
   loadLocalFile: (file: File) => Promise<void>;
+  clearError: () => void;
   seek: (simTimeS: number) => void;
   stepSeconds: (deltaS: number) => void;
   setPaused: (paused: boolean) => void;
@@ -63,6 +65,11 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
   pausedRef.current = paused;
   speedRef.current = playbackSpeed;
 
+  const startTimeS = useMemo(() => {
+    if (!archive || archive.frames.length === 0) return 0;
+    return archive.frames[0].sim_time_s;
+  }, [archive]);
+
   const durationS = useMemo(() => {
     if (!archive || archive.frames.length === 0) return 0;
     return archive.frames[archive.frames.length - 1].sim_time_s;
@@ -75,7 +82,12 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     setActiveReplayId(arc.meta.id);
     currentTimeRef.current = startT;
     setCurrentTimeS(startT);
+    pausedRef.current = false;
     setPaused(false);
+    setError(null);
+  }, []);
+
+  const clearError = useCallback(() => {
     setError(null);
   }, []);
 
@@ -84,13 +96,14 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
       const entry = manifestRef.current.find((m) => m.id === replayId);
       if (!entry) return;
 
+      const token = ++loadTokenRef.current;
       const cached = cacheRef.current.get(entry.id);
       if (cached) {
+        setLoading(false);
         activateArchive(cached);
         return;
       }
 
-      const token = ++loadTokenRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -120,27 +133,28 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
         const arc = await decodeReplayArrayBuffer(buf);
         if (token !== loadTokenRef.current) return;
         cacheRef.current.set(arc.meta.id, arc);
+        const newEntry: ReplayManifestEntry = {
+          id: arc.meta.id,
+          title: arc.meta.title,
+          subtitle: arc.meta.subtitle,
+          description: arc.meta.description,
+          category: arc.meta.category,
+          file: file.name,
+          size_bytes: file.size,
+          duration_s: arc.meta.duration_s,
+          frame_count: arc.meta.frame_count,
+          departure_icao: arc.meta.departure_icao,
+          destination_icao: arc.meta.destination_icao,
+          outcome: arc.meta.outcome,
+          checkride_passed: arc.meta.checkride_passed,
+          checkride_score: arc.meta.checkride_score,
+        };
         setManifest((prev) => {
-          if (prev.some((e) => e.id === arc.meta.id)) return prev;
-          return [
-            {
-              id: arc.meta.id,
-              title: arc.meta.title,
-              subtitle: arc.meta.subtitle,
-              description: arc.meta.description,
-              category: arc.meta.category,
-              file: file.name,
-              size_bytes: file.size,
-              duration_s: arc.meta.duration_s,
-              frame_count: arc.meta.frame_count,
-              departure_icao: arc.meta.departure_icao,
-              destination_icao: arc.meta.destination_icao,
-              outcome: arc.meta.outcome,
-              checkride_passed: arc.meta.checkride_passed,
-              checkride_score: arc.meta.checkride_score,
-            },
-            ...prev,
-          ];
+          const next = prev.some((e) => e.id === arc.meta.id)
+            ? prev.map((e) => (e.id === arc.meta.id ? newEntry : e))
+            : [newEntry, ...prev];
+          manifestRef.current = next;
+          return next;
         });
         activateArchive(arc);
       } catch (err) {
@@ -161,12 +175,13 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     if (manifestRef.current.length > 0 && archive) return;
 
     let cancelled = false;
+    const token = ++loadTokenRef.current;
     const init = async () => {
       setLoading(true);
       setError(null);
       try {
         const man = await fetchReplayManifest();
-        if (cancelled) return;
+        if (cancelled || token !== loadTokenRef.current) return;
         setManifest(man.replays);
         manifestRef.current = man.replays;
         if (man.replays.length === 0) {
@@ -178,14 +193,14 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
         const chosen =
           (requested && man.replays.find((r) => r.id === requested)) || man.replays[0];
         const arc = await fetchReplayArchive(chosen.file);
-        if (cancelled) return;
+        if (cancelled || token !== loadTokenRef.current) return;
         cacheRef.current.set(chosen.id, arc);
         activateArchive(arc);
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || token !== loadTokenRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && token === loadTokenRef.current) setLoading(false);
       }
     };
 
@@ -244,14 +259,15 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
   );
 
   const togglePaused = useCallback(() => {
-    setPaused((prev) => {
-      if (prev && currentTimeRef.current >= durationRef.current - 0.05 && durationRef.current > 0) {
-        const startT = archive?.frames[0]?.sim_time_s ?? 0;
-        currentTimeRef.current = startT;
-        setCurrentTimeS(startT);
-      }
-      return !prev;
-    });
+    const wasPaused = pausedRef.current;
+    if (wasPaused && currentTimeRef.current >= durationRef.current - 0.05 && durationRef.current > 0) {
+      const startT = archive?.frames[0]?.sim_time_s ?? 0;
+      currentTimeRef.current = startT;
+      setCurrentTimeS(startT);
+    }
+    const nextPaused = !wasPaused;
+    pausedRef.current = nextPaused;
+    setPaused(nextPaused);
   }, [archive]);
 
   const setPlaybackSpeed = useCallback((speed: number) => {
@@ -294,25 +310,32 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, archive, stepSeconds, togglePaused]);
 
-  const frame: FlightTelemetryFrame | null = useMemo(() => {
+  const bracket = useMemo(() => {
     if (!archive || archive.frames.length === 0) return null;
-    const { indexA, indexB, alpha } = findFrameBracket(archive.frames, currentTimeS);
+    return findFrameBracket(archive.frames, currentTimeS);
+  }, [archive, currentTimeS]);
+
+  const frame: FlightTelemetryFrame | null = useMemo(() => {
+    if (!archive || !bracket) return null;
     const interpolated = interpolateTelemetryFrame(
-      archive.frames[indexA],
-      archive.frames[indexB],
-      alpha
+      archive.frames[bracket.indexA],
+      archive.frames[bracket.indexB],
+      bracket.alpha
     );
     return {
       ...interpolated,
       paused,
       time_warp: playbackSpeed,
     };
-  }, [archive, currentTimeS, paused, playbackSpeed]);
+  }, [archive, bracket, paused, playbackSpeed]);
 
+  // Update 3D trail at keyframe cadence (~1.5-4 Hz) instead of 60 Hz to avoid per-frame GPU geometry churn
+  const trailKeyIndex = bracket?.indexA ?? -1;
   const trail = useMemo(() => {
-    if (!archive || archive.frames.length === 0) return [];
-    return buildTrailUpToTime(archive.frames, currentTimeS, 1200);
-  }, [archive, currentTimeS]);
+    if (!archive || archive.frames.length === 0 || trailKeyIndex < 0) return [];
+    const anchorTime = archive.frames[trailKeyIndex].sim_time_s;
+    return buildTrailUpToTime(archive.frames, anchorTime, 1200);
+  }, [archive, trailKeyIndex]);
 
   return {
     loading,
@@ -323,12 +346,14 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     frame,
     world: archive?.world ?? null,
     trail,
+    startTimeS,
     currentTimeS,
     durationS,
     paused,
     playbackSpeed,
     selectReplay,
     loadLocalFile,
+    clearError,
     seek,
     stepSeconds,
     setPaused,
