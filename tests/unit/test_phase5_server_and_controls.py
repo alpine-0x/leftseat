@@ -147,6 +147,16 @@ def test_runway_incursion_chaos_injection_is_idempotent() -> None:
         intruders_after = [t for t in state_after.adsb_targets if t.icao_hex == "A99999"]
         assert len(intruders_after) == 1
 
+        # Switching target airport (e.g. diversion) replaces A99999 cleanly on the new runway without duplicates
+        app.state.session.pilot.bb.diversion_airport_icao = "KSJC"
+        app.state.session.pilot.bb.diversion_runway_id = None  # mismatched destination runway "31" falls back cleanly
+        r_div = client.post("/api/chaos", json={"chaos_type": "runway_incursion"})
+        assert r_div.status_code == 200
+        state_div = FlightTelemetryFrame.model_validate(client.get("/api/state").json())
+        intruders_div = [t for t in state_div.adsb_targets if t.icao_hex == "A99999"]
+        assert len(intruders_div) == 1
+        assert abs(intruders_div[0].lat_deg - app.state.session.world.airports["KSJC"].ref_lat_deg) < 0.03
+
         # Clearing faults removes the runway intruder cleanly
         r_clear = client.post("/api/chaos", json={"chaos_type": "clear_faults"})
         assert r_clear.status_code == 200

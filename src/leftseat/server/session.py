@@ -548,6 +548,10 @@ class SimulationSession:
                 dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
                 dst_rwy = self.pilot.bb.diversion_runway_id or self.pilot.bb.destination_runway_id
                 dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                try:
+                    dst_ap.get_runway_by_end(dst_rwy)
+                except KeyError:
+                    dst_rwy = next(iter(dst_ap.runways.values())).end_a.id
                 # Remove any prior runway intruder so repeated clicks refresh cleanly without duplicate ICAO keys
                 self.atc.traffic.aircraft = [
                     ac

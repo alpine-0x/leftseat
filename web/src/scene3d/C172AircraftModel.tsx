@@ -62,9 +62,13 @@ export function C172AircraftModel({
         <boxGeometry args={[1.18, 1.22, 3.2]} />
         <meshStandardMaterial color="#f8fafc" roughness={0.35} metalness={0.12} />
       </mesh>
-      {/* Accent livery stripe along fuselage */}
-      <mesh position={[0, 0.02, 0.65]}>
-        <boxGeometry args={[1.21, 0.22, 5.1]} />
+      {/* Accent livery stripe along cabin & cowling (matches tapered fuselage width) */}
+      <mesh position={[0, 0.02, -0.4]}>
+        <boxGeometry args={[1.21, 0.22, 3.16]} />
+        <meshStandardMaterial color="#1d4ed8" roughness={0.4} />
+      </mesh>
+      <mesh position={[0, 0.02, -2.55]}>
+        <boxGeometry args={[0.99, 0.18, 1.18]} />
         <meshStandardMaterial color="#1d4ed8" roughness={0.4} />
       </mesh>
       {/* Engine cowling / nose */}
