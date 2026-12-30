@@ -305,13 +305,23 @@ export interface RunwayThresholdData {
   heading_true_deg: number;
   heading_mag_deg: number;
   papi?: { lat_deg: number; lon_deg: number; glidepath_deg: number } | null;
-  ils?: { ident: string; freq_mhz: number; course_true_deg: number; gs_deg: number } | null;
+  ils?: {
+    ident: string;
+    freq_mhz: number;
+    course_true_deg: number;
+    glideslope_deg?: number;
+    gs_deg?: number;
+  } | null;
 }
 
 export interface RunwayData {
-  name: string;
-  width_m: number;
-  length_m: number;
+  id: string;
+  name?: string;
+  length_ft: number;
+  width_ft: number;
+  length_m?: number;
+  width_m?: number;
+  surface?: string;
   end_a: RunwayThresholdData;
   end_b: RunwayThresholdData;
 }

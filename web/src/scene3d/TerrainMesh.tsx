@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import * as THREE from "three";
 import type { WorldTerrainData } from "../types/telemetry";
 import { M_PER_FT } from "./geo3d";
@@ -51,6 +51,12 @@ export function TerrainMesh({ terrain }: TerrainMeshProps) {
     geo.computeVertexNormals();
     return geo;
   }, [terrain]);
+
+  useEffect(() => {
+    return () => {
+      geometry?.dispose();
+    };
+  }, [geometry]);
 
   return (
     <group>

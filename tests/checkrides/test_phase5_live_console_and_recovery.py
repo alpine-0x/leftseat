@@ -42,11 +42,12 @@ def test_live_chaos_injection_all_seven_triggers_and_autonomy_responses() -> Non
     sess = SimulationSession(initial_scenario="airborne_bay_cruise")
     sess.step_n(3 * 60)
     sess.inject_chaos("block_pitot")
-    # Climb/accelerate slightly or fly for 8s so pitot disagrees or climbs with static pressure
     sess.step_n(12 * 60)
     f_pitot = sess.telemetry_frame()
     assert f_pitot.active_faults.pitot_blocked is True
-    assert f_pitot.pilot.voter.pitot_blocked or f_pitot.actuators.pitot_heat or abs(f_pitot.roll_deg) < 25.0
+    assert f_pitot.pilot.voter.pitot_blocked is True
+    assert f_pitot.actuators.pitot_heat is True
+    assert abs(f_pitot.roll_deg) < 25.0
     assert f_pitot.checkride.passed is True
 
     # 2. Vacuum Pump Failure -> Vacuum drops, Partial-Panel activates, controlled flight maintained
@@ -110,13 +111,24 @@ def test_live_chaos_injection_all_seven_triggers_and_autonomy_responses() -> Non
     assert f_fog.pilot.diversion_airport_icao is not None
     assert f_fog.pilot.diversion_airport_icao != "KHAF"
 
-    # 6. Spawn Runway Incursion -> Intruder N911RW appears on ADS-B & runway
+    # 6. Spawn Runway Incursion -> Intruder N911RW appears on ADS-B & forces a Go-Around on approach
     sess = SimulationSession(initial_scenario="airborne_kpao_pattern")
-    sess.inject_chaos("runway_incursion")
-    sess.step_n(1 * 60)
-    f_inc = sess.telemetry_frame()
-    assert f_inc.active_faults.runway_incursion is True
-    assert any(t.callsign == "N911RW" for t in f_inc.adsb_targets)
+    incursion_injected = False
+    go_around_triggered = False
+    for _ in range(180):
+        sess.step_n(60)
+        f_inc = sess.telemetry_frame()
+        if (not incursion_injected) and f_inc.pilot.phase == "ApproachAndLanding" and 280.0 < f_inc.alt_agl_ft < 620.0:
+            sess.inject_chaos("runway_incursion")
+            incursion_injected = True
+            f_after = sess.telemetry_frame()
+            assert f_after.active_faults.runway_incursion is True
+            assert any(t.callsign == "N911RW" for t in f_after.adsb_targets)
+        if incursion_injected and f_inc.pilot.go_around_count >= 1:
+            go_around_triggered = True
+            break
+    assert incursion_injected is True, "Pattern never reached final approach to test runway incursion"
+    assert go_around_triggered is True, "LeftSeat failed to execute go-around for runway intruder N911RW"
 
     # 7. Kill Engine Now -> Engine-Out Emergency + Restart Attempt + Glide Ring Active!
     sess = SimulationSession(initial_scenario="airborne_bay_cruise")
@@ -213,3 +225,109 @@ def test_manual_unusual_attitude_to_engage_leftseat_recovery(
         assert last_frame["checkride"]["max_ias_kt"] < 158.0
         assert last_frame["checkride"]["max_load_factor_g"] <= 3.80
         assert last_frame["checkride"]["min_load_factor_g"] >= -1.52
+
+
+def test_ground_to_air_manual_takeover_engage_leftseat_fast_forwards_airborne_bt() -> None:
+    """Starting Cold-and-Dark, flying manually into the air, and clicking Engage LeftSeat
+    must fast-forward the mission BT to airborne cruise/pattern instead of running ground checklists."""
+    sess = SimulationSession(initial_scenario="kpao_gate_to_gate")
+    sess.set_control_mode("MANUAL")
+    kpao = sess.world.airports["KPAO"]
+    sess.sim.reset_airborne(
+        lat_deg=kpao.ref_lat_deg + 0.01,
+        lon_deg=kpao.ref_lon_deg - 0.01,
+        alt_msl_ft=1040.0,
+        ias_kt=85.0,
+        heading_true_deg=310.0,
+        seed=42,
+    )
+    sess.manual_actuators = sess.sim.actuators
+    sess.step_n(60)  # 1s manual flight
+
+    res = sess.set_control_mode("AUTONOMOUS")
+    assert res["control_mode"] == "AUTONOMOUS"
+    sess.step_n(8 * 60)
+    f = sess.telemetry_frame()
+
+    ground_phases = {"ColdAndDark", "EngineStart", "PostStartCheck", "TaxiToRunup", "RunupDiagnostics", "HoldShort"}
+    assert f.pilot.phase not in ground_phases
+    assert "FAST_FORWARD_AIRBORNE_MISSION" in f.events
+    assert f.actuators.throttle > 0.35
+    assert f.rpm > 1700.0
+    assert f.alt_agl_ft > 900.0
+    assert f.checkride.passed is True
+
+
+def test_extreme_inverted_and_vacuum_out_unusual_attitude_recovery() -> None:
+    """Verifies safe G-limited, stall-free recovery from truly inverted (>150 deg roll),
+    inverted-slow, and partial-panel (vacuum failed) unusual attitudes."""
+    # 1. Truly inverted (>160 deg) dive -> unload & roll upright first, stay inside [-1.52G, +3.80G]
+    sess = SimulationSession(initial_scenario="airborne_bay_cruise")
+    sess.step_n(60)
+    sess.set_control_mode("MANUAL")
+    sess.apply_manual_input({"aileron": 1.0, "elevator": 0.0, "throttle": 0.75})
+    for _ in range(8 * 60):
+        sess.step_once()
+        if abs(sess.sim.truth.roll_deg) >= 162.0:
+            break
+    assert abs(sess.sim.truth.roll_deg) >= 150.0
+    res = sess.set_control_mode("AUTONOMOUS")
+    assert res["ua_recovery_armed"] is True
+
+    saw_wings_level = False
+    for _ in range(25 * 60):
+        sess.step_once()
+        if abs(sess.sim.truth.roll_deg) < 10.0:
+            saw_wings_level = True
+    f_inv = sess.telemetry_frame()
+    assert saw_wings_level is True
+    assert f_inv.pilot.unusual_attitude_recovery_active is False
+    assert "UNUSUAL_ATTITUDE_RECOVERED" in f_inv.events
+    assert f_inv.alt_agl_ft > 1500.0
+    assert f_inv.checkride.max_load_factor_g <= 3.80
+    assert f_inv.checkride.min_load_factor_g >= -1.52
+    assert f_inv.checkride.max_ias_kt < 158.0
+
+    # 2. Inverted + Slow (155 deg roll, 54 kt) -> roll upright without stalling
+    sess2 = SimulationSession(initial_scenario="airborne_bay_cruise")
+    sess2.sim.reset_airborne(
+        lat_deg=37.45,
+        lon_deg=-122.15,
+        alt_msl_ft=3500.0,
+        ias_kt=54.0,
+        heading_true_deg=250.0,
+        pitch_deg=12.0,
+        roll_deg=155.0,
+        throttle=0.25,
+        seed=501,
+    )
+    sess2.set_control_mode("MANUAL")
+    sess2.step_n(12)
+    res2 = sess2.set_control_mode("AUTONOMOUS")
+    assert res2["ua_recovery_armed"] is True
+    sess2.step_n(20 * 60)
+    f_inv_slow = sess2.telemetry_frame()
+    assert f_inv_slow.pilot.unusual_attitude_recovery_active is False
+    assert abs(f_inv_slow.roll_deg) < 25.0
+    assert f_inv_slow.alt_agl_ft > 1500.0
+    assert not any(v.code == "AERODYNAMIC_STALL" for v in f_inv_slow.checkride.violations)
+    assert f_inv_slow.checkride.max_load_factor_g <= 3.80
+
+    # 3. Compound Vacuum Pump Failure + Steep Unusual Attitude -> Partial-Panel Recovery
+    sess3 = SimulationSession(initial_scenario="airborne_bay_cruise")
+    sess3.step_n(2 * 60)
+    sess3.inject_chaos("fail_vacuum")
+    sess3.step_n(8 * 60)
+    sess3.set_control_mode("MANUAL")
+    sess3.apply_manual_input({"aileron": 0.65, "elevator": -0.45, "throttle": 0.90})
+    sess3.step_n(int(2.2 * 60))
+    res3 = sess3.set_control_mode("AUTONOMOUS")
+    assert res3["ua_recovery_armed"] is True
+    sess3.step_n(18 * 60)
+    f_vac_ua = sess3.telemetry_frame()
+    assert f_vac_ua.pilot.partial_panel_active is True
+    assert f_vac_ua.pilot.unusual_attitude_recovery_active is False
+    assert abs(f_vac_ua.roll_deg) < 28.0
+    assert f_vac_ua.alt_agl_ft > 1500.0
+    assert f_vac_ua.checkride.max_load_factor_g <= 3.80
+    assert f_vac_ua.checkride.max_ias_kt < 158.0

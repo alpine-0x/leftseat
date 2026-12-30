@@ -15,7 +15,7 @@ function AirspeedGauge({ iasKt }: { iasKt: number }) {
   return (
     <svg viewBox="0 0 120 120" className="gauge-svg" aria-label="Airspeed Indicator">
       <circle cx="60" cy="60" r="56" fill="#0b1120" stroke="#475569" strokeWidth="3" />
-      {/* Green normal operating arc 48-128 kt */}
+      {/* Green normal operating arc 48-128 kt (span 142.2 deg => ~114 px on r=46) */}
       <circle
         cx="60"
         cy="60"
@@ -23,8 +23,7 @@ function AirspeedGauge({ iasKt }: { iasKt: number }) {
         fill="none"
         stroke="#22c55e"
         strokeWidth="4.5"
-        strokeDasharray="122 290"
-        strokeDashoffset="-15"
+        strokeDasharray="114 290"
         transform="rotate(-5 60 60)"
       />
       {/* Yellow caution arc 128-158 kt */}

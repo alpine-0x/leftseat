@@ -2016,6 +2016,9 @@ class GateToGatePilot:
         effective_timeout = (
             max(mission_timeout_s, 2600.0) if self.flight_plan.is_cross_country else mission_timeout_s
         )
+        self._dst_rwy_id = dst_rwy_id
+        self._destination_parking_id = destination_parking_id
+        self._effective_timeout_s = effective_timeout
         self.bb = PilotBlackboard(
             shutdown_after_runup=False,
             runway_end_id=dep_rwy_id,
@@ -2092,56 +2095,7 @@ class GateToGatePilot:
                     duration_s=effective_timeout,
                 )
             else:
-                def _mark_airborne_complete(bb: PilotBlackboard) -> Status:
-                    if bb.abort_reason is None:
-                        bb.outcome = "FLIGHT_COMPLETE"
-                        bb.log_event("AIRBORNE_FLIGHT_COMPLETE")
-                    return Status.SUCCESS
-
-                steps: list[BTNode] = []
-                if self.flight_plan.is_cross_country:
-                    steps.append(
-                        CrossCountryEnrouteNode(
-                            "CrossCountryEnroute",
-                            flight_plan=self.flight_plan,
-                            estimator=self.estimator,
-                            tecs=self.tecs,
-                            lateral=self.lateral,
-                            radio=self.radio,
-                            use_atc=use_atc,
-                        )
-                    )
-                steps.extend(
-                    [
-                        PatternAndLandingNode(
-                            "TrafficPatternAndLanding",
-                            airport=self.destination_airport,
-                            estimator=self.estimator,
-                            tecs=self.tecs,
-                            lateral=self.lateral,
-                            runway_end_id=dst_rwy_id,
-                            start_on_downwind=True,
-                            radio=self.radio,
-                            use_atc=use_atc,
-                        ),
-                        RunwayExitAndTaxiToParkingNode(
-                            "ExitRunwayAndTaxiToParking",
-                            airport=self.destination_airport,
-                            estimator=self.estimator,
-                            runway_end_id=dst_rwy_id,
-                            parking_node_id=destination_parking_id,
-                            radio=self.radio,
-                            use_atc=use_atc,
-                        ),
-                        build_shutdown_tree("PostFlightShutdownAndSecure"),
-                        Action("MarkAirborneComplete", _mark_airborne_complete),
-                    ]
-                )
-                self.tree = Timeout(
-                    "AirborneMissionTimeout",
-                    Sequence("AirborneFlightSeq", steps, memory=True),
-                    duration_s=effective_timeout,
-                )
+                self.tree = self._build_airborne_mission_tree()
         else:
             self.tree = build_phase2_flight_mission_tree(
                 airport=airport,
@@ -2341,6 +2295,59 @@ class GateToGatePilot:
         else:
             self._imc_detect_s = 0.0
 
+    def _build_airborne_mission_tree(self) -> BTNode:
+        """Build an airborne mission BT starting from enroute/pattern (used for airborne start & manual-takeoff re-engage)."""
+        def _mark_airborne_complete(bb: PilotBlackboard) -> Status:
+            if bb.abort_reason is None:
+                bb.outcome = "FLIGHT_COMPLETE"
+                bb.log_event("AIRBORNE_FLIGHT_COMPLETE")
+            return Status.SUCCESS
+
+        steps: list[BTNode] = []
+        if self.flight_plan.is_cross_country:
+            steps.append(
+                CrossCountryEnrouteNode(
+                    "CrossCountryEnroute",
+                    flight_plan=self.flight_plan,
+                    estimator=self.estimator,
+                    tecs=self.tecs,
+                    lateral=self.lateral,
+                    radio=self.radio,
+                    use_atc=self.use_atc,
+                )
+            )
+        steps.extend(
+            [
+                PatternAndLandingNode(
+                    "TrafficPatternAndLanding",
+                    airport=self.destination_airport,
+                    estimator=self.estimator,
+                    tecs=self.tecs,
+                    lateral=self.lateral,
+                    runway_end_id=self._dst_rwy_id,
+                    start_on_downwind=True,
+                    radio=self.radio,
+                    use_atc=self.use_atc,
+                ),
+                RunwayExitAndTaxiToParkingNode(
+                    "ExitRunwayAndTaxiToParking",
+                    airport=self.destination_airport,
+                    estimator=self.estimator,
+                    runway_end_id=self._dst_rwy_id,
+                    parking_node_id=self._destination_parking_id,
+                    radio=self.radio,
+                    use_atc=self.use_atc,
+                ),
+                build_shutdown_tree("PostFlightShutdownAndSecure"),
+                Action("MarkAirborneComplete", _mark_airborne_complete),
+            ]
+        )
+        return Timeout(
+            "AirborneMissionTimeout",
+            Sequence("AirborneFlightSeq", steps, memory=True),
+            duration_s=self._effective_timeout_s,
+        )
+
     @property
     def unusual_attitude_recovery_active(self) -> bool:
         return self._ua_recovery_active
@@ -2416,6 +2423,44 @@ class GateToGatePilot:
             if self.last_status != Status.RUNNING and not self.bb.flight_completed:
                 self.last_status = Status.RUNNING
 
+            # If the user started Cold-and-Dark, took off manually, and engages LeftSeat mid-air,
+            # fast-forward the underlying BT past ground preflight/taxi/takeoff checklists so
+            # LeftSeat never attempts to run ground startup or taxi-to-runup in mid-air!
+            ground_phases = {
+                "",
+                "ColdAndDark",
+                "EngineStart",
+                "PostStartCheck",
+                "TaxiToRunup",
+                "RunupDiagnostics",
+                "PlugBurnoff",
+                "HoldShort",
+                "TakeoffRoll",
+                "RolloutAndExit",
+                "TaxiToParking",
+                "ShutdownAndSecure",
+            }
+            ground_nodes = {
+                "ColdAndDarkStartup",
+                "TaxiRunupOrSkip",
+                "TaxiAndRunup",
+                "TaxiToRunupPad",
+                "RunupDiagnostics",
+                "TaxiToHoldShort",
+                "TakeoffRoll",
+                "ExitRunwayAndTaxiToParking",
+                "PostFlightShutdownAndSecure",
+            }
+            tree_path = set(self.tree.active_path())
+            if self.bb.phase in ground_phases or bool(tree_path & ground_nodes):
+                self.tree = self._build_airborne_mission_tree()
+                self.bb.phase = "CruiseNavigation"
+                self.bb.active_checklist = "AirborneMission"
+                self.bb.actuators.parking_brake = False
+                self.bb.actuators.left_brake = 0.0
+                self.bb.actuators.right_brake = 0.0
+                self.bb.log_event("FAST_FORWARD_AIRBORNE_MISSION")
+
             upset = (
                 abs(est.roll_deg) > 20.0
                 or abs(est.pitch_deg) > 12.0
@@ -2489,32 +2534,44 @@ class GateToGatePilot:
             max_bank_deg=35.0,
         )
 
-        if nose_high_or_slow:
+        if abs(est.roll_deg) > 60.0:
+            # Inverted or knife-edge upset: UNLOAD elevator (neutral pitch) & ROLL UPRIGHT FIRST!
+            # Pulling positive elevator while inverted drives a high-G split-S dive or stall.
+            if est.ias_kt > 95.0 or est.pitch_deg < -10.0:
+                act.throttle = 0.05
+            elif est.ias_kt < 65.0:
+                act.carb_heat = False
+                act.throttle = 0.65
+            else:
+                act.throttle = 0.25
+            act.elevator = max(-0.08, min(0.08, -0.015 * est.pitch_rate_dps))
+        elif nose_high_or_slow:
             # FAA POH Nose-High / Slow recovery: Power FULL, unload AoA smoothly, roll wings level
             act.carb_heat = False
             act.throttle = 1.0
-            target_pitch = -4.0 if (est.stall_warning or est.ias_kt < 56.0) else 0.0
+            target_pitch = -4.5 if (est.stall_warning or est.ias_kt < 58.0) else 0.0
             pitch_err = target_pitch - est.pitch_deg
-            ele_cmd = max(-0.65, min(0.55, 0.055 * pitch_err - 0.018 * est.pitch_rate_dps))
+            max_up = 0.14 if (est.stall_warning or est.ias_kt < 62.0) else 0.38
+            ele_cmd = max(-0.55, min(max_up, 0.050 * pitch_err - 0.020 * est.pitch_rate_dps))
             act.elevator = ele_cmd
         elif nose_low_or_fast:
             # FAA POH Nose-Low / Fast recovery: Power IDLE/reduced, ROLL WINGS LEVEL FIRST, then gentle G-limited pull-up!
-            act.throttle = 0.05 if est.ias_kt > 108.0 else 0.30
+            act.throttle = 0.05 if est.ias_kt > 102.0 else 0.30
             # Dynamic-pressure scaling keeps pull-out well inside C172P +3.8G structural envelope
             v_kt = max(85.0, est.ias_kt)
             q_scale = (85.0 / v_kt) ** 2
             if abs(est.roll_deg) > 18.0:
                 # Never pull hard into a banked graveyard spiral — hold gentle pitch while rolling level
-                target_pitch = min(0.0, est.pitch_deg + 2.0)
-                max_pull = min(0.14, 0.16 * q_scale)
+                target_pitch = min(0.0, est.pitch_deg + 1.5)
+                max_pull = min(0.08, 0.10 * q_scale)
             else:
                 # Wings nearly level -> smooth G-limited recovery to slight nose-up horizon
-                target_pitch = 2.5 if est.vsi_fpm < -400.0 else 1.0
-                max_pull = min(0.30, 0.28 * q_scale)
+                target_pitch = 2.0 if est.vsi_fpm < -400.0 else 1.0
+                max_pull = min(0.24, 0.22 * q_scale)
             pitch_err = target_pitch - est.pitch_deg
-            # Rate-limit pitch-up velocity to <= 7.5 deg/s at high speed (~2.1 G max)
-            q_damp = 0.032 * est.pitch_rate_dps
-            ele_cmd = max(-0.35, min(max_pull, 0.036 * q_scale * pitch_err - q_damp))
+            # Rate-limit pitch-up velocity so peak load factor stays well below +3.8G even from -45 deg dive
+            q_damp = 0.038 * est.pitch_rate_dps
+            ele_cmd = max(-0.35, min(max_pull, 0.032 * q_scale * pitch_err - q_damp))
             act.elevator = ele_cmd
         else:
             # Steep bank or residual rate stabilization -> wings level at 85 KIAS level flight

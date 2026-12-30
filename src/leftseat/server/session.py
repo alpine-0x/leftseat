@@ -584,10 +584,10 @@ class SimulationSession:
 
             return {"status": "ok", "chaos_type": key, "active_faults": self._active_faults_snapshot().model_dump()}
 
-    def step_once(self) -> None:
+    def step_once(self, force: bool = False) -> None:
         """Advance simulation by one 60 Hz pilot cycle (2 x 120 Hz JSBSim substeps)."""
         with self._lock:
-            if self.paused:
+            if self.paused and not force:
                 return
             dt = self.sim.pilot_dt
             if self.control_mode == "MANUAL":
@@ -607,10 +607,10 @@ class SimulationSession:
                 # Keep manual_actuators synced so pressing Manual Takeover is always bumpless
                 self.manual_actuators = _copy_actuators(actuators)
 
-    def step_n(self, count: int) -> None:
+    def step_n(self, count: int, force: bool = False) -> None:
         """Advance `count` 60 Hz pilot cycles (used by time-warp and deterministic tests)."""
         for _ in range(max(0, count)):
-            self.step_once()
+            self.step_once(force=force)
 
     def _active_faults_snapshot(self) -> ActiveFaultsSnapshot:
         f = self.sim.faults

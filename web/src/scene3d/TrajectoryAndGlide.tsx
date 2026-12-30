@@ -4,6 +4,7 @@ import { geoToScenePos, type GeoOrigin } from "./geo3d";
 
 interface TrajectoryAndGlideProps {
   origin: GeoOrigin;
+  originElevationFt: number;
   trail: [number, number, number][];
   waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
   glideRingLatLon: [number, number][];
@@ -13,6 +14,7 @@ interface TrajectoryAndGlideProps {
 
 export function TrajectoryAndGlide({
   origin,
+  originElevationFt,
   trail,
   waypoints,
   glideRingLatLon,
@@ -31,12 +33,13 @@ export function TrajectoryAndGlide({
 
   const glidePoints = useMemo(() => {
     if (glideRingLatLon.length < 3) return null;
-    // Project glide footprint ring just above terrain/sea level and also draw an elevated energy halo
-    const baseElevFt = Math.max(40, Math.min(250, aircraftAltMslFt * 0.08));
+    // Project glide footprint ring above active airport/terrain elevation (works from sea-level KPAO to 6,268 ft KTVL)
+    const minRingFt = originElevationFt + 65;
+    const baseElevFt = Math.max(minRingFt, Math.min(originElevationFt + 280, aircraftAltMslFt - 120));
     const pts = glideRingLatLon.map(([lat, lon]) => geoToScenePos(lat, lon, baseElevFt, origin));
     pts.push(pts[0]);
     return pts;
-  }, [glideRingLatLon, aircraftAltMslFt, origin]);
+  }, [glideRingLatLon, aircraftAltMslFt, originElevationFt, origin]);
 
   return (
     <group>

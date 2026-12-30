@@ -178,7 +178,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -240,6 +240,8 @@ def create_app(
             session.set_time_warp(req.time_warp)
         if req.paused is not None:
             session.set_paused(req.paused)
+        if ws_manager.count > 0:
+            await ws_manager.broadcast_text(session.telemetry_frame().model_dump_json())
         return {
             "time_warp": session.time_warp,
             "paused": session.paused,
@@ -265,41 +267,40 @@ def create_app(
 
     @app.post("/api/step")
     async def post_step(req: StepRequest) -> dict[str, Any]:
-        was_paused = session.paused
-        session.paused = False
-        try:
-            session.step_n(req.steps)
-        finally:
-            session.paused = was_paused
+        session.step_n(req.steps, force=True)
         frame = session.telemetry_frame()
         if ws_manager.count > 0:
             await ws_manager.broadcast_text(frame.model_dump_json())
         return frame.model_dump()
 
-    def _dispatch_ws_command(msg: dict[str, Any]) -> None:
+    def _dispatch_ws_command(msg: dict[str, Any]) -> bool:
+        """Dispatch a WebSocket client command. Returns True if all clients should be broadcast."""
         cmd = str(msg.get("type", "")).strip().lower()
         if cmd == "manual_input" or cmd == "cockpit_switch":
             session.apply_manual_input(msg.get("payload", msg))
+            return False
         elif cmd == "set_mode":
             session.set_control_mode(str(msg.get("mode", "AUTONOMOUS")))
+            return True
         elif cmd == "set_time_warp":
             if "time_warp" in msg:
                 session.set_time_warp(float(msg["time_warp"]))
+            return True
         elif cmd == "set_paused":
             if "paused" in msg:
                 session.set_paused(bool(msg["paused"]))
+            return True
         elif cmd == "inject_chaos":
             session.inject_chaos(str(msg.get("chaos_type", "")))
+            return True
         elif cmd == "load_scenario":
             session.load_scenario(str(msg.get("scenario_id", "")))
+            return True
         elif cmd == "step":
             n = max(1, min(600, int(msg.get("steps", 1))))
-            was_paused = session.paused
-            session.paused = False
-            try:
-                session.step_n(n)
-            finally:
-                session.paused = was_paused
+            session.step_n(n, force=True)
+            return True
+        return False
 
     @app.websocket("/ws/telemetry")
     async def websocket_telemetry(ws: WebSocket) -> None:
@@ -311,12 +312,15 @@ def create_app(
                 data = await ws.receive_json()
                 if isinstance(data, dict):
                     try:
-                        _dispatch_ws_command(data)
+                        should_broadcast = _dispatch_ws_command(data)
                     except ValueError as exc:
                         await ws.send_json({"type": "error", "message": str(exc)})
                         continue
-                    # Send immediate state ack frame on command
-                    await ws.send_text(session.telemetry_frame().model_dump_json())
+                    payload = session.telemetry_frame().model_dump_json()
+                    if should_broadcast:
+                        await ws_manager.broadcast_text(payload)
+                    else:
+                        await ws.send_text(payload)
         except WebSocketDisconnect:
             ws_manager.disconnect(ws)
         except Exception:

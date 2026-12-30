@@ -21,8 +21,8 @@ export function applyDeadzone(value: number, dz = 0.06): number {
  * Keyboard + HTML5 Gamepad manual flight controller.
  * Active when `enabled` (MANUAL mode), streaming smooth yoke/rudder/throttle/brakes at 30 Hz.
  * Keyboard bindings:
- *   W / ArrowDown : Pitch down (-elevator)
- *   S / ArrowUp   : Pitch up   (+elevator)
+ *   W / ArrowUp   : Pitch down (-elevator)
+ *   S / ArrowDown : Pitch up   (+elevator)
  *   A / ArrowLeft : Roll left  (-aileron)
  *   D / ArrowRight: Roll right (+aileron)
  *   Q / E         : Rudder left / right
@@ -32,11 +32,11 @@ export function applyDeadzone(value: number, dz = 0.06): number {
  */
 export function useManualControls(
   enabled: boolean,
-  initialThrottle: number,
+  currentThrottle: number,
   onSendManual: (payload: Record<string, unknown>) => void
 ): ManualAxesState {
   const keysRef = useRef<Set<string>>(new Set());
-  const throttleRef = useRef<number>(initialThrottle);
+  const throttleRef = useRef<number>(currentThrottle);
   const axesRef = useRef<{ aileron: number; elevator: number; rudder: number }>({
     aileron: 0,
     elevator: 0,
@@ -47,29 +47,45 @@ export function useManualControls(
     aileron: 0,
     elevator: 0,
     rudder: 0,
-    throttle: initialThrottle,
+    throttle: currentThrottle,
     left_brake: 0,
     right_brake: 0,
     gamepadConnected: false,
     gamepadName: "",
   });
 
+  // Keep throttle synced with server/SwitchPanel slider whenever keyboard R/F is not actively held
   useEffect(() => {
-    if (!enabled) {
-      throttleRef.current = initialThrottle;
+    if (!keysRef.current.has("KeyR") && !keysRef.current.has("KeyF")) {
+      throttleRef.current = currentThrottle;
     }
-  }, [enabled, initialThrottle]);
+  }, [enabled, currentThrottle]);
 
   useEffect(() => {
+    const isTextEntryTarget = (target: EventTarget | null): boolean => {
+      if (target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) {
+        return true;
+      }
+      if (target instanceof HTMLInputElement) {
+        return !["range", "checkbox", "radio", "button"].includes(target.type);
+      }
+      return false;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLSelectElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
+      if (isTextEntryTarget(e.target)) {
         return;
       }
       const code = e.code;
+      if (
+        enabled &&
+        (code === "ArrowUp" ||
+          code === "ArrowDown" ||
+          code === "ArrowLeft" ||
+          code === "ArrowRight")
+      ) {
+        e.preventDefault();
+      }
       keysRef.current.add(code);
 
       if (!enabled) return;
@@ -83,11 +99,17 @@ export function useManualControls(
       keysRef.current.delete(e.code);
     };
 
+    const onBlur = () => {
+      keysRef.current.clear();
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
   }, [enabled, onSendManual]);
 
@@ -101,6 +123,7 @@ export function useManualControls(
       let targetEle = 0;
       let targetRud = 0;
       let brake = keys.has("KeyB") ? 0.85 : 0;
+      let throttleCommanded = false;
 
       if (keys.has("KeyA") || keys.has("ArrowLeft")) targetAil -= 0.72;
       if (keys.has("KeyD") || keys.has("ArrowRight")) targetAil += 0.72;
@@ -108,8 +131,14 @@ export function useManualControls(
       if (keys.has("KeyS") || keys.has("ArrowDown")) targetEle += 0.65; // pull nose up
       if (keys.has("KeyQ")) targetRud -= 0.7;
       if (keys.has("KeyE")) targetRud += 0.7;
-      if (keys.has("KeyR")) throttleRef.current = Math.min(1, throttleRef.current + 0.55 * dt);
-      if (keys.has("KeyF")) throttleRef.current = Math.max(0, throttleRef.current - 0.55 * dt);
+      if (keys.has("KeyR")) {
+        throttleRef.current = Math.min(1, throttleRef.current + 0.55 * dt);
+        throttleCommanded = true;
+      }
+      if (keys.has("KeyF")) {
+        throttleRef.current = Math.max(0, throttleRef.current - 0.55 * dt);
+        throttleCommanded = true;
+      }
 
       // Poll HTML5 Gamepad API if connected
       let gpConnected = false;
@@ -129,6 +158,7 @@ export function useManualControls(
           const thrAxis = pad.axes[3] ?? 0;
           if (Math.abs(thrAxis) > 0.05) {
             throttleRef.current = Math.max(0, Math.min(1, (1 - thrAxis) * 0.5));
+            throttleCommanded = true;
           }
         }
         if (pad.buttons[0]?.pressed) brake = 0.85;
@@ -140,18 +170,26 @@ export function useManualControls(
       axesRef.current.elevator += (targetEle - axesRef.current.elevator) * alpha;
       axesRef.current.rudder += (targetRud - axesRef.current.rudder) * alpha;
 
-      const payload = {
+      const payload: Record<string, unknown> = {
+        aileron: Number(axesRef.current.aileron.toFixed(3)),
+        elevator: Number(axesRef.current.elevator.toFixed(3)),
+        rudder: Number(axesRef.current.rudder.toFixed(3)),
+        left_brake: brake,
+        right_brake: brake,
+      };
+      // Only include throttle when actively adjusted by keyboard R/F or Gamepad so SwitchPanel slider never fights
+      if (throttleCommanded) {
+        payload.throttle = Number(throttleRef.current.toFixed(3));
+      }
+      onSendManual(payload);
+
+      setState({
         aileron: Number(axesRef.current.aileron.toFixed(3)),
         elevator: Number(axesRef.current.elevator.toFixed(3)),
         rudder: Number(axesRef.current.rudder.toFixed(3)),
         throttle: Number(throttleRef.current.toFixed(3)),
         left_brake: brake,
         right_brake: brake,
-      };
-      onSendManual(payload);
-
-      setState({
-        ...payload,
         gamepadConnected: gpConnected,
         gamepadName: gpName,
       });

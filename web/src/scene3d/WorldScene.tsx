@@ -8,7 +8,7 @@ import { C172AircraftModel } from "./C172AircraftModel";
 import { TerrainMesh } from "./TerrainMesh";
 import { TrajectoryAndGlide } from "./TrajectoryAndGlide";
 import { WeatherAndTraffic } from "./WeatherAndTraffic";
-import { M_PER_NM, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
+import { M_PER_FT, M_PER_NM, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
 
 interface WorldSceneProps {
   frame: FlightTelemetryFrame | null;
@@ -23,12 +23,14 @@ function CameraRig({
   pitchDeg,
   rollDeg,
   cameraMode,
+  originElevationFt,
 }: {
   aircraftPos: [number, number, number];
   headingTrueDeg: number;
   pitchDeg: number;
   rollDeg: number;
   cameraMode: CameraMode;
+  originElevationFt: number;
 }) {
   const { camera } = useThree();
   const targetVec = useRef(new THREE.Vector3());
@@ -39,6 +41,7 @@ function CameraRig({
     targetVec.current.set(ax, ay + 0.8, az);
 
     if (cameraMode === "orbit") {
+      camera.up.set(0, 1, 0);
       return;
     }
 
@@ -48,14 +51,19 @@ function CameraRig({
 
     if (cameraMode === "chase") {
       // Smooth trailing chase camera behind & slightly above tail
+      camera.up.set(0, 1, 0);
       const backM = 20.0;
       const upM = 6.2;
       desiredPos.current.set(ax - sinH * backM, ay + upM, az + cosH * backM);
-      const lerp = 1 - Math.exp(-6.0 * Math.min(0.1, delta));
-      camera.position.lerp(desiredPos.current, lerp);
+      if (camera.position.distanceTo(desiredPos.current) > 400.0) {
+        camera.position.copy(desiredPos.current);
+      } else {
+        const lerp = 1 - Math.exp(-6.0 * Math.min(0.1, delta));
+        camera.position.lerp(desiredPos.current, lerp);
+      }
       camera.lookAt(targetVec.current);
     } else if (cameraMode === "cockpit") {
-      // Pilot left-seat eye view looking out over engine cowling
+      // Pilot left-seat eye view looking out over engine cowling with true bank/roll horizon
       const euler = new THREE.Euler(
         degToRad(pitchDeg),
         -hdgRad,
@@ -64,11 +72,15 @@ function CameraRig({
       );
       const eyeOffset = new THREE.Vector3(-0.24, 0.56, -0.85).applyEuler(euler);
       const lookAhead = new THREE.Vector3(0, 0.35, -60).applyEuler(euler);
+      const cockpitUp = new THREE.Vector3(0, 1, 0).applyEuler(euler);
       camera.position.set(ax + eyeOffset.x, ay + eyeOffset.y, az + eyeOffset.z);
+      camera.up.copy(cockpitUp);
       camera.lookAt(ax + lookAhead.x, ay + lookAhead.y, az + lookAhead.z);
     } else if (cameraMode === "tower") {
-      // Fixed tower view near origin looking toward aircraft
-      camera.position.set(160, 42, -90);
+      // Fixed tower view above active airport elevation looking toward aircraft
+      camera.up.set(0, 1, 0);
+      const towerY = originElevationFt * M_PER_FT + 35.0;
+      camera.position.set(160, towerY, -90);
       camera.lookAt(targetVec.current);
     }
   });
@@ -143,6 +155,7 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
 
         <TrajectoryAndGlide
           origin={origin}
+          originElevationFt={world?.origin.elevation_ft ?? 0}
           trail={trail}
           waypoints={world?.flight_plan.waypoints ?? []}
           glideRingLatLon={frame?.glide_footprint_ring ?? []}
@@ -162,6 +175,7 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           pitchDeg={frame?.pitch_deg ?? 0}
           rollDeg={frame?.roll_deg ?? 0}
           cameraMode={cameraMode}
+          originElevationFt={world?.origin.elevation_ft ?? 0}
         />
       </Canvas>
 

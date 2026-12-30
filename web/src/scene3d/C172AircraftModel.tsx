@@ -52,7 +52,7 @@ export function C172AircraftModel({
   const flapAngle = degToRad(flapsDeg);
   const aileronAngle = degToRad(actuators.aileron * 18);
   const elevatorAngle = degToRad(-actuators.elevator * 20);
-  const rudderAngle = degToRad(-actuators.rudder * 22);
+  const rudderAngle = degToRad(actuators.rudder * 22);
   const propOpacity = Math.min(0.45, Math.max(0.0, (rpm - 300) / 2200));
 
   return (
@@ -72,8 +72,8 @@ export function C172AircraftModel({
         <boxGeometry args={[0.96, 0.92, 1.25]} />
         <meshStandardMaterial color="#f1f5f9" roughness={0.35} />
       </mesh>
-      {/* Spinner */}
-      <mesh position={[0, 0.15, -3.32]} rotation={[Math.PI / 2, 0, 0]}>
+      {/* Spinner (apex forward along -Z) */}
+      <mesh position={[0, 0.15, -3.32]} rotation={[-Math.PI / 2, 0, 0]}>
         <coneGeometry args={[0.24, 0.42, 16]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.75} roughness={0.25} />
       </mesh>
@@ -82,8 +82,8 @@ export function C172AircraftModel({
         <boxGeometry args={[1.08, 0.65, 0.95]} />
         <meshStandardMaterial color="#0f172a" roughness={0.15} metalness={0.6} transparent opacity={0.82} />
       </mesh>
-      {/* Tapered tailcone */}
-      <mesh position={[0, 0.24, 2.75]} rotation={[-Math.PI / 2, 0, 0]} castShadow>
+      {/* Tapered tailcone (wide at cabin -Z, narrow at tail +Z) */}
+      <mesh position={[0, 0.24, 2.75]} rotation={[Math.PI / 2, 0, 0]} castShadow>
         <cylinderGeometry args={[0.24, 0.56, 3.3, 12]} />
         <meshStandardMaterial color="#f8fafc" roughness={0.38} />
       </mesh>
@@ -103,24 +103,24 @@ export function C172AircraftModel({
         <meshStandardMaterial color="#dc2626" roughness={0.4} />
       </mesh>
 
-      {/* Wing Struts */}
-      <mesh position={[-1.65, 0.26, -0.35]} rotation={[0, 0, -0.78]}>
+      {/* Wing Struts (lower cabin outward to high wing) */}
+      <mesh position={[-1.65, 0.26, -0.35]} rotation={[0, 0, 0.78]}>
         <cylinderGeometry args={[0.04, 0.04, 2.65, 8]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
       </mesh>
-      <mesh position={[1.65, 0.26, -0.35]} rotation={[0, 0, 0.78]}>
+      <mesh position={[1.65, 0.26, -0.35]} rotation={[0, 0, -0.78]}>
         <cylinderGeometry args={[0.04, 0.04, 2.65, 8]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
       </mesh>
 
-      {/* Flaps (animated 0..30 deg) */}
-      <group position={[-1.85, 0.85, 0.42]} rotation={[-flapAngle, 0, 0]}>
+      {/* Flaps (animated 0..30 deg downward deflection) */}
+      <group position={[-1.85, 0.85, 0.42]} rotation={[flapAngle, 0, 0]}>
         <mesh position={[0, 0, 0.22]}>
           <boxGeometry args={[2.1, 0.08, 0.44]} />
           <meshStandardMaterial color="#e2e8f0" />
         </mesh>
       </group>
-      <group position={[1.85, 0.85, 0.42]} rotation={[-flapAngle, 0, 0]}>
+      <group position={[1.85, 0.85, 0.42]} rotation={[flapAngle, 0, 0]}>
         <mesh position={[0, 0, 0.22]}>
           <boxGeometry args={[2.1, 0.08, 0.44]} />
           <meshStandardMaterial color="#e2e8f0" />

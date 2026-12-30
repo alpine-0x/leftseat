@@ -30,6 +30,12 @@ def test_rest_endpoints_world_scenarios_and_error_handling() -> None:
         assert r.status_code == 200
         world = r.json()
         assert len(world["airports"]) == 7
+        for ap in world["airports"]:
+            assert len(ap["runways"]) >= 1
+            for rwy in ap["runways"]:
+                assert rwy["id"]
+                assert rwy["length_ft"] > 1000.0
+                assert rwy["width_ft"] > 30.0
         assert world["terrain"] is not None
         assert world["terrain"]["grid_size"] == 72
         assert len(world["terrain"]["elev_ft"]) == 72

@@ -31,7 +31,12 @@ export function AirportsLayer({
         const cz = (pA[2] + pB[2]) * 0.5;
         const dx = pB[0] - pA[0];
         const dz = pB[2] - pA[2];
-        const length = Math.hypot(dx, dz) || rwy.length_m;
+        const fallbackLenM =
+          rwy.length_m ?? (Number.isFinite(rwy.length_ft) ? rwy.length_ft * M_PER_FT : 750);
+        const length = Math.hypot(dx, dz) || fallbackLenM;
+        const rawWidthM =
+          rwy.width_m ?? (Number.isFinite(rwy.width_ft) ? rwy.width_ft * M_PER_FT : 22);
+        const width = Math.max(16, Number.isFinite(rawWidthM) ? rawWidthM : 22);
         // Align runway box Z-axis along A->B
         const rotY = Math.atan2(dx, dz);
 
@@ -40,11 +45,12 @@ export function AirportsLayer({
           if (end.ils) {
             const pThr = geoToScenePos(end.lat_deg, end.lon_deg, end.elevation_ft, origin);
             const hdgRad = degToRad(end.heading_true_deg);
-            // Back out 9,000 m along reciprocal of approach course rising at 3 deg glideslope
+            // Back out 9,000 m along reciprocal of approach course rising at glideslope angle
             const distM = 9000;
             const oppEast = -Math.sin(hdgRad) * distM;
             const oppNorth = -Math.cos(hdgRad) * distM;
-            const topUp = distM * Math.tan(degToRad(end.ils.gs_deg || 3.0));
+            const gsDeg = end.ils.glideslope_deg ?? end.ils.gs_deg ?? 3.0;
+            const topUp = distM * Math.tan(degToRad(gsDeg));
             ilsBeams.push({
               key: `${ap.icao}-${end.id}-ils`,
               pts: [
@@ -56,10 +62,10 @@ export function AirportsLayer({
         }
 
         return {
-          key: `${ap.icao}-${rwy.name}`,
+          key: `${ap.icao}-${rwy.id || rwy.name || `${rwy.end_a.id}-${rwy.end_b.id}`}`,
           center: [cx, cy, cz] as [number, number, number],
           length,
-          width: Math.max(16, rwy.width_m),
+          width,
           rotY,
           endA: pA,
           endB: pB,
