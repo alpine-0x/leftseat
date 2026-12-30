@@ -1,0 +1,57 @@
+import type { FlightTelemetryFrame, WorldData } from "./telemetry";
+
+export interface ReplayHighlight {
+  sim_time_s: number;
+  label: string;
+  kind: "milestone" | "warning" | "emergency" | "recovery" | "success" | string;
+}
+
+export interface ReplayMetadata {
+  id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  category: string;
+  departure_icao: string;
+  destination_icao: string;
+  departure_runway: string;
+  destination_runway: string;
+  duration_s: number;
+  sample_hz: number;
+  frame_count: number;
+  seed: number;
+  outcome: string;
+  checkride_passed: boolean;
+  checkride_score: number;
+  highlights: ReplayHighlight[];
+}
+
+export interface FlightReplayArchive {
+  format_version: string;
+  meta: ReplayMetadata;
+  world: WorldData;
+  frames: FlightTelemetryFrame[];
+}
+
+export interface ReplayManifestEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  category: string;
+  file: string;
+  size_bytes: number;
+  duration_s: number;
+  frame_count: number;
+  departure_icao: string;
+  destination_icao: string;
+  outcome: string;
+  checkride_passed: boolean;
+  checkride_score: number;
+}
+
+export interface ReplayManifest {
+  format_version: string;
+  generated_at_utc: string;
+  replays: ReplayManifestEntry[];
+}

@@ -3,6 +3,7 @@ import type { ActuatorsSnapshot } from "../types/telemetry";
 interface SwitchPanelProps {
   actuators: ActuatorsSnapshot;
   isManual: boolean;
+  readOnly?: boolean;
   onSendManual: (payload: Record<string, unknown>) => void;
 }
 
@@ -10,8 +11,14 @@ const MAG_POSITIONS = ["OFF", "RIGHT", "LEFT", "BOTH", "START"] as const;
 const FUEL_POSITIONS = ["OFF", "LEFT", "BOTH", "RIGHT"] as const;
 const FLAP_DETENTS = [0, 10, 20, 30] as const;
 
-export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelProps) {
+export function SwitchPanel({
+  actuators,
+  isManual,
+  readOnly = false,
+  onSendManual,
+}: SwitchPanelProps) {
   const send = (payload: Record<string, unknown>) => {
+    if (readOnly) return;
     onSendManual({ takeover: !isManual, ...payload });
   };
 
@@ -20,8 +27,15 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
       type="button"
       key={label}
       className={`cockpit-toggle ${active ? `toggle-${accent}` : ""}`}
+      disabled={readOnly}
       onClick={() => send({ [key]: !active })}
-      title={isManual ? `Toggle ${label}` : `Click to take manual control & toggle ${label}`}
+      title={
+        readOnly
+          ? `${label}: ${active ? "ON" : "OFF"} (Replay)`
+          : isManual
+            ? `Toggle ${label}`
+            : `Click to take manual control & toggle ${label}`
+      }
     >
       <span className="toggle-led" />
       <span>{label}</span>
@@ -33,7 +47,11 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
       <div className="panel-header">
         <span>C172P SWITCHES & ENGINE LEVERS</span>
         <span className="subtle-tag">
-          {isManual ? "INTERACTIVE (MANUAL)" : "DRIVEN BY LEFTSEAT"}
+          {readOnly
+            ? "RECORDED REPLAY"
+            : isManual
+              ? "INTERACTIVE (MANUAL)"
+              : "DRIVEN BY LEFTSEAT"}
         </span>
       </div>
 
@@ -62,6 +80,7 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
             max={1}
             step={0.01}
             value={actuators.throttle}
+            disabled={readOnly}
             onChange={(e) => send({ throttle: Number(e.target.value) })}
           />
         </label>
@@ -73,6 +92,7 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
             max={1}
             step={0.01}
             value={actuators.mixture}
+            disabled={readOnly}
             onChange={(e) => send({ mixture: Number(e.target.value) })}
           />
         </label>
@@ -83,6 +103,7 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
               <button
                 type="button"
                 key={d}
+                disabled={readOnly}
                 className={actuators.flaps_detent_deg === d ? "seg-active" : ""}
                 onClick={() => send({ flaps_detent_deg: d })}
               >
@@ -102,6 +123,7 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
               <button
                 type="button"
                 key={pos}
+                disabled={readOnly}
                 className={actuators.magneto_switch === pos ? "seg-active" : ""}
                 onClick={() => send({ magneto_switch: pos })}
               >
@@ -117,6 +139,7 @@ export function SwitchPanel({ actuators, isManual, onSendManual }: SwitchPanelPr
               <button
                 type="button"
                 key={pos}
+                disabled={readOnly}
                 className={actuators.fuel_selector === pos ? "seg-active" : ""}
                 onClick={() => send({ fuel_selector: pos })}
               >

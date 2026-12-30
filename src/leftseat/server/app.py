@@ -169,7 +169,7 @@ def create_app(
 
     app = FastAPI(
         title="LeftSeat Autonomous C172P Console Server",
-        version="0.5.0",
+        version="0.6.0",
         lifespan=lifespan,
     )
     app.state.session = session
@@ -326,8 +326,18 @@ def create_app(
         except Exception:
             ws_manager.disconnect(ws)
 
+    # Optionally serve static `.flightreplay.json.gz` archive directory for Replay Mode
+    repo_root = Path(__file__).resolve().parents[3]
+    web_dist = repo_root / "web" / "dist"
+    replays_dir = (
+        web_dist / "replays"
+        if (web_dist / "replays").is_dir()
+        else repo_root / "web" / "public" / "replays"
+    )
+    if replays_dir.is_dir():
+        app.mount("/replays", StaticFiles(directory=str(replays_dir)), name="replays")
+
     # Optionally serve built React/Three.js frontend from `web/dist`
-    web_dist = Path(__file__).resolve().parents[3] / "web" / "dist"
     if web_dist.is_dir():
         assets_dir = web_dist / "assets"
         if assets_dir.is_dir():

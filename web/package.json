@@ -1,11 +1,12 @@
 {
   "name": "leftseat-console",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
+    "build:pages": "VITE_STATIC_REPLAY=true tsc --noEmit && VITE_STATIC_REPLAY=true vite build",
     "preview": "vite preview --host",
     "test": "vitest run"
   },

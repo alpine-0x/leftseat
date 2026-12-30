@@ -29,7 +29,7 @@ function wsUrlForPath(path: string): string {
   return `${proto}//${window.location.host}${path}`;
 }
 
-export function useTelemetrySocket(): TelemetrySocketState {
+export function useTelemetrySocket(enabled = true): TelemetrySocketState {
   const [connected, setConnected] = useState(false);
   const [frame, setFrame] = useState<FlightTelemetryFrame | null>(null);
   const [world, setWorld] = useState<WorldData | null>(null);
@@ -65,6 +65,13 @@ export function useTelemetrySocket(): TelemetrySocketState {
   }, []);
 
   useEffect(() => {
+    if (!enabled) {
+      setConnected(false);
+      wsRef.current?.close();
+      wsRef.current = null;
+      return;
+    }
+
     void fetchScenarios();
     void fetchWorld();
 
@@ -140,7 +147,7 @@ export function useTelemetrySocket(): TelemetrySocketState {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [fetchScenarios, fetchWorld]);
+  }, [enabled, fetchScenarios, fetchWorld]);
 
   const sendWsCommand = useCallback((cmd: Record<string, unknown>) => {
     const ws = wsRef.current;

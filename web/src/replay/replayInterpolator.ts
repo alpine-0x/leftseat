@@ -1,0 +1,204 @@
+import type { AdsbTargetSnapshot, FlightTelemetryFrame } from "../types/telemetry";
+
+export interface FrameBracket {
+  indexA: number;
+  indexB: number;
+  alpha: number;
+}
+
+export function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * Shortest-arc linear interpolation for compass/heading angles in [0, 360).
+ */
+export function lerpAngleDeg(a: number, b: number, t: number): number {
+  const delta = (((b - a) % 360) + 540) % 360 - 180;
+  return (((a + delta * t) % 360) + 360) % 360;
+}
+
+/**
+ * Binary-search monotonic `frames` to locate the bracketing pair around `simTimeS`.
+ */
+export function findFrameBracket(
+  frames: readonly FlightTelemetryFrame[],
+  simTimeS: number
+): FrameBracket {
+  const n = frames.length;
+  if (n <= 1) {
+    return { indexA: 0, indexB: 0, alpha: 0 };
+  }
+  if (simTimeS <= frames[0].sim_time_s) {
+    return { indexA: 0, indexB: 0, alpha: 0 };
+  }
+  if (simTimeS >= frames[n - 1].sim_time_s) {
+    return { indexA: n - 1, indexB: n - 1, alpha: 0 };
+  }
+
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >>> 1;
+    if (frames[mid].sim_time_s <= simTimeS) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const t0 = frames[lo].sim_time_s;
+  const t1 = frames[hi].sim_time_s;
+  const span = t1 - t0;
+  const alpha = span > 1e-6 ? Math.max(0, Math.min(1, (simTimeS - t0) / span)) : 0;
+  return { indexA: lo, indexB: hi, alpha };
+}
+
+function interpolateAdsbTargets(
+  targetsA: readonly AdsbTargetSnapshot[],
+  targetsB: readonly AdsbTargetSnapshot[],
+  alpha: number
+): AdsbTargetSnapshot[] {
+  if (targetsA.length === 0) return [];
+  const mapB = new Map<string, AdsbTargetSnapshot>();
+  for (const tb of targetsB) {
+    mapB.set(tb.icao_hex, tb);
+  }
+  return targetsA.map((ta) => {
+    const tb = mapB.get(ta.icao_hex);
+    if (!tb) return ta;
+    return {
+      ...ta,
+      lat_deg: lerp(ta.lat_deg, tb.lat_deg, alpha),
+      lon_deg: lerp(ta.lon_deg, tb.lon_deg, alpha),
+      alt_msl_ft: lerp(ta.alt_msl_ft, tb.alt_msl_ft, alpha),
+      groundspeed_kt: lerp(ta.groundspeed_kt, tb.groundspeed_kt, alpha),
+      track_deg: lerpAngleDeg(ta.track_deg, tb.track_deg, alpha),
+      vertical_rate_fpm: lerp(ta.vertical_rate_fpm, tb.vertical_rate_fpm, alpha),
+    };
+  });
+}
+
+/**
+ * Smoothly interpolate continuous pose, cockpit gauges, control surfaces, and ADS-B traffic
+ * between adjacent recorded keyframes for buttery 60 FPS replay playback while preserving
+ * exact discrete switches, checklists, events, radio logs, and Checkride Examiner snapshots.
+ */
+export function interpolateTelemetryFrame(
+  frameA: FlightTelemetryFrame,
+  frameB: FlightTelemetryFrame,
+  alpha: number
+): FlightTelemetryFrame {
+  if (alpha <= 1e-4 || frameA === frameB) return frameA;
+  if (alpha >= 1 - 1e-4) return frameB;
+
+  return {
+    ...frameA,
+    sim_time_s: lerp(frameA.sim_time_s, frameB.sim_time_s, alpha),
+    lat_deg: lerp(frameA.lat_deg, frameB.lat_deg, alpha),
+    lon_deg: lerp(frameA.lon_deg, frameB.lon_deg, alpha),
+    alt_msl_ft: lerp(frameA.alt_msl_ft, frameB.alt_msl_ft, alpha),
+    alt_agl_ft: lerp(frameA.alt_agl_ft, frameB.alt_agl_ft, alpha),
+    heading_true_deg: lerpAngleDeg(frameA.heading_true_deg, frameB.heading_true_deg, alpha),
+    pitch_deg: lerp(frameA.pitch_deg, frameB.pitch_deg, alpha),
+    roll_deg: lerp(frameA.roll_deg, frameB.roll_deg, alpha),
+    tas_kt: lerp(frameA.tas_kt, frameB.tas_kt, alpha),
+    ias_kt: lerp(frameA.ias_kt, frameB.ias_kt, alpha),
+    groundspeed_kt: lerp(frameA.groundspeed_kt, frameB.groundspeed_kt, alpha),
+    vertical_speed_fpm: lerp(frameA.vertical_speed_fpm, frameB.vertical_speed_fpm, alpha),
+    load_factor_g: lerp(frameA.load_factor_g, frameB.load_factor_g, alpha),
+    alpha_deg: lerp(frameA.alpha_deg, frameB.alpha_deg, alpha),
+    rpm: lerp(frameA.rpm, frameB.rpm, alpha),
+    oil_pressure_psi: lerp(frameA.oil_pressure_psi, frameB.oil_pressure_psi, alpha),
+    oil_temp_f: lerp(frameA.oil_temp_f, frameB.oil_temp_f, alpha),
+    cht_f: lerp(frameA.cht_f, frameB.cht_f, alpha),
+    egt_f: lerp(frameA.egt_f, frameB.egt_f, alpha),
+    bus_voltage_v: lerp(frameA.bus_voltage_v, frameB.bus_voltage_v, alpha),
+    ammeter_a: lerp(frameA.ammeter_a, frameB.ammeter_a, alpha),
+    fuel_left_gal: lerp(frameA.fuel_left_gal, frameB.fuel_left_gal, alpha),
+    fuel_right_gal: lerp(frameA.fuel_right_gal, frameB.fuel_right_gal, alpha),
+    wind_from_deg: lerpAngleDeg(frameA.wind_from_deg, frameB.wind_from_deg, alpha),
+    wind_speed_kt: lerp(frameA.wind_speed_kt, frameB.wind_speed_kt, alpha),
+    instruments: {
+      ...frameA.instruments,
+      ias_kt: lerp(frameA.instruments.ias_kt, frameB.instruments.ias_kt, alpha),
+      altimeter_ft: lerp(frameA.instruments.altimeter_ft, frameB.instruments.altimeter_ft, alpha),
+      vsi_fpm: lerp(frameA.instruments.vsi_fpm, frameB.instruments.vsi_fpm, alpha),
+      attitude_pitch_deg: lerp(
+        frameA.instruments.attitude_pitch_deg,
+        frameB.instruments.attitude_pitch_deg,
+        alpha
+      ),
+      attitude_roll_deg: lerp(
+        frameA.instruments.attitude_roll_deg,
+        frameB.instruments.attitude_roll_deg,
+        alpha
+      ),
+      dg_heading_deg: lerpAngleDeg(
+        frameA.instruments.dg_heading_deg,
+        frameB.instruments.dg_heading_deg,
+        alpha
+      ),
+      vacuum_inhg: lerp(frameA.instruments.vacuum_inhg, frameB.instruments.vacuum_inhg, alpha),
+      turn_rate_dps: lerp(frameA.instruments.turn_rate_dps, frameB.instruments.turn_rate_dps, alpha),
+      slip_ball_norm: lerp(
+        frameA.instruments.slip_ball_norm,
+        frameB.instruments.slip_ball_norm,
+        alpha
+      ),
+      mag_compass_deg: lerpAngleDeg(
+        frameA.instruments.mag_compass_deg,
+        frameB.instruments.mag_compass_deg,
+        alpha
+      ),
+      tach_rpm: lerp(frameA.instruments.tach_rpm, frameB.instruments.tach_rpm, alpha),
+      flaps_position_deg: lerp(
+        frameA.instruments.flaps_position_deg,
+        frameB.instruments.flaps_position_deg,
+        alpha
+      ),
+      ils_loc_dots: lerp(frameA.instruments.ils_loc_dots, frameB.instruments.ils_loc_dots, alpha),
+      ils_gs_dots: lerp(frameA.instruments.ils_gs_dots, frameB.instruments.ils_gs_dots, alpha),
+    },
+    actuators: {
+      ...frameA.actuators,
+      aileron: lerp(frameA.actuators.aileron, frameB.actuators.aileron, alpha),
+      elevator: lerp(frameA.actuators.elevator, frameB.actuators.elevator, alpha),
+      rudder: lerp(frameA.actuators.rudder, frameB.actuators.rudder, alpha),
+      throttle: lerp(frameA.actuators.throttle, frameB.actuators.throttle, alpha),
+      mixture: lerp(frameA.actuators.mixture, frameB.actuators.mixture, alpha),
+    },
+    adsb_targets: interpolateAdsbTargets(frameA.adsb_targets, frameB.adsb_targets, alpha),
+  };
+}
+
+/**
+ * Reconstruct the 3D flight trail `[lat, lon, alt_msl_ft][]` up to `simTimeS`, capped smoothly
+ * at `maxPoints` for constant-time Three.js ribbon rendering while scrubbing.
+ */
+export function buildTrailUpToTime(
+  frames: readonly FlightTelemetryFrame[],
+  simTimeS: number,
+  maxPoints = 1200
+): [number, number, number][] {
+  if (frames.length === 0) return [];
+  const { indexA, indexB, alpha } = findFrameBracket(frames, simTimeS);
+  const count = indexA + 1;
+  const stride = count > maxPoints ? Math.ceil(count / maxPoints) : 1;
+
+  const trail: [number, number, number][] = [];
+  for (let i = 0; i <= indexA; i += stride) {
+    const f = frames[i];
+    trail.push([f.lat_deg, f.lon_deg, f.alt_msl_ft]);
+  }
+  const fA = frames[indexA];
+  const fB = frames[indexB];
+  const curLat = lerp(fA.lat_deg, fB.lat_deg, alpha);
+  const curLon = lerp(fA.lon_deg, fB.lon_deg, alpha);
+  const curAlt = lerp(fA.alt_msl_ft, fB.alt_msl_ft, alpha);
+  const last = trail[trail.length - 1];
+  if (!last || last[0] !== curLat || last[1] !== curLon || last[2] !== curAlt) {
+    trail.push([curLat, curLon, curAlt]);
+  }
+  return trail;
+}
