@@ -70,6 +70,7 @@ from leftseat.pilot.planner import (
     FlightPlan,
     GlideFootprintSolver,
     build_flight_plan,
+    is_metar_below_ils_minimums,
     is_metar_imc,
     select_weather_diversion_alternate,
 )
@@ -1990,6 +1991,10 @@ class GateToGatePilot:
         self._alt_supervisor = AlternatorFailureSupervisor()
         self._carb_ice_supervisor = AirborneCarbIceSupervisor()
         self._active_emergency_node: BTNode | None = None
+        self._suspended_emergency_node: BTNode | None = None
+        self._pre_engine_out_airport: Airport | None = None
+        self._excluded_diversion_icaos: set[str] = set()
+        self._alt_below_min_s = 0.0
         self._has_been_airborne = bool(start_airborne)
         self._engine_fail_s = 0.0
         self._imc_detect_s = 0.0
@@ -2144,9 +2149,20 @@ class GateToGatePilot:
             )
         self.last_status: Status = Status.RUNNING
 
-    def _trigger_weather_diversion(self, est: EstimatedState, reason: str, exclude_dest: bool) -> None:
+    def _trigger_weather_diversion(
+        self,
+        est: EstimatedState,
+        reason: str,
+        exclude_dest: bool,
+        extra_exclude: set[str] | None = None,
+    ) -> None:
         """Preempt nominal flight with a terrain-cleared ILS Weather Diversion."""
-        exclude = {self.destination_airport.icao} if exclude_dest else set()
+        exclude = set(self._excluded_diversion_icaos)
+        if exclude_dest:
+            exclude.add(self.destination_airport.icao.upper())
+        if extra_exclude:
+            exclude.update(c.upper() for c in extra_exclude)
+        self._excluded_diversion_icaos.update(exclude)
         div = select_weather_diversion_alternate(
             lat_deg=est.lat_deg,
             lon_deg=est.lon_deg,
@@ -2237,6 +2253,9 @@ class GateToGatePilot:
                 self._engine_fail_s += dt
                 if self._engine_fail_s >= 0.45:
                     self._engine_fail_s = 0.0
+                    # Preserve any active diversion node and reference airport in case engine restarts!
+                    self._suspended_emergency_node = self._active_emergency_node
+                    self._pre_engine_out_airport = self.estimator.airport
                     self._active_emergency_node = EngineOutEmergencyNode(
                         "EngineOutEmergency",
                         estimator=self.estimator,
@@ -2252,6 +2271,42 @@ class GateToGatePilot:
                 self._engine_fail_s = max(0.0, self._engine_fail_s - 2.0 * dt)
 
         # 5. VFR-into-IMC Coastal Fog / Low Ceiling Weather Escape -> ILS Alternate Diversion
+        #    Also monitors the active diversion alternate's FIS-B METAR and re-diverts to the
+        #    next ILS airport (e.g. KLVK/KMRY) if the first alternate is below ILS Cat I minimums!
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and est.valid_position
+            and sensors.fisb_metar is not None
+        ):
+            if (
+                isinstance(self._active_emergency_node, WeatherDiversionAndIlsNode)
+                and self.bb.diversion_airport_icao
+                and est.wheel_agl_ft >= 400.0
+                and sensors.fisb_metar.station_icao.upper() == self.bb.diversion_airport_icao.upper()
+                and is_metar_below_ils_minimums(sensors.fisb_metar)
+            ):
+                cur_div = self.bb.diversion_airport_icao.upper()
+                remaining_alts = [
+                    ap_code.upper()
+                    for ap_code in self.airports_catalog
+                    if ap_code.upper() not in self._excluded_diversion_icaos and ap_code.upper() != cur_div
+                ]
+                if remaining_alts:
+                    self._alt_below_min_s += dt
+                    if self._alt_below_min_s >= 0.8:
+                        self._alt_below_min_s = 0.0
+                        self.bb.log_event(f"DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_{cur_div}")
+                        self._trigger_weather_diversion(
+                            est,
+                            reason="ALTERNATE_BELOW_ILS_MINIMUMS",
+                            exclude_dest=True,
+                            extra_exclude={cur_div},
+                        )
+                        return
+            else:
+                self._alt_below_min_s = 0.0
+
         if (
             self._has_been_airborne
             and (not est.weight_on_wheels)
@@ -2323,12 +2378,30 @@ class GateToGatePilot:
             em_status = self._active_emergency_node.tick(self.bb)
             if em_status != Status.RUNNING:
                 if isinstance(self._active_emergency_node, EngineOutEmergencyNode) and self.bb.engine_restarted:
-                    # Engine restarted cleanly in flight! Divert to nearest ILS/paved airport or resume!
-                    self._active_emergency_node = None
+                    # Engine restarted cleanly in flight! Restore any suspended IMC diversion
+                    # (never drop back into coastal fog!) and restore pre-outage ENU reference!
                     self.bb.engine_failure_detected = False
                     self.bb.efato_triggered = False
-                    self.bb.phase = "Climb"
-                    self.bb.log_event("RESUMING_POWERED_FLIGHT_AFTER_RESTART")
+                    self.tecs.reset(
+                        initial_throttle=max(0.35, self.bb.actuators.throttle),
+                        initial_pitch_deg=est.pitch_deg,
+                        initial_trim=self.bb.actuators.elevator_trim,
+                    )
+                    if self._suspended_emergency_node is not None:
+                        resumed = self._suspended_emergency_node
+                        self._suspended_emergency_node = None
+                        self._active_emergency_node = resumed
+                        if isinstance(resumed, WeatherDiversionAndIlsNode):
+                            self.estimator.set_reference_airport(resumed.diversion.alternate_airport)
+                            self.bb.phase = "WeatherDiversion"
+                        self.bb.log_event("RESUMING_DIVERSION_AFTER_ENGINE_RESTART")
+                    else:
+                        self._active_emergency_node = None
+                        if self._pre_engine_out_airport is not None:
+                            self.estimator.set_reference_airport(self._pre_engine_out_airport)
+                        self.bb.phase = "Climb"
+                        self.bb.log_event("RESUMING_POWERED_FLIGHT_AFTER_RESTART")
+                    self._pre_engine_out_airport = None
                 else:
                     self.last_status = em_status
         else:

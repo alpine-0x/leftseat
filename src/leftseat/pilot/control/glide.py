@@ -168,7 +168,9 @@ class DeadStickGlideController:
         if self._subphase in ("ROLLOUT", "STOPPED"):
             return self._step_rollout(est, actuators, dt, target, dist_aim_m, h_agl_ft, h_excess_ft)
 
-        if est.weight_on_wheels and h_agl_ft < 12.0:
+        # Physical squat switch: once wheels touch ground (even on elevated/sloping off-field
+        # terrain after Master OFF drops radar altimeter), transition immediately to ROLLOUT braking.
+        if est.weight_on_wheels and (h_agl_ft < 12.0 or (not est.radar_alt_valid) or self._subphase == "FLARE"):
             self._wow_s += dt
             if self._wow_s >= 0.08:
                 self._subphase = "ROLLOUT"

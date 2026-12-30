@@ -497,3 +497,255 @@ def test_alternator_failure_and_overvoltage_electrical_load_shedding_to_landing(
     assert sim.truth.battery_soc > 0.80  # Battery cleanly preserved!
     assert report.metrics.landed_on_runway
     assert report.passed, report.summary()
+
+
+def test_compound_vacuum_and_pitot_failure_plus_crosswind_partial_panel_ils() -> None:
+    """Hardened compound IMC checkrides: (1) Vacuum + Pitot blocked together, (2) Partial-panel 12 kt gusty crosswind."""
+    w_ref = WorldModel.norcal("KSJC")
+    ksjc_ref = w_ref.airports["KSJC"]
+    _, thr_ref, _ = ksjc_ref.get_runway_by_end("30L")
+
+    # 1. Dual sensor failure: vacuum_pump_failed=True AND pitot_blocked=True in IMC on KSJC ILS 30L
+    imc1 = WeatherCell(
+        name="SanJoseImcDualFault",
+        center_lat_deg=ksjc_ref.ref_lat_deg,
+        center_lon_deg=ksjc_ref.ref_lon_deg,
+        radius_nm=18.0,
+        oat_sl_c=13.0,
+        dewpoint_sl_c=12.6,
+        cloud_base_msl_ft=ksjc_ref.elevation_ft + 400.0,
+        cloud_top_msl_ft=5500.0,
+        visibility_sm=1.5,
+    )
+    w1 = WorldModel.norcal("KSJC", weather_cells=[imc1], oat_c=13.0, seed=501)
+    ksjc1 = w1.airports["KSJC"]
+    rwy1, thr1, _ = ksjc1.get_runway_by_end("30L")
+    e0, n0 = rwy1.enu_from_local("30L", -13500.0, 1200.0, ksjc1.ref_lat_deg, ksjc1.ref_lon_deg)
+    lat0, lon0 = ksjc1.enu_to_latlon(e0, n0)
+
+    sim1 = C172PSimulation(
+        world=w1,
+        faults=FaultConfig(vacuum_pump_failed=True, pitot_blocked=True),
+        seed=501,
+        noise_scale=1.0,
+    )
+    sim1.reset_airborne(lat0, lon0, 2200.0, 88.0, (thr1.heading_true_deg - 20.0) % 360.0, throttle=0.62)
+    pilot1 = GateToGatePilot(
+        airport=ksjc1,
+        runway_end_id="30L",
+        destination_airport=ksjc1,
+        destination_runway_id="30L",
+        terrain=w1.terrain,
+        airports_catalog=w1.airports,
+        start_airborne=True,
+        force_ils_approach=True,
+    )
+    ex1 = CheckrideExaminer(
+        airport=ksjc1,
+        target_runway_id="30L",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=w1.airports,
+    )
+    sim1.run_headless(pilot1.step, max_sim_seconds=560.0, examiner=ex1, phase_fn=lambda: pilot1.bb.phase)
+    rep1 = ex1.finalize()
+
+    assert pilot1.last_status == Status.SUCCESS, f"events={pilot1.bb.events[-8:]}"
+    assert pilot1.bb.vacuum_fault_detected
+    assert pilot1.bb.pitot_fault_detected
+    assert rep1.metrics.landed_on_runway
+    assert rep1.passed, rep1.summary()
+    assert rep1.metrics.touchdowns[0].sink_rate_fpm < 250.0
+    assert abs(rep1.metrics.touchdowns[0].cross_m) < 3.0
+
+    # 2. Partial-panel KSJC ILS 30L under 12 kt gusty crosswind
+    wind2 = WindModel.crosswind_for_runway(
+        thr_ref.heading_true_deg, crosswind_kt=12.0, gust_kt=4.0, from_right=True, headwind_kt=3.0, seed=502
+    )
+    w2 = WorldModel.norcal("KSJC", wind=wind2, weather_cells=[imc1], oat_c=13.0, seed=502)
+    ksjc2 = w2.airports["KSJC"]
+    sim2 = C172PSimulation(
+        world=w2,
+        faults=FaultConfig(vacuum_pump_failed=True),
+        seed=502,
+        noise_scale=1.0,
+    )
+    sim2.reset_airborne(lat0, lon0, 2200.0, 88.0, (thr1.heading_true_deg - 20.0) % 360.0, throttle=0.62)
+    pilot2 = GateToGatePilot(
+        airport=ksjc2,
+        runway_end_id="30L",
+        destination_airport=ksjc2,
+        destination_runway_id="30L",
+        terrain=w2.terrain,
+        airports_catalog=w2.airports,
+        start_airborne=True,
+        force_ils_approach=True,
+    )
+    ex2 = CheckrideExaminer(
+        airport=ksjc2,
+        target_runway_id="30L",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=w2.airports,
+    )
+    sim2.run_headless(pilot2.step, max_sim_seconds=560.0, examiner=ex2, phase_fn=lambda: pilot2.bb.phase)
+    rep2 = ex2.finalize()
+
+    assert pilot2.last_status == Status.SUCCESS
+    assert pilot2.bb.partial_panel_active
+    assert rep2.metrics.landed_on_runway
+    assert rep2.passed, rep2.summary()
+    assert rep2.metrics.touchdowns[0].sink_rate_fpm < 250.0
+    assert abs(rep2.metrics.touchdowns[0].cross_m) < 3.0
+
+
+def test_ktvl_high_da_mountain_efato_no_reciprocal_turnback() -> None:
+    """High-elevation KTVL (6,268 ft MSL, OAT 22 C) EFATO at 350 ft AGL rejects reciprocal RWY 36 & lands safely."""
+    world = WorldModel.norcal("KTVL", oat_c=22.0, seed=504)
+    ktvl = world.airports["KTVL"]
+    sim = C172PSimulation(world=world, parking_node_id="PARK_1", seed=504, noise_scale=1.0)
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="18",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="18",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+    )
+
+    injected = False
+    fail_hdg = 0.0
+    max_dhdg = 0.0
+
+    def step_ktvl(sensors, dt):
+        nonlocal injected, fail_hdg, max_dhdg
+        if (not injected) and (not sim.truth.weight_on_wheels) and sim.truth.alt_agl_ft >= 350.0:
+            injected = True
+            fail_hdg = sim.truth.heading_true_deg
+            sim.faults.engine_seized = True
+        elif injected and (not sim.truth.weight_on_wheels):
+            d = abs(((sim.truth.heading_true_deg - fail_hdg + 180.0) % 360.0) - 180.0)
+            max_dhdg = max(max_dhdg, d)
+        return pilot.step(sensors, dt)
+
+    sim.run_headless(step_ktvl, max_sim_seconds=850.0, examiner=examiner, phase_fn=lambda: pilot.bb.phase)
+    report = examiner.finalize()
+
+    assert injected
+    assert pilot.last_status == Status.SUCCESS, f"events={pilot.bb.events[-8:]}"
+    assert pilot.bb.outcome == "EFATO_LANDING_SAFE"
+    assert pilot.bb.emergency_landing_site_id != "KTVL_RWY_36"
+    assert max_dhdg < 45.0, f"Unexpected turnback at KTVL: dHdg={max_dhdg:.1f}"
+    assert report.passed, report.summary()
+    assert report.metrics.touchdowns[0].sink_rate_fpm < 380.0
+
+
+def test_secondary_alternate_rediversion_and_restart_during_imc_diversion() -> None:
+    """Verifies (1) KSJC below ILS minimums -> re-diverts to KLVK ILS, and (2) engine restart preserves IMC diversion."""
+    w_ref = WorldModel.norcal("KPAO")
+    khaf = w_ref.airports["KHAF"]
+    ksjc = w_ref.airports["KSJC"]
+
+    # 1. Both KHAF and KSJC below minimums -> rejects KSJC on FIS-B METAR and lands KLVK ILS 25R!
+    fog_khaf = WeatherCell(
+        name="FogKHAF",
+        center_lat_deg=khaf.ref_lat_deg,
+        center_lon_deg=khaf.ref_lon_deg,
+        radius_nm=8.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.8,
+        cloud_base_msl_ft=khaf.elevation_ft + 150.0,
+        cloud_top_msl_ft=2500.0,
+        visibility_sm=0.4,
+    )
+    fog_ksjc = WeatherCell(
+        name="FogKSJC",
+        center_lat_deg=ksjc.ref_lat_deg,
+        center_lon_deg=ksjc.ref_lon_deg,
+        radius_nm=10.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.8,
+        cloud_base_msl_ft=ksjc.elevation_ft + 50.0,
+        cloud_top_msl_ft=2500.0,
+        visibility_sm=0.1,
+    )
+    w1 = WorldModel.norcal("KPAO", weather_cells=[fog_khaf, fog_ksjc], oat_c=16.0, seed=509)
+    sim1 = C172PSimulation(world=w1, seed=509, noise_scale=1.0)
+    sim1.reset_airborne(37.495, -122.34, 4500.0, 92.0, 275.0, throttle=0.68)
+    pilot1 = GateToGatePilot(
+        airport=w1.airports["KPAO"],
+        runway_end_id="31",
+        destination_airport=w1.airports["KHAF"],
+        destination_runway_id="30",
+        cruise_alt_msl_ft=4500.0,
+        terrain=w1.terrain,
+        airports_catalog=w1.airports,
+        start_airborne=True,
+    )
+    ex1 = CheckrideExaminer(
+        airport=w1.airports["KPAO"],
+        target_runway_id="31",
+        destination_airport=w1.airports["KHAF"],
+        destination_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=w1.airports,
+    )
+    sim1.run_headless(pilot1.step, max_sim_seconds=2200.0, examiner=ex1, phase_fn=lambda: pilot1.bb.phase)
+    rep1 = ex1.finalize()
+
+    assert pilot1.last_status == Status.SUCCESS, f"events={pilot1.bb.events[-10:]}"
+    assert "DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_KSJC" in pilot1.bb.events
+    assert pilot1.bb.diversion_airport_icao == "KLVK"
+    assert rep1.metrics.landed_on_runway
+    assert rep1.passed, rep1.summary()
+
+    # 2. Fuel starvation & restart mid-IMC-diversion -> must resume KSJC ILS (never drop back into KHAF fog!)
+    w2 = WorldModel.norcal("KPAO", weather_cells=[fog_khaf], oat_c=16.0, seed=508)
+    sim2 = C172PSimulation(world=w2, seed=508, noise_scale=1.0)
+    sim2.reset_airborne(37.495, -122.34, 4500.0, 92.0, 275.0, throttle=0.68)
+    pilot2 = GateToGatePilot(
+        airport=w2.airports["KPAO"],
+        runway_end_id="31",
+        destination_airport=w2.airports["KHAF"],
+        destination_runway_id="30",
+        cruise_alt_msl_ft=4500.0,
+        terrain=w2.terrain,
+        airports_catalog=w2.airports,
+        start_airborne=True,
+    )
+    ex2 = CheckrideExaminer(
+        airport=w2.airports["KPAO"],
+        target_runway_id="31",
+        destination_airport=w2.airports["KHAF"],
+        destination_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=w2.airports,
+    )
+    starved = False
+
+    def step_div_restart(sensors, dt):
+        nonlocal starved
+        if (not starved) and pilot2.bb.weather_diversion_active and sim2.truth.sim_time_s > 20.0:
+            starved = True
+            sim2.engine.fuel_left_gal = 0.0
+            sim2.engine._header_fuel_gal = 0.0
+            pilot2.bb.actuators.fuel_selector = FuelSelector.LEFT
+        return pilot2.step(sensors, dt)
+
+    sim2.run_headless(step_div_restart, max_sim_seconds=1600.0, examiner=ex2, phase_fn=lambda: pilot2.bb.phase)
+    rep2 = ex2.finalize()
+
+    assert starved
+    assert pilot2.bb.engine_restarted
+    assert "RESUMING_DIVERSION_AFTER_ENGINE_RESTART" in pilot2.bb.events
+    assert pilot2.last_status == Status.SUCCESS
+    assert pilot2.bb.diversion_airport_icao == "KSJC"
+    assert rep2.metrics.landed_on_runway
+    assert rep2.passed, rep2.summary()

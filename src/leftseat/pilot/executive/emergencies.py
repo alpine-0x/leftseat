@@ -472,17 +472,17 @@ class WeatherDiversionAndIlsNode(BTNode):
             if ils is not None:
                 bb.actuators.nav_freq_mhz = ils.freq_mhz
                 bb.actuators.obs_deg = ils.course_mag_deg
-                self._ils_ctrl = IlsApproachController(
-                    airport=ap,
-                    runway_end_id=rwy_id,
-                    ils=ils,
-                    tecs=self.tecs,
-                    lateral=self.lateral,
-                    iaf_lat_deg=self.diversion.iaf_lat_deg,
-                    iaf_lon_deg=self.diversion.iaf_lon_deg,
-                    iaf_alt_msl_ft=self.diversion.iaf_alt_msl_ft,
-                    approach_mixture=1.0 if ap.elevation_ft < 3000.0 else bb.takeoff_mixture,
-                )
+            self._ils_ctrl = IlsApproachController(
+                airport=ap,
+                runway_end_id=rwy_id,
+                ils=ils,
+                tecs=self.tecs,
+                lateral=self.lateral,
+                iaf_lat_deg=self.diversion.iaf_lat_deg,
+                iaf_lon_deg=self.diversion.iaf_lon_deg,
+                iaf_alt_msl_ft=self.diversion.iaf_alt_msl_ft,
+                approach_mixture=1.0 if ap.elevation_ft < 3000.0 else bb.takeoff_mixture,
+            )
 
         est = self.estimator.state
         act = bb.actuators
@@ -623,8 +623,6 @@ class WeatherDiversionAndIlsNode(BTNode):
         self._final_called = False
         self._altimeter_synced = False
         self._stop_s = 0.0
-        self._dg_sync_t = -1000.0
-        self._level_unaccel_s = 0.0
         self._dg_sync_t = -1000.0
         self._level_unaccel_s = 0.0
 

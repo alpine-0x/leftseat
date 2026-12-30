@@ -12,12 +12,19 @@ from leftseat.pilot.estimator import (
     c172p_aero_model_ias_kt,
     c172p_trim_alpha_deg,
 )
+from leftseat.pilot.control.lateral import L1LateralController
+from leftseat.pilot.control.tecs import TECSController
 from leftseat.pilot.executive.blackboard import PilotBlackboard
-from leftseat.pilot.executive.emergencies import AlternatorFailureSupervisor
+from leftseat.pilot.executive.bt import Status
+from leftseat.pilot.executive.emergencies import (
+    AlternatorFailureSupervisor,
+    WeatherDiversionAndIlsNode,
+)
 from leftseat.pilot.planner import (
     GlideFootprintSolver,
     compute_effective_glide_ratio,
     compute_turn_altitude_loss_ft,
+    is_metar_below_ils_minimums,
     is_metar_imc,
     select_weather_diversion_alternate,
 )
@@ -327,3 +334,113 @@ def test_alternator_supervisor_transient_reset_vs_persistent_load_shed() -> None
     assert "ALTERNATOR_RESET_RECOVERED" in bb2.events
     assert bb2.actuators.master_alt
     assert bb2.actuators.nav_lights
+
+
+def test_silent_frozen_at_zero_ai_detected_without_suction_drop() -> None:
+    """AI frozen at 0 deg roll during sustained coordinated 3 deg/s turn at altitude is caught."""
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    for k in range(360):  # 6 s in coordinated right turn (normal 5.0 inHg suction)
+        t = k * dt
+        hdg = (310.0 + 3.0 * t) % 360.0
+        s = _airborne_sensors(
+            t,
+            ias_kt=90.0,
+            gps_gs_kt=90.0,
+            alt_ft=2500.0,
+            roll_deg=0.0,  # Frozen at 0 deg!
+            dg_hdg_deg=hdg,
+            vac_inhg=5.0,
+            tc_dps=3.0,
+            lat=37.4611 + 1e-5 * k,
+            lon=-122.1150,
+        )
+        s.gps_track_deg = (hdg + 13.0) % 360.0
+        st = est.update(s, dt)
+
+    assert st.vacuum_gyro_failed
+    assert st.partial_panel_active
+
+
+def test_trapped_pitot_descent_crossing_true_ias_does_not_falsely_recover() -> None:
+    """A permanently blocked pitot descending across true IAS (~-1.45 kt/s) must stay PITOT_BLOCKED."""
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    # 1. Establish normal cruise, then trigger pitot blockage with high trapped reading (115 kt vs 75 kt)
+    for k in range(300):  # 5 s
+        t = k * dt
+        ias = 75.0 if k < 180 else 115.0
+        st = est.update(_airborne_sensors(t, ias_kt=ias, gps_gs_kt=78.0, alt_ft=3500.0, rpm=1930.0), dt)
+    assert st.pitot_blocked
+
+    # 2. Simulate descending at -500 fpm where trapped pitot drifts at -1.45 kt/s right across 75 kt
+    alt_ft = 3500.0
+    pitot_kt = 81.0
+    for k in range(300, 900):  # 10 s crossing from 81 kt -> 66.5 kt past 75 kt!
+        t = k * dt
+        alt_ft -= (500.0 / 60.0) * dt
+        pitot_kt = max(0.0, pitot_kt - 1.45 * dt)
+        s = _airborne_sensors(t, ias_kt=pitot_kt, gps_gs_kt=78.0, alt_ft=alt_ft, rpm=1750.0)
+        s.vsi_fpm = -500.0
+        st = est.update(s, dt)
+        assert st.pitot_blocked, f"Falsely cleared PITOT_BLOCKED at t={t:.2f}s pitot={pitot_kt:.1f}kt"
+
+
+def test_efato_rejects_reciprocal_runway_ahead_on_long_strip() -> None:
+    """During KTVL RWY 18 climbout at 350 ft AGL, far threshold RWY 36 is a turnback and must be rejected."""
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    ktvl = airports["KTVL"]
+    rwy, thr18, _ = ktvl.get_runway_by_end("18")
+    # 900 m down the 2,603 m runway: RWY 36 threshold is STILL 1,700 m straight ahead!
+    e, n = rwy.enu_from_local("18", 900.0, 0.0, ktvl.ref_lat_deg, ktvl.ref_lon_deg)
+    lat, lon = ktvl.enu_to_latlon(e, n)
+
+    solver = GlideFootprintSolver(airports=airports, terrain=terrain)
+    sol = solver.solve(
+        sim_time_s=20.0,
+        lat_deg=lat,
+        lon_deg=lon,
+        alt_msl_ft=ktvl.elevation_ft + 350.0,
+        heading_true_deg=thr18.heading_true_deg,
+        oat_c=22.0,
+    )
+    assert not sol.turnback_viable
+    assert sol.best_candidate.site_id != "KTVL_RWY_36"
+    assert sol.best_candidate.turn_angle_deg <= 30.0
+    rwy36 = next((c for c in sol.candidates if c.site_id == "KTVL_RWY_36"), None)
+    if rwy36 is not None:
+        assert rwy36.is_turnback
+        assert not rwy36.reachable
+
+
+def test_non_ils_diversion_fallback_and_below_ils_minimums_helper() -> None:
+    """WeatherDiversionAndIlsNode must handle non-ILS fallback cleanly without crashing."""
+    airports = load_norcal_airports()
+    kpao, khaf = airports["KPAO"], airports["KHAF"]
+    div = select_weather_diversion_alternate(
+        lat_deg=kpao.ref_lat_deg,
+        lon_deg=kpao.ref_lon_deg,
+        airports={"KPAO": kpao, "KHAF": khaf},
+        exclude_icaos={"KHAF"},
+        require_ils=True,
+    )
+    assert div.alternate_airport.icao == "KPAO"
+    assert div.ils is None
+
+    est = StateEstimator(kpao)
+    node = WeatherDiversionAndIlsNode("VisualDiv", div, est, TECSController(), L1LateralController())
+    bb = PilotBlackboard()
+    bb.sensors = _airborne_sensors(1.0)
+    assert node.tick(bb) == Status.RUNNING
+
+    assert is_metar_below_ils_minimums(
+        FisbMetar("KSJC", 310.0, 4.0, 0.0, visibility_sm=0.2, ceiling_agl_ft=100.0, oat_c=12.0, dewpoint_c=12.0, altimeter_inhg=29.92)
+    )
+    assert not is_metar_below_ils_minimums(
+        FisbMetar("KSJC", 310.0, 4.0, 0.0, visibility_sm=1.0, ceiling_agl_ft=400.0, oat_c=12.0, dewpoint_c=12.0, altimeter_inhg=29.92)
+    )

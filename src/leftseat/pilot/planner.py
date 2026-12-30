@@ -475,10 +475,16 @@ class GlideFootprintSolver:
                 return
             brg = bearing_deg(lat_deg, lon_deg, t_lat, t_lon) if d_m > 5.0 else heading_true_deg
             turn_deg = abs(heading_diff_deg(brg, heading_true_deg))
+            # Heading reversal relative to runway landing direction (catches reciprocal runway ends
+            # whose far threshold lies ahead during climbout on a long runway like KTVL!)
+            site_hdg_diff = abs(heading_diff_deg(site_hdg, heading_true_deg))
             # Alignment turn at destination if approach bearing differs strongly from runway axis
             align_deg = abs(heading_diff_deg(site_hdg, brg))
-            eff_turn_deg = turn_deg + (0.35 * align_deg if d_m < 4000.0 else 0.20 * align_deg)
-            is_turnback = turn_deg >= 110.0
+            is_turnback = (turn_deg >= 110.0) or (site_hdg_diff >= 110.0)
+            if is_turnback:
+                eff_turn_deg = max(turn_deg, site_hdg_diff)
+            else:
+                eff_turn_deg = turn_deg + (0.35 * align_deg if d_m < 4000.0 else 0.20 * align_deg)
 
             turn_loss_ft = compute_turn_altitude_loss_ft(
                 eff_turn_deg,
@@ -504,8 +510,8 @@ class GlideFootprintSolver:
                 best_turnback_margin = max(best_turnback_margin, margin_ft)
 
             # Strict EFATO ("Impossible Turn") energy guard:
-            # Below 700 ft AGL, reject turnbacks or >60 deg turns that risk stall/spin!
-            if low_efato_regime and (is_turnback or turn_deg > 60.0):
+            # Below 700 ft AGL, reject turnbacks, reciprocal runways, or >60 deg heading turns!
+            if low_efato_regime and (is_turnback or turn_deg > 60.0 or site_hdg_diff > 60.0):
                 reachable = False
             elif is_turnback:
                 reachable = margin_ft >= self.TURNBACK_RESERVE_FT
@@ -594,40 +600,53 @@ class GlideFootprintSolver:
                         width_ft=ef.width_ft,
                     )
 
-        # 3. Always include a guaranteed-safe Straight-Ahead Forward Emergency Corridor fallback
-        fwd_ld = compute_effective_glide_ratio(
-            heading_true_deg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
-        )
-        fwd_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72))
-        ue_f, un_f = heading_to_unit_en(heading_true_deg)
-        fwd_lat, fwd_lon = enu_to_latlon(fwd_dist_m * ue_f, fwd_dist_m * un_f, lat_deg, lon_deg)
-        fwd_elev_ft = (
-            self.terrain.elevation_ft(fwd_lat, fwd_lon) if self.terrain is not None else local_terr_ft
-        )
-        fwd_margin_ft = max(0.0, (alt_msl_ft - fwd_elev_ft) - (fwd_dist_m * FT_PER_M) / fwd_ld)
-        forward_fallback = GlideCandidate(
-            site_id="FORWARD_SECTOR",
-            name="Straight-Ahead Forced Landing Sector",
-            site_type="FORWARD_CORRIDOR",
-            airport_icao=None,
-            runway_end_id=None,
-            lat_deg=fwd_lat,
-            lon_deg=fwd_lon,
-            elevation_ft=fwd_elev_ft,
-            heading_true_deg=heading_true_deg,
-            length_ft=1800.0,
-            width_ft=150.0,
-            distance_m=fwd_dist_m,
-            bearing_true_deg=heading_true_deg,
-            turn_angle_deg=0.0,
-            turn_alt_loss_ft=0.0,
-            eff_ld=fwd_ld,
-            height_margin_ft=fwd_margin_ft,
-            reachable=True,
-            is_turnback=False,
-            score=50.0 + min(200.0, fwd_margin_ft),
-        )
-        evaluated.append(forward_fallback)
+        # 3. Always include a guaranteed-safe Forward Emergency Corridor fallback,
+        #    sampling 0 deg / -25 deg / +25 deg to avoid rising ridges straight ahead (e.g. KTVL).
+        best_fwd_cand: GlideCandidate | None = None
+        for offset_deg in (0.0, -25.0, 25.0):
+            fwd_hdg = wrap_360(heading_true_deg + offset_deg)
+            fwd_ld = compute_effective_glide_ratio(
+                fwd_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
+            )
+            fwd_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72))
+            ue_f, un_f = heading_to_unit_en(fwd_hdg)
+            fwd_lat, fwd_lon = enu_to_latlon(fwd_dist_m * ue_f, fwd_dist_m * un_f, lat_deg, lon_deg)
+            fwd_elev_ft = (
+                self.terrain.elevation_ft(fwd_lat, fwd_lon) if self.terrain is not None else local_terr_ft
+            )
+            t_loss_f = compute_turn_altitude_loss_ft(
+                abs(offset_deg), alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=20.0, base_clean_ld=self.base_clean_ld
+            )
+            raw_margin_ft = (alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld
+            fwd_margin_ft = max(0.0, raw_margin_ft)
+            # Small preference for straight ahead when terrain is flat, overridden by lower terrain
+            fwd_score = 50.0 + min(200.0, raw_margin_ft) - 0.6 * abs(offset_deg)
+            cand = GlideCandidate(
+                site_id="FORWARD_SECTOR",
+                name="Straight-Ahead Forced Landing Sector",
+                site_type="FORWARD_CORRIDOR",
+                airport_icao=None,
+                runway_end_id=None,
+                lat_deg=fwd_lat,
+                lon_deg=fwd_lon,
+                elevation_ft=fwd_elev_ft,
+                heading_true_deg=fwd_hdg,
+                length_ft=1800.0,
+                width_ft=150.0,
+                distance_m=fwd_dist_m,
+                bearing_true_deg=fwd_hdg,
+                turn_angle_deg=abs(offset_deg),
+                turn_alt_loss_ft=t_loss_f,
+                eff_ld=fwd_ld,
+                height_margin_ft=fwd_margin_ft,
+                reachable=True,
+                is_turnback=False,
+                score=fwd_score,
+            )
+            if best_fwd_cand is None or cand.score > best_fwd_cand.score:
+                best_fwd_cand = cand
+        assert best_fwd_cand is not None
+        evaluated.append(best_fwd_cand)
 
         evaluated.sort(key=lambda c: c.score, reverse=True)
         best = evaluated[0]
@@ -684,6 +703,17 @@ def is_metar_imc(metar: FisbMetar | None) -> bool:
     if metar is None:
         return False
     return (metar.ceiling_agl_ft < 1000.0) or (metar.visibility_sm < 3.0)
+
+
+def is_metar_below_ils_minimums(
+    metar: FisbMetar | None,
+    min_ceiling_agl_ft: float = 200.0,
+    min_visibility_sm: float = 0.5,
+) -> bool:
+    """FAA Category I ILS minimums check: below minimums if ceiling < 200 ft AGL or vis < 0.5 SM."""
+    if metar is None:
+        return False
+    return (metar.ceiling_agl_ft < min_ceiling_agl_ft) or (metar.visibility_sm < min_visibility_sm)
 
 
 def select_weather_diversion_alternate(

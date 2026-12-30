@@ -196,7 +196,7 @@ class StateEstimator:
     DEFAULT_RESTING_RAD_ALT_FT = 4.39
     PITOT_DISAGREE_KT = 10.0
     PITOT_DETECT_S = 0.75
-    PITOT_RECOVER_KT = 4.5
+    PITOT_RECOVER_KT = 3.5
     PITOT_RECOVER_S = 3.0
     VACUUM_LOW_INHG = 3.5
     VACUUM_FAIL_DETECT_S = 0.40
@@ -248,11 +248,18 @@ class StateEstimator:
         self._pitot_extreme_s = 0.0
         self._pitot_recover_s = 0.0
         self._pitot_blocked_alt_ft = 0.0
+        self._prev_raw_pitot_mps = 0.0
+        self._raw_pitot_dot_mps2 = 0.0
+        self._prev_synth_ias_mps = 0.0
+        self._synth_ias_dot_mps2 = 0.0
+        self._pitot_rec_start_kt = 0.0
+        self._pitot_rec_start_synth_kt = 0.0
         self._aero_ias_ema_kt = 0.0
 
         self._vacuum_gyro_failed = False
         self._vac_low_s = 0.0
         self._gyro_disagree_s = 0.0
+        self._frozen_ai_s = 0.0
         self._vac_recover_s = 0.0
         self._pp_pitch_deg = 0.0
         self._pp_roll_deg = 0.0
@@ -309,10 +316,17 @@ class StateEstimator:
         self._pitot_extreme_s = 0.0
         self._pitot_recover_s = 0.0
         self._pitot_blocked_alt_ft = 0.0
+        self._prev_raw_pitot_mps = 0.0
+        self._raw_pitot_dot_mps2 = 0.0
+        self._prev_synth_ias_mps = 0.0
+        self._synth_ias_dot_mps2 = 0.0
+        self._pitot_rec_start_kt = 0.0
+        self._pitot_rec_start_synth_kt = 0.0
         self._aero_ias_ema_kt = 0.0
         self._vacuum_gyro_failed = False
         self._vac_low_s = 0.0
         self._gyro_disagree_s = 0.0
+        self._frozen_ai_s = 0.0
         self._vac_recover_s = 0.0
         self._pp_pitch_deg = 0.0
         self._pp_roll_deg = 0.0
@@ -412,6 +426,8 @@ class StateEstimator:
             self._ias_filt_kt = sensors.ias_kt
             self._aero_ias_ema_kt = sensors.ias_kt
             self._prev_ias_mps = sensors.ias_kt * KT_TO_MPS
+            self._prev_raw_pitot_mps = sensors.ias_kt * KT_TO_MPS
+            self._prev_synth_ias_mps = sensors.ias_kt * KT_TO_MPS
             self._prev_pitch_deg = sensors.attitude_pitch_deg
             self._prev_roll_deg = sensors.attitude_roll_deg
             self._hdg_mag_filt_deg = raw_hdg_mag
@@ -460,10 +476,11 @@ class StateEstimator:
                 self._gps_last_update_t = sensors.sim_time_s
             else:
                 if gps_changed:
-                    dt_gps = max(0.05, sensors.sim_time_s - self._gps_last_update_t)
+                    dt_gps = max(dt, sensors.sim_time_s - self._gps_last_update_t)
                     if sensors.gps_groundspeed_kt > 25.0 and dt_gps < 1.5:
                         dtrk = heading_diff_deg(sensors.gps_track_deg, self._prev_gps_trk)
-                        self._gps_trk_rate_dps += 0.35 * ((dtrk / dt_gps) - self._gps_trk_rate_dps)
+                        alpha_trk = min(0.35, dt_gps / (0.25 + dt_gps))
+                        self._gps_trk_rate_dps += alpha_trk * ((dtrk / dt_gps) - self._gps_trk_rate_dps)
                     self._prev_gps_trk = sensors.gps_track_deg
                     self._gps_last_update_t = sensors.sim_time_s
                     self._last_gps_lat = sensors.gps_lat_deg
@@ -546,12 +563,36 @@ class StateEstimator:
                     self._gyro_disagree_s += dt
                 else:
                     self._gyro_disagree_s = max(0.0, self._gyro_disagree_s - 2.0 * dt)
+
+                # Criterion C: Silent frozen AI (e.g. AI stuck near 0 deg while aircraft executes
+                # a sustained coordinated turn at altitude). Gated by AGL > 120 ft, tight slip
+                # ball (< 0.08), and GPS track-rate corroboration to remain immune to crosswinds.
+                gps_turn_corroborated = (
+                    (not sensors.gps_valid)
+                    or (
+                        abs(self._gps_trk_rate_dps) > 1.6
+                        and (self._gps_trk_rate_dps * self._yaw_rate_filt_dps > 0.0)
+                    )
+                )
+                frozen_ai = (
+                    st.wheel_agl_ft > 120.0
+                    and abs(sensors.slip_ball_norm) < 0.08
+                    and abs(self._yaw_rate_filt_dps) > 2.0
+                    and abs(ai_omega_dps - self._yaw_rate_filt_dps) > 2.0
+                    and gps_turn_corroborated
+                )
+                if frozen_ai:
+                    self._frozen_ai_s += dt
+                else:
+                    self._frozen_ai_s = max(0.0, self._frozen_ai_s - 2.0 * dt)
             else:
                 self._gyro_disagree_s = max(0.0, self._gyro_disagree_s - dt)
+                self._frozen_ai_s = max(0.0, self._frozen_ai_s - dt)
 
             if (not self._vacuum_gyro_failed) and (
                 self._vac_low_s >= self.VACUUM_FAIL_DETECT_S
                 or self._gyro_disagree_s >= 1.10
+                or self._frozen_ai_s >= 1.80
             ):
                 self._vacuum_gyro_failed = True
                 self._vac_recover_s = 0.0
@@ -571,7 +612,11 @@ class StateEstimator:
                 self._pp_initialized = True
             elif self._vacuum_gyro_failed:
                 # Recovery only once vacuum stays healthy >= 4.2 inHg long enough for gyros to spin up
-                if sensors.vacuum_inhg >= self.VACUUM_RECOVER_INHG and self._gyro_disagree_s < 0.1:
+                if (
+                    sensors.vacuum_inhg >= self.VACUUM_RECOVER_INHG
+                    and self._gyro_disagree_s < 0.1
+                    and self._frozen_ai_s < 0.1
+                ):
                     self._vac_recover_s += dt
                     if self._vac_recover_s >= self.VACUUM_RECOVER_S:
                         self._vacuum_gyro_failed = False
@@ -582,6 +627,7 @@ class StateEstimator:
         else:
             self._vac_low_s = 0.0
             self._gyro_disagree_s = 0.0
+            self._frozen_ai_s = 0.0
             # Keep partial panel active through landing rollout if vacuum failed in flight;
             # clear only if vacuum actually recovers on ground
             if self._vacuum_gyro_failed and sensors.vacuum_inhg >= self.VACUUM_RECOVER_INHG:
@@ -722,7 +768,10 @@ class StateEstimator:
         if sensors.weight_on_wheels:
             self._aero_ias_ema_kt = sensors.ias_kt
         else:
-            self._aero_ias_ema_kt += (dt / (0.35 + dt)) * (aero_raw_kt - self._aero_ias_ema_kt)
+            # Without vacuum attitude gyros, power-polar V_aero uses steady energy balance;
+            # heavier filtering prevents transient VSI-to-IAS phugoid coupling on approach.
+            tau_aero = 2.2 if self._vacuum_gyro_failed else 0.35
+            self._aero_ias_ema_kt += (dt / (tau_aero + dt)) * (aero_raw_kt - self._aero_ias_ema_kt)
         st.aero_ias_kt = self._aero_ias_ema_kt
 
         # Channel B: GPS-minus-Wind Airspeed
@@ -737,10 +786,28 @@ class StateEstimator:
 
         # Reference synthetic IAS combining independent non-pitot channels
         if has_gps_wind:
-            w_gps = 0.78 if self._wind_initialized else 0.65
+            if self._vacuum_gyro_failed:
+                w_gps = 0.92 if self._wind_initialized else 0.85
+            else:
+                w_gps = 0.78 if self._wind_initialized else 0.65
             synth_ias_kt = w_gps * gps_wind_ias_kt + (1.0 - w_gps) * self._aero_ias_ema_kt
         else:
             synth_ias_kt = self._aero_ias_ema_kt
+
+        # Track independent raw-pitot vs synthetic-IAS rates to detect trapped-pitot altimeter drift
+        raw_pitot_mps = sensors.ias_kt * KT_TO_MPS
+        synth_ias_mps = synth_ias_kt * KT_TO_MPS
+        a_pdot = dt / (0.45 + dt)
+        self._raw_pitot_dot_mps2 += a_pdot * (
+            max(-5.0, min(5.0, (raw_pitot_mps - self._prev_raw_pitot_mps) / dt))
+            - self._raw_pitot_dot_mps2
+        )
+        self._synth_ias_dot_mps2 += a_pdot * (
+            max(-5.0, min(5.0, (synth_ias_mps - self._prev_synth_ias_mps) / dt))
+            - self._synth_ias_dot_mps2
+        )
+        self._prev_raw_pitot_mps = raw_pitot_mps
+        self._prev_synth_ias_mps = synth_ias_mps
 
         # Airspeed Integrity 2-of-3 Voter (pitot vs GPS-wind vs aerodynamic model V_aero)
         # Requiring corroboration from V_aero prevents false triggers during sudden wind shear!
@@ -771,13 +838,34 @@ class StateEstimator:
                     self._pitot_recover_s = 0.0
                     self._pitot_blocked_alt_ft = st.alt_msl_ft
             else:
-                # Stay on synthetic IAS until pitot agrees closely & consistently (after thawing!)
-                if pitot_err_kt <= self.PITOT_RECOVER_KT and sensors.ias_kt >= 35.0:
-                    self._pitot_recover_s += dt
-                    if self._pitot_recover_s >= self.PITOT_RECOVER_S:
-                        self._pitot_blocked = False
-                        self._pitot_disagree_s = 0.0
-                        self._pitot_extreme_s = 0.0
+                # Stay on synthetic IAS until pitot agrees closely & consistently (after thawing!),
+                # and is NOT drifting diagonally across synthetic IAS like a trapped altimeter!
+                trapped_ias_dot_mps2 = (sigma * G_MPS2 * st.vs_mps) / max(18.0, raw_pitot_mps)
+                altimeter_like_drift = (
+                    abs(st.vsi_fpm) > 120.0
+                    and abs(trapped_ias_dot_mps2) > 0.14
+                    and abs(self._raw_pitot_dot_mps2 - trapped_ias_dot_mps2) < 0.55 * abs(trapped_ias_dot_mps2)
+                    and abs(self._raw_pitot_dot_mps2 - self._synth_ias_dot_mps2) > 0.35 * abs(trapped_ias_dot_mps2)
+                )
+                if pitot_err_kt <= self.PITOT_RECOVER_KT and sensors.ias_kt >= 35.0 and (not altimeter_like_drift):
+                    if self._pitot_recover_s == 0.0:
+                        self._pitot_rec_start_kt = sensors.ias_kt
+                        self._pitot_rec_start_synth_kt = synth_ias_kt
+                    rel_drift_kt = abs(
+                        (sensors.ias_kt - self._pitot_rec_start_kt)
+                        - (synth_ias_kt - self._pitot_rec_start_synth_kt)
+                    )
+                    if rel_drift_kt > 2.8:
+                        # Pitot is merely crossing through synthetic IAS (e.g. descending past
+                        # the trapping altitude) rather than tracking true airspeed in parallel.
+                        self._pitot_recover_s = 0.0
+                    else:
+                        self._pitot_recover_s += dt
+                        if self._pitot_recover_s >= self.PITOT_RECOVER_S:
+                            self._pitot_blocked = False
+                            self._pitot_disagree_s = 0.0
+                            self._pitot_extreme_s = 0.0
+                            self._pitot_recover_s = 0.0
                 else:
                     self._pitot_recover_s = 0.0
         elif sensors.weight_on_wheels and st.groundspeed_kt < 15.0:

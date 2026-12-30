@@ -56,7 +56,7 @@ class IlsApproachController:
         self,
         airport: Airport,
         runway_end_id: str,
-        ils: IlsApproach,
+        ils: IlsApproach | None,
         tecs: TECSController,
         lateral: L1LateralController,
         iaf_lat_deg: float,
@@ -68,6 +68,8 @@ class IlsApproachController:
         self.runway_end_id = runway_end_id
         self.ils = ils
         self.runway, self.thr, self.opp = airport.get_runway_by_end(runway_end_id)
+        self.course_true_deg = ils.course_true_deg if ils is not None else self.thr.heading_true_deg
+        self.glideslope_deg = ils.glideslope_deg if ils is not None else 3.0
         self.tecs = tecs
         self.lateral = lateral
         self.iaf_lat_deg = iaf_lat_deg
@@ -116,9 +118,10 @@ class IlsApproachController:
         """Advance ILS intercept / localizer / glideslope / flare / rollout by one 60 Hz cycle."""
         dt = max(1e-4, dt)
 
-        # Always keep NAV1 tuned to the ILS frequency & inbound magnetic course
-        actuators.nav_freq_mhz = self.ils.freq_mhz
-        actuators.obs_deg = self.ils.course_mag_deg
+        # Always keep NAV1 tuned to the ILS frequency & inbound magnetic course when ILS exists
+        if self.ils is not None:
+            actuators.nav_freq_mhz = self.ils.freq_mhz
+            actuators.obs_deg = self.ils.course_mag_deg
         actuators.parking_brake = False
         actuators.mixture = self.approach_mixture
 
@@ -185,7 +188,7 @@ class IlsApproachController:
             )
 
         max_bank = 15.0 if est.partial_panel_active else 20.0
-        crs_true = self.ils.course_true_deg
+        crs_true = self.course_true_deg
         hdg_diff_to_crs = abs(heading_diff_deg(crs_true, est.track_true_deg))
 
         # Check localizer capture transition from IAF_ENROUTE -> LOC_CAPTURE -> ILS_TRACK
@@ -218,12 +221,22 @@ class IlsApproachController:
             self._prev_loc_dots = est.ils_loc_dots
             self._loc_dot_rate += (dt / (0.45 + dt)) * (max(-3.0, min(3.0, raw_ldot)) - self._loc_dot_rate)
 
-        # Check glideslope capture (standard intercept from below: gs_dots drops to <= 0.35)
-        if self._subphase in ("LOC_CAPTURE", "ILS_TRACK") and est.ils_gs_valid:
-            if (not self._gs_captured) and est.ils_gs_dots <= 0.35 and along_m >= -15000.0:
-                self._gs_captured = True
-                self._subphase = "ILS_TRACK"
-                self._loc_captured = True
+        # Check glideslope capture (standard intercept from below once established near localizer,
+        # or geometric 3-deg visual slope when diverting to a non-ILS runway fallback)
+        if self._subphase in ("LOC_CAPTURE", "ILS_TRACK"):
+            if self.ils is not None and est.ils_gs_valid:
+                loc_aligned = (not est.ils_valid) or (abs(est.ils_loc_dots) <= 2.5 and hdg_diff_to_crs <= 45.0)
+                if (not self._gs_captured) and loc_aligned and est.ils_gs_dots <= 0.35 and along_m >= -15000.0:
+                    self._gs_captured = True
+                    self._subphase = "ILS_TRACK"
+                    self._loc_captured = True
+            elif self.ils is None and (not self._gs_captured) and along_m >= -8500.0 and abs(cross_m) <= 600.0:
+                dist_aim_v = max(0.0, 80.0 - along_m)
+                gs_alt_v = self.thr.elevation_ft + 4.4 + dist_aim_v * math.tan(math.radians(self.glideslope_deg)) * FT_PER_M
+                if est.alt_msl_ft >= gs_alt_v - 120.0:
+                    self._gs_captured = True
+                    self._subphase = "ILS_TRACK"
+                    self._loc_captured = True
 
         # Record beam tracking precision once solidly established inside 5 nm
         if self._subphase == "ILS_TRACK" and est.ils_valid and -9000.0 <= along_m <= -1800.0:
@@ -321,15 +334,15 @@ class IlsApproachController:
                 target_ias += min(6.0, 0.5 * max(0.0, w_cross_kt - 5.0))
 
                 vg_fpm = max(2600.0, est.groundspeed_mps * FT_PER_M * 60.0)
-                nominal_gs_vs = -vg_fpm * math.tan(math.radians(self.ils.glideslope_deg))
-                if est.ils_gs_valid:
+                nominal_gs_vs = -vg_fpm * math.tan(math.radians(self.glideslope_deg))
+                if self.ils is not None and est.ils_gs_valid:
                     # Positive gs_dots => below glideslope => reduce sink / fly up
                     gs_corr_fpm = max(-280.0, min(280.0, 135.0 * est.ils_gs_dots))
                     vs_cmd = max(-720.0, min(150.0, nominal_gs_vs + gs_corr_fpm))
                 else:
-                    # Fallback to published 3 deg slope geometry if momentary GS flag
+                    # Fallback to published 3 deg slope geometry if momentary GS flag or visual diversion
                     dist_aim = max(0.0, 80.0 - along_m)
-                    gs_alt = self.thr.elevation_ft + 4.4 + dist_aim * math.tan(math.radians(self.ils.glideslope_deg)) * FT_PER_M
+                    gs_alt = self.thr.elevation_ft + 4.4 + dist_aim * math.tan(math.radians(self.glideslope_deg)) * FT_PER_M
                     vs_cmd = max(-720.0, min(150.0, nominal_gs_vs - 4.0 * (est.alt_msl_ft - gs_alt)))
 
                 self.tecs.step(
