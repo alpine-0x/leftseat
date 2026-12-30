@@ -16,6 +16,7 @@ from leftseat.core.bus import (
     CockpitActuatorBus,
     FisbMetar,
 )
+from leftseat.core.radio import RadioMessage
 from leftseat.sim.electrical import ElectricalOutput
 from leftseat.sim.engine_o320 import EngineOutput
 from leftseat.sim.truth import EnvironmentState, FaultConfig, SimTruthState
@@ -135,8 +136,17 @@ class InstrumentSuite:
         adsb_targets: tuple[AdsbTarget, ...] = (),
         fisb_metar: FisbMetar | None = None,
         ils_valid: bool = False,
+        ils_gs_valid: bool = False,
+        ils_ident: str = "",
         ils_loc_dots: float = 0.0,
         ils_gs_dots: float = 0.0,
+        vor_valid: bool = False,
+        vor_ident: str = "",
+        vor_radial_deg: float = 0.0,
+        vor_cdi_dots: float = 0.0,
+        vor_to_from: str = "OFF",
+        dme_nm: float = 0.0,
+        radio_rx: tuple[RadioMessage, ...] = (),
     ) -> AvionicsSensorBus:
         # 1. Pitot-Static system & icing
         if elec.pitot_heat_active:
@@ -340,8 +350,17 @@ class InstrumentSuite:
             out_adsb = adsb_targets
             out_metar = fisb_metar
             out_ils_valid = ils_valid
-            out_ils_loc = ils_loc_dots + self._gauss(0.02) if ils_valid else 0.0
-            out_ils_gs = ils_gs_dots + self._gauss(0.02) if ils_valid else 0.0
+            out_ils_gs_valid = ils_valid and ils_gs_valid
+            out_ils_ident = ils_ident if ils_valid else ""
+            out_ils_loc = max(-5.0, min(5.0, ils_loc_dots + self._gauss(0.02))) if ils_valid else 0.0
+            out_ils_gs = max(-5.0, min(5.0, ils_gs_dots + self._gauss(0.02))) if out_ils_gs_valid else 0.0
+            out_vor_valid = vor_valid
+            out_vor_ident = vor_ident if vor_valid else ""
+            out_vor_rad = _wrap_360(vor_radial_deg + self._gauss(0.25)) if vor_valid else 0.0
+            out_vor_cdi = max(-5.0, min(5.0, vor_cdi_dots + self._gauss(0.04))) if vor_valid else 0.0
+            out_vor_tf = vor_to_from if vor_valid else "OFF"
+            out_dme_nm = max(0.0, dme_nm + self._gauss(0.02)) if vor_valid else 0.0
+            out_radio_rx = radio_rx
         else:
             self._gps_initialized = False
             gps_valid = False
@@ -350,8 +369,17 @@ class InstrumentSuite:
             out_adsb = ()
             out_metar = None
             out_ils_valid = False
+            out_ils_gs_valid = False
+            out_ils_ident = ""
             out_ils_loc = 0.0
             out_ils_gs = 0.0
+            out_vor_valid = False
+            out_vor_ident = ""
+            out_vor_rad = 0.0
+            out_vor_cdi = 0.0
+            out_vor_tf = "OFF"
+            out_dme_nm = 0.0
+            out_radio_rx = ()
 
         # Pneumatic stall warning reed horn (activates ~5-7 kt before stall, alpha > ~12.5 deg in flight)
         stall_horn = (not truth.weight_on_wheels) and (truth.alpha_deg >= 12.5)
@@ -400,10 +428,19 @@ class InstrumentSuite:
             radar_alt_valid=rad_alt_valid,
             radar_alt_agl_ft=rad_alt_ft,
             ils_valid=out_ils_valid,
+            ils_gs_valid=out_ils_gs_valid,
+            ils_ident=out_ils_ident,
             ils_loc_dots=out_ils_loc,
             ils_gs_dots=out_ils_gs,
+            vor_valid=out_vor_valid,
+            vor_ident=out_vor_ident,
+            vor_radial_deg=out_vor_rad,
+            vor_cdi_dots=out_vor_cdi,
+            vor_to_from=out_vor_tf,
+            dme_nm=out_dme_nm,
             adsb_targets=out_adsb,
             fisb_metar=out_metar,
+            radio_rx=out_radio_rx,
             weight_on_wheels=truth.weight_on_wheels,
             stall_warning_horn=stall_horn,
         )

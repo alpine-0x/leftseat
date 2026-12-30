@@ -276,10 +276,16 @@ class JSBSimBridge:
         return self.read_truth(env or EnvironmentState(field_elevation_ft=field_elevation_ft))
 
     def _apply_environment(self, env: EnvironmentState) -> None:
+        if env.isa_delta_t_c is not None:
+            dt_sl_f = env.isa_delta_t_c * 1.8
+        else:
+            # Convert ambient OAT at field elevation to ISA sea-level delta-T (°F)
+            t_isa_field_c = 15.0 - 0.0019812 * env.field_elevation_ft
+            dt_sl_f = (env.oat_c - t_isa_field_c) * 1.8
         sig = (
             env.field_elevation_ft,
             env.static_pressure_inhg,
-            env.oat_c,
+            dt_sl_f,
             env.wind_north_fps,
             env.wind_east_fps,
             env.wind_down_fps,
@@ -289,9 +295,7 @@ class JSBSimBridge:
         self._last_env_sig = sig
         self._n_terr.set_double_value(env.field_elevation_ft)
         self._n_psl.set_double_value(env.static_pressure_inhg * PSF_PER_INHG)
-        # Convert ambient OAT at field elevation to ISA sea-level delta-T (°F)
-        t_isa_field_c = 15.0 - 0.0019812 * env.field_elevation_ft
-        self._n_dt_sl.set_double_value((env.oat_c - t_isa_field_c) * 1.8)
+        self._n_dt_sl.set_double_value(dt_sl_f)
         self._n_wn.set_double_value(env.wind_north_fps)
         self._n_we.set_double_value(env.wind_east_fps)
         self._n_wd.set_double_value(env.wind_down_fps)

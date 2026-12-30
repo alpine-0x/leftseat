@@ -14,7 +14,9 @@ from leftseat.core.bus import (
     FuelSelector,
     MagnetoPosition,
 )
+from leftseat.core.radio import RadioMessage
 from leftseat.core.telemetry import FlightTelemetryFrame
+from leftseat.sim.atc_traffic import AtcEngine, TrafficManager
 from leftseat.sim.electrical import ElectricalSystem
 from leftseat.sim.engine_o320 import LycomingO320Engine
 from leftseat.sim.examiner import CheckrideExaminer
@@ -61,11 +63,18 @@ class C172PSimulation:
         lat_deg: float | None = None,
         lon_deg: float | None = None,
         heading_true_deg: float | None = None,
+        atc: AtcEngine | None = None,
+        traffic: TrafficManager | None = None,
     ) -> None:
         self.physics_dt = 1.0 / self.PHYSICS_HZ
         self.pilot_dt = 1.0 / self.PILOT_HZ
         self.world = world
+        self.atc = atc
+        self.traffic = atc.traffic if (atc is not None) else traffic
         self.adsb_targets: tuple[AdsbTarget, ...] = ()
+        self._last_radio_rx: tuple[RadioMessage, ...] = ()
+        self._metar_cache_t: float = -10.0
+        self._metar_cached: FisbMetar | None = None
         if env is not None:
             self.env = env
         elif world is not None:
@@ -110,7 +119,67 @@ class C172PSimulation:
         )
 
     def _current_metar(self) -> FisbMetar | None:
-        return self.world.metar() if self.world is not None else None
+        if self.world is None:
+            return None
+        t = self.truth.sim_time_s
+        if self._metar_cached is None or abs(t - self._metar_cache_t) >= 1.0:
+            self._metar_cache_t = t
+            self._metar_cached = self.world.metar(
+                lat_deg=self.truth.lat_deg,
+                lon_deg=self.truth.lon_deg,
+                sim_time_s=t,
+            )
+        return self._metar_cached
+
+    def _step_atc_and_nav(
+        self,
+        dt: float,
+        avionics_powered: bool,
+    ) -> tuple[tuple[AdsbTarget, ...], tuple[RadioMessage, ...], dict[str, object]]:
+        traffic_targets: tuple[AdsbTarget, ...] = ()
+        radio_rx: tuple[RadioMessage, ...] = ()
+        if self.atc is not None:
+            traffic_targets, radio_rx = self.atc.step(
+                dt=dt,
+                sim_time_s=self.truth.sim_time_s,
+                truth=self.truth,
+                com_freq_mhz=self.actuators.com_freq_mhz,
+                avionics_powered=avionics_powered,
+                player_tx=self.actuators.radio_tx,
+            )
+        elif self.traffic is not None:
+            traffic_targets, _ = self.traffic.step(dt, self.truth.sim_time_s)
+
+        all_adsb = (
+            self.adsb_targets + traffic_targets
+            if (self.adsb_targets and traffic_targets)
+            else (traffic_targets or self.adsb_targets)
+        )
+        self._last_radio_rx = radio_rx
+
+        nav_kwargs: dict[str, object] = {}
+        if avionics_powered and self.world is not None:
+            ils_rd, vor_rd = self.world.sample_nav_aids(
+                lat_deg=self.truth.lat_deg,
+                lon_deg=self.truth.lon_deg,
+                alt_msl_ft=self.truth.alt_msl_ft,
+                nav_freq_mhz=self.actuators.nav_freq_mhz,
+                obs_deg=self.actuators.obs_deg,
+            )
+            nav_kwargs = {
+                "ils_valid": ils_rd.valid,
+                "ils_gs_valid": ils_rd.gs_valid,
+                "ils_ident": ils_rd.ident,
+                "ils_loc_dots": ils_rd.loc_dots,
+                "ils_gs_dots": ils_rd.gs_dots,
+                "vor_valid": vor_rd.valid,
+                "vor_ident": vor_rd.ident,
+                "vor_radial_deg": vor_rd.radial_mag_deg,
+                "vor_cdi_dots": vor_rd.cdi_dots,
+                "vor_to_from": vor_rd.to_from,
+                "dme_nm": vor_rd.dme_nm,
+            }
+        return all_adsb, radio_rx, nav_kwargs
 
     def reset(
         self,
@@ -127,7 +196,9 @@ class C172PSimulation:
         if env is not None:
             self.env = env
         elif self.world is not None:
-            self.env = self.world.sample_env(0.0, 0.0)
+            self.env = self.world.sample_env(0.0, 0.0, lat_deg=lat_deg, lon_deg=lon_deg)
+        self._metar_cached = None
+        self._metar_cache_t = -10.0
         if faults is not None:
             self.faults = faults
 
@@ -186,7 +257,17 @@ class C172PSimulation:
     ) -> AvionicsSensorBus:
         """Reset simulation in-flight with warmed engine, powered avionics, and spun-up gyros."""
         if self.world is not None:
-            self.env = self.world.sample_env(0.0, max(0.0, alt_msl_ft - self.env.field_elevation_ft))
+            terr_ft = self.world.terrain_elevation_ft(lat_deg, lon_deg)
+            self.env = self.world.sample_env(
+                0.0,
+                max(0.0, alt_msl_ft - terr_ft),
+                lat_deg=lat_deg,
+                lon_deg=lon_deg,
+                alt_msl_ft=alt_msl_ft,
+                tas_kt=ias_kt,
+            )
+        self._metar_cached = None
+        self._metar_cache_t = -10.0
 
         self.actuators = CockpitActuatorBus(
             parking_brake=False,
@@ -319,7 +400,14 @@ class C172PSimulation:
             self.actuators.clamp_inplace()
 
         if update_world_wind and self.world is not None:
-            self.env = self.world.sample_env(self.jsb.sim_time_s, self.truth.alt_agl_ft)
+            self.env = self.world.sample_env(
+                self.jsb.sim_time_s,
+                self.truth.alt_agl_ft,
+                lat_deg=self.truth.lat_deg,
+                lon_deg=self.truth.lon_deg,
+                alt_msl_ft=self.truth.alt_msl_ft,
+                tas_kt=self.truth.tas_kt,
+            )
 
         elec_out = self.electrical.step(
             dt=self.physics_dt,
@@ -348,16 +436,20 @@ class C172PSimulation:
             self.truth = new_truth
             self._sync_subsystem_truth()
         if update_instruments:
+            eff_dt = self.physics_dt if instrument_dt is None else instrument_dt
+            all_adsb, radio_rx, nav_kwargs = self._step_atc_and_nav(eff_dt, elec_out.avionics_powered)
             self.sensors = self.instruments.step(
-                dt=self.physics_dt if instrument_dt is None else instrument_dt,
+                dt=eff_dt,
                 truth=self.truth,
                 actuators=self.actuators,
                 elec=elec_out,
                 engine=eng_out,
                 env=self.env,
                 faults=self.faults,
-                adsb_targets=self.adsb_targets,
+                adsb_targets=all_adsb,
                 fisb_metar=self._current_metar(),
+                radio_rx=radio_rx,
+                **nav_kwargs,
             )
         return self.sensors
 
@@ -371,7 +463,14 @@ class C172PSimulation:
         self.actuators = actuators
         self.actuators.clamp_inplace()
         if self.world is not None:
-            self.env = self.world.sample_env(self.jsb.sim_time_s, self.truth.alt_agl_ft)
+            self.env = self.world.sample_env(
+                self.jsb.sim_time_s,
+                self.truth.alt_agl_ft,
+                lat_deg=self.truth.lat_deg,
+                lon_deg=self.truth.lon_deg,
+                alt_msl_ft=self.truth.alt_msl_ft,
+                tas_kt=self.truth.tas_kt,
+            )
 
         elec_out = self.electrical.step(
             dt=self.pilot_dt,
@@ -404,6 +503,9 @@ class C172PSimulation:
                 self.truth = new_truth
                 self._sync_subsystem_truth()
 
+        all_adsb, radio_rx, nav_kwargs = self._step_atc_and_nav(
+            self.pilot_dt, elec_out.avionics_powered
+        )
         self.sensors = self.instruments.step(
             dt=self.pilot_dt,
             truth=self.truth,
@@ -412,8 +514,10 @@ class C172PSimulation:
             engine=eng_out,
             env=self.env,
             faults=self.faults,
-            adsb_targets=self.adsb_targets,
+            adsb_targets=all_adsb,
             fisb_metar=self._current_metar(),
+            radio_rx=radio_rx,
+            **nav_kwargs,
         )
         if examiner is not None:
             examiner.update(self.truth, self.actuators, self.pilot_dt, pilot_phase=pilot_phase)

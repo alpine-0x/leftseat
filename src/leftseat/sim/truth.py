@@ -22,6 +22,9 @@ class EnvironmentState:
     wind_east_fps: float = 0.0
     wind_down_fps: float = 0.0
     visible_moisture: bool = False  # Clouds / precipitation for pitot icing
+    isa_delta_t_c: float | None = None  # Optional explicit sea-level ISA delta-T (prevents double lapse over terrain)
+    visibility_sm: float = 10.0
+    ceiling_agl_ft: float = 12000.0
 
 
 @dataclass(slots=True)

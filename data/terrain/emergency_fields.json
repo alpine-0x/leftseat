@@ -1,0 +1,68 @@
+[
+  {
+    "id": "EF_PAO_BAYLANDS",
+    "name": "Palo Alto Baylands Flat Levee",
+    "lat_deg": 37.4725,
+    "lon_deg": -122.1265,
+    "elevation_ft": 6.0,
+    "heading_true_deg": 324.0,
+    "length_ft": 2200.0,
+    "width_ft": 120.0,
+    "surface": "DIRT_LEVEE"
+  },
+  {
+    "id": "EF_HAF_HWY1",
+    "name": "Half Moon Bay Coastal Highway 1",
+    "lat_deg": 37.482,
+    "lon_deg": -122.452,
+    "elevation_ft": 45.0,
+    "heading_true_deg": 345.0,
+    "length_ft": 3200.0,
+    "width_ft": 80.0,
+    "surface": "HIGHWAY"
+  },
+  {
+    "id": "EF_COYOTE_VALLEY",
+    "name": "Coyote Valley Agricultural Field",
+    "lat_deg": 37.212,
+    "lon_deg": -121.745,
+    "elevation_ft": 260.0,
+    "heading_true_deg": 325.0,
+    "length_ft": 3800.0,
+    "width_ft": 250.0,
+    "surface": "AG_FIELD"
+  },
+  {
+    "id": "EF_LVK_EAST_AG",
+    "name": "Livermore East Valley Ranch Strip",
+    "lat_deg": 37.688,
+    "lon_deg": -121.725,
+    "elevation_ft": 485.0,
+    "heading_true_deg": 270.0,
+    "length_ft": 3500.0,
+    "width_ft": 220.0,
+    "surface": "AG_FIELD"
+  },
+  {
+    "id": "EF_SALINAS_AG",
+    "name": "Salinas River Valley Flat Field",
+    "lat_deg": 36.642,
+    "lon_deg": -121.665,
+    "elevation_ft": 75.0,
+    "heading_true_deg": 315.0,
+    "length_ft": 4200.0,
+    "width_ft": 300.0,
+    "surface": "AG_FIELD"
+  },
+  {
+    "id": "EF_TVL_MEADOW",
+    "name": "Upper Truckee Flat Meadow",
+    "lat_deg": 38.928,
+    "lon_deg": -119.992,
+    "elevation_ft": 6240.0,
+    "heading_true_deg": 11.0,
+    "length_ft": 2800.0,
+    "width_ft": 180.0,
+    "surface": "MEADOW"
+  }
+]

@@ -1,10 +1,13 @@
-"""Full Nominal Gate-to-Gate Flight Executive (Phase 2).
+"""Full Nominal Gate-to-Gate & Cross-Country Flight Executive (Phases 2 & 3).
 
-Connects Phase 1 cold-and-dark startup & run-up diagnostics with 60 Hz GNC:
-ColdAndDark -> EngineStart -> PostStartCheck -> TaxiToRunup -> RunupDiagnostics
--> HoldShort -> Lineup -> TakeoffRoll -> Climb -> CruiseNavigation (Downwind)
--> ApproachAndLanding (with Stabilized Gate & Go-Around loop) -> RolloutAndExit
--> TaxiToParking -> ShutdownAndSecure.
+Connects Phase 1 cold-and-dark startup & run-up diagnostics with 60 Hz GNC,
+high-altitude takeoff leaning, cross-country Peak-EGT cruise navigation,
+rule-based ATC / CTAF coordination, and ADS-B pattern spacing / go-arounds:
+ColdAndDark -> EngineStart -> PostStartCheck -> (ATC Taxi) -> TaxiToRunup
+-> RunupDiagnostics -> (High-DA Takeoff Lean) -> HoldShort (ATC + ADS-B Traffic)
+-> Lineup -> TakeoffRoll -> Climb -> [CrossCountryEnroute w/ Peak-EGT Leaning]
+-> PatternAndLanding (Downwind Spacing, Stabilized Gate, Go-Around, De-Crab Flare)
+-> RolloutAndExit -> TaxiToParking -> ShutdownAndSecure.
 
 ZERO-CHEAT INVARIANT: Imports ONLY `leftseat.core` and `leftseat.pilot`.
 """
@@ -14,10 +17,21 @@ from __future__ import annotations
 import math
 
 from leftseat.core.airport import Airport, AirportNode, NodeType
-from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus
-from leftseat.core.geo import G_MPS2, MPS_TO_KT, heading_diff_deg, heading_to_unit_en, wrap_360
+from leftseat.core.bus import AdsbTarget, AvionicsSensorBus, CockpitActuatorBus
+from leftseat.core.geo import (
+    G_MPS2,
+    MPS_TO_KT,
+    distance_m,
+    heading_diff_deg,
+    heading_to_unit_en,
+    project_onto_segment_m,
+    wrap_360,
+)
+from leftseat.core.radio import RadioIntent
+from leftseat.core.terrain import TerrainGrid
 from leftseat.pilot.control.approach import ApproachAndLandingController
 from leftseat.pilot.control.lateral import L1LateralController
+from leftseat.pilot.control.mixture import MixtureLeaningController, estimate_density_altitude_ft
 from leftseat.pilot.control.takeoff import TakeoffController
 from leftseat.pilot.control.taxi import StanleyTaxiController
 from leftseat.pilot.control.tecs import TECSController
@@ -39,6 +53,67 @@ from leftseat.pilot.executive.checklists import (
     build_runup_tree,
     build_shutdown_tree,
 )
+from leftseat.pilot.planner import FlightPlan, build_flight_plan
+from leftseat.pilot.radio import LLMRadioAdapter, RadioClient
+
+
+def _adsb_runway_or_short_final_occupied(
+    airport: Airport,
+    runway_end_id: str,
+    adsb_targets: tuple[AdsbTarget, ...],
+) -> bool:
+    """Zero-cheat ADS-B check for traffic on the runway or inside ~1.1 nm short final."""
+    rwy, thr, _ = airport.get_runway_by_end(runway_end_id)
+    for tgt in adsb_targets:
+        if distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) > 10000.0:
+            continue
+        agl_ft = tgt.alt_msl_ft - thr.elevation_ft
+        if agl_ft > 600.0:
+            continue
+        along_m, cross_m = rwy.local_frame(
+            runway_end_id,
+            tgt.lat_deg,
+            tgt.lon_deg,
+            airport.ref_lat_deg,
+            airport.ref_lon_deg,
+        )
+        # On runway or short final (< 2,100 m out, aligned within +-220 m)
+        if -120.0 <= along_m <= (rwy.length_m + 60.0) and abs(cross_m) <= 32.0 and agl_ft <= 200.0:
+            return True
+        if -2100.0 <= along_m < -120.0 and abs(cross_m) <= 220.0 and agl_ft <= 580.0:
+            return True
+    return False
+
+
+def _adsb_traffic_ahead_for_spacing(
+    airport: Airport,
+    runway_end_id: str,
+    adsb_targets: tuple[AdsbTarget, ...],
+) -> bool:
+    """Zero-cheat ADS-B check for traffic on base, final, or runway requiring downwind spacing."""
+    rwy, thr, _ = airport.get_runway_by_end(runway_end_id)
+    for tgt in adsb_targets:
+        if distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) > 10000.0:
+            continue
+        agl_ft = tgt.alt_msl_ft - thr.elevation_ft
+        if agl_ft > 1200.0:
+            continue
+        along_m, cross_m = rwy.local_frame(
+            runway_end_id,
+            tgt.lat_deg,
+            tgt.lon_deg,
+            airport.ref_lat_deg,
+            airport.ref_lon_deg,
+        )
+        # Traffic on runway
+        if -120.0 <= along_m <= (rwy.length_m + 60.0) and abs(cross_m) <= 32.0 and agl_ft <= 200.0:
+            return True
+        # Traffic on final or base leg heading toward runway
+        if -3000.0 <= along_m < -120.0 and abs(cross_m) <= 950.0 and agl_ft <= 900.0:
+            hdg_to_rwy = abs(heading_diff_deg(tgt.track_deg, thr.heading_true_deg))
+            if hdg_to_rwy < 115.0:
+                return True
+    return False
 
 
 class SyncAvionicsAndInstrumentsNode(BTNode):
@@ -84,6 +159,276 @@ class SyncAvionicsAndInstrumentsNode(BTNode):
     def reset(self) -> None:
         super().reset()
         self._t0 = None
+
+
+class AtcTaxiClearanceNode(BTNode):
+    """Requests Ground taxi clearance (towered) or broadcasts CTAF taxi advisory (non-towered)."""
+
+    def __init__(
+        self,
+        name: str,
+        airport: Airport,
+        runway_end_id: str,
+        radio: RadioClient | None,
+        use_atc: bool = False,
+        timeout_s: float = 12.0,
+    ) -> None:
+        super().__init__(name)
+        self.airport = airport
+        self.runway_end_id = runway_end_id
+        self.radio = radio
+        self.use_atc = use_atc
+        self.timeout_s = timeout_s
+        self._t0: float | None = None
+
+    def tick(self, bb: PilotBlackboard) -> Status:
+        if not self.use_atc or self.radio is None:
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        now = bb.sensors.sim_time_s
+        if self._t0 is None:
+            self._t0 = now
+            if self.airport.frequencies.towered:
+                self.radio.transmit(
+                    bb.actuators,
+                    now,
+                    self.airport,
+                    "GROUND",
+                    RadioIntent.REQ_TAXI,
+                    runway_id=self.runway_end_id,
+                )
+                bb.log_event(f"ATC_REQ_TAXI_{self.airport.icao}")
+            else:
+                self.radio.transmit(
+                    bb.actuators,
+                    now,
+                    self.airport,
+                    "CTAF",
+                    RadioIntent.CTAF_ADVISORY,
+                    runway_id=self.runway_end_id,
+                    phraseology=(
+                        f"{self.airport.icao} traffic, {self.radio.callsign} taxiing from ramp "
+                        f"to Runway {self.runway_end_id}."
+                    ),
+                )
+                bb.log_event(f"CTAF_TAXI_{self.airport.icao}")
+                self.reset()
+                self.last_status = Status.SUCCESS
+                return Status.SUCCESS
+
+        if self.airport.icao.upper() in self.radio.state.taxi_cleared_airports:
+            if self.radio.state.last_altimeter_inhg is not None:
+                bb.actuators.kollsman_inhg = self.radio.state.last_altimeter_inhg
+            bb.log_event(f"ATC_TAXI_CLEARED_{self.airport.icao}")
+            self.reset()
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        if now - self._t0 >= self.timeout_s:
+            # Never hang indefinitely if offline without an AtcEngine attached
+            bb.log_event(f"ATC_TAXI_FALLBACK_{self.airport.icao}")
+            self.reset()
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        self.last_status = Status.RUNNING
+        return Status.RUNNING
+
+    def reset(self) -> None:
+        super().reset()
+        self._t0 = None
+
+
+class HighAltitudeTakeoffLeanNode(BTNode):
+    """POH High-Density-Altitude Takeoff Mixture Leaning (DA > 3,000 ft, e.g. KTVL)."""
+
+    def __init__(self, name: str = "HighAltitudeTakeoffLean") -> None:
+        super().__init__(name)
+        self._ctrl = MixtureLeaningController()
+        self._stage = "INIT"
+        self._t0: float | None = None
+
+    def tick(self, bb: PilotBlackboard) -> Status:
+        da_ft = estimate_density_altitude_ft(
+            bb.sensors.altimeter_ft, bb.actuators.kollsman_inhg, bb.sensors.oat_c
+        )
+        if self._stage == "INIT":
+            if da_ft <= MixtureLeaningController.DA_THRESHOLD_FT:
+                bb.takeoff_mixture = 1.0
+                bb.takeoff_mixture_leaned = False
+                self.last_status = Status.SUCCESS
+                return Status.SUCCESS
+            self._stage = "SPOOL_UP"
+            self._t0 = bb.sensors.sim_time_s
+            self._ctrl.reset(initial_mixture=1.0)
+            bb.phase = "RunupDiagnostics"
+            bb.active_checklist = "HighAltitudeTakeoffLean"
+            bb.actuators.parking_brake = True
+            bb.actuators.carb_heat = False
+            bb.actuators.mixture = 1.0
+            bb.log_event(f"HIGH_DA_LEAN_START_{da_ft:.0f}FT")
+
+        if self._stage == "SPOOL_UP":
+            bb.actuators.parking_brake = True
+            bb.actuators.throttle = min(0.76, bb.actuators.throttle + 0.35 * bb.dt)
+            bb.actuators.mixture = 1.0
+            if bb.sensors.tach_rpm >= 2000.0 or (self._t0 is not None and bb.sensors.sim_time_s - self._t0 >= 3.5):
+                self._stage = "LEANING"
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+
+        if self._stage == "LEANING":
+            bb.actuators.parking_brake = True
+            bb.actuators.throttle = 0.76
+            st, done = self._ctrl.step_takeoff_lean(bb.sensors, bb.actuators, bb.dt)
+            if done:
+                bb.takeoff_mixture = st.commanded_mixture
+                bb.takeoff_mixture_leaned = st.leaned
+                bb.log_event(f"HIGH_DA_TAKEOFF_MIXTURE_LEANED_{st.commanded_mixture:.2f}")
+                self._stage = "IDLE_RETURN"
+                self._t0 = bb.sensors.sim_time_s
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+
+        # Smooth throttle back to 1000 RPM taxi power while preserving best-power takeoff mixture
+        bb.actuators.parking_brake = True
+        bb.actuators.throttle = max(0.16, bb.actuators.throttle - 0.45 * bb.dt)
+        bb.actuators.mixture = bb.takeoff_mixture
+        if bb.sensors.tach_rpm <= 1250.0 or (self._t0 is not None and bb.sensors.sim_time_s - self._t0 >= 2.5):
+            self.reset()
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        self.last_status = Status.RUNNING
+        return Status.RUNNING
+
+    def reset(self) -> None:
+        super().reset()
+        self._ctrl.reset()
+        self._stage = "INIT"
+        self._t0 = None
+
+
+class HoldShortClearanceNode(BTNode):
+    """Holds short of active runway until ATC takeoff clearance AND ADS-B runway/final clear."""
+
+    def __init__(
+        self,
+        name: str,
+        airport: Airport,
+        runway_end_id: str,
+        radio: RadioClient | None,
+        use_atc: bool = False,
+        min_pause_s: float = 2.0,
+        max_wait_s: float = 180.0,
+    ) -> None:
+        super().__init__(name)
+        self.airport = airport
+        self.runway_end_id = runway_end_id
+        self.radio = radio
+        self.use_atc = use_atc
+        self.min_pause_s = min_pause_s
+        self.max_wait_s = max_wait_s
+        self._t0: float | None = None
+        self._tx_sent = False
+        self._logged_wait = False
+
+    def tick(self, bb: PilotBlackboard) -> Status:
+        now = bb.sensors.sim_time_s
+        bb.actuators.parking_brake = True
+        bb.actuators.throttle = 0.14
+        bb.actuators.mixture = bb.takeoff_mixture
+
+        if self._t0 is None:
+            self._t0 = now
+            self._tx_sent = False
+            self._logged_wait = False
+
+        elapsed = now - self._t0
+        adsb_busy = _adsb_runway_or_short_final_occupied(
+            self.airport, self.runway_end_id, bb.sensors.adsb_targets
+        )
+
+        if self.use_atc and self.radio is not None and not self._tx_sent:
+            self._tx_sent = True
+            if self.airport.frequencies.towered:
+                self.radio.transmit(
+                    bb.actuators,
+                    now,
+                    self.airport,
+                    "TOWER",
+                    RadioIntent.REQ_TAKEOFF,
+                    runway_id=self.runway_end_id,
+                )
+                bb.log_event(f"ATC_REQ_TAKEOFF_RWY_{self.runway_end_id}")
+            else:
+                self.radio.transmit(
+                    bb.actuators,
+                    now,
+                    self.airport,
+                    "CTAF",
+                    RadioIntent.CTAF_ADVISORY,
+                    runway_id=self.runway_end_id,
+                    phraseology=(
+                        f"{self.airport.icao} traffic, {self.radio.callsign} holding short "
+                        f"Runway {self.runway_end_id}, departing when clear."
+                    ),
+                )
+
+        atc_cleared = True
+        if self.use_atc and self.radio is not None and self.airport.frequencies.towered:
+            key = (self.airport.icao.upper(), self.runway_end_id.upper())
+            atc_cleared = key in self.radio.state.takeoff_cleared_keys
+            # If neither cleared nor told to hold short after 8 s, re-request once
+            if not atc_cleared and not self.radio.state.hold_short_active and elapsed > 8.0 and elapsed < 10.0:
+                self.radio.transmit(
+                    bb.actuators,
+                    now,
+                    self.airport,
+                    "TOWER",
+                    RadioIntent.REQ_TAKEOFF,
+                    runway_id=self.runway_end_id,
+                    min_repeat_s=5.0,
+                )
+
+        if adsb_busy or not atc_cleared:
+            if not self._logged_wait and elapsed >= 1.5:
+                self._logged_wait = True
+                bb.atc_hold_short_waited = True
+                bb.log_event(f"HOLDING_SHORT_FOR_TRAFFIC_RWY_{self.runway_end_id}")
+            if elapsed < self.max_wait_s:
+                self.last_status = Status.RUNNING
+                return Status.RUNNING
+
+        if elapsed < self.min_pause_s:
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+
+        if self.use_atc and self.radio is not None and not self.airport.frequencies.towered:
+            self.radio.transmit(
+                bb.actuators,
+                now,
+                self.airport,
+                "CTAF",
+                RadioIntent.CTAF_ADVISORY,
+                runway_id=self.runway_end_id,
+                phraseology=(
+                    f"{self.airport.icao} traffic, {self.radio.callsign} departing "
+                    f"Runway {self.runway_end_id}."
+                ),
+                min_repeat_s=0.5,
+            )
+
+        self.reset()
+        self.last_status = Status.SUCCESS
+        return Status.SUCCESS
+
+    def reset(self) -> None:
+        super().reset()
+        self._t0 = None
+        self._tx_sent = False
+        self._logged_wait = False
 
 
 class TaxiRouteNode(BTNode):
@@ -136,7 +481,7 @@ class TaxiRouteNode(BTNode):
             bb.phase = self.phase_name
             bb.active_checklist = self.phase_name
             bb.active_taxi_route = [n.id for n in route]
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = bb.takeoff_mixture if bb.takeoff_mixture_leaned else 1.0
             bb.actuators.carb_heat = False
             bb.actuators.flaps_detent_deg = 0
             if self.lights_mode == "TAXI":
@@ -195,6 +540,7 @@ class TakeoffAndClimbNode(BTNode):
                 tecs=self.tecs,
                 lateral=self.lateral,
                 handoff_agl_ft=self.handoff_agl_ft,
+                takeoff_mixture=bb.takeoff_mixture,
             )
             bb.phase = "TakeoffRoll"
             bb.active_checklist = "TakeoffAndClimb"
@@ -243,15 +589,342 @@ class TakeoffAndClimbNode(BTNode):
         self._last_sub = ""
 
 
-class PatternAndLandingNode(BTNode):
-    """Flies Left Traffic Pattern + Cruise Downwind + Stabilized Approach + Flare + Rollout.
+class CrossCountryEnrouteNode(BTNode):
+    """Flies Cross-Country Climb -> Peak-EGT Leaned Cruise -> TOD Descent -> Destination Pattern Entry.
 
-    Automatically handles Go-Arounds from the 200 ft Stabilized Approach Gate by
-    climbing back to pattern altitude and re-sequencing into Left Crosswind.
+    Seamlessly switches `StateEstimator` ENU reference to the destination airport upon arrival
+    inside 8 nm, syncs destination METAR/altimeter, tunes destination ILS/COM, and hands off
+    directly onto the destination left downwind leg.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        flight_plan: FlightPlan,
+        estimator: StateEstimator,
+        tecs: TECSController,
+        lateral: L1LateralController,
+        radio: RadioClient | None = None,
+        use_atc: bool = False,
+    ) -> None:
+        super().__init__(name)
+        self.plan = flight_plan
+        self.estimator = estimator
+        self.tecs = tecs
+        self.lateral = lateral
+        self.radio = radio
+        self.use_atc = use_atc
+
+        self._mixture_ctrl = MixtureLeaningController()
+        self._stage = "INIT"  # INIT -> CLIMB -> CRUISE -> DESCENT
+        self._wp_idx = 0
+        self._leg_start_lat = flight_plan.departure.ref_lat_deg
+        self._leg_start_lon = flight_plan.departure.ref_lon_deg
+        self._switched_ref = False
+        self._inbound_called = False
+        self._ils_tuned = False
+        self._dest_baro_synced = False
+        self._lean_logged = False
+        self._cruise_stable_s = 0.0
+        self._last_dg_sync_t = -1000.0
+        self._level_unaccel_s = 0.0
+
+    def _current_latlon(self) -> tuple[float, float]:
+        est = self.estimator.state
+        return self.estimator.airport.enu_to_latlon(est.east_m, est.north_m)
+
+    def tick(self, bb: PilotBlackboard) -> Status:
+        est = self.estimator.state
+        ac_lat, ac_lon = self._current_latlon()
+        dest = self.plan.destination
+        dest_pat_alt = dest.elevation_ft + dest.pattern_altitude_agl_ft
+
+        if self._stage == "INIT":
+            self._stage = "CLIMB"
+            self._wp_idx = 0
+            self._leg_start_lat = ac_lat
+            self._leg_start_lon = ac_lon
+            self._mixture_ctrl.reset(initial_mixture=bb.takeoff_mixture)
+            bb.phase = "Climb"
+            bb.active_checklist = "CrossCountryClimb"
+            bb.log_event(f"XC_DEPARTING_{self.plan.departure.icao}_TO_{dest.icao}")
+
+        # Active route waypoint tracking (check both capture radius AND along-track passage
+        # so L1 track_line never flies past a waypoint indefinitely)
+        wp = self.plan.waypoints[min(self._wp_idx, len(self.plan.waypoints) - 1)]
+        bb.active_waypoint = wp.name
+        dist_to_wp_m = distance_m(ac_lat, ac_lon, wp.lat_deg, wp.lon_deg)
+        dist_to_entry_m = distance_m(
+            ac_lat, ac_lon, self.plan.pattern_entry_lat_deg, self.plan.pattern_entry_lon_deg
+        )
+        dist_to_dest_m = distance_m(ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg)
+
+        e1_chk, n1_chk = self.estimator.airport.latlon_to_enu(self._leg_start_lat, self._leg_start_lon)
+        e2_chk, n2_chk = self.estimator.airport.latlon_to_enu(wp.lat_deg, wp.lon_deg)
+        along_leg_m, _, leg_len_m, _ = project_onto_segment_m(
+            est.east_m, est.north_m, e1_chk, n1_chk, e2_chk, n2_chk
+        )
+        passed_wp = (leg_len_m > 100.0) and (along_leg_m >= leg_len_m - max(250.0, wp.capture_radius_m * 0.6))
+
+        # Advance intermediate waypoints when captured or passed
+        if self._wp_idx < len(self.plan.waypoints) - 1 and (dist_to_wp_m <= wp.capture_radius_m or passed_wp):
+            self._leg_start_lat = ac_lat if passed_wp else wp.lat_deg
+            self._leg_start_lon = ac_lon if passed_wp else wp.lon_deg
+            self._wp_idx += 1
+            wp = self.plan.waypoints[self._wp_idx]
+            bb.log_event(f"XC_WAYPOINT_{wp.name}")
+            e1_chk, n1_chk = self.estimator.airport.latlon_to_enu(self._leg_start_lat, self._leg_start_lon)
+            e2_chk, n2_chk = self.estimator.airport.latlon_to_enu(wp.lat_deg, wp.lon_deg)
+            along_leg_m, _, leg_len_m, _ = project_onto_segment_m(
+                est.east_m, est.north_m, e1_chk, n1_chk, e2_chk, n2_chk
+            )
+            passed_wp = False
+
+        # Switch estimator local ENU reference to destination airport within 14 km (~7.5 nm)
+        if not self._switched_ref and dist_to_dest_m <= 14000.0:
+            self._switched_ref = True
+            self.estimator.set_reference_airport(dest)
+            est = self.estimator.state
+            bb.log_event(f"XC_REF_SWITCHED_{dest.icao}")
+
+        # Sync destination METAR & tune destination ILS (if published) within 18 km (~10 nm)
+        if dist_to_dest_m <= 18500.0:
+            if not self._ils_tuned:
+                self._ils_tuned = True
+                _, dst_thr, _ = dest.get_runway_by_end(self.plan.destination_runway_id)
+                if dst_thr.ils is not None:
+                    bb.actuators.nav_freq_mhz = dst_thr.ils.freq_mhz
+                    bb.actuators.obs_deg = dst_thr.ils.course_mag_deg
+                    bb.log_event(f"ILS_TUNED_{dst_thr.ils.ident}_{dst_thr.ils.freq_mhz:.2f}")
+
+            if (
+                not self._dest_baro_synced
+                and bb.sensors.fisb_metar is not None
+                and bb.sensors.fisb_metar.station_icao.upper() == dest.icao.upper()
+            ):
+                self._dest_baro_synced = True
+                bb.actuators.kollsman_inhg = bb.sensors.fisb_metar.altimeter_inhg
+                bb.log_event(f"DEST_ALTIMETER_SET_{bb.actuators.kollsman_inhg:.2f}")
+
+            if not self._inbound_called and self.use_atc and self.radio is not None:
+                self._inbound_called = True
+                if dest.frequencies.towered:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        dest,
+                        "TOWER",
+                        RadioIntent.REPORT_INBOUND,
+                        runway_id=self.plan.destination_runway_id,
+                    )
+                    bb.log_event(f"ATC_INBOUND_{dest.icao}")
+                else:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        dest,
+                        "CTAF",
+                        RadioIntent.CTAF_ADVISORY,
+                        runway_id=self.plan.destination_runway_id,
+                        phraseology=(
+                            f"{dest.icao} traffic, {self.radio.callsign} 10 miles inbound, "
+                            f"entering left downwind Runway {self.plan.destination_runway_id}."
+                        ),
+                    )
+                    bb.log_event(f"CTAF_INBOUND_{dest.icao}")
+
+        # Vertical profile state machine: CLIMB -> CRUISE -> DESCENT
+        cruise_alt = self.plan.cruise_alt_msl_ft
+        if self._stage == "CLIMB":
+            if dist_to_entry_m <= self.plan.top_of_descent_dist_m:
+                self._stage = "DESCENT"
+                bb.phase = "ApproachAndLanding"
+                bb.active_checklist = "CrossCountryDescent"
+                bb.log_event(f"XC_TOP_OF_DESCENT_{dest.icao}")
+            elif est.alt_msl_ft >= cruise_alt - 65.0:
+                self._stage = "CRUISE"
+                self._cruise_stable_s = 0.0
+                bb.active_checklist = "CruiseNavigation"
+                bb.log_event(f"XC_LEVEL_CRUISE_{cruise_alt:.0f}FT")
+        elif self._stage == "CRUISE":
+            if abs(est.alt_msl_ft - cruise_alt) < 60.0 and abs(est.ias_kt - self.plan.cruise_ias_kt) < 7.0:
+                self._cruise_stable_s += bb.dt
+                if self._cruise_stable_s >= 1.5 and bb.phase != "CruiseNavigation":
+                    bb.phase = "CruiseNavigation"
+            if dist_to_entry_m <= self.plan.top_of_descent_dist_m:
+                self._stage = "DESCENT"
+                bb.phase = "ApproachAndLanding"
+                bb.active_checklist = "CrossCountryDescent"
+                bb.log_event(f"XC_TOP_OF_DESCENT_{dest.icao}")
+
+        # Longitudinal, mixture, and lighting control per stage
+        bb.actuators.flaps_detent_deg = 0
+        bb.actuators.landing_light = False
+
+        if self._stage == "CLIMB":
+            bb.actuators.carb_heat = False
+            bb.actuators.mixture = bb.takeoff_mixture
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=76.0,
+                target_alt_ft=cruise_alt,
+                min_vs_fpm=150.0,
+                max_vs_fpm=750.0,
+                min_pitch_deg=0.0,
+                max_pitch_deg=11.5,
+                min_throttle=0.95,
+                max_throttle=1.0,
+                speed_priority=True,
+            )
+        elif self._stage == "CRUISE":
+            bb.actuators.carb_heat = False
+            mix_st = self._mixture_ctrl.step_cruise_lean(bb.sensors, bb.actuators, bb.dt)
+            if mix_st.leaned and not self._lean_logged:
+                self._lean_logged = True
+                bb.cruise_mixture_leaned = True
+                bb.log_event(f"CRUISE_MIXTURE_LEANED_PEAK_EGT_{mix_st.commanded_mixture:.2f}")
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=self.plan.cruise_ias_kt,
+                target_alt_ft=cruise_alt,
+                min_vs_fpm=-500.0,
+                max_vs_fpm=500.0,
+                min_pitch_deg=-5.0,
+                max_pitch_deg=9.0,
+            )
+            # Periodic POH DG-to-compass sync during straight & level cruise
+            level_steady = (
+                abs(est.roll_deg) < 1.2
+                and abs(est.yaw_rate_dps) < 0.7
+                and abs(est.ias_dot_mps2) < 0.15
+            )
+            if level_steady:
+                self._level_unaccel_s += bb.dt
+            else:
+                self._level_unaccel_s = 0.0
+            if (
+                self._level_unaccel_s >= 4.0
+                and (bb.sensors.sim_time_s - self._last_dg_sync_t) >= 180.0
+            ):
+                delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
+                if abs(delta_deg) <= 6.0:
+                    bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg
+                    self._last_dg_sync_t = bb.sensors.sim_time_s
+                    bb.log_event("XC_CRUISE_DG_SYNCED")
+                else:
+                    bb.actuators.dg_sync_heading_deg = None
+            else:
+                bb.actuators.dg_sync_heading_deg = None
+        else:
+            # Smooth Top-of-Descent to destination pattern altitude
+            # Also sync DG if wings-level & unaccelerated during descent (eliminates XC precession before pattern!)
+            desc_steady = (
+                abs(est.roll_deg) < 1.2
+                and abs(est.yaw_rate_dps) < 0.6
+                and abs(est.ias_dot_mps2) < 0.12
+            )
+            if desc_steady:
+                self._level_unaccel_s += bb.dt
+            else:
+                self._level_unaccel_s = 0.0
+            if (
+                self._level_unaccel_s >= 3.5
+                and (bb.sensors.sim_time_s - self._last_dg_sync_t) >= 120.0
+            ):
+                delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
+                if abs(delta_deg) <= 6.0:
+                    bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg
+                    self._last_dg_sync_t = bb.sensors.sim_time_s
+                    bb.log_event("XC_DESCENT_DG_SYNCED")
+                else:
+                    bb.actuators.dg_sync_heading_deg = None
+            else:
+                bb.actuators.dg_sync_heading_deg = None
+            # Enrich mixture smoothly during descent (toward 1.0 at low elevation, best-power at high)
+            dest_mix = 1.0 if dest.elevation_ft < 3000.0 else max(0.72, bb.takeoff_mixture)
+            bb.actuators.mixture = min(dest_mix, bb.actuators.mixture + 0.08 * bb.dt)
+            # Apply carb heat when descending with reduced power
+            bb.actuators.carb_heat = est.alt_msl_ft > dest_pat_alt + 120.0
+            frac = max(
+                0.0,
+                min(1.0, (dist_to_entry_m - 1200.0) / max(1500.0, self.plan.top_of_descent_dist_m - 1200.0)),
+            )
+            target_alt = dest_pat_alt + frac * max(0.0, cruise_alt - dest_pat_alt)
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=90.0,
+                target_alt_ft=target_alt,
+                min_vs_fpm=-550.0,
+                max_vs_fpm=300.0,
+                min_pitch_deg=-6.0,
+                max_pitch_deg=8.0,
+            )
+
+        # Lateral L1 guidance along active leg in current estimator ENU frame
+        e1, n1 = self.estimator.airport.latlon_to_enu(self._leg_start_lat, self._leg_start_lon)
+        e2, n2 = self.estimator.airport.latlon_to_enu(wp.lat_deg, wp.lon_deg)
+        self.lateral.track_line(
+            est=est,
+            actuators=bb.actuators,
+            dt=bb.dt,
+            e1=e1,
+            n1=n1,
+            e2=e2,
+            n2=n2,
+            l1_period_s=22.0,
+            l1_damping=0.90,
+            min_l1_m=180.0,
+            max_bank_deg=22.0,
+        )
+
+        # Hand off to destination pattern once arriving at (or passing) DOWNWIND entry waypoint
+        if self._wp_idx == len(self.plan.waypoints) - 1 and (dist_to_entry_m <= 850.0 or passed_wp):
+            if not self._switched_ref:
+                self._switched_ref = True
+                self.estimator.set_reference_airport(dest)
+            bb.actuators.carb_heat = False
+            bb.actuators.dg_sync_heading_deg = None
+            bb.log_event(f"XC_ARRIVED_PATTERN_{dest.icao}")
+            self.reset()
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        self.last_status = Status.RUNNING
+        return Status.RUNNING
+
+    def reset(self) -> None:
+        super().reset()
+        self._mixture_ctrl.reset()
+        self._stage = "INIT"
+        self._wp_idx = 0
+        self._switched_ref = False
+        self._inbound_called = False
+        self._ils_tuned = False
+        self._dest_baro_synced = False
+        self._lean_logged = False
+        self._cruise_stable_s = 0.0
+        self._last_dg_sync_t = -1000.0
+        self._level_unaccel_s = 0.0
+
+
+class PatternAndLandingNode(BTNode):
+    """Flies Left Traffic Pattern + Cruise Downwind + Spacing + Stabilized Approach + Flare + Rollout.
+
+    Automatically handles:
+    - Downwind spacing extensions (`EXTEND_DOWNWIND` from Tower or ADS-B pattern traffic)
+    - Go-Arounds from Tower directive, ADS-B runway incursion, or 200 ft Stabilized Gate
+      by climbing back to pattern altitude and re-sequencing into Left Crosswind.
     """
 
     DOWNWIND_CROSS_M = -1150.0   # 0.62 nm left downwind offset
     BASE_ALONG_M = -2550.0       # 1.38 nm final intercept (460 ft AGL on 3.0 deg GS)
+    MAX_EXTEND_ALONG_M = -4600.0 # Safe outer bound for downwind spacing extension
     BASE_ALT_AGL_FT = 465.0
 
     def __init__(
@@ -262,6 +935,9 @@ class PatternAndLandingNode(BTNode):
         tecs: TECSController,
         lateral: L1LateralController,
         runway_end_id: str = "31",
+        start_on_downwind: bool = False,
+        radio: RadioClient | None = None,
+        use_atc: bool = False,
     ) -> None:
         super().__init__(name)
         self.airport = airport
@@ -269,14 +945,21 @@ class PatternAndLandingNode(BTNode):
         self.tecs = tecs
         self.lateral = lateral
         self.runway_end_id = runway_end_id
+        self.start_on_downwind = start_on_downwind
+        self.radio = radio
+        self.use_atc = use_atc
         self.runway, self.thr, self.opp = airport.get_runway_by_end(runway_end_id)
 
         self._stage = "INIT"
         self._xwind_along_m = 1300.0
+        self._base_along_m = self.BASE_ALONG_M
         self._approach: ApproachAndLandingController | None = None
         self._cruise_stable_s = 0.0
         self._level_unaccel_s = 0.0
         self._downwind_dg_synced = False
+        self._downwind_reported = False
+        self._final_reported = False
+        self._spacing_extended = False
 
     def _rwy_local(self) -> tuple[float, float]:
         est = self.estimator.state
@@ -294,20 +977,38 @@ class PatternAndLandingNode(BTNode):
             self.airport.ref_lon_deg,
         )
 
+    def _pattern_mixture(self, bb: PilotBlackboard) -> float:
+        if self.airport.elevation_ft >= 3000.0 and bb.takeoff_mixture_leaned:
+            return bb.takeoff_mixture
+        return 1.0
+
     def tick(self, bb: PilotBlackboard) -> Status:
         est = self.estimator.state
         along_m, cross_m = self._rwy_local()
-        pat_alt_msl = bb.pattern_alt_msl_ft
+        pat_alt_msl = self.airport.elevation_ft + self.airport.pattern_altitude_agl_ft
+        bb.pattern_alt_msl_ft = pat_alt_msl
         rwy_hdg = self.thr.heading_true_deg
         downwind_hdg = wrap_360(rwy_hdg + 180.0)
+        pat_mix = self._pattern_mixture(bb)
 
         if self._stage == "INIT":
-            self._xwind_along_m = max(1150.0, along_m + 180.0)
-            self._stage = "CROSSWIND"
+            self._base_along_m = self.BASE_ALONG_M
+            self._downwind_reported = False
+            self._final_reported = False
+            self._spacing_extended = False
             self._cruise_stable_s = 0.0
-            bb.phase = "Climb"
-            bb.active_checklist = "TrafficPattern"
-            bb.log_event("PATTERN_LEFT_CROSSWIND")
+            self._level_unaccel_s = 0.0
+            if self.start_on_downwind:
+                self._xwind_along_m = max(1250.0, along_m + 100.0)
+                self._stage = "DOWNWIND_CRUISE"
+                bb.active_checklist = "TrafficPattern"
+                bb.log_event(f"PATTERN_LEFT_DOWNWIND_{self.airport.icao}")
+            else:
+                self._xwind_along_m = max(1150.0, along_m + 180.0)
+                self._stage = "CROSSWIND"
+                bb.phase = "Climb"
+                bb.active_checklist = "TrafficPattern"
+                bb.log_event("PATTERN_LEFT_CROSSWIND")
 
         # 1. LEFT CROSSWIND: climb to pattern altitude, fly out to cross = -1150 m
         if self._stage == "CROSSWIND":
@@ -315,7 +1016,7 @@ class PatternAndLandingNode(BTNode):
             e2, n2 = self._enu(self._xwind_along_m, self.DOWNWIND_CROSS_M)
             bb.actuators.flaps_detent_deg = 0
             bb.actuators.carb_heat = False
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = pat_mix
             bb.actuators.landing_light = False
             self.tecs.step(
                 est=est,
@@ -332,7 +1033,6 @@ class PatternAndLandingNode(BTNode):
                 est, bb.actuators, bb.dt, e1, n1, e2, n2,
                 l1_period_s=19.0, l1_damping=0.88, min_l1_m=130.0, max_bank_deg=22.0,
             )
-            # Dynamic turn lead onto downwind
             vg = max(25.0, est.groundspeed_mps)
             turn_lead = max(260.0, min(420.0, 1.05 * (vg * vg) / (G_MPS2 * math.tan(math.radians(20.0)))))
             if cross_m <= self.DOWNWIND_CROSS_M + turn_lead:
@@ -346,10 +1046,10 @@ class PatternAndLandingNode(BTNode):
         # 2. LEFT DOWNWIND CRUISE (level at pattern altitude, 90 KIAS)
         if self._stage == "DOWNWIND_CRUISE":
             e1, n1 = self._enu(self._xwind_along_m, self.DOWNWIND_CROSS_M)
-            e2, n2 = self._enu(self.BASE_ALONG_M, self.DOWNWIND_CROSS_M)
+            e2, n2 = self._enu(self.MAX_EXTEND_ALONG_M, self.DOWNWIND_CROSS_M)
             bb.actuators.flaps_detent_deg = 0
             bb.actuators.carb_heat = False
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = pat_mix
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
@@ -365,45 +1065,72 @@ class PatternAndLandingNode(BTNode):
                 est, bb.actuators, bb.dt, e1, n1, e2, n2,
                 l1_period_s=20.0, l1_damping=0.90, min_l1_m=140.0, max_bank_deg=22.0,
             )
-            # Enter official CruiseNavigation phase once rolled out & stabilized on downwind
+
+            # Report midfield downwind to Tower or CTAF
+            if not self._downwind_reported and self.use_atc and self.radio is not None and along_m <= 650.0:
+                self._downwind_reported = True
+                if self.airport.frequencies.towered:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        self.airport,
+                        "TOWER",
+                        RadioIntent.REPORT_DOWNWIND,
+                        runway_id=self.runway_end_id,
+                    )
+                    bb.log_event(f"ATC_REPORT_DOWNWIND_RWY_{self.runway_end_id}")
+                else:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        self.airport,
+                        "CTAF",
+                        RadioIntent.CTAF_ADVISORY,
+                        runway_id=self.runway_end_id,
+                        phraseology=(
+                            f"{self.airport.icao} traffic, {self.radio.callsign} midfield left "
+                            f"downwind Runway {self.runway_end_id}."
+                        ),
+                    )
+
+            # Enter official CruiseNavigation phase once rolled out & stabilized on local pattern downwind
             alt_ok = abs(est.alt_msl_ft - pat_alt_msl) < 50.0
             ias_ok = abs(est.ias_kt - bb.cruise_ias_kt) < 6.0
             trk_ok = abs(heading_diff_deg(downwind_hdg, est.track_true_deg)) < 6.0
             lat_ok = abs(cross_m - self.DOWNWIND_CROSS_M) < 40.0
-            if alt_ok and ias_ok and trk_ok and lat_ok:
+            if (not bb.is_cross_country) and alt_ok and ias_ok and trk_ok and lat_ok:
                 self._cruise_stable_s += bb.dt
                 if self._cruise_stable_s >= 1.5 and bb.phase != "CruiseNavigation":
                     bb.phase = "CruiseNavigation"
                     bb.log_event("CRUISE_DOWNWIND_ESTABLISHED")
-                # POH Before-Landing DG sync to settled magnetic compass ONLY after >= 6 s
-                # continuously straight, wings-level & unaccelerated (eliminates 1.5 s compass
-                # lag & UNOS/ANDS turning/gust dip errors).
-                level_steady = (
-                    abs(est.roll_deg) < 1.0
-                    and abs(est.yaw_rate_dps) < 0.6
-                    and abs(est.ias_dot_mps2) < 0.12
-                )
-                if level_steady:
-                    self._level_unaccel_s += bb.dt
-                else:
-                    self._level_unaccel_s = 0.0
 
-                if (not self._downwind_dg_synced) and self._level_unaccel_s >= 6.0:
-                    delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
-                    # Reject transient gust-acceleration ANDS spikes while allowing real precession
-                    if abs(delta_deg) <= 2.0:
-                        bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg
-                        self._downwind_dg_synced = True
-                        bb.log_event("BEFORE_LANDING_DG_SYNCED")
-                    else:
-                        bb.actuators.dg_sync_heading_deg = None
+            # POH Before-Landing DG-to-compass sync when wings-level & unaccelerated
+            # (compass dip errors vanish whenever roll ~ 0, yaw_rate ~ 0, ias_dot ~ 0)
+            level_steady = (
+                abs(est.roll_deg) < 1.2
+                and abs(est.yaw_rate_dps) < 0.7
+                and abs(est.ias_dot_mps2) < 0.14
+                and (bb.is_cross_country or (alt_ok and ias_ok and trk_ok and lat_ok))
+            )
+            if level_steady:
+                self._level_unaccel_s += bb.dt
+            else:
+                self._level_unaccel_s = 0.0
+
+            sync_wait = 2.5 if bb.is_cross_country else 6.0
+            sync_max_delta = 6.0 if bb.is_cross_country else 2.0
+            if (not self._downwind_dg_synced) and self._level_unaccel_s >= sync_wait:
+                delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
+                if abs(delta_deg) <= sync_max_delta:
+                    bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg
+                    self._downwind_dg_synced = True
+                    bb.log_event("BEFORE_LANDING_DG_SYNCED")
                 else:
                     bb.actuators.dg_sync_heading_deg = None
             else:
-                self._level_unaccel_s = 0.0
                 bb.actuators.dg_sync_heading_deg = None
 
-            # Abeam Runway 31 threshold -> begin configured descent
+            # Abeam threshold -> begin configured descent
             if along_m <= 50.0:
                 bb.actuators.dg_sync_heading_deg = None
                 self._stage = "DOWNWIND_DESCENT"
@@ -413,17 +1140,17 @@ class PatternAndLandingNode(BTNode):
             self.last_status = Status.RUNNING
             return Status.RUNNING
 
-        # 3. DOWNWIND DESCENT (Abeam threshold -> Base turn: Carb Heat ON, slow < 98 KIAS, Flaps 10)
+        # 3. DOWNWIND DESCENT (Abeam threshold -> Base turn, with ATC / ADS-B spacing extension!)
         if self._stage == "DOWNWIND_DESCENT":
             e1, n1 = self._enu(200.0, self.DOWNWIND_CROSS_M)
-            e2, n2 = self._enu(self.BASE_ALONG_M, self.DOWNWIND_CROSS_M)
+            e2, n2 = self._enu(self.MAX_EXTEND_ALONG_M - 500.0, self.DOWNWIND_CROSS_M)
             bb.actuators.carb_heat = True
             bb.actuators.landing_light = True
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = pat_mix
             if est.ias_kt < 98.0:
                 bb.actuators.flaps_detent_deg = 10
 
-            # Smooth descent schedule along downwind from 1004 ft -> ~680 ft MSL at base turn
+            # Smooth descent schedule along downwind from pattern alt -> 680 ft AGL (hold 680 ft if extended)
             frac = max(0.0, min(1.0, (50.0 - along_m) / (50.0 - self.BASE_ALONG_M)))
             target_alt = pat_alt_msl - frac * (pat_alt_msl - (self.thr.elevation_ft + 680.0))
             self.tecs.step(
@@ -441,21 +1168,43 @@ class PatternAndLandingNode(BTNode):
                 est, bb.actuators, bb.dt, e1, n1, e2, n2,
                 l1_period_s=19.0, l1_damping=0.90, min_l1_m=130.0, max_bank_deg=22.0,
             )
+
             vg = max(25.0, est.groundspeed_mps)
             turn_lead = max(240.0, min(400.0, 1.05 * (vg * vg) / (G_MPS2 * math.tan(math.radians(20.0)))))
+
+            # Check ATC EXTEND_DOWNWIND or own-ship ADS-B pattern traffic ahead on base/final
+            atc_extend = (
+                self.use_atc
+                and self.radio is not None
+                and self.radio.state.extend_downwind_active
+            )
+            adsb_extend = _adsb_traffic_ahead_for_spacing(
+                self.airport, self.runway_end_id, bb.sensors.adsb_targets
+            )
+            need_spacing = (atc_extend or adsb_extend) and (along_m > self.MAX_EXTEND_ALONG_M)
+
             if along_m <= self.BASE_ALONG_M + turn_lead:
-                self._stage = "BASE"
-                bb.log_event("PATTERN_LEFT_BASE_FLAPS_20")
+                if need_spacing:
+                    if not self._spacing_extended:
+                        self._spacing_extended = True
+                        bb.pattern_downwind_extended = True
+                        bb.log_event("PATTERN_EXTENDING_DOWNWIND_FOR_SPACING")
+                else:
+                    self._base_along_m = min(self.BASE_ALONG_M, along_m - turn_lead)
+                    if self._spacing_extended:
+                        bb.log_event("PATTERN_SPACING_CLEAR_TURNING_BASE")
+                    self._stage = "BASE"
+                    bb.log_event("PATTERN_LEFT_BASE_FLAPS_20")
             self.last_status = Status.RUNNING
             return Status.RUNNING
 
-        # 4. LEFT BASE: slow < 80 KIAS, staged flaps (POH crosswind cap), descend to 465 ft AGL
+        # 4. LEFT BASE: slow < 80 KIAS, staged flaps (POH crosswind cap), align with 3.0 deg glideslope
         if self._stage == "BASE":
-            e1, n1 = self._enu(self.BASE_ALONG_M, self.DOWNWIND_CROSS_M)
-            e2, n2 = self._enu(self.BASE_ALONG_M, 0.0)
+            e1, n1 = self._enu(self._base_along_m, self.DOWNWIND_CROSS_M)
+            e2, n2 = self._enu(self._base_along_m, 0.0)
             bb.actuators.carb_heat = True
             bb.actuators.landing_light = True
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = pat_mix
             ue, un = heading_to_unit_en(rwy_hdg)
             re, rn = un, -ue
             w_cross_kt = abs(est.wind_east_mps * re + est.wind_north_mps * rn) * MPS_TO_KT
@@ -469,7 +1218,13 @@ class PatternAndLandingNode(BTNode):
                 desired_flaps = 10
             bb.actuators.flaps_detent_deg = desired_flaps
 
-            base_alt_msl = self.thr.elevation_ft + self.BASE_ALT_AGL_FT
+            # Scale base altitude to match 3.0 deg glideslope if downwind was extended for spacing
+            dist_final_m = max(1800.0, 80.0 - self._base_along_m)
+            base_agl = max(
+                self.BASE_ALT_AGL_FT,
+                min(850.0, dist_final_m * math.tan(math.radians(3.0)) * 3.28084),
+            )
+            base_alt_msl = self.thr.elevation_ft + base_agl
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
@@ -486,7 +1241,6 @@ class PatternAndLandingNode(BTNode):
                 l1_period_s=18.0, l1_damping=0.90, min_l1_m=120.0, max_bank_deg=22.0,
             )
 
-            # Dynamic groundspeed-based turn lead onto Runway 31 extended centerline
             vg = max(24.0, est.groundspeed_mps)
             turn_lead = max(260.0, min(460.0, 1.15 * (vg * vg) / (G_MPS2 * math.tan(math.radians(18.0)))))
             if cross_m >= -turn_lead:
@@ -496,22 +1250,47 @@ class PatternAndLandingNode(BTNode):
                     runway_end_id=self.runway_end_id,
                     tecs=self.tecs,
                     lateral=self.lateral,
+                    approach_mixture=pat_mix,
                 )
                 bb.log_event(f"PATTERN_TURNING_FINAL_RWY_{self.runway_end_id}")
+                if self.use_atc and self.radio is not None and not self._final_reported:
+                    self._final_reported = True
+                    if self.airport.frequencies.towered:
+                        self.radio.transmit(
+                            bb.actuators,
+                            bb.sensors.sim_time_s,
+                            self.airport,
+                            "TOWER",
+                            RadioIntent.REPORT_FINAL,
+                            runway_id=self.runway_end_id,
+                        )
+                    else:
+                        self.radio.transmit(
+                            bb.actuators,
+                            bb.sensors.sim_time_s,
+                            self.airport,
+                            "CTAF",
+                            RadioIntent.CTAF_ADVISORY,
+                            runway_id=self.runway_end_id,
+                            phraseology=(
+                                f"{self.airport.icao} traffic, {self.radio.callsign} turning final "
+                                f"Runway {self.runway_end_id}, full stop."
+                            ),
+                        )
             self.last_status = Status.RUNNING
             return Status.RUNNING
 
         # 5. FINAL -> STABILIZED GATE -> FLARE -> ROLLOUT (or GO-AROUND -> re-sequence / divert!)
         assert self._approach is not None
         prev_sub = self._approach.subphase
-        # Never disable stabilized-gate or ADS-B runway-incursion go-around safety checks;
-        # enforce `max_go_arounds` by diverting safely once the missed-approach climb completes.
+        atc_go_around = bool(self.use_atc and self.radio is not None and self.radio.consume_go_around_directive())
         app_st = self._approach.step(
             est=est,
             actuators=bb.actuators,
             dt=bb.dt,
             adsb_targets=bb.sensors.adsb_targets,
             allow_go_around=True,
+            atc_go_around=atc_go_around,
         )
 
         if app_st.subphase != prev_sub:
@@ -526,6 +1305,17 @@ class PatternAndLandingNode(BTNode):
                 bb.go_around_count += 1
                 bb.last_go_around_reason = app_st.go_around_reason
                 bb.log_event(f"GO_AROUND_{app_st.go_around_reason}")
+                if self.use_atc and self.radio is not None:
+                    fac = "TOWER" if self.airport.frequencies.towered else "CTAF"
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        self.airport,
+                        fac,
+                        RadioIntent.REPORT_GO_AROUND,
+                        runway_id=self.runway_end_id,
+                        min_repeat_s=2.0,
+                    )
 
         if app_st.go_around_complete:
             if bb.go_around_count >= bb.max_go_arounds:
@@ -537,8 +1327,9 @@ class PatternAndLandingNode(BTNode):
                 self.reset()
                 self.last_status = Status.FAILURE
                 return Status.FAILURE
-            # Re-sequence cleanly into Left Crosswind!
+            # Re-sequence cleanly into Left Crosswind (never skip straight to downwind on go-around)
             self._approach = None
+            self.start_on_downwind = False
             self._stage = "INIT"
             self._downwind_dg_synced = False
             self._level_unaccel_s = 0.0
@@ -563,6 +1354,9 @@ class PatternAndLandingNode(BTNode):
         self._cruise_stable_s = 0.0
         self._level_unaccel_s = 0.0
         self._downwind_dg_synced = False
+        self._downwind_reported = False
+        self._final_reported = False
+        self._spacing_extended = False
 
 
 class RunwayExitAndTaxiToParkingNode(BTNode):
@@ -575,18 +1369,23 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         estimator: StateEstimator,
         runway_end_id: str = "31",
         parking_node_id: str = "PARK_1",
+        radio: RadioClient | None = None,
+        use_atc: bool = False,
     ) -> None:
         super().__init__(name)
         self.airport = airport
         self.estimator = estimator
         self.runway_end_id = runway_end_id
         self.parking_node_id = parking_node_id
+        self.radio = radio
+        self.use_atc = use_atc
         self.runway, self.thr, _ = airport.get_runway_by_end(runway_end_id)
 
         self._stage = "INIT"
         self._runway_ctrl: StanleyTaxiController | None = None
         self._taxi_ctrl: StanleyTaxiController | None = None
         self._exit_node_id: str = "RWY_EXIT_MID"
+        self._clear_reported = False
 
     def _select_runway_exit(self, along_m: float) -> str:
         """Select the next forward runway exit node with a smooth taxiway exit angle."""
@@ -597,7 +1396,6 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         for nid, node in self.airport.nodes.items():
             if node.node_type not in (NodeType.RUNWAY_EXIT, NodeType.RUNWAY_THRESHOLD):
                 continue
-            # Require at least one non-runway exit edge connected to this runway node
             exit_edges = [
                 (nxt, edge)
                 for nxt, _, edge in self.airport.neighbors(nid, include_runway=False)
@@ -647,29 +1445,32 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
 
         if self._stage == "INIT":
             self._exit_node_id = self._select_runway_exit(along_m)
+            self._clear_reported = False
             bb.selected_exit_node = self._exit_node_id
             bb.phase = "RolloutAndExit"
             bb.actuators.flaps_detent_deg = 0
             bb.actuators.carb_heat = False
-            bb.actuators.mixture = 1.0
+            bb.actuators.mixture = (
+                bb.takeoff_mixture if (self.airport.elevation_ft >= 3000.0 and bb.takeoff_mixture_leaned) else 1.0
+            )
 
             exit_node = self.airport.nodes[self._exit_node_id]
             exit_e, exit_n = self.airport.node_enu(self._exit_node_id)
             dist_to_exit = math.hypot(exit_e - est.east_m, exit_n - est.north_m)
 
             if dist_to_exit > 8.0:
-                # Roll smoothly along runway centerline up to the exit intersection
                 start_node = AirportNode(
                     id="_ROLLOUT_POS",
                     node_type=NodeType.RUNWAY_EXIT,
                     lat_deg=lat,
                     lon_deg=lon,
                 )
+                roll_spd = 10.5 if dist_to_exit > 250.0 else 7.8
                 self._runway_ctrl = StanleyTaxiController(
                     airport=self.airport,
                     route=[start_node, exit_node],
                     stop_before_m=0.0,
-                    straight_speed_kt=7.8,
+                    straight_speed_kt=roll_spd,
                     turn_speed_kt=2.8,
                     stop_at_end=False,
                 )
@@ -682,10 +1483,9 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         if self._stage == "ROLL_TO_EXIT":
             assert self._runway_ctrl is not None
             st = self._runway_ctrl.step(est, bb.actuators, bb.dt)
-            # Slow down smoothly well before turning onto the exit fillet
-            if st.remaining_dist_m < 40.0 and est.groundspeed_kt > 3.0:
+            if st.remaining_dist_m < 50.0 and est.groundspeed_kt > 3.0:
                 bb.actuators.throttle = 0.0
-                brk = min(0.62, max(0.32, (est.groundspeed_kt - 2.4) * 0.30))
+                brk = min(0.65, max(0.32, (est.groundspeed_kt - 2.4) * 0.30))
                 bb.actuators.left_brake = brk
                 bb.actuators.right_brake = brk
             if st.arrived or st.remaining_dist_m <= 2.2:
@@ -696,12 +1496,36 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
 
         assert self._taxi_ctrl is not None
         st = self._taxi_ctrl.step(est, bb.actuators, bb.dt)
-        # Switch lights to taxi configuration once clear of runway hold-short line (|cross_m| >= 26 m)
-        if bb.actuators.landing_light and abs(cross_m) >= 26.0:
+        clear_dist_m = max(26.0, self.runway.width_m * 0.5 + 8.0)
+        if bb.actuators.landing_light and abs(cross_m) >= clear_dist_m:
             bb.actuators.landing_light = False
             bb.actuators.strobe_lights = False
             bb.actuators.taxi_light = True
             bb.log_event("CLEAR_OF_RUNWAY_TAXI_TO_PARKING")
+            if self.use_atc and self.radio is not None and not self._clear_reported:
+                self._clear_reported = True
+                if self.airport.frequencies.towered:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        self.airport,
+                        "GROUND",
+                        RadioIntent.REPORT_CLEAR_RUNWAY,
+                        runway_id=self.runway_end_id,
+                    )
+                else:
+                    self.radio.transmit(
+                        bb.actuators,
+                        bb.sensors.sim_time_s,
+                        self.airport,
+                        "CTAF",
+                        RadioIntent.CTAF_ADVISORY,
+                        runway_id=self.runway_end_id,
+                        phraseology=(
+                            f"{self.airport.icao} traffic, {self.radio.callsign} clear of "
+                            f"Runway {self.runway_end_id}, taxiing to ramp."
+                        ),
+                    )
 
         if st.arrived:
             bb.flight_completed = True
@@ -737,6 +1561,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         self._stage = "INIT"
         self._runway_ctrl = None
         self._taxi_ctrl = None
+        self._clear_reported = False
 
 
 def build_phase2_flight_mission_tree(
@@ -750,15 +1575,22 @@ def build_phase2_flight_mission_tree(
     lineup_node_id: str = "RWY_31_LINEUP",
     runway_end_id: str = "31",
     mission_timeout_s: float = 1200.0,
+    flight_plan: FlightPlan | None = None,
+    radio: RadioClient | None = None,
+    use_atc: bool = False,
 ) -> BTNode:
-    """Build the complete Phase 2 Gate-to-Gate KPAO Flight Behavior Tree."""
+    """Build the complete Gate-to-Gate or Cross-Country Flight Behavior Tree."""
+    dest_airport = flight_plan.destination if flight_plan is not None else airport
+    dest_runway_id = flight_plan.destination_runway_id if flight_plan is not None else runway_end_id
+    dest_parking_id = flight_plan.destination_parking_id if flight_plan is not None else parking_node_id
+    is_xc = bool(flight_plan is not None and flight_plan.is_cross_country)
 
     def _before_takeoff_check(bb: PilotBlackboard) -> Status:
         bb.phase = "HoldShort"
         bb.active_checklist = "BeforeTakeoff"
         bb.actuators.parking_brake = True
         bb.actuators.flaps_detent_deg = 0
-        bb.actuators.mixture = 1.0
+        bb.actuators.mixture = bb.takeoff_mixture
         bb.actuators.carb_heat = False
         bb.actuators.landing_light = True
         bb.actuators.strobe_lights = True
@@ -767,7 +1599,6 @@ def build_phase2_flight_mission_tree(
         return Status.SUCCESS
 
     def _sync_dg_at_hold_short(bb: PilotBlackboard) -> Status:
-        # Sync DG after stationary compass settling at Hold Short (zero UNOS/ANDS dip!)
         bb.actuators.dg_sync_heading_deg = estimator.state.mag_compass_avg_deg
         return Status.SUCCESS
 
@@ -782,6 +1613,56 @@ def build_phase2_flight_mission_tree(
             bb.log_event("GATE_TO_GATE_FLIGHT_COMPLETE")
         return Status.SUCCESS
 
+    airborne_steps: list[BTNode] = [
+        TakeoffAndClimbNode(
+            "TakeoffAndInitialClimb",
+            airport=airport,
+            estimator=estimator,
+            tecs=tecs,
+            lateral=lateral,
+            runway_end_id=runway_end_id,
+            handoff_agl_ft=450.0,
+        ),
+    ]
+    if is_xc and flight_plan is not None:
+        airborne_steps.append(
+            CrossCountryEnrouteNode(
+                "CrossCountryEnroute",
+                flight_plan=flight_plan,
+                estimator=estimator,
+                tecs=tecs,
+                lateral=lateral,
+                radio=radio,
+                use_atc=use_atc,
+            )
+        )
+    airborne_steps.extend(
+        [
+            PatternAndLandingNode(
+                "TrafficPatternAndLanding",
+                airport=dest_airport,
+                estimator=estimator,
+                tecs=tecs,
+                lateral=lateral,
+                runway_end_id=dest_runway_id,
+                start_on_downwind=is_xc,
+                radio=radio,
+                use_atc=use_atc,
+            ),
+            RunwayExitAndTaxiToParkingNode(
+                "ExitRunwayAndTaxiToParking",
+                airport=dest_airport,
+                estimator=estimator,
+                runway_end_id=dest_runway_id,
+                parking_node_id=dest_parking_id,
+                radio=radio,
+                use_atc=use_atc,
+            ),
+            build_shutdown_tree("PostFlightShutdownAndSecure"),
+            Action("MarkGateToGateComplete", _mark_mission_complete),
+        ]
+    )
+
     flight_sequence = Sequence(
         "NominalGateToGateFlight",
         [
@@ -795,7 +1676,7 @@ def build_phase2_flight_mission_tree(
                 ],
                 memory=True,
             ),
-            # 2. Altimeter & DG sync, then A* Stanley taxi to Run-Up Pad
+            # 2. Altimeter & DG sync, ATC Taxi clearance, A* Stanley taxi to Run-Up Pad & Run-Up
             Selector(
                 "TaxiRunupOrSkip",
                 [
@@ -804,6 +1685,13 @@ def build_phase2_flight_mission_tree(
                         "TaxiAndRunup",
                         [
                             SyncAvionicsAndInstrumentsNode("SyncAvionicsPostStart", estimator=estimator),
+                            AtcTaxiClearanceNode(
+                                "AtcTaxiClearance",
+                                airport=airport,
+                                runway_end_id=runway_end_id,
+                                radio=radio,
+                                use_atc=use_atc,
+                            ),
                             TaxiRouteNode(
                                 "TaxiToRunupPad",
                                 airport=airport,
@@ -815,13 +1703,21 @@ def build_phase2_flight_mission_tree(
                                 stop_at_end=True,
                             ),
                             build_runup_tree(),
+                            Selector(
+                                "HighDaLeanOrSkip",
+                                [
+                                    Condition("AbortedInRunupForLean", lambda bb: bb.abort_reason is not None),
+                                    HighAltitudeTakeoffLeanNode("HighAltitudeTakeoffLean"),
+                                ],
+                                memory=True,
+                            ),
                         ],
                         memory=True,
                     ),
                 ],
                 memory=True,
             ),
-            # 3. Taxi to Hold Short (stop 5 m prior), Before-Takeoff check, Lineup
+            # 3. Taxi to Hold Short (stop 5 m prior), Before-Takeoff check, ATC/ADS-B Hold Short, Lineup
             Selector(
                 "FlightOpsOrSkip",
                 [
@@ -842,7 +1738,14 @@ def build_phase2_flight_mission_tree(
                                 turn_speed_kt=2.8,
                             ),
                             Action("BeforeTakeoffChecklist", _before_takeoff_check),
-                            WaitDuration("HoldShortClearancePause", 2.0),
+                            HoldShortClearanceNode(
+                                "HoldShortClearance",
+                                airport=airport,
+                                runway_end_id=runway_end_id,
+                                radio=radio,
+                                use_atc=use_atc,
+                                min_pause_s=2.0,
+                            ),
                             Action("SyncDgAtHoldShort", _sync_dg_at_hold_short),
                             WaitDuration("HoldShortDgSyncPulse", 0.2),
                             Action("ReleaseDgSyncAndLineup", _release_dg_knob),
@@ -865,34 +1768,7 @@ def build_phase2_flight_mission_tree(
                                 [
                                     Sequence(
                                         "TakeoffPatternLandingAndReturn",
-                                        [
-                                            TakeoffAndClimbNode(
-                                                "TakeoffAndInitialClimb",
-                                                airport=airport,
-                                                estimator=estimator,
-                                                tecs=tecs,
-                                                lateral=lateral,
-                                                runway_end_id=runway_end_id,
-                                                handoff_agl_ft=450.0,
-                                            ),
-                                            PatternAndLandingNode(
-                                                "TrafficPatternAndLanding",
-                                                airport=airport,
-                                                estimator=estimator,
-                                                tecs=tecs,
-                                                lateral=lateral,
-                                                runway_end_id=runway_end_id,
-                                            ),
-                                            RunwayExitAndTaxiToParkingNode(
-                                                "ExitRunwayAndTaxiToParking",
-                                                airport=airport,
-                                                estimator=estimator,
-                                                runway_end_id=runway_end_id,
-                                                parking_node_id=parking_node_id,
-                                            ),
-                                            build_shutdown_tree("PostFlightShutdownAndSecure"),
-                                            Action("MarkGateToGateComplete", _mark_mission_complete),
-                                        ],
+                                        airborne_steps,
                                         memory=True,
                                     ),
                                     Sequence(
@@ -941,7 +1817,7 @@ def _resolve_runway_ground_nodes(
         else:
             runup_node_id = next(
                 (n.id for n in airport.nodes.values() if n.node_type == NodeType.RUNUP_PAD and n.runway_id == runway_end_id),
-                "RUNUP_31",
+                next(n.id for n in airport.nodes.values() if n.node_type == NodeType.RUNUP_PAD),
             )
     if hold_short_node_id is None:
         cand = f"HOLD_{runway_end_id}"
@@ -950,7 +1826,7 @@ def _resolve_runway_ground_nodes(
         else:
             hold_short_node_id = next(
                 (n.id for n in airport.nodes.values() if n.node_type == NodeType.HOLD_SHORT and n.runway_id == runway_end_id),
-                "HOLD_31",
+                next(n.id for n in airport.nodes.values() if n.node_type == NodeType.HOLD_SHORT),
             )
     if lineup_node_id is None:
         cand = f"RWY_{runway_end_id}_LINEUP"
@@ -959,13 +1835,13 @@ def _resolve_runway_ground_nodes(
         else:
             lineup_node_id = next(
                 (n.id for n in airport.nodes.values() if n.node_type == NodeType.RUNWAY_THRESHOLD and n.runway_id == runway_end_id),
-                "RWY_31_LINEUP",
+                next(n.id for n in airport.nodes.values() if n.node_type == NodeType.RUNWAY_THRESHOLD),
             )
     return runup_node_id, hold_short_node_id, lineup_node_id
 
 
 class GateToGatePilot:
-    """Zero-cheat 60 Hz autonomous pilot-in-command for full gate-to-gate flights."""
+    """Zero-cheat 60 Hz autonomous pilot-in-command for local pattern & cross-country flights."""
 
     def __init__(
         self,
@@ -974,28 +1850,67 @@ class GateToGatePilot:
         runup_node_id: str | None = None,
         hold_short_node_id: str | None = None,
         lineup_node_id: str | None = None,
-        runway_end_id: str = "31",
+        runway_end_id: str | None = None,
         pattern_alt_agl_ft: float = 1000.0,
         cruise_ias_kt: float = 90.0,
         mission_timeout_s: float = 1200.0,
         max_go_arounds: int = 2,
+        destination_airport: Airport | None = None,
+        destination_runway_id: str | None = None,
+        destination_parking_id: str = "PARK_1",
+        cruise_alt_msl_ft: float | None = None,
+        terrain: TerrainGrid | None = None,
+        use_atc: bool = False,
+        callsign: str = "N172LS",
+        llm_radio_adapter: LLMRadioAdapter | None = None,
     ) -> None:
         self.airport = airport
-        _, thr, _ = airport.get_runway_by_end(runway_end_id)
+        self.destination_airport = destination_airport or airport
+        dep_rwy_id = runway_end_id or next(iter(airport.runways.values())).end_a.id
+        dst_rwy_id = destination_runway_id or (
+            dep_rwy_id
+            if self.destination_airport.icao == airport.icao
+            else next(iter(self.destination_airport.runways.values())).end_a.id
+        )
+
+        self.flight_plan = build_flight_plan(
+            departure=airport,
+            destination=self.destination_airport,
+            departure_runway_id=dep_rwy_id,
+            destination_runway_id=dst_rwy_id,
+            departure_parking_id=parking_node_id,
+            destination_parking_id=destination_parking_id,
+            cruise_alt_msl_ft=cruise_alt_msl_ft,
+            cruise_ias_kt=cruise_ias_kt,
+            terrain=terrain,
+        )
+
+        _, thr, _ = self.destination_airport.get_runway_by_end(dst_rwy_id)
         self._diversion_heading_true_deg = thr.heading_true_deg
         resolved_runup, resolved_hold, resolved_lineup = _resolve_runway_ground_nodes(
-            airport, runway_end_id, runup_node_id, hold_short_node_id, lineup_node_id
+            airport, dep_rwy_id, runup_node_id, hold_short_node_id, lineup_node_id
         )
         self.estimator = StateEstimator(airport)
         self.tecs = TECSController()
         self.lateral = L1LateralController()
+        self.radio = RadioClient(callsign=callsign, llm_adapter=llm_radio_adapter)
+        self.use_atc = use_atc
+
+        effective_timeout = (
+            max(mission_timeout_s, 2600.0) if self.flight_plan.is_cross_country else mission_timeout_s
+        )
         self.bb = PilotBlackboard(
             shutdown_after_runup=False,
-            runway_end_id=runway_end_id,
-            parking_node_id=parking_node_id,
-            pattern_alt_msl_ft=airport.elevation_ft + pattern_alt_agl_ft,
+            runway_end_id=dep_rwy_id,
+            parking_node_id=destination_parking_id,
+            pattern_alt_msl_ft=self.destination_airport.elevation_ft + pattern_alt_agl_ft,
             cruise_ias_kt=cruise_ias_kt,
             max_go_arounds=max_go_arounds,
+            departure_icao=airport.icao,
+            destination_icao=self.destination_airport.icao,
+            destination_runway_id=dst_rwy_id,
+            is_cross_country=self.flight_plan.is_cross_country,
+            cruise_alt_msl_ft=self.flight_plan.cruise_alt_msl_ft,
         )
         self.tree = build_phase2_flight_mission_tree(
             airport=airport,
@@ -1006,25 +1921,29 @@ class GateToGatePilot:
             runup_node_id=resolved_runup,
             hold_short_node_id=resolved_hold,
             lineup_node_id=resolved_lineup,
-            runway_end_id=runway_end_id,
-            mission_timeout_s=mission_timeout_s,
+            runway_end_id=dep_rwy_id,
+            mission_timeout_s=effective_timeout,
+            flight_plan=self.flight_plan,
+            radio=self.radio,
+            use_atc=use_atc,
         )
         self.last_status: Status = Status.RUNNING
 
     def step(self, sensors: AvionicsSensorBus, dt: float) -> tuple[CockpitActuatorBus, bool]:
         """Single 60 Hz zero-cheat pilot cycle: AvionicsSensorBus -> CockpitActuatorBus."""
         est = self.estimator.update(sensors, dt)
+        self.radio.update(sensors)
         self.bb.sensors = sensors
         self.bb.dt = dt
+        # Clear single-tick TX pulse from previous cycle before BT ticks
+        self.bb.actuators.radio_tx = None
+
         if self.last_status != Status.RUNNING:
-            # Terminal latch: never reset/re-tick the mission BT once completed or aborted.
-            # If airborne in MissedApproachDiversion, continue flying safely wings-level
-            # at pattern altitude/climb speed until an external diversion planner takes over.
             if self.bb.outcome == "DIVERTED_MAX_GO_AROUNDS":
                 act = self.bb.actuators
                 act.flaps_detent_deg = 0
                 act.carb_heat = False
-                act.mixture = 1.0
+                act.mixture = self.bb.takeoff_mixture if self.bb.takeoff_mixture_leaned else 1.0
                 act.landing_light = False
                 target_ias = (
                     76.0

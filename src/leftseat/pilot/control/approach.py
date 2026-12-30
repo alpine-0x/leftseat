@@ -53,12 +53,14 @@ class ApproachAndLandingController:
         runway_end_id: str,
         tecs: TECSController,
         lateral: L1LateralController,
+        approach_mixture: float = 1.0,
     ) -> None:
         self.airport = airport
         self.runway_end_id = runway_end_id
         self.runway, self.thr, self.opp = airport.get_runway_by_end(runway_end_id)
         self.tecs = tecs
         self.lateral = lateral
+        self.approach_mixture = max(0.50, min(1.0, approach_mixture))
 
         self._e1, self._n1 = airport.latlon_to_enu(self.thr.lat_deg, self.thr.lon_deg)
         self._e2, self._n2 = airport.latlon_to_enu(self.opp.lat_deg, self.opp.lon_deg)
@@ -154,6 +156,7 @@ class ApproachAndLandingController:
         dt: float,
         adsb_targets: tuple[AdsbTarget, ...] = (),
         allow_go_around: bool = True,
+        atc_go_around: bool = False,
     ) -> ApproachStatus:
         """Advance approach / flare / go-around / rollout control by one 60 Hz cycle."""
         dt = max(1e-4, dt)
@@ -171,7 +174,7 @@ class ApproachAndLandingController:
         gs_err_ft = est.alt_msl_ft - gs_alt_msl_ft
 
         actuators.parking_brake = False
-        actuators.mixture = 1.0
+        actuators.mixture = self.approach_mixture
         actuators.landing_light = True
         actuators.strobe_lights = True
 
@@ -193,14 +196,19 @@ class ApproachAndLandingController:
         else:
             self._wow_confirmed_s = 0.0
 
-        # Unconditional ADS-B runway incursion guard (never land on an occupied runway!)
+        # Unconditional ATC or ADS-B runway incursion guard (never land on an occupied runway!)
         if (
             self._subphase in ("FINAL", "FLARE")
             and not est.weight_on_wheels
-            and est.wheel_agl_ft <= self.STABILIZED_GATE_AGL_FT
-            and self._runway_occupied(adsb_targets)
+            and (
+                atc_go_around
+                or (est.wheel_agl_ft <= self.STABILIZED_GATE_AGL_FT and self._runway_occupied(adsb_targets))
+            )
         ):
-            reason = "RUNWAY_OCCUPIED_ADSB" if not self._gate_checked else "RUNWAY_INCURSION_ADSB"
+            if atc_go_around:
+                reason = "ATC_DIRECTED_GO_AROUND"
+            else:
+                reason = "RUNWAY_OCCUPIED_ADSB" if not self._gate_checked else "RUNWAY_INCURSION_ADSB"
             self._gate_checked = True
             self._gate_passed = False
             self.trigger_go_around(reason)

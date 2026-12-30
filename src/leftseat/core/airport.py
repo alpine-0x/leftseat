@@ -22,6 +22,7 @@ from leftseat.core.geo import (
     project_onto_segment_m,
     wrap_360,
 )
+from leftseat.core.nav import AirportFrequencies, IlsApproach
 
 
 class NodeType(str, Enum):
@@ -148,6 +149,7 @@ class RunwayThreshold:
     heading_mag_deg: float
     displaced_m: float = 0.0
     papi: PapiLights | None = None
+    ils: IlsApproach | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +161,7 @@ class RunwayThreshold:
             "heading_mag_deg": self.heading_mag_deg,
             "displaced_m": self.displaced_m,
             "papi": None if self.papi is None else self.papi.to_dict(),
+            "ils": None if self.ils is None else self.ils.to_dict(),
         }
 
     @classmethod
@@ -172,6 +175,7 @@ class RunwayThreshold:
             heading_mag_deg=float(d["heading_mag_deg"]),
             displaced_m=float(d.get("displaced_m", 0.0)),
             papi=None if d.get("papi") is None else PapiLights.from_dict(d["papi"]),
+            ils=None if d.get("ils") is None else IlsApproach.from_dict(d["ils"]),
         )
 
 
@@ -272,6 +276,7 @@ class Airport:
     elevation_ft: float
     mag_variation_deg: float
     pattern_altitude_agl_ft: float = 1000.0
+    frequencies: AirportFrequencies = field(default_factory=AirportFrequencies)
     nodes: dict[str, AirportNode] = field(default_factory=dict)
     edges: list[TaxiwayEdge] = field(default_factory=list)
     runways: dict[str, Runway] = field(default_factory=dict)
@@ -481,6 +486,7 @@ class Airport:
             "elevation_ft": self.elevation_ft,
             "mag_variation_deg": self.mag_variation_deg,
             "pattern_altitude_agl_ft": self.pattern_altitude_agl_ft,
+            "frequencies": self.frequencies.to_dict(),
             "runways": [r.to_dict() for r in self.runways.values()],
             "nodes": [n.to_dict() for n in self.nodes.values()],
             "edges": [e.to_dict() for e in self.edges],
@@ -494,6 +500,11 @@ class Airport:
         nodes = {n["id"]: AirportNode.from_dict(n) for n in d["nodes"]}
         edges = [TaxiwayEdge.from_dict(e) for e in d["edges"]]
         runways = {r["id"]: Runway.from_dict(r) for r in d["runways"]}
+        freqs = (
+            AirportFrequencies.from_dict(d["frequencies"])
+            if d.get("frequencies") is not None
+            else AirportFrequencies()
+        )
         return cls(
             icao=str(d["icao"]),
             name=str(d["name"]),
@@ -502,6 +513,7 @@ class Airport:
             elevation_ft=float(d["elevation_ft"]),
             mag_variation_deg=float(d["mag_variation_deg"]),
             pattern_altitude_agl_ft=float(d.get("pattern_altitude_agl_ft", 1000.0)),
+            frequencies=freqs,
             nodes=nodes,
             edges=edges,
             runways=runways,
@@ -706,14 +718,43 @@ def build_kpao_airport() -> Airport:
         elevation_ft=elev_ft,
         mag_variation_deg=mag_var,
         pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=120.60,
+            ground_mhz=125.00,
+            tower_mhz=118.60,
+            ctaf_mhz=118.60,
+            approach_mhz=120.10,
+        ),
         nodes=nodes,
         edges=edges,
         runways={"31/13": rwy_31_13},
     )
 
 
+NORCAL_AIRPORT_ICAOS: tuple[str, ...] = (
+    "KPAO",
+    "KSQL",
+    "KHAF",
+    "KSJC",
+    "KLVK",
+    "KMRY",
+    "KTVL",
+)
+
+
 def _default_airports_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "data" / "airports"
+
+
+def list_available_airports(airports_dir: Path | None = None) -> list[str]:
+    """List ICAO codes present in `data/airports/`."""
+    directory = airports_dir or _default_airports_dir()
+    if not directory.exists():
+        return ["KPAO"]
+    codes = sorted(p.stem.upper() for p in directory.glob("*.json"))
+    return codes or ["KPAO"]
 
 
 def load_airport(icao: str, airports_dir: Path | None = None) -> Airport:
@@ -726,3 +767,8 @@ def load_airport(icao: str, airports_dir: Path | None = None) -> Airport:
     if code == "KPAO":
         return build_kpao_airport()
     raise FileNotFoundError(f"Airport data not found for '{code}' at {path}")
+
+
+def load_norcal_airports(airports_dir: Path | None = None) -> dict[str, Airport]:
+    """Load all 7 curated NorCal airports into a dict keyed by ICAO code."""
+    return {code: load_airport(code, airports_dir=airports_dir) for code in NORCAL_AIRPORT_ICAOS}

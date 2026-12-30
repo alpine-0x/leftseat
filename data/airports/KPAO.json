@@ -6,6 +6,15 @@
   "elevation_ft": 4.0,
   "mag_variation_deg": 13.0,
   "pattern_altitude_agl_ft": 1000.0,
+  "frequencies": {
+    "towered": true,
+    "airspace_class": "D",
+    "atis_mhz": 120.6,
+    "ground_mhz": 125.0,
+    "tower_mhz": 118.6,
+    "ctaf_mhz": 118.6,
+    "approach_mhz": 120.1
+  },
   "runways": [
     {
       "id": "31/13",
@@ -26,7 +35,8 @@
           "glidepath_deg": 3.0,
           "side": "LEFT",
           "along_m": 100.0
-        }
+        },
+        "ils": null
       },
       "end_b": {
         "id": "13",
@@ -42,7 +52,8 @@
           "glidepath_deg": 3.0,
           "side": "LEFT",
           "along_m": 100.0
-        }
+        },
+        "ils": null
       }
     }
   ],

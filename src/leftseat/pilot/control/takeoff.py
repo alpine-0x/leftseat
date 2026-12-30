@@ -43,6 +43,7 @@ class TakeoffController:
         tecs: TECSController,
         lateral: L1LateralController,
         handoff_agl_ft: float = 400.0,
+        takeoff_mixture: float = 1.0,
     ) -> None:
         self.airport = airport
         self.runway_end_id = runway_end_id
@@ -50,6 +51,7 @@ class TakeoffController:
         self.tecs = tecs
         self.lateral = lateral
         self.handoff_agl_ft = handoff_agl_ft
+        self.takeoff_mixture = max(0.45, min(1.0, takeoff_mixture))
 
         self._e1, self._n1 = airport.latlon_to_enu(self.thr.lat_deg, self.thr.lon_deg)
         self._e2, self._n2 = airport.latlon_to_enu(self.opp.lat_deg, self.opp.lon_deg)
@@ -107,10 +109,10 @@ class TakeoffController:
         )
         hdg_err_deg = heading_diff_deg(rwy_hdg, est.heading_true_deg)
 
-        # Common takeoff configuration
+        # Common takeoff configuration (preserves high-DA best-power leaned mixture when > 3000 ft DA)
         actuators.flaps_detent_deg = 0
         actuators.carb_heat = False
-        actuators.mixture = 1.0
+        actuators.mixture = self.takeoff_mixture
         actuators.landing_light = True
         actuators.strobe_lights = True
 

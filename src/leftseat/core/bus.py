@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
+from leftseat.core.radio import RadioMessage
+
 
 class FuelSelector(str, Enum):
     OFF = "OFF"
@@ -94,9 +96,13 @@ class CockpitActuatorBus:
     taxi_light: bool = False
     landing_light: bool = False
 
-    # Instrument knobs
+    # Instrument knobs & radio/nav stack
     kollsman_inhg: float = 29.92
     dg_sync_heading_deg: float | None = None
+    com_freq_mhz: float = 118.60
+    nav_freq_mhz: float = 114.10
+    obs_deg: float = 0.0
+    radio_tx: RadioMessage | None = None
 
     def clamp_inplace(self) -> None:
         """Enforce physical travel stops on all analog actuators."""
@@ -109,6 +115,9 @@ class CockpitActuatorBus:
         self.throttle = max(0.0, min(1.0, float(self.throttle)))
         self.mixture = max(0.0, min(1.0, float(self.mixture)))
         self.kollsman_inhg = max(28.00, min(31.00, float(self.kollsman_inhg)))
+        self.com_freq_mhz = max(118.00, min(136.975, float(self.com_freq_mhz)))
+        self.nav_freq_mhz = max(108.00, min(117.95, float(self.nav_freq_mhz)))
+        self.obs_deg = float(self.obs_deg) % 360.0
         if self.flaps_detent_deg not in (0, 10, 20, 30):
             # Snap to nearest mechanical flap detent
             self.flaps_detent_deg = min(
@@ -197,10 +206,19 @@ class AvionicsSensorBus:
     radar_alt_valid: bool = False
     radar_alt_agl_ft: float = 0.0
     ils_valid: bool = False
+    ils_gs_valid: bool = False
+    ils_ident: str = ""
     ils_loc_dots: float = 0.0
     ils_gs_dots: float = 0.0
+    vor_valid: bool = False
+    vor_ident: str = ""
+    vor_radial_deg: float = 0.0
+    vor_cdi_dots: float = 0.0
+    vor_to_from: str = "OFF"
+    dme_nm: float = 0.0
     adsb_targets: tuple[AdsbTarget, ...] = field(default_factory=tuple)
     fisb_metar: FisbMetar | None = None
+    radio_rx: tuple[RadioMessage, ...] = field(default_factory=tuple)
 
     # Physical airframe / pneumatic pilot cues
     weight_on_wheels: bool = True

@@ -31,7 +31,9 @@ class EstimatedState:
     sim_time_s: float = 0.0
     valid_position: bool = False
 
-    # Position & velocity in airport local ENU (meters)
+    # Position & velocity in airport local ENU (meters) + geodetic
+    lat_deg: float = 0.0
+    lon_deg: float = 0.0
     east_m: float = 0.0
     north_m: float = 0.0
     vel_east_mps: float = 0.0
@@ -69,6 +71,9 @@ class EstimatedState:
     flaps_deg: float = 0.0
     rpm: float = 0.0
     oil_pressure_psi: float = 0.0
+    egt_f: float = 59.0
+    fuel_flow_gph: float = 0.0
+    oat_c: float = 15.0
     engine_roughness_g: float = 0.0
     engine_audible_firing: bool = False
     stall_warning: bool = False
@@ -123,6 +128,20 @@ class StateEstimator:
         self._wind_north_mps = 0.0
         self._wind_initialized = False
 
+    def set_reference_airport(self, airport: Airport) -> None:
+        """Seamlessly switch local ENU frame to `airport` (for cross-country arrival handoff)."""
+        if airport.icao == self.airport.icao:
+            self.airport = airport
+            return
+        if self._pos_initialized:
+            lat, lon = self.airport.enu_to_latlon(self.state.east_m, self.state.north_m)
+            new_e, new_n = airport.latlon_to_enu(lat, lon)
+            self.state.east_m = new_e
+            self.state.north_m = new_n
+            self.state.lat_deg = lat
+            self.state.lon_deg = lon
+        self.airport = airport
+
     def reset(self) -> None:
         self.state = EstimatedState()
         self.resting_rad_alt_ft = self.DEFAULT_RESTING_RAD_ALT_FT
@@ -155,6 +174,9 @@ class StateEstimator:
         st.flaps_deg = sensors.flaps_position_deg
         st.rpm = sensors.tach_rpm
         st.oil_pressure_psi = sensors.oil_pressure_psi
+        st.egt_f = sensors.egt_f
+        st.fuel_flow_gph = sensors.fuel_flow_gph
+        st.oat_c = sensors.oat_c
         st.engine_roughness_g = sensors.engine_roughness_g
         st.engine_audible_firing = sensors.engine_audible_firing
         st.stall_warning = sensors.stall_warning_horn
@@ -325,6 +347,7 @@ class StateEstimator:
                     st.east_m += gain * (gps_e - st.east_m)
                     st.north_m += gain * (gps_n - st.north_m)
 
+            st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
             st.valid_position = True
         else:
             st.valid_position = False

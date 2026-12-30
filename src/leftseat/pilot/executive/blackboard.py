@@ -61,6 +61,19 @@ class PilotBlackboard:
     selected_exit_node: str | None = None
     flight_completed: bool = False
 
+    # Phase 3 Cross-Country, Mixture Leaning & ATC state (zero-cheat)
+    departure_icao: str = "KPAO"
+    destination_icao: str = "KPAO"
+    destination_runway_id: str = "31"
+    is_cross_country: bool = False
+    cruise_alt_msl_ft: float = 1004.0
+    takeoff_mixture: float = 1.0
+    cruise_mixture_leaned: bool = False
+    takeoff_mixture_leaned: bool = False
+    atc_hold_short_waited: bool = False
+    pattern_downwind_extended: bool = False
+    active_waypoint: str = ""
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

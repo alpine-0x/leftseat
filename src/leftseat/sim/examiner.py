@@ -63,6 +63,10 @@ class CheckrideMetrics:
     runup_mag_left_checked: bool = False
     runup_carb_heat_checked: bool = False
     carb_heat_used_on_approach: bool = False
+    max_density_alt_ft: float = 0.0
+    high_da_mixture_leaned: bool = False
+    min_flight_mixture: float = 1.0
+    min_enroute_agl_ft: float = 99999.0
 
     # Ground taxi metrics
     taxi_max_straight_kt: float = 0.0
@@ -154,15 +158,23 @@ class CheckrideExaminer:
         cruise_ias_kt: float | None = None,
         cruise_heading_true_deg: float | None = None,
         require_gate_to_gate: bool = True,
+        destination_airport: Airport | None = None,
+        destination_runway_id: str | None = None,
+        destination_parking_id: str | None = None,
+        require_high_da_leaning: bool = True,
     ) -> None:
         self.airport = airport
-        self.target_runway_id = target_runway_id
-        self.parking_node_id = parking_node_id
-        self.runway, self.rwy_thr, self.rwy_opp = airport.get_runway_by_end(target_runway_id)
+        self.dest_airport = destination_airport or airport
+        self.target_runway_id = destination_runway_id or target_runway_id
+        self.parking_node_id = destination_parking_id or parking_node_id
+        self.runway, self.rwy_thr, self.rwy_opp = self.dest_airport.get_runway_by_end(
+            self.target_runway_id
+        )
         self.cruise_alt_msl_ft = cruise_alt_msl_ft
         self.cruise_ias_kt = cruise_ias_kt
         self.cruise_heading_true_deg = cruise_heading_true_deg
         self.require_gate_to_gate = require_gate_to_gate
+        self.require_high_da_leaning = require_high_da_leaning
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -177,11 +189,14 @@ class CheckrideExaminer:
         self._turn_sustained_s = 0.0
         self._cruise_entered_t: float | None = None
         self._stall_sustained_s = 0.0
+        self._high_da_duration_s = 0.0
         self._last_truth: SimTruthState | None = None
         self._last_actuators: CockpitActuatorBus | None = None
 
-        # Precompute runway threshold ENU & unit basis vectors for fast 120 Hz auditing
-        self._thr_e, self._thr_n = airport.latlon_to_enu(self.rwy_thr.lat_deg, self.rwy_thr.lon_deg)
+        # Precompute destination runway threshold ENU & unit basis vectors for fast auditing
+        self._thr_e, self._thr_n = self.dest_airport.latlon_to_enu(
+            self.rwy_thr.lat_deg, self.rwy_thr.lon_deg
+        )
         self._rwy_ue, self._rwy_un = heading_to_unit_en(self.rwy_thr.heading_true_deg)
         self._rwy_re, self._rwy_rn = self._rwy_un, -self._rwy_ue
 
@@ -362,8 +377,22 @@ class CheckrideExaminer:
         ):
             m.carb_heat_used_on_approach = True
 
-        # 4. Runway local coordinates (fast precomputed projection)
-        ac_e, ac_n = self.airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)
+        # High-density-altitude mixture leaning & enroute terrain clearance audit
+        sigma = max(0.35, min(1.25, truth.air_density_slug_ft3 / 0.0023769))
+        da_ft = max(0.0, (1.0 - sigma ** (1.0 / 4.256)) / 6.8756e-6)
+        m.max_density_alt_ft = max(m.max_density_alt_ft, da_ft)
+        if truth.engine_running and actuators.throttle > 0.35:
+            m.min_flight_mixture = min(m.min_flight_mixture, actuators.mixture)
+            if da_ft >= 3200.0 and pilot_phase in ("TakeoffRoll", "Climb", "CruiseNavigation"):
+                self._high_da_duration_s += dt
+                if actuators.mixture <= 0.90:
+                    m.high_da_mixture_leaned = True
+
+        if pilot_phase == "CruiseNavigation" and not truth.weight_on_wheels:
+            m.min_enroute_agl_ft = min(m.min_enroute_agl_ft, truth.alt_agl_ft)
+
+        # 4. Destination runway local coordinates (fast precomputed projection)
+        ac_e, ac_n = self.dest_airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)
         pe = ac_e - self._thr_e
         pn = ac_n - self._thr_n
         along_m = pe * self._rwy_ue + pn * self._rwy_un
@@ -453,7 +482,8 @@ class CheckrideExaminer:
                         abs(cross_m),
                         self.runway.width_m * 0.5,
                     )
-            if abs(cross_m) >= 28.0:
+            exit_clear_m = max(28.0, self.runway.width_m * 0.5 + 8.0)
+            if abs(cross_m) >= exit_clear_m:
                 m.exited_runway = True
 
         # 6. Ground Taxi Speed & Centerline Precision Audit
@@ -493,7 +523,8 @@ class CheckrideExaminer:
                         self.MAX_TAXI_STRAIGHT_KT,
                     )
 
-            cl_err_m, _ = self.airport.nearest_taxiway_distance_m(
+            taxi_airport = self.dest_airport if pilot_phase == "TaxiToParking" else self.airport
+            cl_err_m, _ = taxi_airport.nearest_taxiway_distance_m(
                 truth.lat_deg, truth.lon_deg, include_runway=False
             )
             m.taxi_samples += 1
@@ -569,8 +600,8 @@ class CheckrideExaminer:
         if self._last_truth is not None and self._last_actuators is not None:
             lt = self._last_truth
             la = self._last_actuators
-            if self.parking_node_id in self.airport.nodes:
-                park = self.airport.nodes[self.parking_node_id]
+            if self.parking_node_id in self.dest_airport.nodes:
+                park = self.dest_airport.nodes[self.parking_node_id]
                 park_dist_m = distance_m(lt.lat_deg, lt.lon_deg, park.lat_deg, park.lon_deg)
                 if m.exited_runway and lt.weight_on_wheels and lt.groundspeed_kt < 0.8 and park_dist_m <= 8.0:
                     m.returned_to_parking = True
@@ -584,6 +615,21 @@ class CheckrideExaminer:
                 and not la.avionics_master
             ):
                 m.shutdown_secured = True
+
+        if (
+            self.require_high_da_leaning
+            and m.took_off
+            and self._high_da_duration_s >= 45.0
+            and not m.high_da_mixture_leaned
+        ):
+            self._add_violation(
+                "HIGH_DA_MIXTURE_NOT_LEANED",
+                "FAIL",
+                t,
+                f"Operated {self._high_da_duration_s:.0f}s above 3,200 ft DA (max {m.max_density_alt_ft:.0f} ft) without leaning mixture (min={m.min_flight_mixture:.2f})",
+                m.min_flight_mixture,
+                0.90,
+            )
 
         if self.require_gate_to_gate:
             if not m.started_cold_and_dark:
