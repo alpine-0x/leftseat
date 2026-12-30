@@ -610,6 +610,7 @@ def test_ils_approach_controller_go_around_resequences_to_iaf() -> None:
             ils_gs_valid=True,
             ils_gs_dots=gs_dots,
             avionics_powered=True,
+            weight_on_wheels=False,
         )
 
     # 1. Establish localizer/glideslope inside approach sector, then hand off to FINAL_LANDING
@@ -658,13 +659,133 @@ def test_ils_approach_controller_go_around_resequences_to_iaf() -> None:
     assert st.approach_status is not None
     assert st.approach_status.go_around_complete
 
-    # 5. Does NOT prematurely re-capture localizer inside approach sector before reaching the IAF
+    # 5. Does NOT prematurely re-capture localizer inside approach sector or while flying outbound near IAF
     st = ctrl.step(_make_est(along_m=-3000.0, cross_m=0.0, wheel_agl_ft=1200.0, ias_kt=88.0, vsi_fpm=200.0, flaps_deg=0.0), act, dt, allow_go_around=True)
     assert st.subphase == "IAF_ENROUTE"
+    outbound_hdg = (thr.ils.course_true_deg + 180.0) % 360.0
+    st = ctrl.step(
+        _make_est(
+            along_m=-11000.0,
+            cross_m=900.0,
+            wheel_agl_ft=2000.0,
+            ias_kt=88.0,
+            vsi_fpm=100.0,
+            flaps_deg=0.0,
+            hdg_deg=outbound_hdg,
+        ),
+        act,
+        dt,
+        allow_go_around=True,
+    )
+    assert st.subphase == "IAF_ENROUTE"
 
-    # 6. Reaching the IAF cleanly re-enters LOC_CAPTURE -> ILS_TRACK -> FINAL_LANDING
+    # 6. Reaching the IAF inbound cleanly re-enters LOC_CAPTURE -> ILS_TRACK -> FINAL_LANDING
     st = ctrl.step(_make_est(along_m=-11500.0, cross_m=0.0, wheel_agl_ft=2100.0, ias_kt=80.0, vsi_fpm=0.0, flaps_deg=0.0), act, dt, allow_go_around=True)
     assert st.subphase == "ILS_TRACK"
     assert st.loc_captured and st.gs_captured
     st = ctrl.step(_make_est(along_m=-1500.0, cross_m=0.0, wheel_agl_ft=300.0, ias_kt=68.0, vsi_fpm=-350.0, flaps_deg=20.0), act, dt, allow_go_around=True)
     assert st.subphase == "FINAL_LANDING"
+
+    # 7. Immediate go-around completion during FINAL_LANDING (clean flaps & >= 450 ft) reports go_around_triggered=False
+    act.flaps_detent_deg = 0
+    st = ctrl.step(
+        _make_est(along_m=-1400.0, cross_m=0.0, wheel_agl_ft=480.0, ias_kt=76.0, vsi_fpm=500.0, flaps_deg=0.0),
+        act,
+        dt,
+        allow_go_around=True,
+        atc_go_around=True,
+    )
+    assert st.subphase == "IAF_ENROUTE"
+    assert not st.go_around_triggered
+
+
+def test_second_engine_failure_during_resumed_diversion_finishes_dead_stick() -> None:
+    """Engine restart mid-diversion resumes WeatherDiversion; a later permanent failure lands dead-stick."""
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    pilot = GateToGatePilot(
+        airport=airports["KPAO"],
+        destination_airport=airports["KHAF"],
+        runway_end_id="31",
+        destination_runway_id="30",
+        start_airborne=True,
+        enable_emergencies=True,
+        terrain=terrain,
+        airports_catalog=airports,
+    )
+    khaf_imc = FisbMetar(
+        "KHAF",
+        290.0,
+        6.0,
+        0.0,
+        visibility_sm=0.5,
+        ceiling_agl_ft=200.0,
+        oat_c=11.0,
+        dewpoint_c=11.0,
+        altimeter_inhg=29.92,
+    )
+    dt = 1.0 / 60.0
+    t = 0.0
+
+    # 1. Trigger IMC diversion to KSJC
+    for _ in range(90):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=88.0, gps_gs_kt=90.0, alt_ft=2400.0)
+        s.fisb_metar = khaf_imc
+        _, done = pilot.step(s, dt)
+        assert not done
+    assert isinstance(pilot._active_emergency_node, WeatherDiversionAndIlsNode)
+
+    # 2. First (recoverable) engine failure suspends WeatherDiversionAndIlsNode
+    for _ in range(40):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=70.0, gps_gs_kt=72.0, alt_ft=2300.0, rpm=0.0)
+        s.engine_audible_firing = False
+        s.fisb_metar = khaf_imc
+        _, done = pilot.step(s, dt)
+        assert not done
+    assert isinstance(pilot._active_emergency_node, EngineOutEmergencyNode)
+
+    # 3. Engine restarts -> resumes WeatherDiversionAndIlsNode
+    for _ in range(120):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=72.0, gps_gs_kt=74.0, alt_ft=2200.0, rpm=1700.0)
+        s.engine_audible_firing = True
+        s.fisb_metar = khaf_imc
+        _, done = pilot.step(s, dt)
+        assert not done
+        if isinstance(pilot._active_emergency_node, WeatherDiversionAndIlsNode):
+            break
+    assert isinstance(pilot._active_emergency_node, WeatherDiversionAndIlsNode)
+    assert pilot.bb.engine_restarted
+
+    # 4. Second (permanent) engine failure -> glides & lands dead-stick without falsely resuming diversion
+    for _ in range(40):
+        t += dt
+        s = _airborne_sensors(t, ias_kt=68.0, gps_gs_kt=70.0, alt_ft=1800.0, rpm=0.0)
+        s.engine_audible_firing = False
+        s.fisb_metar = khaf_imc
+        _, done = pilot.step(s, dt)
+        assert not done
+    assert isinstance(pilot._active_emergency_node, EngineOutEmergencyNode)
+
+    done = False
+    lat = 37.4611
+    for k in range(300):
+        t += dt
+        gs_kt = max(0.0, 30.0 - 0.5 * k)
+        lat += max(1e-7, gs_kt * 0.514444 * dt / 111320.0)
+        s = _airborne_sensors(t, ias_kt=gs_kt, gps_gs_kt=gs_kt, alt_ft=11.4, rpm=0.0, lat=lat)
+        s.engine_audible_firing = False
+        s.weight_on_wheels = True
+        s.radar_alt_valid = True
+        s.radar_alt_agl_ft = 4.4
+        s.fisb_metar = khaf_imc
+        _, done = pilot.step(s, dt)
+        if done:
+            break
+    assert done
+    assert pilot.last_status == Status.SUCCESS
+    assert pilot.bb.flight_completed
+    assert pilot.bb.outcome in ("DEAD_STICK_LANDING_SAFE", "EFATO_LANDING_SAFE")
+    assert pilot.bb.events.count("RESUMING_DIVERSION_AFTER_ENGINE_RESTART") == 1

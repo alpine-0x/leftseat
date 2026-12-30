@@ -553,6 +553,10 @@ class WeatherDiversionAndIlsNode(BTNode):
 
         if st.subphase != prev_sub:
             bb.log_event(f"ILS_STAGE_{st.subphase}")
+            if st.subphase == "GO_AROUND":
+                bb.go_around_count += 1
+                if st.approach_status is not None and st.approach_status.go_around_reason:
+                    bb.last_go_around_reason = st.approach_status.go_around_reason
             if st.subphase == "ILS_TRACK" and not self._final_called and self.use_atc and self.radio is not None:
                 self._final_called = True
                 if ap.frequencies.towered:

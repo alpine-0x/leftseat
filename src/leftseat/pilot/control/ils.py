@@ -80,9 +80,13 @@ class IlsApproachController:
         self._e1, self._n1 = airport.latlon_to_enu(self.thr.lat_deg, self.thr.lon_deg)
         self._e2, self._n2 = airport.latlon_to_enu(self.opp.lat_deg, self.opp.lon_deg)
         self._iaf_e, self._iaf_n = airport.latlon_to_enu(iaf_lat_deg, iaf_lon_deg)
+        self._iaf_along_m, self._iaf_cross_m = self.runway.local_frame(
+            runway_end_id, iaf_lat_deg, iaf_lon_deg, airport.ref_lat_deg, airport.ref_lon_deg
+        )
 
         self._subphase = "IAF_ENROUTE"
         self._missed_approach_outbound = False
+        self._missed_approach_side = 1.0
         self._loc_captured = False
         self._gs_captured = False
         self._prev_loc_dots = 0.0
@@ -96,10 +100,11 @@ class IlsApproachController:
     def subphase(self) -> str:
         return self._subphase
 
-    def _resequence_after_go_around(self) -> None:
+    def _resequence_after_go_around(self, cross_m: float = 0.0) -> None:
         """Reset ILS capture state and re-sequence to IAF after missed-approach climbout."""
         self._subphase = "IAF_ENROUTE"
         self._missed_approach_outbound = True
+        self._missed_approach_side = -1.0 if cross_m < -50.0 else 1.0
         self._loc_captured = False
         self._gs_captured = False
         self._prev_loc_dots = 0.0
@@ -111,6 +116,7 @@ class IlsApproachController:
     def reset(self) -> None:
         self._subphase = "IAF_ENROUTE"
         self._missed_approach_outbound = False
+        self._missed_approach_side = 1.0
         self._loc_captured = False
         self._gs_captured = False
         self._prev_loc_dots = 0.0
@@ -163,7 +169,7 @@ class IlsApproachController:
                 self._subphase = "EXIT_READY"
             elif app_st.subphase == "GO_AROUND":
                 if app_st.go_around_complete:
-                    self._resequence_after_go_around()
+                    self._resequence_after_go_around(cross_m)
                 else:
                     self._subphase = "GO_AROUND"
             return IlsApproachStatus(
@@ -176,7 +182,7 @@ class IlsApproachController:
                 gs_captured=self._gs_captured,
                 wheel_agl_ft=est.wheel_agl_ft,
                 exit_ready=app_st.exit_ready,
-                go_around_triggered=(app_st.subphase == "GO_AROUND"),
+                go_around_triggered=(self._subphase == "GO_AROUND"),
                 approach_status=app_st,
             )
 
@@ -215,7 +221,7 @@ class IlsApproachController:
                 atc_go_around=atc_go_around,
             )
             if app_st.go_around_complete:
-                self._resequence_after_go_around()
+                self._resequence_after_go_around(cross_m)
             return IlsApproachStatus(
                 subphase=self._subphase,
                 along_m=along_m,
@@ -238,15 +244,27 @@ class IlsApproachController:
         dist_iaf_m = distance_m(ac_lat, ac_lon, self.iaf_lat_deg, self.iaf_lon_deg)
         in_approach_sector = (-26000.0 <= along_m <= -2200.0) and (abs(cross_m) <= 2800.0)
 
+        # Compute offset outbound procedure-turn target when re-sequencing after a go-around
+        iaf_agl_ft = max(600.0, self.iaf_alt_msl_ft - (self.thr.elevation_ft + 4.4))
+        gs_intercept_dist_m = iaf_agl_ft / (math.tan(math.radians(self.glideslope_deg)) * FT_PER_M)
+        outbound_dist_m = min(16000.0, max(abs(self._iaf_along_m), gs_intercept_dist_m) + 1200.0)
+        turn_along_m = -outbound_dist_m
+        turn_offset_m = (1350.0 if est.partial_panel_active else 1050.0) * self._missed_approach_side
+
         if self._subphase == "IAF_ENROUTE":
-            early_loc_intercept = (
-                (not self._missed_approach_outbound)
-                and est.ils_valid
-                and abs(est.ils_loc_dots) < 3.2
-                and in_approach_sector
-                and hdg_diff_to_crs < 75.0
-            )
-            if early_loc_intercept or (dist_iaf_m <= 1400.0):
+            if self._missed_approach_outbound:
+                reached_reintercept = (along_m <= turn_along_m + 250.0) or (
+                    dist_iaf_m <= 1400.0 and hdg_diff_to_crs <= 75.0
+                )
+            else:
+                early_loc_intercept = (
+                    est.ils_valid
+                    and abs(est.ils_loc_dots) < 3.2
+                    and in_approach_sector
+                    and hdg_diff_to_crs < 75.0
+                )
+                reached_reintercept = early_loc_intercept or (dist_iaf_m <= 1400.0)
+            if reached_reintercept:
                 self._subphase = "LOC_CAPTURE"
                 self._missed_approach_outbound = False
                 self._prev_loc_dots = est.ils_loc_dots
@@ -257,7 +275,7 @@ class IlsApproachController:
             if est.ils_valid and abs(est.ils_loc_dots) <= 1.2 and hdg_diff_to_crs <= 28.0:
                 self._loc_captured = True
                 self._subphase = "ILS_TRACK"
-            elif along_m > -4500.0 and abs(cross_m) < 400.0:
+            elif along_m > -4500.0 and abs(cross_m) < 400.0 and hdg_diff_to_crs <= 45.0:
                 self._loc_captured = True
                 self._subphase = "ILS_TRACK"
 
@@ -276,7 +294,13 @@ class IlsApproachController:
                     self._gs_captured = True
                     self._subphase = "ILS_TRACK"
                     self._loc_captured = True
-            elif self.ils is None and (not self._gs_captured) and along_m >= -8500.0 and abs(cross_m) <= 600.0:
+            elif (
+                self.ils is None
+                and (not self._gs_captured)
+                and along_m >= -8500.0
+                and abs(cross_m) <= 600.0
+                and hdg_diff_to_crs <= 45.0
+            ):
                 dist_aim_v = max(0.0, 80.0 - along_m)
                 gs_alt_v = self.thr.elevation_ft + 4.4 + dist_aim_v * math.tan(math.radians(self.glideslope_deg)) * FT_PER_M
                 if est.alt_msl_ft >= gs_alt_v - 120.0:
@@ -292,8 +316,20 @@ class IlsApproachController:
 
         # --- LATERAL GUIDANCE ---
         if self._subphase == "IAF_ENROUTE":
-            # Fly smoothly to IAF (or slightly behind IAF for a gentle intercept turn onto course)
-            brg_to_iaf = bearing_deg(ac_lat, ac_lon, self.iaf_lat_deg, self.iaf_lon_deg)
+            if self._missed_approach_outbound:
+                # Fly parallel outbound to laterally offset procedure-turn point beyond IAF/GS intercept
+                pt_e, pt_n = self.runway.enu_from_local(
+                    self.runway_end_id,
+                    turn_along_m,
+                    turn_offset_m,
+                    self.airport.ref_lat_deg,
+                    self.airport.ref_lon_deg,
+                )
+                pt_lat, pt_lon = self.airport.enu_to_latlon(pt_e, pt_n)
+                brg_to_iaf = bearing_deg(ac_lat, ac_lon, pt_lat, pt_lon)
+            else:
+                # Fly smoothly to IAF
+                brg_to_iaf = bearing_deg(ac_lat, ac_lon, self.iaf_lat_deg, self.iaf_lon_deg)
             self.lateral.track_heading(
                 est=est,
                 actuators=actuators,
@@ -302,8 +338,9 @@ class IlsApproachController:
                 use_track=True,
                 max_bank_deg=max_bank,
             )
-            # Smooth descent toward IAF altitude
+            # Smooth climb/descent toward IAF altitude (use Vy-adjacent climb speed on missed-approach climb)
             target_alt = self.iaf_alt_msl_ft
+            enroute_ias = 80.0 if (self._missed_approach_outbound and est.alt_msl_ft < target_alt - 150.0) else 90.0
             actuators.flaps_detent_deg = 0
             actuators.carb_heat = est.alt_msl_ft > target_alt + 250.0
             actuators.landing_light = False
@@ -311,7 +348,7 @@ class IlsApproachController:
                 est=est,
                 actuators=actuators,
                 dt=dt,
-                target_ias_kt=90.0,
+                target_ias_kt=enroute_ias,
                 target_alt_ft=target_alt,
                 min_vs_fpm=-550.0,
                 max_vs_fpm=550.0,

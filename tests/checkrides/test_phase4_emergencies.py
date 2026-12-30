@@ -15,10 +15,17 @@ independent ground-truth `CheckrideExaminer`:
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
-from leftseat.core.bus import FuelSelector, MagnetoPosition
+from leftseat.core.bus import AdsbTarget, FisbMetar, FuelSelector, MagnetoPosition
+from leftseat.pilot.control.ils import IlsApproachController
+from leftseat.pilot.control.lateral import L1LateralController
+from leftseat.pilot.control.tecs import TECSController
+from leftseat.pilot.estimator import StateEstimator
 from leftseat.pilot.executive.bt import Status
+from leftseat.pilot.executive.emergencies import WeatherDiversionAndIlsNode
 from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.sim.atc_traffic import AtcEngine, TrafficManager
 from leftseat.sim.examiner import CheckrideExaminer
@@ -749,3 +756,167 @@ def test_secondary_alternate_rediversion_and_restart_during_imc_diversion() -> N
     assert pilot2.bb.diversion_airport_icao == "KSJC"
     assert rep2.metrics.landed_on_runway
     assert rep2.passed, rep2.summary()
+
+
+def test_ils_and_non_ils_missed_approach_go_around_resequence_checkride() -> None:
+    """Closed-loop 6-DOF JSBSim verification of ILS partial-panel, non-ILS, and diversion go-around re-sequencing."""
+    # 1. Partial-panel + 10 kt gusting crosswind KSJC ILS 30L missed approach -> clean procedure turn -> landing
+    base_w = WorldModel.norcal("KSJC")
+    _, thr30l, _ = base_w.airports["KSJC"].get_runway_by_end("30L")
+    wind = WindModel.crosswind_for_runway(
+        thr30l.heading_true_deg, crosswind_kt=10.0, gust_kt=2.0, from_right=True, seed=509
+    )
+    w_ils = WorldModel.norcal("KSJC", wind=wind, oat_c=15.0, seed=509)
+    ksjc = w_ils.airports["KSJC"]
+    rwy_sjc, thr_sjc, _ = ksjc.get_runway_by_end("30L")
+    assert thr_sjc.ils is not None
+    e0, n0 = rwy_sjc.enu_from_local("30L", -5500.0, 0.0, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+    lat0, lon0 = ksjc.enu_to_latlon(e0, n0)
+    alt0 = thr_sjc.elevation_ft + 4.4 + 5580.0 * math.tan(math.radians(3.0)) * 3.28084
+
+    sim_ils = C172PSimulation(world=w_ils, seed=509, noise_scale=1.0)
+    sim_ils.reset_airborne(
+        lat_deg=lat0, lon_deg=lon0, alt_msl_ft=alt0, heading_true_deg=thr_sjc.ils.course_true_deg, ias_kt=75.0
+    )
+    sim_ils.faults.vacuum_pump_failed = True
+    iaf_e, iaf_n = rwy_sjc.enu_from_local("30L", -12000.0, 0.0, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+    iaf_lat, iaf_lon = ksjc.enu_to_latlon(iaf_e, iaf_n)
+    est_ils = StateEstimator(ksjc)
+    ctrl_ils = IlsApproachController(
+        ksjc,
+        "30L",
+        thr_sjc.ils,
+        TECSController(),
+        L1LateralController(),
+        iaf_lat,
+        iaf_lon,
+        ksjc.elevation_ft + 2100.0,
+    )
+    act_ils = sim_ils.actuators
+    act_ils.nav_freq_mhz = thr_sjc.ils.freq_mhz
+    act_ils.obs_deg = thr_sjc.ils.course_mag_deg
+    ga_ils_done = False
+    landed_ils = False
+
+    def step_ils_ga(sensors, dt):
+        nonlocal ga_ils_done, landed_ils
+        est = est_ils.update(sensors, dt)
+        atc_ga = False
+        if (not ga_ils_done) and ctrl_ils.subphase == "FINAL_LANDING" and est.wheel_agl_ft <= 220.0:
+            ga_ils_done = True
+            atc_ga = True
+        st = ctrl_ils.step(est, act_ils, dt, allow_go_around=True, atc_go_around=atc_ga)
+        if st.exit_ready:
+            landed_ils = True
+            return act_ils, True
+        return act_ils, False
+
+    sim_ils.run_headless(step_ils_ga, max_sim_seconds=1200.0)
+    assert ga_ils_done
+    assert landed_ils, f"Partial-panel ILS go-around did not land (subphase={ctrl_ils.subphase})"
+    assert ctrl_ils.max_abs_loc_dots_on_beam < 1.0
+    assert ctrl_ils.max_abs_gs_dots_on_beam < 1.0
+
+    # 2. Non-ILS KPAO RWY 31 (ils=None) go-around -> must re-sequence cleanly & land (no infinite loop!)
+    w_vis = WorldModel.norcal("KPAO", wind=WindModel.calm(), oat_c=15.0, seed=510)
+    kpao = w_vis.airports["KPAO"]
+    rwy_pao, thr_pao, _ = kpao.get_runway_by_end("31")
+    ep, np_ = rwy_pao.enu_from_local("31", -3500.0, 0.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat_p, lon_p = kpao.enu_to_latlon(ep, np_)
+    alt_p = thr_pao.elevation_ft + 4.4 + 3580.0 * math.tan(math.radians(3.0)) * 3.28084
+
+    sim_vis = C172PSimulation(world=w_vis, seed=510, noise_scale=0.5)
+    sim_vis.reset_airborne(
+        lat_deg=lat_p, lon_deg=lon_p, alt_msl_ft=alt_p, heading_true_deg=thr_pao.heading_true_deg, ias_kt=75.0
+    )
+    iaf_ep, iaf_np = rwy_pao.enu_from_local("31", -4000.0, 0.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    iaf_lat_p, iaf_lon_p = kpao.enu_to_latlon(iaf_ep, iaf_np)
+    est_vis = StateEstimator(kpao)
+    ctrl_vis = IlsApproachController(
+        kpao,
+        "31",
+        None,
+        TECSController(),
+        L1LateralController(),
+        iaf_lat_p,
+        iaf_lon_p,
+        thr_pao.elevation_ft + 1600.0,
+    )
+    act_vis = sim_vis.actuators
+    ga_vis_done = False
+    landed_vis = False
+
+    def step_vis_ga(sensors, dt):
+        nonlocal ga_vis_done, landed_vis
+        est = est_vis.update(sensors, dt)
+        atc_ga = False
+        if (not ga_vis_done) and ctrl_vis.subphase == "FINAL_LANDING" and est.wheel_agl_ft <= 220.0:
+            ga_vis_done = True
+            atc_ga = True
+        st = ctrl_vis.step(est, act_vis, dt, allow_go_around=True, atc_go_around=atc_ga)
+        if st.exit_ready:
+            landed_vis = True
+            return act_vis, True
+        return act_vis, False
+
+    sim_vis.run_headless(step_vis_ga, max_sim_seconds=900.0)
+    assert ga_vis_done
+    assert landed_vis, f"Non-ILS go-around failed to land (subphase={ctrl_vis.subphase})"
+
+    # 3. WeatherDiversionAndIlsNode ADS-B runway incursion triggers go-around, records telemetry, and lands
+    w_div = WorldModel.norcal("KSJC", wind=WindModel.calm(), oat_c=15.0, seed=511)
+    ksjc_d = w_div.airports["KSJC"]
+    rwy_d, thr_d, _ = ksjc_d.get_runway_by_end("30L")
+    assert thr_d.ils is not None
+    ed, nd = rwy_d.enu_from_local("30L", -5500.0, 0.0, ksjc_d.ref_lat_deg, ksjc_d.ref_lon_deg)
+    lat_d, lon_d = ksjc_d.enu_to_latlon(ed, nd)
+    alt_d = thr_d.elevation_ft + 4.4 + 5580.0 * math.tan(math.radians(3.0)) * 3.28084
+
+    sim_div = C172PSimulation(world=w_div, seed=511, noise_scale=0.5)
+    sim_div.reset_airborne(
+        lat_deg=lat_d, lon_deg=lon_d, alt_msl_ft=alt_d, heading_true_deg=thr_d.ils.course_true_deg, ias_kt=80.0
+    )
+    pilot_div = GateToGatePilot(
+        airport=w_div.airports["KPAO"],
+        destination_airport=w_div.airports["KHAF"],
+        runway_end_id="31",
+        destination_runway_id="30",
+        start_airborne=True,
+        enable_emergencies=True,
+        terrain=w_div.terrain,
+        airports_catalog=w_div.airports,
+    )
+    khaf_imc = FisbMetar(
+        "KHAF", 290.0, 6.0, 0.0, visibility_sm=0.5, ceiling_agl_ft=200.0, oat_c=11.0, dewpoint_c=11.0, altimeter_inhg=29.92
+    )
+    rm_e, rm_n = rwy_d.enu_from_local("30L", 300.0, 0.0, ksjc_d.ref_lat_deg, ksjc_d.ref_lon_deg)
+    rm_lat, rm_lon = ksjc_d.enu_to_latlon(rm_e, rm_n)
+    bogey = AdsbTarget(
+        "A99999", "N999XX", rm_lat, rm_lon, thr_d.elevation_ft + 5.0, 5.0, thr_d.heading_true_deg, 0.0, True
+    )
+    incursion_active = False
+    incursion_triggered = False
+    incursion_cleared_t: float | None = None
+
+    def step_div_ga(sensors, dt):
+        nonlocal incursion_active, incursion_triggered, incursion_cleared_t
+        sensors.fisb_metar = khaf_imc
+        node = pilot_div._active_emergency_node
+        if isinstance(node, WeatherDiversionAndIlsNode) and node._ils_ctrl is not None:
+            sub = node._ils_ctrl.subphase
+            if (not incursion_triggered) and sub == "FINAL_LANDING" and sim_div.truth.alt_agl_ft <= 220.0:
+                incursion_triggered = True
+                incursion_active = True
+            if incursion_active and sub == "GO_AROUND" and incursion_cleared_t is None:
+                incursion_cleared_t = sim_div.truth.sim_time_s + 5.0
+            if incursion_cleared_t is not None and sim_div.truth.sim_time_s >= incursion_cleared_t:
+                incursion_active = False
+        if incursion_active:
+            sensors.adsb_targets = (bogey,)
+        return pilot_div.step(sensors, dt)
+
+    sim_div.run_headless(step_div_ga, max_sim_seconds=1200.0)
+    assert pilot_div.last_status == Status.SUCCESS
+    assert pilot_div.bb.outcome == "DIVERSION_LANDING_SAFE"
+    assert pilot_div.bb.go_around_count == 1
+    assert pilot_div.bb.last_go_around_reason == "RUNWAY_OCCUPIED_ADSB"
