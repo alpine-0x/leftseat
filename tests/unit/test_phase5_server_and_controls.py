@@ -122,6 +122,39 @@ def test_websocket_streaming_and_bidirectional_commands() -> None:
             assert err["type"] == "error"
 
 
+def test_runway_incursion_chaos_injection_is_idempotent() -> None:
+    """Repeated runway_incursion injections must refresh cleanly without duplicate ICAO keys."""
+    app = create_app(initial_scenario="airborne_kpao_pattern", auto_run=False)
+    with TestClient(app) as client:
+        for _ in range(3):
+            r = client.post("/api/chaos", json={"chaos_type": "runway_incursion"})
+            assert r.status_code == 200
+            assert r.json()["active_faults"]["runway_incursion"] is True
+
+        state = FlightTelemetryFrame.model_validate(client.get("/api/state").json())
+        intruders = [t for t in state.adsb_targets if t.icao_hex == "A99999"]
+        assert len(intruders) == 1
+        assert intruders[0].callsign == "N911RW"
+        icao_hexes = [t.icao_hex for t in state.adsb_targets]
+        assert len(icao_hexes) == len(set(icao_hexes))
+
+        # Even after intruder transitions past hold_duration_s (35s) to EXITING, re-injecting stays unique
+        r_step = client.post("/api/step", json={"steps": 36 * 60})
+        assert r_step.status_code == 200
+        r_re = client.post("/api/chaos", json={"chaos_type": "runway_incursion"})
+        assert r_re.status_code == 200
+        state_after = FlightTelemetryFrame.model_validate(client.get("/api/state").json())
+        intruders_after = [t for t in state_after.adsb_targets if t.icao_hex == "A99999"]
+        assert len(intruders_after) == 1
+
+        # Clearing faults removes the runway intruder cleanly
+        r_clear = client.post("/api/chaos", json={"chaos_type": "clear_faults"})
+        assert r_clear.status_code == 200
+        assert r_clear.json()["active_faults"]["runway_incursion"] is False
+        state_cleared = FlightTelemetryFrame.model_validate(client.get("/api/state").json())
+        assert not any(t.icao_hex == "A99999" for t in state_cleared.adsb_targets)
+
+
 def test_built_frontend_served_if_dist_present() -> None:
     web_dist = Path(__file__).resolve().parents[2] / "web" / "dist"
     app = create_app(initial_scenario="airborne_bay_cruise", auto_run=False)

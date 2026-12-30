@@ -8,7 +8,6 @@ Unusual-Attitude Recovery.
 from __future__ import annotations
 
 import copy
-import math
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -39,7 +38,6 @@ from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.sim.atc_traffic import AtcEngine, TrafficAircraft, TrafficManager
 from leftseat.sim.examiner import CheckrideExaminer
 from leftseat.sim.simulation import C172PSimulation
-from leftseat.sim.truth import FaultConfig
 from leftseat.sim.world import WeatherCell, WindModel, WorldModel
 
 
@@ -550,6 +548,12 @@ class SimulationSession:
                 dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
                 dst_rwy = self.pilot.bb.diversion_runway_id or self.pilot.bb.destination_runway_id
                 dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                # Remove any prior runway intruder so repeated clicks refresh cleanly without duplicate ICAO keys
+                self.atc.traffic.aircraft = [
+                    ac
+                    for ac in self.atc.traffic.aircraft
+                    if ac.stage != "RUNWAY_INCURSION" and ac.icao_hex != "A99999"
+                ]
                 intruder = TrafficAircraft.runway_intruder(
                     icao_hex="A99999",
                     callsign="N911RW",
@@ -576,7 +580,9 @@ class SimulationSession:
                 self.sim._metar_cache_t = -10.0
                 self._chaos_fog_active = False
                 self.atc.traffic.aircraft = [
-                    ac for ac in self.atc.traffic.aircraft if ac.stage != "RUNWAY_INCURSION"
+                    ac
+                    for ac in self.atc.traffic.aircraft
+                    if ac.stage != "RUNWAY_INCURSION" and ac.icao_hex != "A99999"
                 ]
                 self.server_events.append("CHAOS_FAULTS_CLEARED")
             else:

@@ -8,7 +8,7 @@ import { C172AircraftModel } from "./C172AircraftModel";
 import { TerrainMesh } from "./TerrainMesh";
 import { TrajectoryAndGlide } from "./TrajectoryAndGlide";
 import { WeatherAndTraffic } from "./WeatherAndTraffic";
-import { M_PER_FT, M_PER_NM, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
+import { M_PER_FT, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
 
 interface WorldSceneProps {
   frame: FlightTelemetryFrame | null;
@@ -212,6 +212,3 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
     </div>
   );
 }
-
-// Keep unused constant imported cleanly for readability
-export const _SCENE_NM_SCALE = M_PER_NM;

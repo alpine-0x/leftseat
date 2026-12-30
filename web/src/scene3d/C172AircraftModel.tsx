@@ -103,13 +103,13 @@ export function C172AircraftModel({
         <meshStandardMaterial color="#dc2626" roughness={0.4} />
       </mesh>
 
-      {/* Wing Struts (lower cabin outward to high wing) */}
-      <mesh position={[-1.65, 0.26, -0.35]} rotation={[0, 0, 0.78]}>
-        <cylinderGeometry args={[0.04, 0.04, 2.65, 8]} />
+      {/* Wing Struts (lower cabin wall outward to high wing underside) */}
+      <mesh position={[-1.57, 0.275, -0.35]} rotation={[0, 0, 1.05]}>
+        <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
       </mesh>
-      <mesh position={[1.65, 0.26, -0.35]} rotation={[0, 0, -0.78]}>
-        <cylinderGeometry args={[0.04, 0.04, 2.65, 8]} />
+      <mesh position={[1.57, 0.275, -0.35]} rotation={[0, 0, -1.05]}>
+        <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
       </mesh>
 
@@ -179,13 +179,13 @@ export function C172AircraftModel({
         <cylinderGeometry args={[0.2, 0.2, 0.14, 12]} />
         <meshStandardMaterial color="#111827" roughness={0.9} />
       </mesh>
-      {/* Main gear struts + wheels */}
-      <mesh position={[-0.95, -0.58, -0.15]} rotation={[0, 0, 0.35]}>
-        <boxGeometry args={[0.08, 1.05, 0.14]} />
+      {/* Main gear struts + wheels (angled outward from lower fuselage to wheel axles) */}
+      <mesh position={[-0.86, -0.69, -0.15]} rotation={[0, 0, -0.77]}>
+        <boxGeometry args={[0.08, 0.94, 0.14]} />
         <meshStandardMaterial color="#cbd5e1" />
       </mesh>
-      <mesh position={[0.95, -0.58, -0.15]} rotation={[0, 0, -0.35]}>
-        <boxGeometry args={[0.08, 1.05, 0.14]} />
+      <mesh position={[0.86, -0.69, -0.15]} rotation={[0, 0, 0.77]}>
+        <boxGeometry args={[0.08, 0.94, 0.14]} />
         <meshStandardMaterial color="#cbd5e1" />
       </mesh>
       <mesh position={[-1.22, -1.02, -0.15]} rotation={[0, 0, Math.PI / 2]}>
