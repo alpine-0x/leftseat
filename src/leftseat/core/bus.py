@@ -1,0 +1,207 @@
+"""Strict hardware boundary contracts between Simulation Core and Autonomy Stack.
+
+Zero-Cheat Architectural Invariant:
+- Everything flowing from `sim/` into `pilot/` MUST cross `AvionicsSensorBus`.
+- Everything flowing from `pilot/` into `sim/` MUST cross `CockpitActuatorBus`.
+- Neither bus carries ground-truth physics internals (no hidden ice mass,
+  fouling level, true airspeed, true attitude, or fault flags).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class FuelSelector(str, Enum):
+    OFF = "OFF"
+    LEFT = "LEFT"
+    RIGHT = "RIGHT"
+    BOTH = "BOTH"
+
+
+class MagnetoPosition(str, Enum):
+    OFF = "OFF"
+    RIGHT = "RIGHT"
+    LEFT = "LEFT"
+    BOTH = "BOTH"
+    START = "START"
+
+
+@dataclass(frozen=True, slots=True)
+class AdsbTarget:
+    """Traffic target received via ADS-B In."""
+
+    icao_hex: str
+    callsign: str
+    lat_deg: float
+    lon_deg: float
+    alt_msl_ft: float
+    groundspeed_kt: float
+    track_deg: float
+    vertical_rate_fpm: float
+    on_ground: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FisbMetar:
+    """Weather packet received via FIS-B / ATIS."""
+
+    station_icao: str
+    wind_dir_deg: float
+    wind_speed_kt: float
+    wind_gust_kt: float
+    visibility_sm: float
+    ceiling_agl_ft: float
+    oat_c: float
+    dewpoint_c: float
+    altimeter_inhg: float
+
+
+@dataclass(slots=True)
+class CockpitActuatorBus:
+    """Physical pilot control inputs (yoke, pedals, levers, switches, knobs)."""
+
+    # Primary flight controls (-1.0 .. +1.0)
+    aileron: float = 0.0        # +1 right roll
+    elevator: float = 0.0       # +1 pull back / nose up
+    rudder: float = 0.0         # +1 right yaw / nosewheel right
+    elevator_trim: float = 0.0  # +1 nose up trim
+
+    # Brakes & flaps
+    left_brake: float = 0.0     # 0.0 .. 1.0
+    right_brake: float = 0.0    # 0.0 .. 1.0
+    parking_brake: bool = True
+    flaps_detent_deg: int = 0   # 0, 10, 20, 30
+
+    # Engine & fuel controls
+    throttle: float = 0.0       # 0.0 idle .. 1.0 full open
+    mixture: float = 0.0        # 0.0 ICO .. 1.0 full rich
+    carb_heat: bool = False
+    primer_stroke_count: int = 0  # Monotonic stroke counter; each +1 injects 1 stroke
+    primer_locked: bool = True
+    fuel_selector: FuelSelector = FuelSelector.BOTH
+    magneto_switch: MagnetoPosition = MagnetoPosition.OFF
+
+    # Electrical & lighting switches
+    master_bat: bool = False
+    master_alt: bool = False
+    avionics_master: bool = False
+    pitot_heat: bool = False
+    beacon_light: bool = False
+    nav_lights: bool = False
+    strobe_lights: bool = False
+    taxi_light: bool = False
+    landing_light: bool = False
+
+    # Instrument knobs
+    kollsman_inhg: float = 29.92
+    dg_sync_heading_deg: float | None = None
+
+    def clamp_inplace(self) -> None:
+        """Enforce physical travel stops on all analog actuators."""
+        self.aileron = max(-1.0, min(1.0, float(self.aileron)))
+        self.elevator = max(-1.0, min(1.0, float(self.elevator)))
+        self.rudder = max(-1.0, min(1.0, float(self.rudder)))
+        self.elevator_trim = max(-1.0, min(1.0, float(self.elevator_trim)))
+        self.left_brake = max(0.0, min(1.0, float(self.left_brake)))
+        self.right_brake = max(0.0, min(1.0, float(self.right_brake)))
+        self.throttle = max(0.0, min(1.0, float(self.throttle)))
+        self.mixture = max(0.0, min(1.0, float(self.mixture)))
+        self.kollsman_inhg = max(28.00, min(31.00, float(self.kollsman_inhg)))
+        if self.flaps_detent_deg not in (0, 10, 20, 30):
+            # Snap to nearest mechanical flap detent
+            self.flaps_detent_deg = min(
+                (0, 10, 20, 30), key=lambda d: abs(d - self.flaps_detent_deg)
+            )
+
+    @classmethod
+    def cold_and_dark(cls) -> CockpitActuatorBus:
+        """Standard parked, secured C172P cockpit configuration."""
+        return cls(
+            parking_brake=True,
+            flaps_detent_deg=0,
+            throttle=0.0,
+            mixture=0.0,
+            carb_heat=False,
+            primer_stroke_count=0,
+            primer_locked=True,
+            fuel_selector=FuelSelector.BOTH,
+            magneto_switch=MagnetoPosition.OFF,
+            master_bat=False,
+            master_alt=False,
+            avionics_master=False,
+            pitot_heat=False,
+            beacon_light=False,
+            nav_lights=False,
+            strobe_lights=False,
+            taxi_light=False,
+            landing_light=False,
+        )
+
+
+@dataclass(slots=True)
+class AvionicsSensorBus:
+    """Realistic, noisy, failable cockpit instrument & avionics telemetry."""
+
+    sim_time_s: float = 0.0
+
+    # Pitot-Static instruments
+    ias_kt: float = 0.0
+    altimeter_ft: float = 0.0
+    vsi_fpm: float = 0.0
+
+    # Vacuum-driven gyros
+    attitude_pitch_deg: float = 0.0
+    attitude_roll_deg: float = 0.0
+    dg_heading_deg: float = 0.0
+    vacuum_inhg: float = 0.0
+
+    # Electric Turn Coordinator (28V DC)
+    turn_rate_dps: float = 0.0
+    slip_ball_norm: float = 0.0  # -1 ball left .. +1 ball right
+    turn_coord_powered: bool = False
+
+    # Magnetic compass
+    mag_compass_deg: float = 0.0
+
+    # Engine & fuel gauges
+    tach_rpm: float = 0.0
+    oil_pressure_psi: float = 0.0
+    oil_temp_f: float = 59.0
+    cht_f: float = 59.0
+    egt_f: float = 59.0
+    fuel_left_gal: float = 0.0
+    fuel_right_gal: float = 0.0
+    fuel_flow_gph: float = 0.0
+    engine_roughness_g: float = 0.0  # Observable cockpit vibration (0..1)
+    engine_audible_firing: bool = False
+
+    # Electrical gauges & annunciators
+    bus_voltage_v: float = 0.0
+    ammeter_a: float = 0.0  # + charging, - discharging
+    low_volts_annunciator: bool = False
+    flaps_position_deg: float = 0.0
+
+    # Cockpit OAT probe
+    oat_c: float = 15.0
+
+    # Retrofit Avionics Suite (gated by avionics_powered)
+    avionics_powered: bool = False
+    gps_valid: bool = False
+    gps_lat_deg: float = 0.0
+    gps_lon_deg: float = 0.0
+    gps_alt_msl_ft: float = 0.0
+    gps_groundspeed_kt: float = 0.0
+    gps_track_deg: float = 0.0
+    radar_alt_valid: bool = False
+    radar_alt_agl_ft: float = 0.0
+    ils_valid: bool = False
+    ils_loc_dots: float = 0.0
+    ils_gs_dots: float = 0.0
+    adsb_targets: tuple[AdsbTarget, ...] = field(default_factory=tuple)
+    fisb_metar: FisbMetar | None = None
+
+    # Physical airframe / pneumatic pilot cues
+    weight_on_wheels: bool = True
+    stall_warning_horn: bool = False

@@ -1,0 +1,276 @@
+"""Integrated 120 Hz C172P Simulation Core with 60 Hz Zero-Cheat Pilot Loop."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus
+from leftseat.core.telemetry import FlightTelemetryFrame
+from leftseat.sim.electrical import ElectricalSystem
+from leftseat.sim.engine_o320 import LycomingO320Engine
+from leftseat.sim.instruments import InstrumentSuite
+from leftseat.sim.jsbsim_bridge import JSBSimBridge
+from leftseat.sim.truth import EnvironmentState, FaultConfig, SimTruthState
+
+
+@dataclass(slots=True)
+class SimulationRunResult:
+    """Summary of a headless simulation run."""
+
+    sim_time_s: float
+    wall_time_s: float
+    realtime_factor: float
+    steps: int
+    truth: SimTruthState
+    sensors: AvionicsSensorBus
+
+
+class C172PSimulation:
+    """120 Hz study-level Cessna 172P physics core.
+
+    Enforces the strict hardware boundary: external pilot callbacks receive ONLY
+    `AvionicsSensorBus` and write ONLY `CockpitActuatorBus`.
+    """
+
+    PHYSICS_HZ = 120
+    PILOT_HZ = 60
+    SUBSTEPS_PER_PILOT_TICK = PHYSICS_HZ // PILOT_HZ  # 2
+
+    def __init__(
+        self,
+        env: EnvironmentState | None = None,
+        faults: FaultConfig | None = None,
+        seed: int = 42,
+        noise_scale: float = 1.0,
+        warm_start: bool = False,
+        fuel_left_gal: float = 20.0,
+        fuel_right_gal: float = 20.0,
+    ) -> None:
+        self.physics_dt = 1.0 / self.PHYSICS_HZ
+        self.pilot_dt = 1.0 / self.PILOT_HZ
+        self.env = env or EnvironmentState()
+        self.faults = faults or FaultConfig()
+
+        self.jsb = JSBSimBridge(dt=self.physics_dt)
+        self.electrical = ElectricalSystem(initial_soc=self.faults.battery_initial_soc)
+        self.engine = LycomingO320Engine(
+            initial_fuel_left_gal=fuel_left_gal,
+            initial_fuel_right_gal=fuel_right_gal,
+            ambient_c=self.env.oat_c,
+        )
+        self.instruments = InstrumentSuite(seed=seed, noise_scale=noise_scale)
+
+        self.actuators = CockpitActuatorBus.cold_and_dark()
+        self.truth = SimTruthState(env=self.env)
+        self.sensors = AvionicsSensorBus()
+
+        self.reset(
+            env=self.env,
+            faults=self.faults,
+            seed=seed,
+            warm_start=warm_start,
+            fuel_left_gal=fuel_left_gal,
+            fuel_right_gal=fuel_right_gal,
+        )
+
+    def reset(
+        self,
+        env: EnvironmentState | None = None,
+        faults: FaultConfig | None = None,
+        seed: int | None = None,
+        warm_start: bool = False,
+        fuel_left_gal: float = 20.0,
+        fuel_right_gal: float = 20.0,
+        lat_deg: float = 37.4611,
+        lon_deg: float = -122.1150,
+        heading_true_deg: float = 310.0,
+    ) -> AvionicsSensorBus:
+        if env is not None:
+            self.env = env
+        if faults is not None:
+            self.faults = faults
+
+        self.actuators = CockpitActuatorBus.cold_and_dark()
+        self.electrical.reset(initial_soc=self.faults.battery_initial_soc, initial_flaps_deg=0.0)
+        self.engine.reset(
+            initial_fuel_left_gal=fuel_left_gal,
+            initial_fuel_right_gal=fuel_right_gal,
+            ambient_c=self.env.oat_c,
+            faults=self.faults,
+            warm_start=warm_start,
+        )
+        self.truth = self.jsb.reset_parked(
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            field_elevation_ft=self.env.field_elevation_ft,
+            heading_true_deg=heading_true_deg,
+            env=self.env,
+            fuel_left_gal=fuel_left_gal,
+            fuel_right_gal=fuel_right_gal,
+            settle_seconds=0.5,
+        )
+        mag_hdg = (self.truth.heading_true_deg - self.env.mag_variation_deg) % 360.0
+        self.instruments.reset(seed=seed, initial_heading_mag_deg=mag_hdg)
+
+        # Populate initial electrical/engine truth and initial sensor reading
+        self._sync_subsystem_truth()
+        self.sensors = self.instruments.step(
+            dt=self.physics_dt,
+            truth=self.truth,
+            actuators=self.actuators,
+            elec=self.electrical.last_output,
+            engine=self.engine.last_output,
+            env=self.env,
+            faults=self.faults,
+        )
+        return self.sensors
+
+    def _sync_subsystem_truth(self) -> None:
+        e = self.electrical.last_output
+        g = self.engine.last_output
+        t = self.truth
+        t.battery_soc = e.battery_soc
+        t.bus_voltage_v = e.bus_voltage_v
+        t.alternator_current_a = e.alternator_current_a
+        t.total_load_a = e.total_load_a
+        t.battery_current_a = e.battery_current_a
+        t.starter_engaged = e.starter_engaged
+        t.avionics_powered = e.avionics_powered
+        t.avionics_on_during_crank_events = e.avionics_on_during_crank_events
+        t.overvoltage_relay_tripped = e.overvoltage_relay_tripped
+        t.low_volts_light = e.low_volts_light
+        t.flaps_deg = e.flaps_deg
+
+        t.engine_running = g.running
+        t.rpm = g.rpm
+        t.bhp = g.bhp
+        t.thrust_lbs = g.thrust_lbs
+        t.fuel_left_gal = g.fuel_left_gal
+        t.fuel_right_gal = g.fuel_right_gal
+        t.fuel_flow_gph = g.fuel_flow_gph
+        t.fuel_starved = g.fuel_starved
+        t.primer_fuel_mass_g = g.primer_fuel_mass_g
+        t.cylinders_flooded = g.cylinders_flooded
+        t.carb_ice_fraction = g.carb_ice_fraction
+        t.carb_throat_temp_c = g.carb_throat_temp_c
+        t.fouling_left = g.fouling_left
+        t.fouling_right = g.fouling_right
+        t.oil_pressure_psi = g.oil_pressure_psi
+        t.oil_temp_f = g.oil_temp_f
+        t.cht_f = g.cht_f
+        t.egt_f = g.egt_f
+        t.roughness = g.roughness
+
+    def step_physics(self, actuators: CockpitActuatorBus | None = None) -> AvionicsSensorBus:
+        """Advance physics by one 120 Hz step and update `AvionicsSensorBus`."""
+        if actuators is not None:
+            self.actuators = actuators
+        self.actuators.clamp_inplace()
+
+        elec_out = self.electrical.step(
+            dt=self.physics_dt,
+            actuators=self.actuators,
+            engine_rpm=self.engine.rpm,
+            faults=self.faults,
+        )
+        eng_out = self.engine.step(
+            dt=self.physics_dt,
+            actuators=self.actuators,
+            elec=elec_out,
+            env=self.env,
+            faults=self.faults,
+            tas_kt=self.truth.tas_kt,
+            air_density_slug_ft3=self.truth.air_density_slug_ft3,
+            slip_ball_norm=self.instruments.physical_slip_ball_norm,
+        )
+        self.truth = self.jsb.step(
+            actuators=self.actuators,
+            elec=elec_out,
+            engine=eng_out,
+            env=self.env,
+        )
+        self._sync_subsystem_truth()
+        self.sensors = self.instruments.step(
+            dt=self.physics_dt,
+            truth=self.truth,
+            actuators=self.actuators,
+            elec=elec_out,
+            engine=eng_out,
+            env=self.env,
+            faults=self.faults,
+        )
+        return self.sensors
+
+    def step_pilot_cycle(self, actuators: CockpitActuatorBus) -> AvionicsSensorBus:
+        """Advance 2 physics substeps (1/60 s) for a single 60 Hz pilot cycle."""
+        self.actuators = actuators
+        for _ in range(self.SUBSTEPS_PER_PILOT_TICK):
+            self.step_physics(self.actuators)
+        return self.sensors
+
+    def run_headless(
+        self,
+        pilot_step_fn: Callable[[AvionicsSensorBus, float], tuple[CockpitActuatorBus, bool]],
+        max_sim_seconds: float = 240.0,
+    ) -> SimulationRunResult:
+        """Run 120 Hz physics + 60 Hz pilot callback until `done=True` or `max_sim_seconds`."""
+        t_wall_start = time.perf_counter()
+        t_sim_start = self.truth.sim_time_s
+        max_pilot_steps = int(round(max_sim_seconds * self.PILOT_HZ))
+        steps_done = 0
+
+        for _ in range(max_pilot_steps):
+            actuators, done = pilot_step_fn(self.sensors, self.pilot_dt)
+            self.step_pilot_cycle(actuators)
+            steps_done += 1
+            if done:
+                break
+
+        wall_s = max(1e-6, time.perf_counter() - t_wall_start)
+        sim_elapsed_s = self.truth.sim_time_s - t_sim_start
+        return SimulationRunResult(
+            sim_time_s=sim_elapsed_s,
+            wall_time_s=wall_s,
+            realtime_factor=sim_elapsed_s / wall_s,
+            steps=steps_done,
+            truth=self.truth,
+            sensors=self.sensors,
+        )
+
+    def telemetry_frame(
+        self,
+        pilot_phase: str = "",
+        active_checklist: str = "",
+        active_node: str = "",
+        events: list[str] | None = None,
+    ) -> FlightTelemetryFrame:
+        t = self.truth
+        return FlightTelemetryFrame(
+            sim_time_s=t.sim_time_s,
+            lat_deg=t.lat_deg,
+            lon_deg=t.lon_deg,
+            alt_msl_ft=t.alt_msl_ft,
+            alt_agl_ft=t.alt_agl_ft,
+            heading_true_deg=t.heading_true_deg,
+            pitch_deg=t.pitch_deg,
+            roll_deg=t.roll_deg,
+            tas_kt=t.tas_kt,
+            ias_kt=self.sensors.ias_kt,
+            groundspeed_kt=t.groundspeed_kt,
+            vertical_speed_fpm=t.vertical_speed_fpm,
+            rpm=t.rpm,
+            oil_pressure_psi=t.oil_pressure_psi,
+            oil_temp_f=t.oil_temp_f,
+            cht_f=t.cht_f,
+            egt_f=t.egt_f,
+            bus_voltage_v=t.bus_voltage_v,
+            ammeter_a=t.battery_current_a,
+            fuel_left_gal=t.fuel_left_gal,
+            fuel_right_gal=t.fuel_right_gal,
+            pilot_phase=pilot_phase,
+            active_checklist=active_checklist,
+            active_node=active_node,
+            events=list(events) if events else [],
+        )
