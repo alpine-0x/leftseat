@@ -16,8 +16,14 @@ from __future__ import annotations
 
 import math
 
-from leftseat.core.airport import Airport, AirportNode, NodeType
-from leftseat.core.bus import AdsbTarget, AvionicsSensorBus, CockpitActuatorBus
+from leftseat.core.airport import Airport, AirportNode, NodeType, load_norcal_airports
+from leftseat.core.bus import (
+    AdsbTarget,
+    AvionicsSensorBus,
+    CockpitActuatorBus,
+    FuelSelector,
+    MagnetoPosition,
+)
 from leftseat.core.geo import (
     G_MPS2,
     MPS_TO_KT,
@@ -35,7 +41,7 @@ from leftseat.pilot.control.mixture import MixtureLeaningController, estimate_de
 from leftseat.pilot.control.takeoff import TakeoffController
 from leftseat.pilot.control.taxi import StanleyTaxiController
 from leftseat.pilot.control.tecs import TECSController
-from leftseat.pilot.estimator import StateEstimator
+from leftseat.pilot.estimator import EstimatedState, StateEstimator
 from leftseat.pilot.executive.blackboard import PilotBlackboard
 from leftseat.pilot.executive.bt import (
     Action,
@@ -53,7 +59,20 @@ from leftseat.pilot.executive.checklists import (
     build_runup_tree,
     build_shutdown_tree,
 )
-from leftseat.pilot.planner import FlightPlan, build_flight_plan
+from leftseat.pilot.executive.emergencies import (
+    AirborneCarbIceSupervisor,
+    AlternatorFailureSupervisor,
+    EngineOutEmergencyNode,
+    WeatherDiversionAndIlsNode,
+)
+from leftseat.pilot.planner import (
+    DiversionPlan,
+    FlightPlan,
+    GlideFootprintSolver,
+    build_flight_plan,
+    is_metar_imc,
+    select_weather_diversion_alternate,
+)
 from leftseat.pilot.radio import LLMRadioAdapter, RadioClient
 
 
@@ -644,6 +663,11 @@ class CrossCountryEnrouteNode(BTNode):
         if self._stage == "INIT":
             self._stage = "CLIMB"
             self._wp_idx = 0
+            # If starting airborne already past the departure climbout waypoint, advance straight to enroute leg
+            if len(self.plan.waypoints) >= 2:
+                d_dep = distance_m(ac_lat, ac_lon, self.plan.departure.ref_lat_deg, self.plan.departure.ref_lon_deg)
+                if d_dep > 3500.0:
+                    self._wp_idx = 1
             self._leg_start_lat = ac_lat
             self._leg_start_lon = ac_lon
             self._mixture_ctrl.reset(initial_mixture=bb.takeoff_mixture)
@@ -1882,7 +1906,7 @@ def _resolve_runway_ground_nodes(
 
 
 class GateToGatePilot:
-    """Zero-cheat 60 Hz autonomous pilot-in-command for local pattern & cross-country flights."""
+    """Zero-cheat 60 Hz autonomous pilot-in-command for nominal & emergency flights."""
 
     def __init__(
         self,
@@ -1904,15 +1928,39 @@ class GateToGatePilot:
         use_atc: bool = False,
         callsign: str = "N172LS",
         llm_radio_adapter: LLMRadioAdapter | None = None,
+        airports_catalog: dict[str, Airport] | None = None,
+        enable_emergencies: bool = True,
+        start_airborne: bool = False,
+        force_ils_approach: bool = False,
+        stop_after_diversion_landing: bool = True,
     ) -> None:
         self.airport = airport
         self.destination_airport = destination_airport or airport
+        self.terrain = terrain
+        self.enable_emergencies = enable_emergencies
+        self.start_airborne = start_airborne
+        self.stop_after_diversion_landing = stop_after_diversion_landing
+
         dep_rwy_id = runway_end_id or next(iter(airport.runways.values())).end_a.id
         dst_rwy_id = destination_runway_id or (
             dep_rwy_id
             if self.destination_airport.icao == airport.icao
             else next(iter(self.destination_airport.runways.values())).end_a.id
         )
+
+        # Build published airport catalog for 2 Hz glide-footprint & weather diversion planning
+        if airports_catalog is not None:
+            catalog = dict(airports_catalog)
+        elif terrain is not None or self.destination_airport.icao != airport.icao:
+            try:
+                catalog = load_norcal_airports()
+            except Exception:
+                catalog = {}
+        else:
+            catalog = {}
+        catalog[airport.icao] = airport
+        catalog[self.destination_airport.icao] = self.destination_airport
+        self.airports_catalog = catalog
 
         self.flight_plan = build_flight_plan(
             departure=airport,
@@ -1931,11 +1979,23 @@ class GateToGatePilot:
         resolved_runup, resolved_hold, resolved_lineup = _resolve_runway_ground_nodes(
             airport, dep_rwy_id, runup_node_id, hold_short_node_id, lineup_node_id
         )
-        self.estimator = StateEstimator(airport)
+        self.estimator = StateEstimator(self.destination_airport if (start_airborne and force_ils_approach) else airport)
         self.tecs = TECSController()
         self.lateral = L1LateralController()
         self.radio = RadioClient(callsign=callsign, llm_adapter=llm_radio_adapter)
         self.use_atc = use_atc
+        self.glide_solver = GlideFootprintSolver(airports=self.airports_catalog, terrain=terrain)
+
+        # Phase 4 Emergency Supervisors & Preemption State
+        self._alt_supervisor = AlternatorFailureSupervisor()
+        self._carb_ice_supervisor = AirborneCarbIceSupervisor()
+        self._active_emergency_node: BTNode | None = None
+        self._has_been_airborne = bool(start_airborne)
+        self._engine_fail_s = 0.0
+        self._imc_detect_s = 0.0
+        self._auto_pitot_heat = False
+        self._pitot_fault_logged = False
+        self._vac_fault_logged = False
 
         effective_timeout = (
             max(mission_timeout_s, 2600.0) if self.flight_plan.is_cross_country else mission_timeout_s
@@ -1953,22 +2013,267 @@ class GateToGatePilot:
             is_cross_country=self.flight_plan.is_cross_country,
             cruise_alt_msl_ft=self.flight_plan.cruise_alt_msl_ft,
         )
-        self.tree = build_phase2_flight_mission_tree(
-            airport=airport,
+
+        if start_airborne:
+            self.bb.actuators = CockpitActuatorBus(
+                parking_brake=False,
+                flaps_detent_deg=0,
+                throttle=0.65,
+                mixture=1.0,
+                carb_heat=False,
+                primer_locked=True,
+                fuel_selector=FuelSelector.BOTH,
+                magneto_switch=MagnetoPosition.BOTH,
+                master_bat=True,
+                master_alt=True,
+                avionics_master=True,
+                beacon_light=True,
+                nav_lights=True,
+                strobe_lights=True,
+            )
+            self.bb.phase = "CruiseNavigation"
+            self.bb.active_checklist = "AirborneMission"
+            if force_ils_approach and thr.ils is not None:
+                div = select_weather_diversion_alternate(
+                    lat_deg=self.destination_airport.ref_lat_deg,
+                    lon_deg=self.destination_airport.ref_lon_deg,
+                    airports={self.destination_airport.icao: self.destination_airport},
+                    terrain=terrain,
+                    reason="IMC_ILS_APPROACH",
+                    require_ils=True,
+                )
+                # Ensure requested destination runway ILS is honored if explicitly specified
+                if div.runway_end_id != dst_rwy_id and thr.ils is not None:
+                    rwy_obj, _, _ = self.destination_airport.get_runway_by_end(dst_rwy_id)
+                    iaf_e, iaf_n = rwy_obj.enu_from_local(
+                        dst_rwy_id, -10500.0, 0.0, self.destination_airport.ref_lat_deg, self.destination_airport.ref_lon_deg
+                    )
+                    iaf_lat, iaf_lon = self.destination_airport.enu_to_latlon(iaf_e, iaf_n)
+                    div = DiversionPlan(
+                        reason="IMC_ILS_APPROACH",
+                        alternate_airport=self.destination_airport,
+                        runway_end_id=dst_rwy_id,
+                        ils=thr.ils,
+                        iaf_lat_deg=iaf_lat,
+                        iaf_lon_deg=iaf_lon,
+                        iaf_alt_msl_ft=thr.elevation_ft + 1850.0,
+                        course_true_deg=thr.heading_true_deg,
+                        distance_m=10500.0,
+                    )
+                self.tree = Timeout(
+                    "AirborneIlsTimeout",
+                    WeatherDiversionAndIlsNode(
+                        "DirectIlsApproach",
+                        diversion=div,
+                        estimator=self.estimator,
+                        tecs=self.tecs,
+                        lateral=self.lateral,
+                        terrain=terrain,
+                        radio=self.radio,
+                        use_atc=use_atc,
+                        stop_after_landing=stop_after_diversion_landing,
+                    ),
+                    duration_s=effective_timeout,
+                )
+            else:
+                def _mark_airborne_complete(bb: PilotBlackboard) -> Status:
+                    if bb.abort_reason is None:
+                        bb.outcome = "FLIGHT_COMPLETE"
+                        bb.log_event("AIRBORNE_FLIGHT_COMPLETE")
+                    return Status.SUCCESS
+
+                steps: list[BTNode] = []
+                if self.flight_plan.is_cross_country:
+                    steps.append(
+                        CrossCountryEnrouteNode(
+                            "CrossCountryEnroute",
+                            flight_plan=self.flight_plan,
+                            estimator=self.estimator,
+                            tecs=self.tecs,
+                            lateral=self.lateral,
+                            radio=self.radio,
+                            use_atc=use_atc,
+                        )
+                    )
+                steps.extend(
+                    [
+                        PatternAndLandingNode(
+                            "TrafficPatternAndLanding",
+                            airport=self.destination_airport,
+                            estimator=self.estimator,
+                            tecs=self.tecs,
+                            lateral=self.lateral,
+                            runway_end_id=dst_rwy_id,
+                            start_on_downwind=True,
+                            radio=self.radio,
+                            use_atc=use_atc,
+                        ),
+                        RunwayExitAndTaxiToParkingNode(
+                            "ExitRunwayAndTaxiToParking",
+                            airport=self.destination_airport,
+                            estimator=self.estimator,
+                            runway_end_id=dst_rwy_id,
+                            parking_node_id=destination_parking_id,
+                            radio=self.radio,
+                            use_atc=use_atc,
+                        ),
+                        build_shutdown_tree("PostFlightShutdownAndSecure"),
+                        Action("MarkAirborneComplete", _mark_airborne_complete),
+                    ]
+                )
+                self.tree = Timeout(
+                    "AirborneMissionTimeout",
+                    Sequence("AirborneFlightSeq", steps, memory=True),
+                    duration_s=effective_timeout,
+                )
+        else:
+            self.tree = build_phase2_flight_mission_tree(
+                airport=airport,
+                estimator=self.estimator,
+                tecs=self.tecs,
+                lateral=self.lateral,
+                parking_node_id=parking_node_id,
+                runup_node_id=resolved_runup,
+                hold_short_node_id=resolved_hold,
+                lineup_node_id=resolved_lineup,
+                runway_end_id=dep_rwy_id,
+                mission_timeout_s=effective_timeout,
+                flight_plan=self.flight_plan,
+                radio=self.radio,
+                use_atc=use_atc,
+            )
+        self.last_status: Status = Status.RUNNING
+
+    def _trigger_weather_diversion(self, est: EstimatedState, reason: str, exclude_dest: bool) -> None:
+        """Preempt nominal flight with a terrain-cleared ILS Weather Diversion."""
+        exclude = {self.destination_airport.icao} if exclude_dest else set()
+        div = select_weather_diversion_alternate(
+            lat_deg=est.lat_deg,
+            lon_deg=est.lon_deg,
+            airports=self.airports_catalog,
+            exclude_icaos=exclude,
+            wind_from_true_deg=est.wind_from_true_deg if est.wind_speed_kt > 2.0 else 310.0,
+            terrain=self.terrain,
+            reason=reason,
+            require_ils=True,
+        )
+        self.bb.log_event(f"VFR_INTO_IMC_ABORTING_{self.destination_airport.icao}")
+        self._active_emergency_node = WeatherDiversionAndIlsNode(
+            "WeatherDiversionAndIls",
+            diversion=div,
             estimator=self.estimator,
             tecs=self.tecs,
             lateral=self.lateral,
-            parking_node_id=parking_node_id,
-            runup_node_id=resolved_runup,
-            hold_short_node_id=resolved_hold,
-            lineup_node_id=resolved_lineup,
-            runway_end_id=dep_rwy_id,
-            mission_timeout_s=effective_timeout,
-            flight_plan=self.flight_plan,
+            terrain=self.terrain,
             radio=self.radio,
-            use_atc=use_atc,
+            use_atc=self.use_atc,
+            stop_after_landing=self.stop_after_diversion_landing,
         )
-        self.last_status: Status = Status.RUNNING
+
+    def _update_emergency_monitors(self, sensors: AvionicsSensorBus, est: EstimatedState, dt: float) -> None:
+        """Zero-cheat 60 Hz sensor-fault, engine-out, and VFR-into-IMC preemption monitors."""
+        if not self.enable_emergencies:
+            return
+
+        if (not est.weight_on_wheels) and est.wheel_agl_ft >= 25.0:
+            self._has_been_airborne = True
+
+        # 1. Pitot-Static Fault Voter -> automatic Pitot Heat & telemetry
+        if est.pitot_blocked:
+            self.bb.pitot_fault_detected = True
+            self._auto_pitot_heat = True
+            if not self._pitot_fault_logged:
+                self._pitot_fault_logged = True
+                self.bb.log_event("PITOT_BLOCKED_SYNTHETIC_IAS_ACTIVE")
+                self.bb.log_event("PITOT_HEAT_AUTO_ON")
+        else:
+            if self._pitot_fault_logged:
+                self._pitot_fault_logged = False
+                self.bb.log_event("PITOT_BLOCKED_RECOVERED")
+            if est.pitot_heat_recommended and not self._alt_supervisor.load_shed_active:
+                self._auto_pitot_heat = True
+            elif est.oat_c > 4.0 and self._auto_pitot_heat:
+                self._auto_pitot_heat = False
+
+        # 2. Vacuum Gyro Failure Voter -> partial-panel status logging
+        if est.vacuum_gyro_failed:
+            self.bb.vacuum_fault_detected = True
+            self.bb.partial_panel_active = True
+            if not self._vac_fault_logged:
+                self._vac_fault_logged = True
+                self.bb.log_event("VACUUM_GYRO_FAILED_PARTIAL_PANEL_ACTIVE")
+        else:
+            self.bb.partial_panel_active = False
+
+        # 3. Continuous 2 Hz background glide-footprint ring update while airborne
+        if self._has_been_airborne and (not est.weight_on_wheels) and est.valid_position:
+            if not isinstance(self._active_emergency_node, EngineOutEmergencyNode):
+                sol = self.glide_solver.maybe_update(
+                    sim_time_s=est.sim_time_s,
+                    lat_deg=est.lat_deg,
+                    lon_deg=est.lon_deg,
+                    alt_msl_ft=est.alt_msl_ft,
+                    heading_true_deg=est.heading_true_deg,
+                    wind_east_mps=est.wind_east_mps,
+                    wind_north_mps=est.wind_north_mps,
+                    oat_c=est.oat_c,
+                    flaps_deg=est.flaps_deg,
+                    force=False,
+                )
+                self.bb.glide_footprint_ring = sol.footprint_ring_latlon
+
+        # 4. In-Flight Engine Failure Preemption (EFATO & High-Altitude Engine-Out)
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and est.wheel_agl_ft >= 35.0
+            and not isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+            and not self.bb.flight_completed
+        ):
+            engine_dead = (not sensors.engine_audible_firing) or (
+                sensors.tach_rpm < 500.0 and self.bb.actuators.throttle > 0.25
+            )
+            if engine_dead:
+                self._engine_fail_s += dt
+                if self._engine_fail_s >= 0.45:
+                    self._engine_fail_s = 0.0
+                    self._active_emergency_node = EngineOutEmergencyNode(
+                        "EngineOutEmergency",
+                        estimator=self.estimator,
+                        tecs=self.tecs,
+                        lateral=self.lateral,
+                        glide_solver=self.glide_solver,
+                        airports=self.airports_catalog,
+                        radio=self.radio,
+                        use_atc=self.use_atc,
+                    )
+                    return
+            else:
+                self._engine_fail_s = max(0.0, self._engine_fail_s - 2.0 * dt)
+
+        # 5. VFR-into-IMC Coastal Fog / Low Ceiling Weather Escape -> ILS Alternate Diversion
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and self._active_emergency_node is None
+            and (not self.bb.weather_diversion_active)
+            and est.valid_position
+            and sensors.fisb_metar is not None
+            and is_metar_imc(sensors.fisb_metar)
+            and sensors.fisb_metar.station_icao.upper() == self.destination_airport.icao.upper()
+        ):
+            self._imc_detect_s += dt
+            if self._imc_detect_s >= 0.8:
+                self._imc_detect_s = 0.0
+                _, dst_thr, _ = self.destination_airport.get_runway_by_end(self.bb.destination_runway_id)
+                if dst_thr.ils is None:
+                    # Destination has NO ILS (e.g. KHAF coastal fog!) -> divert to ILS alternate (KSJC)!
+                    self._trigger_weather_diversion(est, reason="VFR_INTO_IMC", exclude_dest=True)
+                elif est.wheel_agl_ft >= 600.0:
+                    # Destination IS ILS-equipped -> switch from visual pattern to precision ILS approach!
+                    self._trigger_weather_diversion(est, reason="IMC_DESTINATION_ILS", exclude_dest=False)
+        else:
+            self._imc_detect_s = 0.0
 
     def step(self, sensors: AvionicsSensorBus, dt: float) -> tuple[CockpitActuatorBus, bool]:
         """Single 60 Hz zero-cheat pilot cycle: AvionicsSensorBus -> CockpitActuatorBus."""
@@ -2011,5 +2316,33 @@ class GateToGatePilot:
                 )
             return self.bb.actuators, True
 
-        self.last_status = self.tree.tick(self.bb)
+        # Run Phase 4 zero-cheat fault & emergency monitors before ticking active tree
+        self._update_emergency_monitors(sensors, est, dt)
+
+        if self._active_emergency_node is not None:
+            em_status = self._active_emergency_node.tick(self.bb)
+            if em_status != Status.RUNNING:
+                if isinstance(self._active_emergency_node, EngineOutEmergencyNode) and self.bb.engine_restarted:
+                    # Engine restarted cleanly in flight! Divert to nearest ILS/paved airport or resume!
+                    self._active_emergency_node = None
+                    self.bb.engine_failure_detected = False
+                    self.bb.efato_triggered = False
+                    self.bb.phase = "Climb"
+                    self.bb.log_event("RESUMING_POWERED_FLIGHT_AFTER_RESTART")
+                else:
+                    self.last_status = em_status
+        else:
+            self.last_status = self.tree.tick(self.bb)
+
+        # Post-tick Phase 4 cockpit supervisors (never fight dead-stick shutdown/Master OFF)
+        in_dead_stick = isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+        if self.enable_emergencies and not in_dead_stick and self.bb.actuators.master_bat:
+            if self._auto_pitot_heat:
+                self.bb.actuators.pitot_heat = True
+            # Airborne carb-ice clearing outside nominal cruise leaning (and during climb/diversion)
+            if self._has_been_airborne and (not est.weight_on_wheels) and self.bb.phase != "CruiseNavigation":
+                self._carb_ice_supervisor.update(est, self.bb)
+            # Alternator reset & electrical load-shedding mask (applied LAST so non-essential loads stay OFF)
+            self._alt_supervisor.update(est, self.bb)
+
         return self.bb.actuators, (self.last_status != Status.RUNNING)

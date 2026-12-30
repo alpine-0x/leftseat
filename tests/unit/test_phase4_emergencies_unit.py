@@ -1,0 +1,329 @@
+"""Unit tests for Phase 4 Fault-Isolating Sensor Voters, 2 Hz Glide/EFATO Solver & Diversion."""
+
+from __future__ import annotations
+
+import math
+
+from leftseat.core.airport import build_kpao_airport, load_norcal_airports
+from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus, FisbMetar
+from leftseat.core.terrain import load_norcal_terrain
+from leftseat.pilot.estimator import (
+    StateEstimator,
+    c172p_aero_model_ias_kt,
+    c172p_trim_alpha_deg,
+)
+from leftseat.pilot.executive.blackboard import PilotBlackboard
+from leftseat.pilot.executive.emergencies import AlternatorFailureSupervisor
+from leftseat.pilot.planner import (
+    GlideFootprintSolver,
+    compute_effective_glide_ratio,
+    compute_turn_altitude_loss_ft,
+    is_metar_imc,
+    select_weather_diversion_alternate,
+)
+
+
+def _airborne_sensors(
+    t: float,
+    ias_kt: float = 90.0,
+    gps_gs_kt: float = 94.0,
+    alt_ft: float = 3000.0,
+    pitch_deg: float = 1.3,
+    roll_deg: float = 0.0,
+    dg_hdg_deg: float = 311.0,
+    vac_inhg: float = 5.0,
+    tc_dps: float = 0.0,
+    rpm: float = 2065.0,
+    oat_c: float = 10.0,
+    lat: float = 37.4611,
+    lon: float = -122.1150,
+) -> AvionicsSensorBus:
+    return AvionicsSensorBus(
+        sim_time_s=t,
+        ias_kt=ias_kt,
+        altimeter_ft=alt_ft,
+        vsi_fpm=0.0,
+        attitude_pitch_deg=pitch_deg,
+        attitude_roll_deg=roll_deg,
+        dg_heading_deg=dg_hdg_deg,
+        vacuum_inhg=vac_inhg,
+        turn_rate_dps=tc_dps,
+        slip_ball_norm=0.0,
+        turn_coord_powered=True,
+        mag_compass_deg=dg_hdg_deg,
+        tach_rpm=rpm,
+        oil_pressure_psi=65.0,
+        engine_audible_firing=True,
+        bus_voltage_v=28.0,
+        ammeter_a=1.0,
+        oat_c=oat_c,
+        avionics_powered=True,
+        gps_valid=True,
+        gps_lat_deg=lat,
+        gps_lon_deg=lon,
+        gps_alt_msl_ft=alt_ft,
+        gps_groundspeed_kt=gps_gs_kt,
+        gps_track_deg=(dg_hdg_deg + 13.0) % 360.0,
+        radar_alt_valid=False,
+        weight_on_wheels=False,
+    )
+
+
+def test_c172p_trim_alpha_and_aero_model_ias_accuracy() -> None:
+    # Calibrated JSBSim c172p steady trim alpha points
+    assert abs(c172p_trim_alpha_deg(65.0, 0.0) - 5.51) < 0.2
+    assert abs(c172p_trim_alpha_deg(90.0, 0.0) - 1.32) < 0.2
+    assert abs(c172p_trim_alpha_deg(65.0, 30.0) - 2.06) < 0.2
+
+    # Aero model IAS matches steady level cruise & clean glide within ~5 kt
+    v_cruise = c172p_aero_model_ias_kt(
+        rpm=2065.0, pitch_deg=1.35, roll_deg=0.0, flaps_deg=0.0, vs_mps=0.0, sigma=0.93, attitude_valid=True
+    )
+    assert 85.0 <= v_cruise <= 95.0
+
+    v_glide = c172p_aero_model_ias_kt(
+        rpm=0.0, pitch_deg=-0.4, roll_deg=0.0, flaps_deg=0.0, vs_mps=-3.66, sigma=0.90, attitude_valid=False
+    )
+    assert 60.0 <= v_glide <= 70.0
+
+
+def test_pitot_voter_detects_blocked_pitot_and_recovers_after_thaw() -> None:
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    # 4 s healthy airborne cruise at 90 KIAS (3000 ft MSL -> TAS ~ 94 kt)
+    for k in range(240):
+        s = _airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0)
+        st = est.update(s, dt)
+    assert not st.pitot_blocked
+    assert abs(st.ias_kt - 90.0) < 2.0
+
+    # Pitot blocks & falsely spikes to 122 kt while true flight stays 90 kt
+    for k in range(240, 360):
+        s = _airborne_sensors(k * dt, ias_kt=122.0, gps_gs_kt=94.0)
+        st = est.update(s, dt)
+    assert st.pitot_blocked
+    assert st.pitot_heat_recommended
+    # Output IAS seamlessly follows synthetic IAS (~90 kt), NOT bogus 122 kt pitot!
+    assert 84.0 <= st.ias_kt <= 96.0
+
+    # Pitot thaws back to 90 kt for 4 s -> recovers cleanly
+    for k in range(360, 620):
+        s = _airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0)
+        st = est.update(s, dt)
+    assert not st.pitot_blocked
+    assert abs(st.ias_kt - 90.0) < 1.5
+
+
+def test_pitot_voter_immune_to_wind_shear_when_aero_model_agrees() -> None:
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    for k in range(240):
+        s = _airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0)
+        est.update(s, dt)
+
+    # Sudden 16 kt headwind shear drops GPS groundspeed from 94 -> 78 kt,
+    # while pitot IAS and aerodynamic model both still agree at 90 kt!
+    for k in range(240, 360):
+        s = _airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=78.0, pitch_deg=1.35, rpm=2065.0)
+        st = est.update(s, dt)
+    assert not st.pitot_blocked
+
+
+def test_vacuum_voter_detects_suction_loss_and_silent_ai_tumble() -> None:
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    for k in range(180):
+        st = est.update(_airborne_sensors(k * dt, vac_inhg=5.0, roll_deg=0.0, tc_dps=0.0), dt)
+    assert not st.vacuum_gyro_failed
+
+    # 1. Suction loss (< 3.5 inHg) flags VACUUM_GYRO_FAILED within 0.5 s & ignores tumbled AI
+    for k in range(180, 240):
+        st = est.update(
+            _airborne_sensors(k * dt, vac_inhg=1.2, roll_deg=48.0, pitch_deg=-28.0, tc_dps=0.0),
+            dt,
+        )
+    assert st.vacuum_gyro_failed
+    assert st.partial_panel_active
+    assert abs(st.roll_deg) < 5.0
+    assert -5.0 <= st.pitch_deg <= 8.0
+
+    # 2. Independent silent AI tumble (normal suction, AI shows +45 deg bank while TC = 0 deg/s!)
+    est2 = StateEstimator(ap)
+    for k in range(120):
+        est2.update(_airborne_sensors(k * dt, vac_inhg=5.0, roll_deg=0.0, tc_dps=0.0), dt)
+    for k in range(120, 220):
+        st2 = est2.update(_airborne_sensors(k * dt, vac_inhg=5.0, roll_deg=45.0, tc_dps=0.0), dt)
+    assert st2.vacuum_gyro_failed
+    assert st2.partial_panel_active
+
+
+def test_efato_350ft_rejects_impossible_turn_and_selects_forward_field() -> None:
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    kpao = airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+
+    # Position 1,100 m past RWY 31 threshold at 350 ft AGL climbing on runway heading 324 deg
+    e, n = rwy.enu_from_local("31", 1100.0, 0.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat, lon = kpao.enu_to_latlon(e, n)
+
+    solver = GlideFootprintSolver(airports=airports, terrain=terrain)
+    sol = solver.maybe_update(
+        sim_time_s=10.0,
+        lat_deg=lat,
+        lon_deg=lon,
+        alt_msl_ft=kpao.elevation_ft + 350.0,
+        heading_true_deg=thr.heading_true_deg,
+        force=True,
+    )
+    assert not sol.turnback_viable
+    assert sol.turnback_margin_ft < 0.0
+    assert sol.best_candidate.site_id == "EF_PAO_BAYLANDS_A"
+    assert sol.best_candidate.reachable
+    assert not sol.best_candidate.is_turnback
+    assert len(sol.footprint_ring_latlon) == 24
+
+    # 2 Hz caching behavior: calling 0.2 s later returns cached solution; 0.55 s later re-solves
+    sol_cached = solver.maybe_update(
+        sim_time_s=10.2, lat_deg=lat, lon_deg=lon, alt_msl_ft=354.0, heading_true_deg=324.0
+    )
+    assert sol_cached is sol
+    sol_fresh = solver.maybe_update(
+        sim_time_s=10.55, lat_deg=lat, lon_deg=lon, alt_msl_ft=354.0, heading_true_deg=324.0
+    )
+    assert sol_fresh is not sol
+
+
+def test_high_altitude_turnback_and_wind_adjusted_glide_physics() -> None:
+    # Wind-adjusted effective L/D: tailwind > calm > headwind, clean > flaps 30
+    ld_calm = compute_effective_glide_ratio(360.0, 0.0, 0.0, flaps_deg=0.0)
+    ld_tail = compute_effective_glide_ratio(360.0, 0.0, 8.0, flaps_deg=0.0)
+    ld_head = compute_effective_glide_ratio(360.0, 0.0, -8.0, flaps_deg=0.0)
+    ld_f30 = compute_effective_glide_ratio(360.0, 0.0, 0.0, flaps_deg=30.0)
+    assert ld_tail > ld_calm > ld_head
+    assert ld_calm > ld_f30
+
+    # 180 deg turnback loses > 400 ft (explaining the 350 ft AGL "impossible turn"!)
+    loss_180 = compute_turn_altitude_loss_ft(180.0, alt_msl_ft=400.0)
+    loss_20 = compute_turn_altitude_loss_ft(20.0, alt_msl_ft=400.0)
+    assert loss_180 > 400.0
+    assert loss_20 < 120.0
+
+    # At 1,800 ft AGL near KPAO, paved KPAO runway IS comfortably reachable!
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    kpao = airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+    e, n = rwy.enu_from_local("31", 1200.0, 0.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat, lon = kpao.enu_to_latlon(e, n)
+    sol = GlideFootprintSolver(airports=airports, terrain=terrain).solve(
+        sim_time_s=0.0,
+        lat_deg=lat,
+        lon_deg=lon,
+        alt_msl_ft=1804.0,
+        heading_true_deg=thr.heading_true_deg,
+    )
+    assert sol.turnback_viable
+    assert sol.best_candidate.site_type == "RUNWAY"
+
+
+def test_imc_metar_check_and_khaf_coastal_fog_diversion_to_ksjc_ils() -> None:
+    vfr = FisbMetar("KPAO", 310.0, 5.0, 0.0, 10.0, 5000.0, 16.0, 9.0, 29.92)
+    lifr_ceil = FisbMetar("KHAF", 300.0, 6.0, 0.0, 5.0, 200.0, 12.0, 11.8, 29.92)
+    ifr_vis = FisbMetar("KHAF", 300.0, 6.0, 0.0, 1.5, 2500.0, 12.0, 11.5, 29.92)
+    boundary_vfr = FisbMetar("KHAF", 300.0, 6.0, 0.0, 3.0, 1000.0, 14.0, 10.0, 29.92)
+    assert not is_metar_imc(None)
+    assert not is_metar_imc(vfr)
+    assert not is_metar_imc(boundary_vfr)
+    assert is_metar_imc(lifr_ceil)
+    assert is_metar_imc(ifr_vis)
+
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    khaf = airports["KHAF"]
+    div = select_weather_diversion_alternate(
+        lat_deg=37.495,
+        lon_deg=-122.34,
+        airports=airports,
+        exclude_icaos={khaf.icao},
+        wind_from_true_deg=310.0,
+        terrain=terrain,
+        require_ils=True,
+    )
+    assert div.alternate_airport.icao == "KSJC"
+    assert div.ils is not None
+    assert div.runway_end_id in ("30L", "30R")
+    assert div.iaf_alt_msl_ft >= div.alternate_airport.elevation_ft + 1600.0
+
+
+def test_alternator_supervisor_transient_reset_vs_persistent_load_shed() -> None:
+    dt = 1.0 / 60.0
+
+    # 1. Persistent alternator failure -> attempts ALT reset -> isolates & sheds non-essential loads
+    sup = AlternatorFailureSupervisor()
+    bb = PilotBlackboard()
+    bb.dt = dt
+    bb.actuators = CockpitActuatorBus(
+        master_bat=True,
+        master_alt=True,
+        avionics_master=True,
+        landing_light=True,
+        nav_lights=True,
+        strobe_lights=True,
+        beacon_light=True,
+        pitot_heat=True,
+    )
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    for k in range(360):  # 6 s
+        s = _airborne_sensors(k * dt)
+        s.bus_voltage_v = 23.6
+        s.ammeter_a = -28.0
+        s.low_volts_annunciator = True
+        st = est.update(s, dt)
+        sup.update(st, bb)
+
+    assert sup.load_shed_active
+    assert bb.alternator_failed_detected
+    assert bb.electrical_load_shed_active
+    assert not bb.actuators.master_alt
+    assert bb.actuators.master_bat
+    assert bb.actuators.avionics_master
+    assert not bb.actuators.landing_light
+    assert not bb.actuators.nav_lights
+    assert not bb.actuators.strobe_lights
+    assert not bb.actuators.pitot_heat
+
+    # 2. Transient over-voltage relay trip -> recovers after 1-shot ALT reset!
+    sup2 = AlternatorFailureSupervisor()
+    bb2 = PilotBlackboard()
+    bb2.dt = dt
+    bb2.actuators = CockpitActuatorBus(master_bat=True, master_alt=True, avionics_master=True, nav_lights=True)
+    est2 = StateEstimator(ap)
+    alt_was_cycled_off = False
+    for k in range(360):
+        s = _airborne_sensors(k * dt)
+        if not bb2.actuators.master_alt:
+            alt_was_cycled_off = True
+        if alt_was_cycled_off and bb2.actuators.master_alt:
+            s.bus_voltage_v = 28.0
+            s.ammeter_a = 4.0
+            s.low_volts_annunciator = False
+        else:
+            s.bus_voltage_v = 23.8
+            s.ammeter_a = -15.0
+            s.low_volts_annunciator = True
+        st2 = est2.update(s, dt)
+        sup2.update(st2, bb2)
+
+    assert alt_was_cycled_off
+    assert not sup2.load_shed_active
+    assert "ALTERNATOR_RESET_RECOVERED" in bb2.events
+    assert bb2.actuators.master_alt
+    assert bb2.actuators.nav_lights

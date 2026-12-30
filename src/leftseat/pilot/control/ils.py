@@ -1,0 +1,385 @@
+"""Zero-Cheat ILS Localizer & Glideslope Approach Controller (Full & Partial Panel).
+
+Flies published FAA ILS approaches using ONLY `AvionicsSensorBus` cockpit needles
+(`ils_loc_dots`, `ils_gs_dots`), `StateEstimator`, and published `Airport`/`IlsApproach`
+chart parameters. Works seamlessly under both full-panel and partial-panel (vacuum failure)
+IMC conditions, handing off cleanly to `ApproachAndLandingController` for Decision Height
+verification, Radar-Altimeter Flare, and Rollout.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from leftseat.core.airport import Airport
+from leftseat.core.bus import AdsbTarget, CockpitActuatorBus
+from leftseat.core.geo import (
+    FT_PER_M,
+    MPS_TO_KT,
+    bearing_deg,
+    distance_m,
+    heading_diff_deg,
+    heading_to_unit_en,
+    wrap_360,
+)
+from leftseat.core.nav import IlsApproach
+from leftseat.pilot.control.approach import ApproachAndLandingController, ApproachStatus
+from leftseat.pilot.control.lateral import L1LateralController
+from leftseat.pilot.control.tecs import TECSController
+from leftseat.pilot.estimator import EstimatedState
+
+
+@dataclass(slots=True)
+class IlsApproachStatus:
+    """Diagnostic telemetry from one 60 Hz ILS approach cycle."""
+
+    subphase: str  # "IAF_ENROUTE", "LOC_CAPTURE", "ILS_TRACK", "FINAL_LANDING", "EXIT_READY", "GO_AROUND"
+    along_m: float
+    cross_m: float
+    loc_dots: float
+    gs_dots: float
+    loc_captured: bool
+    gs_captured: bool
+    wheel_agl_ft: float
+    exit_ready: bool
+    go_around_triggered: bool = False
+    approach_status: ApproachStatus | None = None
+
+
+class IlsApproachController:
+    """60 Hz Zero-Cheat ILS Intercept, Localizer/Glideslope Tracking, and Autoland."""
+
+    HANDOFF_ALONG_M = -1650.0  # ~0.9 nm final (~310 ft AGL) handoff to flare/rollout controller
+
+    def __init__(
+        self,
+        airport: Airport,
+        runway_end_id: str,
+        ils: IlsApproach,
+        tecs: TECSController,
+        lateral: L1LateralController,
+        iaf_lat_deg: float,
+        iaf_lon_deg: float,
+        iaf_alt_msl_ft: float,
+        approach_mixture: float = 1.0,
+    ) -> None:
+        self.airport = airport
+        self.runway_end_id = runway_end_id
+        self.ils = ils
+        self.runway, self.thr, self.opp = airport.get_runway_by_end(runway_end_id)
+        self.tecs = tecs
+        self.lateral = lateral
+        self.iaf_lat_deg = iaf_lat_deg
+        self.iaf_lon_deg = iaf_lon_deg
+        self.iaf_alt_msl_ft = iaf_alt_msl_ft
+        self.approach_mixture = max(0.55, min(1.0, approach_mixture))
+
+        self._e1, self._n1 = airport.latlon_to_enu(self.thr.lat_deg, self.thr.lon_deg)
+        self._e2, self._n2 = airport.latlon_to_enu(self.opp.lat_deg, self.opp.lon_deg)
+        self._iaf_e, self._iaf_n = airport.latlon_to_enu(iaf_lat_deg, iaf_lon_deg)
+
+        self._subphase = "IAF_ENROUTE"
+        self._loc_captured = False
+        self._gs_captured = False
+        self._prev_loc_dots = 0.0
+        self._loc_dot_rate = 0.0
+        self._loc_int = 0.0
+        self._final_ctrl: ApproachAndLandingController | None = None
+        self.max_abs_loc_dots_on_beam = 0.0
+        self.max_abs_gs_dots_on_beam = 0.0
+
+    @property
+    def subphase(self) -> str:
+        return self._subphase
+
+    def reset(self) -> None:
+        self._subphase = "IAF_ENROUTE"
+        self._loc_captured = False
+        self._gs_captured = False
+        self._prev_loc_dots = 0.0
+        self._loc_dot_rate = 0.0
+        self._loc_int = 0.0
+        self._final_ctrl = None
+        self.max_abs_loc_dots_on_beam = 0.0
+        self.max_abs_gs_dots_on_beam = 0.0
+
+    def step(
+        self,
+        est: EstimatedState,
+        actuators: CockpitActuatorBus,
+        dt: float,
+        adsb_targets: tuple[AdsbTarget, ...] = (),
+        allow_go_around: bool = False,
+        atc_go_around: bool = False,
+    ) -> IlsApproachStatus:
+        """Advance ILS intercept / localizer / glideslope / flare / rollout by one 60 Hz cycle."""
+        dt = max(1e-4, dt)
+
+        # Always keep NAV1 tuned to the ILS frequency & inbound magnetic course
+        actuators.nav_freq_mhz = self.ils.freq_mhz
+        actuators.obs_deg = self.ils.course_mag_deg
+        actuators.parking_brake = False
+        actuators.mixture = self.approach_mixture
+
+        ac_lat, ac_lon = self.airport.enu_to_latlon(est.east_m, est.north_m)
+        along_m, cross_m = self.runway.local_frame(
+            self.runway_end_id,
+            ac_lat,
+            ac_lon,
+            self.airport.ref_lat_deg,
+            self.airport.ref_lon_deg,
+        )
+
+        # Delegate final flare & rollout once established inside ~0.9 nm final
+        if self._subphase == "FINAL_LANDING":
+            assert self._final_ctrl is not None
+            app_st = self._final_ctrl.step(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                adsb_targets=adsb_targets,
+                allow_go_around=allow_go_around,
+                atc_go_around=atc_go_around,
+            )
+            if app_st.exit_ready:
+                self._subphase = "EXIT_READY"
+            elif app_st.subphase == "GO_AROUND":
+                self._subphase = "GO_AROUND"
+            return IlsApproachStatus(
+                subphase=self._subphase,
+                along_m=along_m,
+                cross_m=cross_m,
+                loc_dots=est.ils_loc_dots,
+                gs_dots=est.ils_gs_dots,
+                loc_captured=self._loc_captured,
+                gs_captured=self._gs_captured,
+                wheel_agl_ft=est.wheel_agl_ft,
+                exit_ready=app_st.exit_ready,
+                go_around_triggered=(app_st.subphase == "GO_AROUND"),
+                approach_status=app_st,
+            )
+
+        if self._subphase in ("EXIT_READY", "GO_AROUND"):
+            assert self._final_ctrl is not None
+            app_st = self._final_ctrl.step(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                adsb_targets=adsb_targets,
+                allow_go_around=allow_go_around,
+                atc_go_around=atc_go_around,
+            )
+            return IlsApproachStatus(
+                subphase=self._subphase,
+                along_m=along_m,
+                cross_m=cross_m,
+                loc_dots=est.ils_loc_dots,
+                gs_dots=est.ils_gs_dots,
+                loc_captured=self._loc_captured,
+                gs_captured=self._gs_captured,
+                wheel_agl_ft=est.wheel_agl_ft,
+                exit_ready=app_st.exit_ready,
+                go_around_triggered=(app_st.subphase == "GO_AROUND"),
+                approach_status=app_st,
+            )
+
+        max_bank = 15.0 if est.partial_panel_active else 20.0
+        crs_true = self.ils.course_true_deg
+        hdg_diff_to_crs = abs(heading_diff_deg(crs_true, est.track_true_deg))
+
+        # Check localizer capture transition from IAF_ENROUTE -> LOC_CAPTURE -> ILS_TRACK
+        dist_iaf_m = distance_m(ac_lat, ac_lon, self.iaf_lat_deg, self.iaf_lon_deg)
+        in_approach_sector = (-26000.0 <= along_m <= -2200.0) and (abs(cross_m) <= 2800.0)
+
+        if self._subphase == "IAF_ENROUTE":
+            if (
+                est.ils_valid
+                and abs(est.ils_loc_dots) < 3.2
+                and in_approach_sector
+                and hdg_diff_to_crs < 75.0
+            ) or (dist_iaf_m <= 1400.0):
+                self._subphase = "LOC_CAPTURE"
+                self._prev_loc_dots = est.ils_loc_dots
+                self._loc_dot_rate = 0.0
+                self._loc_int = 0.0
+
+        if self._subphase == "LOC_CAPTURE":
+            if est.ils_valid and abs(est.ils_loc_dots) <= 1.2 and hdg_diff_to_crs <= 28.0:
+                self._loc_captured = True
+                self._subphase = "ILS_TRACK"
+            elif along_m > -4500.0 and abs(cross_m) < 400.0:
+                self._loc_captured = True
+                self._subphase = "ILS_TRACK"
+
+        # Update filtered localizer dot rate when ILS signal is live
+        if est.ils_valid:
+            raw_ldot = (est.ils_loc_dots - self._prev_loc_dots) / dt
+            self._prev_loc_dots = est.ils_loc_dots
+            self._loc_dot_rate += (dt / (0.45 + dt)) * (max(-3.0, min(3.0, raw_ldot)) - self._loc_dot_rate)
+
+        # Check glideslope capture (standard intercept from below: gs_dots drops to <= 0.35)
+        if self._subphase in ("LOC_CAPTURE", "ILS_TRACK") and est.ils_gs_valid:
+            if (not self._gs_captured) and est.ils_gs_dots <= 0.35 and along_m >= -15000.0:
+                self._gs_captured = True
+                self._subphase = "ILS_TRACK"
+                self._loc_captured = True
+
+        # Record beam tracking precision once solidly established inside 5 nm
+        if self._subphase == "ILS_TRACK" and est.ils_valid and -9000.0 <= along_m <= -1800.0:
+            self.max_abs_loc_dots_on_beam = max(self.max_abs_loc_dots_on_beam, abs(est.ils_loc_dots))
+            if self._gs_captured and est.ils_gs_valid:
+                self.max_abs_gs_dots_on_beam = max(self.max_abs_gs_dots_on_beam, abs(est.ils_gs_dots))
+
+        # --- LATERAL GUIDANCE ---
+        if self._subphase == "IAF_ENROUTE":
+            # Fly smoothly to IAF (or slightly behind IAF for a gentle intercept turn onto course)
+            brg_to_iaf = bearing_deg(ac_lat, ac_lon, self.iaf_lat_deg, self.iaf_lon_deg)
+            self.lateral.track_heading(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                target_heading_true_deg=brg_to_iaf,
+                use_track=True,
+                max_bank_deg=max_bank,
+            )
+            # Smooth descent toward IAF altitude
+            target_alt = self.iaf_alt_msl_ft
+            actuators.flaps_detent_deg = 0
+            actuators.carb_heat = est.alt_msl_ft > target_alt + 250.0
+            actuators.landing_light = False
+            self.tecs.step(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                target_ias_kt=90.0,
+                target_alt_ft=target_alt,
+                min_vs_fpm=-550.0,
+                max_vs_fpm=550.0,
+                min_pitch_deg=-6.0,
+                max_pitch_deg=9.0,
+            )
+        else:
+            # Localizer tracking: use physical cockpit `ils_loc_dots` when in valid beam!
+            if est.ils_valid and abs(est.ils_loc_dots) < 4.9 and along_m < -400.0:
+                # Schedule angular gain smoothly with distance so needle stays dead-center without hunting
+                dist_scale = max(0.45, min(1.0, abs(along_m) / 5500.0))
+                if abs(est.ils_loc_dots) < 1.5:
+                    self._loc_int = max(-6.0, min(6.0, self._loc_int + 0.45 * est.ils_loc_dots * dt))
+                delta_trk = (11.0 * dist_scale) * est.ils_loc_dots + (16.0 * dist_scale) * self._loc_dot_rate + self._loc_int
+                max_intercept = 30.0 if not self._loc_captured else 18.0
+                delta_trk = max(-max_intercept, min(max_intercept, delta_trk))
+                target_trk = wrap_360(crs_true + delta_trk)
+                self.lateral.track_heading(
+                    est=est,
+                    actuators=actuators,
+                    dt=dt,
+                    target_heading_true_deg=target_trk,
+                    use_track=True,
+                    max_bank_deg=max_bank,
+                )
+            else:
+                # Extended centerline L1 intercept until localizer signal comes alive
+                self.lateral.track_line(
+                    est=est,
+                    actuators=actuators,
+                    dt=dt,
+                    e1=self._e1,
+                    n1=self._n1,
+                    e2=self._e2,
+                    n2=self._n2,
+                    l1_period_s=22.0 if est.partial_panel_active else 18.0,
+                    l1_damping=0.92,
+                    min_l1_m=150.0,
+                    max_bank_deg=max_bank,
+                )
+
+            # --- VERTICAL & FLAP CONFIGURATION ---
+            ue, un = heading_to_unit_en(crs_true)
+            re, rn = un, -ue
+            w_cross_kt = abs(est.wind_east_mps * re + est.wind_north_mps * rn) * MPS_TO_KT
+            max_flaps = 10 if w_cross_kt > 10.0 else (20 if w_cross_kt > 7.0 else 30)
+
+            actuators.landing_light = True
+            actuators.carb_heat = est.wheel_agl_ft > 180.0
+
+            if self._gs_captured:
+                # Track physical cockpit ILS Glideslope (`ils_gs_dots`)!
+                if along_m > -5500.0 and est.ias_kt < 78.0:
+                    target_flaps = max_flaps
+                elif along_m > -8500.0 and est.ias_kt < 80.0:
+                    target_flaps = min(20, max_flaps)
+                elif est.ias_kt < 98.0:
+                    target_flaps = min(10, max_flaps)
+                else:
+                    target_flaps = actuators.flaps_detent_deg
+                actuators.flaps_detent_deg = max(actuators.flaps_detent_deg, target_flaps)
+                if est.ias_kt > 82.5 and actuators.flaps_detent_deg > 10:
+                    actuators.flaps_detent_deg = 10
+
+                target_ias = 66.0 if along_m > -5500.0 else 74.0
+                target_ias += min(6.0, 0.5 * max(0.0, w_cross_kt - 5.0))
+
+                vg_fpm = max(2600.0, est.groundspeed_mps * FT_PER_M * 60.0)
+                nominal_gs_vs = -vg_fpm * math.tan(math.radians(self.ils.glideslope_deg))
+                if est.ils_gs_valid:
+                    # Positive gs_dots => below glideslope => reduce sink / fly up
+                    gs_corr_fpm = max(-280.0, min(280.0, 135.0 * est.ils_gs_dots))
+                    vs_cmd = max(-720.0, min(150.0, nominal_gs_vs + gs_corr_fpm))
+                else:
+                    # Fallback to published 3 deg slope geometry if momentary GS flag
+                    dist_aim = max(0.0, 80.0 - along_m)
+                    gs_alt = self.thr.elevation_ft + 4.4 + dist_aim * math.tan(math.radians(self.ils.glideslope_deg)) * FT_PER_M
+                    vs_cmd = max(-720.0, min(150.0, nominal_gs_vs - 4.0 * (est.alt_msl_ft - gs_alt)))
+
+                self.tecs.step(
+                    est=est,
+                    actuators=actuators,
+                    dt=dt,
+                    target_ias_kt=target_ias,
+                    target_vs_fpm=vs_cmd,
+                    min_vs_fpm=-720.0,
+                    max_vs_fpm=200.0,
+                    min_pitch_deg=-6.5,
+                    max_pitch_deg=8.0,
+                    min_throttle=0.0,
+                    max_throttle=0.95,
+                )
+            else:
+                # Level at IAF altitude awaiting glideslope intercept from below
+                if est.ias_kt < 98.0:
+                    actuators.flaps_detent_deg = max(actuators.flaps_detent_deg, 10)
+                self.tecs.step(
+                    est=est,
+                    actuators=actuators,
+                    dt=dt,
+                    target_ias_kt=80.0,
+                    target_alt_ft=self.iaf_alt_msl_ft,
+                    min_vs_fpm=-500.0,
+                    max_vs_fpm=450.0,
+                    min_pitch_deg=-5.5,
+                    max_pitch_deg=8.5,
+                )
+
+            # Seamless handoff inside ~0.9 nm final for 200 ft gate, radar-alt flare & rollout
+            if along_m >= self.HANDOFF_ALONG_M or (est.radar_alt_valid and est.wheel_agl_ft <= 340.0 and along_m > -3500.0):
+                self._subphase = "FINAL_LANDING"
+                self._final_ctrl = ApproachAndLandingController(
+                    airport=self.airport,
+                    runway_end_id=self.runway_end_id,
+                    tecs=self.tecs,
+                    lateral=self.lateral,
+                    approach_mixture=self.approach_mixture,
+                )
+
+        return IlsApproachStatus(
+            subphase=self._subphase,
+            along_m=along_m,
+            cross_m=cross_m,
+            loc_dots=est.ils_loc_dots,
+            gs_dots=est.ils_gs_dots,
+            loc_captured=self._loc_captured,
+            gs_captured=self._gs_captured,
+            wheel_agl_ft=est.wheel_agl_ft,
+            exit_ready=False,
+        )

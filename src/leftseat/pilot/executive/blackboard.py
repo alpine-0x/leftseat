@@ -74,6 +74,28 @@ class PilotBlackboard:
     pattern_downwind_extended: bool = False
     active_waypoint: str = ""
 
+    # Phase 4 Emergency, Sensor-Fault, Glide & Diversion diagnostics (zero-cheat)
+    pitot_fault_detected: bool = False
+    vacuum_fault_detected: bool = False
+    partial_panel_active: bool = False
+    alternator_failed_detected: bool = False
+    electrical_load_shed_active: bool = False
+    inflight_carb_ice_detected: bool = False
+    engine_failure_detected: bool = False
+    engine_restart_attempted: bool = False
+    engine_restarted: bool = False
+    efato_triggered: bool = False
+    efato_turnback_rejected: bool = False
+    emergency_landing_site_id: str | None = None
+    forward_slip_used: bool = False
+    weather_diversion_active: bool = False
+    diversion_airport_icao: str | None = None
+    diversion_runway_id: str | None = None
+    ils_approach_active: bool = False
+    ils_loc_captured: bool = False
+    ils_gs_captured: bool = False
+    glide_footprint_ring: tuple[tuple[float, float], ...] = field(default_factory=tuple)
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

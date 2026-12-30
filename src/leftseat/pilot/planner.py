@@ -1,8 +1,12 @@
-"""Terrain-aware Cross-Country Route, Descent, and Pattern-Entry Planner (Zero-Cheat).
+"""Terrain-aware Cross-Country Route, 2 Hz Glide-Footprint/EFATO & Weather Diversion Planner.
 
 Lives strictly under `leftseat.pilot/` and imports ONLY `leftseat.core`.
-Plans departure -> cruise waypoints -> Top of Descent -> 45-degree destination pattern
-entry using published `Airport` charts and `TerrainGrid` elevation contours.
+Plans:
+- Departure -> cruise waypoints -> Top of Descent -> 45-degree destination pattern entry
+- Continuous 2 Hz Reachable Glide-Footprint & EFATO ("Impossible Turn") energy solver
+  evaluating all known runways + tagged flat emergency fields with wind-adjusted (L/D)_eff
+  and bank-turn altitude loss Delta h_turn(Delta psi)
+- VFR-into-IMC Weather Diversion & ILS alternate selection (e.g. KHAF coastal fog -> KSJC ILS)
 """
 
 from __future__ import annotations
@@ -11,7 +15,11 @@ import math
 from dataclasses import dataclass
 
 from leftseat.core.airport import Airport
+from leftseat.core.bus import FisbMetar
 from leftseat.core.geo import (
+    FT_PER_M,
+    G_MPS2,
+    KT_TO_MPS,
     M_PER_FT,
     bearing_deg,
     distance_m,
@@ -20,7 +28,8 @@ from leftseat.core.geo import (
     heading_to_unit_en,
     wrap_360,
 )
-from leftseat.core.terrain import TerrainGrid
+from leftseat.core.nav import IlsApproach
+from leftseat.core.terrain import EmergencyField, TerrainGrid
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,4 +239,530 @@ def build_flight_plan(
         pattern_entry_lat_deg=entry_lat,
         pattern_entry_lon_deg=entry_lon,
         top_of_descent_dist_m=tod_dist_m,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: 2 Hz Reachable Glide-Footprint & EFATO ("Impossible Turn") Solver
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class GlideCandidate:
+    """Single evaluated emergency landing site (runway end, emergency field, or forward sector)."""
+
+    site_id: str
+    name: str
+    site_type: str  # "RUNWAY", "EMERGENCY_FIELD", "FORWARD_CORRIDOR"
+    airport_icao: str | None
+    runway_end_id: str | None
+    lat_deg: float
+    lon_deg: float
+    elevation_ft: float
+    heading_true_deg: float
+    length_ft: float
+    width_ft: float
+    distance_m: float
+    bearing_true_deg: float
+    turn_angle_deg: float
+    turn_alt_loss_ft: float
+    eff_ld: float
+    height_margin_ft: float
+    reachable: bool
+    is_turnback: bool
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class GlideSolution:
+    """Output of one 2 Hz Glide-Footprint & EFATO energy-margin solve."""
+
+    sim_time_s: float
+    best_candidate: GlideCandidate
+    candidates: tuple[GlideCandidate, ...]
+    turnback_viable: bool
+    turnback_margin_ft: float
+    footprint_ring_latlon: tuple[tuple[float, float], ...]
+
+
+def compute_effective_glide_ratio(
+    bearing_true_deg: float,
+    wind_east_mps: float,
+    wind_north_mps: float,
+    alt_msl_ft: float = 1500.0,
+    oat_c: float = 15.0,
+    flaps_deg: float = 0.0,
+    base_clean_ld: float = 8.4,
+    best_glide_ias_kt: float = 65.0,
+) -> float:
+    """Compute wind- and flap-adjusted effective glide ratio (L/D)_eff along `bearing_true_deg`.
+
+    JSBSim C172P true clean L/D is ~9.76 at 65 KIAS; default `base_clean_ld=8.4`
+    includes a ~14% conservative safety buffer for turbulence, alignment, and flare.
+    """
+    # Flap drag degradation calibrated against JSBSim c172p (9.76 -> 8.32 -> 7.77 -> 7.24)
+    f = max(0.0, min(30.0, flaps_deg))
+    flap_factor = 1.0 - 0.25 * (f / 30.0)
+    ld_still = max(4.5, base_clean_ld * flap_factor)
+
+    h_ft = max(0.0, alt_msl_ft)
+    sigma_isa = max(0.45, (1.0 - 6.8756e-6 * h_ft) ** 4.256)
+    t_isa_k = max(216.65, 288.15 - 0.0019812 * h_ft)
+    t_oat_k = max(200.0, oat_c + 273.15)
+    sigma = max(0.40, min(1.25, sigma_isa * (t_isa_k / t_oat_k)))
+
+    v_tas_mps = (best_glide_ias_kt * KT_TO_MPS) / math.sqrt(sigma)
+    v_sink_mps = v_tas_mps / ld_still
+
+    ue, un = heading_to_unit_en(bearing_true_deg)
+    re, rn = un, -ue
+    w_along = wind_east_mps * ue + wind_north_mps * un
+    w_cross = wind_east_mps * re + wind_north_mps * rn
+    v_air_along = math.sqrt(max(4.0, v_tas_mps * v_tas_mps - w_cross * w_cross))
+    v_ground = max(5.0, v_air_along + w_along)
+    return max(0.8, v_ground / max(0.5, v_sink_mps))
+
+
+def compute_turn_altitude_loss_ft(
+    turn_angle_deg: float,
+    alt_msl_ft: float = 1500.0,
+    oat_c: float = 15.0,
+    bank_deg: float = 30.0,
+    best_glide_ias_kt: float = 65.0,
+    base_clean_ld: float = 8.4,
+) -> float:
+    """Compute realistic altitude loss Delta h_turn(Delta psi) during an emergency gliding turn.
+
+    Includes:
+    - Increased induced-drag sink rate in banked flight (~cos(phi)^-1.5)
+    - Pilot/executive recognition & roll-in lag
+    - Teardrop realignment turn overhead for > 110 deg ("impossible turn") reversals
+    """
+    dpsi = abs(turn_angle_deg)
+    if dpsi < 4.0:
+        return 0.0
+
+    h_ft = max(0.0, alt_msl_ft)
+    sigma_isa = max(0.45, (1.0 - 6.8756e-6 * h_ft) ** 4.256)
+    t_isa_k = max(216.65, 288.15 - 0.0019812 * h_ft)
+    t_oat_k = max(200.0, oat_c + 273.15)
+    sigma = max(0.40, min(1.25, sigma_isa * (t_isa_k / t_oat_k)))
+
+    v_tas_mps = (best_glide_ias_kt * KT_TO_MPS) / math.sqrt(sigma)
+    phi_rad = math.radians(max(15.0, min(42.0, bank_deg)))
+    omega_rad_s = (G_MPS2 * math.tan(phi_rad)) / v_tas_mps
+    v_sink_level_fps = (v_tas_mps / base_clean_ld) * FT_PER_M
+    # Load factor n = 1/cos(phi) increases power-off sink rate by ~n^1.5
+    v_sink_bank_fps = v_sink_level_fps * (1.0 / (math.cos(phi_rad) ** 1.5))
+
+    # For a >110 deg reversal (turnback), aircraft must actually execute a ~220-240 deg
+    # teardrop to re-align with the departure runway centerline, plus ~3.5 s recognition/roll lag.
+    if dpsi >= 110.0:
+        eff_turn_deg = dpsi + 55.0
+        lag_s = 3.5
+    elif dpsi >= 45.0:
+        eff_turn_deg = dpsi + 10.0
+        lag_s = 1.8
+    else:
+        eff_turn_deg = dpsi
+        lag_s = 0.6
+
+    turn_time_s = math.radians(eff_turn_deg) / max(0.03, omega_rad_s)
+    return v_sink_bank_fps * turn_time_s + v_sink_level_fps * lag_s
+
+
+class GlideFootprintSolver:
+    """Continuous 2 Hz Reachable Glide-Footprint & EFATO Energy-Margin Solver (Zero-Cheat).
+
+    Evaluates all published runway ends and tagged flat emergency fields using ONLY
+    charted airport/terrain data and `EstimatedState` (never simulator ground truth).
+    """
+
+    UPDATE_INTERVAL_S = 0.5  # 2 Hz
+    EFATO_LOW_AGL_FT = 700.0
+    TURNBACK_RESERVE_FT = 150.0
+
+    def __init__(
+        self,
+        airports: dict[str, Airport],
+        terrain: TerrainGrid | None = None,
+        base_clean_ld: float = 8.4,
+    ) -> None:
+        self.airports = dict(airports)
+        self.terrain = terrain
+        self.base_clean_ld = base_clean_ld
+        self._last_solve_t: float = -1000.0
+        self.last_solution: GlideSolution | None = None
+
+    def reset(self) -> None:
+        self._last_solve_t = -1000.0
+        self.last_solution = None
+
+    def maybe_update(
+        self,
+        sim_time_s: float,
+        lat_deg: float,
+        lon_deg: float,
+        alt_msl_ft: float,
+        heading_true_deg: float,
+        wind_east_mps: float = 0.0,
+        wind_north_mps: float = 0.0,
+        oat_c: float = 15.0,
+        flaps_deg: float = 0.0,
+        force: bool = False,
+    ) -> GlideSolution:
+        """Run at 2 Hz (or immediately when `force=True`) and cache latest `GlideSolution`."""
+        if (
+            (not force)
+            and self.last_solution is not None
+            and (sim_time_s - self._last_solve_t) < self.UPDATE_INTERVAL_S
+        ):
+            return self.last_solution
+        self._last_solve_t = sim_time_s
+        sol = self.solve(
+            sim_time_s=sim_time_s,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            alt_msl_ft=alt_msl_ft,
+            heading_true_deg=heading_true_deg,
+            wind_east_mps=wind_east_mps,
+            wind_north_mps=wind_north_mps,
+            oat_c=oat_c,
+            flaps_deg=flaps_deg,
+        )
+        self.last_solution = sol
+        return sol
+
+    def solve(
+        self,
+        sim_time_s: float,
+        lat_deg: float,
+        lon_deg: float,
+        alt_msl_ft: float,
+        heading_true_deg: float,
+        wind_east_mps: float = 0.0,
+        wind_north_mps: float = 0.0,
+        oat_c: float = 15.0,
+        flaps_deg: float = 0.0,
+    ) -> GlideSolution:
+        """Evaluate every candidate runway & emergency field plus 360-deg glide footprint ring."""
+        local_terr_ft = (
+            self.terrain.elevation_ft(lat_deg, lon_deg)
+            if self.terrain is not None
+            else min((ap.elevation_ft for ap in self.airports.values()), default=0.0)
+        )
+        agl_ft = max(0.0, alt_msl_ft - local_terr_ft)
+        low_efato_regime = agl_ft < self.EFATO_LOW_AGL_FT
+
+        evaluated: list[GlideCandidate] = []
+        best_turnback_margin = -9999.0
+
+        def _eval_site(
+            site_id: str,
+            name: str,
+            site_type: str,
+            airport_icao: str | None,
+            runway_end_id: str | None,
+            t_lat: float,
+            t_lon: float,
+            elev_ft: float,
+            site_hdg: float,
+            length_ft: float,
+            width_ft: float,
+        ) -> None:
+            nonlocal best_turnback_margin
+            d_m = distance_m(lat_deg, lon_deg, t_lat, t_lon)
+            if d_m > 45000.0:
+                return
+            brg = bearing_deg(lat_deg, lon_deg, t_lat, t_lon) if d_m > 5.0 else heading_true_deg
+            turn_deg = abs(heading_diff_deg(brg, heading_true_deg))
+            # Alignment turn at destination if approach bearing differs strongly from runway axis
+            align_deg = abs(heading_diff_deg(site_hdg, brg))
+            eff_turn_deg = turn_deg + (0.35 * align_deg if d_m < 4000.0 else 0.20 * align_deg)
+            is_turnback = turn_deg >= 110.0
+
+            turn_loss_ft = compute_turn_altitude_loss_ft(
+                eff_turn_deg,
+                alt_msl_ft=alt_msl_ft,
+                oat_c=oat_c,
+                bank_deg=30.0,
+                base_clean_ld=self.base_clean_ld,
+            )
+            eff_ld = compute_effective_glide_ratio(
+                bearing_true_deg=brg,
+                wind_east_mps=wind_east_mps,
+                wind_north_mps=wind_north_mps,
+                alt_msl_ft=alt_msl_ft,
+                oat_c=oat_c,
+                flaps_deg=0.0,  # Clean glide during cruise/enroute glide
+                base_clean_ld=self.base_clean_ld,
+            )
+            glide_req_ft = (d_m * FT_PER_M) / eff_ld
+            h_avail_ft = alt_msl_ft - elev_ft
+            margin_ft = h_avail_ft - turn_loss_ft - glide_req_ft
+
+            if is_turnback and site_type == "RUNWAY":
+                best_turnback_margin = max(best_turnback_margin, margin_ft)
+
+            # Strict EFATO ("Impossible Turn") energy guard:
+            # Below 700 ft AGL, reject turnbacks or >60 deg turns that risk stall/spin!
+            if low_efato_regime and (is_turnback or turn_deg > 60.0):
+                reachable = False
+            elif is_turnback:
+                reachable = margin_ft >= self.TURNBACK_RESERVE_FT
+            else:
+                reachable = margin_ft >= 0.0
+
+            # Wind alignment bonus (prefer landing into headwind)
+            ue, un = heading_to_unit_en(site_hdg)
+            headwind_mps = -(wind_east_mps * ue + wind_north_mps * un)
+
+            # Composite ranking score (higher is better)
+            if not reachable:
+                score = -10000.0 + margin_ft
+            else:
+                type_bonus = 600.0 if site_type == "RUNWAY" else (250.0 if site_type == "EMERGENCY_FIELD" else 0.0)
+                margin_score = min(500.0, margin_ft)
+                len_score = min(220.0, length_ft * 0.05)
+                align_penalty = 1.6 * turn_deg + 1.2 * align_deg
+                hw_bonus = 12.0 * headwind_mps
+                score = type_bonus + margin_score + len_score + hw_bonus - align_penalty
+
+            evaluated.append(
+                GlideCandidate(
+                    site_id=site_id,
+                    name=name,
+                    site_type=site_type,
+                    airport_icao=airport_icao,
+                    runway_end_id=runway_end_id,
+                    lat_deg=t_lat,
+                    lon_deg=t_lon,
+                    elevation_ft=elev_ft,
+                    heading_true_deg=site_hdg,
+                    length_ft=length_ft,
+                    width_ft=width_ft,
+                    distance_m=d_m,
+                    bearing_true_deg=brg,
+                    turn_angle_deg=turn_deg,
+                    turn_alt_loss_ft=turn_loss_ft,
+                    eff_ld=eff_ld,
+                    height_margin_ft=margin_ft,
+                    reachable=reachable,
+                    is_turnback=is_turnback,
+                    score=score,
+                )
+            )
+
+        # 1. All published airport runway ends
+        for ap in self.airports.values():
+            for rwy in ap.runways.values():
+                for thr in (rwy.end_a, rwy.end_b):
+                    _eval_site(
+                        site_id=f"{ap.icao}_RWY_{thr.id}",
+                        name=f"{ap.icao} Runway {thr.id}",
+                        site_type="RUNWAY",
+                        airport_icao=ap.icao,
+                        runway_end_id=thr.id,
+                        t_lat=thr.lat_deg,
+                        t_lon=thr.lon_deg,
+                        elev_ft=thr.elevation_ft,
+                        site_hdg=thr.heading_true_deg,
+                        length_ft=rwy.length_ft,
+                        width_ft=rwy.width_ft,
+                    )
+
+        # 2. All tagged flat emergency fields (evaluate approach end in both directions)
+        if self.terrain is not None:
+            for ef in self.terrain.emergency_fields:
+                half_len_m = 0.35 * ef.length_ft * M_PER_FT
+                for suffix, hdg in (("A", ef.heading_true_deg), ("B", wrap_360(ef.heading_true_deg + 180.0))):
+                    ue, un = heading_to_unit_en(hdg)
+                    # Approach-end touchdown threshold of the emergency strip
+                    entry_lat, entry_lon = enu_to_latlon(
+                        -half_len_m * ue, -half_len_m * un, ef.lat_deg, ef.lon_deg
+                    )
+                    _eval_site(
+                        site_id=f"{ef.id}_{suffix}",
+                        name=ef.name,
+                        site_type="EMERGENCY_FIELD",
+                        airport_icao=None,
+                        runway_end_id=None,
+                        t_lat=entry_lat,
+                        t_lon=entry_lon,
+                        elev_ft=ef.elevation_ft,
+                        site_hdg=hdg,
+                        length_ft=ef.length_ft,
+                        width_ft=ef.width_ft,
+                    )
+
+        # 3. Always include a guaranteed-safe Straight-Ahead Forward Emergency Corridor fallback
+        fwd_ld = compute_effective_glide_ratio(
+            heading_true_deg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
+        )
+        fwd_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72))
+        ue_f, un_f = heading_to_unit_en(heading_true_deg)
+        fwd_lat, fwd_lon = enu_to_latlon(fwd_dist_m * ue_f, fwd_dist_m * un_f, lat_deg, lon_deg)
+        fwd_elev_ft = (
+            self.terrain.elevation_ft(fwd_lat, fwd_lon) if self.terrain is not None else local_terr_ft
+        )
+        fwd_margin_ft = max(0.0, (alt_msl_ft - fwd_elev_ft) - (fwd_dist_m * FT_PER_M) / fwd_ld)
+        forward_fallback = GlideCandidate(
+            site_id="FORWARD_SECTOR",
+            name="Straight-Ahead Forced Landing Sector",
+            site_type="FORWARD_CORRIDOR",
+            airport_icao=None,
+            runway_end_id=None,
+            lat_deg=fwd_lat,
+            lon_deg=fwd_lon,
+            elevation_ft=fwd_elev_ft,
+            heading_true_deg=heading_true_deg,
+            length_ft=1800.0,
+            width_ft=150.0,
+            distance_m=fwd_dist_m,
+            bearing_true_deg=heading_true_deg,
+            turn_angle_deg=0.0,
+            turn_alt_loss_ft=0.0,
+            eff_ld=fwd_ld,
+            height_margin_ft=fwd_margin_ft,
+            reachable=True,
+            is_turnback=False,
+            score=50.0 + min(200.0, fwd_margin_ft),
+        )
+        evaluated.append(forward_fallback)
+
+        evaluated.sort(key=lambda c: c.score, reverse=True)
+        best = evaluated[0]
+
+        # 4. Compute 24-azimuth 360-degree reachable glide-footprint polygon (for Phase 5 3D ribbon)
+        ring: list[tuple[float, float]] = []
+        for idx in range(24):
+            az = idx * 15.0
+            dpsi = abs(heading_diff_deg(az, heading_true_deg))
+            t_loss = compute_turn_altitude_loss_ft(
+                dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
+            )
+            ld_az = compute_effective_glide_ratio(
+                az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
+            )
+            h_rem_ft = max(0.0, agl_ft - t_loss)
+            r_m = (h_rem_ft * M_PER_FT) * ld_az
+            ue_a, un_a = heading_to_unit_en(az)
+            rlat, rlon = enu_to_latlon(r_m * ue_a, r_m * un_a, lat_deg, lon_deg)
+            ring.append((rlat, rlon))
+
+        turnback_viable = (not low_efato_regime) and (best_turnback_margin >= self.TURNBACK_RESERVE_FT)
+        return GlideSolution(
+            sim_time_s=sim_time_s,
+            best_candidate=best,
+            candidates=tuple(evaluated[:8]),
+            turnback_viable=turnback_viable,
+            turnback_margin_ft=best_turnback_margin if best_turnback_margin > -9000.0 else -999.0,
+            footprint_ring_latlon=tuple(ring),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: VFR-into-IMC Weather Diversion & Alternate Selection
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class DiversionPlan:
+    """Alternate airport & ILS/VFR approach diversion plan."""
+
+    reason: str
+    alternate_airport: Airport
+    runway_end_id: str
+    ils: IlsApproach | None
+    iaf_lat_deg: float
+    iaf_lon_deg: float
+    iaf_alt_msl_ft: float
+    course_true_deg: float
+    distance_m: float
+
+
+def is_metar_imc(metar: FisbMetar | None) -> bool:
+    """FAA Basic VFR minimums check: IMC if ceiling < 1,000 ft AGL or visibility < 3.0 SM."""
+    if metar is None:
+        return False
+    return (metar.ceiling_agl_ft < 1000.0) or (metar.visibility_sm < 3.0)
+
+
+def select_weather_diversion_alternate(
+    lat_deg: float,
+    lon_deg: float,
+    airports: dict[str, Airport],
+    exclude_icaos: set[str] | None = None,
+    wind_from_true_deg: float = 310.0,
+    terrain: TerrainGrid | None = None,
+    reason: str = "VFR_INTO_IMC",
+    require_ils: bool = True,
+) -> DiversionPlan:
+    """Select optimal ILS-equipped (or nearest VFR) diversion alternate & compute IAF."""
+    excluded = {c.upper() for c in (exclude_icaos or set())}
+    best_tuple: tuple[float, Airport, str, IlsApproach | None] | None = None
+
+    for ap in airports.values():
+        if ap.icao.upper() in excluded:
+            continue
+        d_m = distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
+        for rwy in ap.runways.values():
+            for thr in (rwy.end_a, rwy.end_b):
+                if require_ils and thr.ils is None:
+                    continue
+                hw = math.cos(math.radians(heading_diff_deg(wind_from_true_deg, thr.heading_true_deg)))
+                # Score: strongly prefer ILS + close distance + long runway + headwind
+                ils_bonus = 50000.0 if thr.ils is not None else 0.0
+                len_bonus = min(4000.0, rwy.length_ft * 0.35)
+                hw_bonus = 1800.0 * hw
+                # Prefer primary left/right runway (e.g. 30L over 30R when equal)
+                primary_bonus = 200.0 if thr.id.endswith("L") else 0.0
+                score = ils_bonus + len_bonus + hw_bonus + primary_bonus - d_m
+                if best_tuple is None or score > best_tuple[0]:
+                    best_tuple = (score, ap, thr.id, thr.ils)
+
+    if best_tuple is None:
+        if require_ils:
+            # Fallback to nearest airport even without ILS if catalog has no ILS airports
+            return select_weather_diversion_alternate(
+                lat_deg=lat_deg,
+                lon_deg=lon_deg,
+                airports=airports,
+                exclude_icaos=exclude_icaos,
+                wind_from_true_deg=wind_from_true_deg,
+                terrain=terrain,
+                reason=reason,
+                require_ils=False,
+            )
+        ap = next(iter(airports.values()))
+        rwy_id = choose_best_runway_for_wind(ap, wind_from_true_deg)
+        _, thr, _ = ap.get_runway_by_end(rwy_id)
+        best_tuple = (0.0, ap, rwy_id, thr.ils)
+
+    _, alt_ap, rwy_id, ils = best_tuple
+    rwy_obj, thr, _ = alt_ap.get_runway_by_end(rwy_id)
+
+    # Place Initial Approach Fix (IAF) 6.0 nm (11,112 m) out along extended localizer course
+    iaf_dist_m = 10500.0 if ils is not None else 4000.0
+    iaf_e, iaf_n = rwy_obj.enu_from_local(
+        rwy_id, -iaf_dist_m, 0.0, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg
+    )
+    iaf_lat, iaf_lon = alt_ap.enu_to_latlon(iaf_e, iaf_n)
+
+    # Intercept altitude slightly below 3.0 deg glideslope at 5.7 nm (~1,800 ft AGL), terrain-cleared
+    gs_deg = ils.glideslope_deg if ils is not None else 3.0
+    gs_alt_at_iaf = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
+    iaf_alt = max(thr.elevation_ft + 1600.0, min(thr.elevation_ft + 2200.0, gs_alt_at_iaf - 80.0))
+    if terrain is not None:
+        iaf_terr = terrain.elevation_ft(iaf_lat, iaf_lon)
+        iaf_alt = max(iaf_alt, iaf_terr + 800.0)
+
+    return DiversionPlan(
+        reason=reason,
+        alternate_airport=alt_ap,
+        runway_end_id=rwy_id,
+        ils=ils,
+        iaf_lat_deg=iaf_lat,
+        iaf_lon_deg=iaf_lon,
+        iaf_alt_msl_ft=iaf_alt,
+        course_true_deg=thr.heading_true_deg,
+        distance_m=distance_m(lat_deg, lon_deg, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg),
     )

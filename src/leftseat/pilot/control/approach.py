@@ -273,10 +273,10 @@ class ApproachAndLandingController:
                 n1=self._n1,
                 e2=self._e2,
                 n2=self._n2,
-                l1_period_s=17.0,
-                l1_damping=0.90,
-                min_l1_m=115.0,
-                max_bank_deg=18.0,
+                l1_period_s=25.0 if est.partial_panel_active else 17.0,
+                l1_damping=0.95 if est.partial_panel_active else 0.90,
+                min_l1_m=170.0 if est.partial_panel_active else 115.0,
+                max_bank_deg=10.0 if est.partial_panel_active else 18.0,
             )
 
         # --- LONGITUDINAL CONTROL: TECS on Final vs Radar-Altimeter Exponential Flare ---
@@ -388,6 +388,21 @@ class ApproachAndLandingController:
             target_bank = bank_cmd_deg
             target_rud = rud_decrab
 
+        if est.partial_panel_active:
+            # Under failed vacuum gyros, keep flare wings-level via smooth Turn-Coordinator
+            # loop with gentle crosswind-free rudder alignment (avoids dihedral roll coupling!).
+            pp_bank = max(-3.0, min(3.0, ff_bank_deg - 0.18 * cross_m - 0.45 * cross_vel_mps))
+            pp_rud = max(-0.35, min(0.35, 0.06 * crab_err_deg - 0.065 * est.yaw_rate_dps))
+            self.lateral.apply_bank_and_yaw(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                bank_cmd_deg=pp_bank,
+                max_bank_deg=4.0,
+                rudder_override=pp_rud,
+            )
+            return
+
         # Inner roll loop with integrator eliminates steady-state roll error under strong rudder slip
         roll_err = target_bank - est.roll_deg
         self._decrab_ail_int = max(
@@ -453,8 +468,19 @@ class ApproachAndLandingController:
 
         # Inner pitch PI+D loop eliminates steady-state droop as airspeed bleeds at idle power
         pitch_err = pitch_cmd - est.pitch_deg
-        self._flare_ele_int = max(-0.20, min(0.50, self._flare_ele_int + 0.075 * pitch_err * dt))
-        ele_cmd = 0.085 * pitch_err - 0.022 * est.pitch_rate_dps + self._flare_ele_int
+        if est.partial_panel_active:
+            # Smooth, PIO-proof partial-panel flare: gentle monotonic back-pressure driven by
+            # radar-altimeter height & sink rate (never push nose-down elevator during flare!).
+            self._flare_ele_int = max(0.0, min(0.30, self._flare_ele_int + 0.00018 * vs_err_fpm * dt))
+            ele_ff = 0.03 + 0.21 * alpha_ff
+            ele_cmd = ele_ff + 0.00024 * vs_err_fpm + self._flare_ele_int
+            if est.stall_warning:
+                ele_cmd = min(ele_cmd, 0.12)
+            actuators.elevator = max(-0.02, min(0.38, ele_cmd))
+            return
+        else:
+            self._flare_ele_int = max(-0.20, min(0.50, self._flare_ele_int + 0.075 * pitch_err * dt))
+            ele_cmd = 0.085 * pitch_err - 0.022 * est.pitch_rate_dps + self._flare_ele_int
         actuators.elevator = max(-0.45, min(0.85, ele_cmd))
 
     def _step_go_around(

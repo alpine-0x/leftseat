@@ -162,6 +162,8 @@ class CheckrideExaminer:
         destination_runway_id: str | None = None,
         destination_parking_id: str | None = None,
         require_high_da_leaning: bool = True,
+        emergency_mode: bool = False,
+        alternate_airports: dict[str, Airport] | None = None,
     ) -> None:
         self.airport = airport
         self.dest_airport = destination_airport or airport
@@ -175,6 +177,8 @@ class CheckrideExaminer:
         self.cruise_heading_true_deg = cruise_heading_true_deg
         self.require_gate_to_gate = require_gate_to_gate
         self.require_high_da_leaning = require_high_da_leaning
+        self.emergency_mode = emergency_mode
+        self.alternate_airports = dict(alternate_airports) if alternate_airports else {}
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -408,12 +412,62 @@ class CheckrideExaminer:
             and (not is_taxi_phase)
         ):
             sink_fpm = max(0.0, -min(self._prev_vs_fpm, truth.vertical_speed_fpm))
-            crab_deg = abs(heading_diff_deg(truth.heading_true_deg, self.rwy_thr.heading_true_deg))
+            td_rwy = self.runway
+            td_thr = self.rwy_thr
+            td_rwy_id = self.target_runway_id
+            td_along = along_m
+            td_cross = cross_m
+
+            # If alternate airports were registered (e.g. weather diversion or emergency runway glide),
+            # match whichever published runway the aircraft actually touched down on!
+            on_runway = (-5.0 <= td_along <= td_rwy.length_m) and (
+                abs(td_cross) <= td_rwy.width_m * 0.5
+            )
+            if (not on_runway) and self.alternate_airports:
+                for alt_ap in self.alternate_airports.values():
+                    if distance_m(truth.lat_deg, truth.lon_deg, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg) > 6000.0:
+                        continue
+                    for rwy_cand in alt_ap.runways.values():
+                        for thr_cand in (rwy_cand.end_a, rwy_cand.end_b):
+                            if abs(heading_diff_deg(truth.heading_true_deg, thr_cand.heading_true_deg)) > 60.0:
+                                continue
+                            al_c, cr_c = rwy_cand.local_frame(
+                                thr_cand.id,
+                                truth.lat_deg,
+                                truth.lon_deg,
+                                alt_ap.ref_lat_deg,
+                                alt_ap.ref_lon_deg,
+                            )
+                            if (-10.0 <= al_c <= rwy_cand.length_m) and (abs(cr_c) <= rwy_cand.width_m * 0.5 + 2.0):
+                                td_rwy = rwy_cand
+                                td_thr = thr_cand
+                                td_rwy_id = thr_cand.id
+                                td_along = al_c
+                                td_cross = cr_c
+                                on_runway = True
+                                self.dest_airport = alt_ap
+                                self.target_runway_id = thr_cand.id
+                                self.runway = rwy_cand
+                                self.rwy_thr = thr_cand
+                                self._thr_e, self._thr_n = alt_ap.latlon_to_enu(
+                                    thr_cand.lat_deg, thr_cand.lon_deg
+                                )
+                                self._rwy_ue, self._rwy_un = heading_to_unit_en(thr_cand.heading_true_deg)
+                                self._rwy_re, self._rwy_rn = self._rwy_un, -self._rwy_ue
+                                along_m = al_c
+                                cross_m = cr_c
+                                break
+                        if on_runway:
+                            break
+                    if on_runway:
+                        break
+
+            crab_deg = abs(heading_diff_deg(truth.heading_true_deg, td_thr.heading_true_deg))
             td = TouchdownRecord(
                 sim_time_s=t,
-                runway_end_id=self.target_runway_id,
-                along_m=along_m,
-                cross_m=cross_m,
+                runway_end_id=td_rwy_id if on_runway else "OFF_FIELD",
+                along_m=td_along,
+                cross_m=td_cross,
                 sink_rate_fpm=sink_fpm,
                 crab_deg=crab_deg,
                 ias_kt=truth.ias_true_kt,
@@ -423,31 +477,31 @@ class CheckrideExaminer:
             )
             m.touchdowns.append(td)
 
-            on_runway = (-5.0 <= along_m <= self.runway.length_m) and (
-                abs(cross_m) <= self.runway.width_m * 0.5
-            )
             if on_runway:
                 m.landed_on_runway = True
 
-            # Only grade the primary touchdown (first contact) + any severe bounce exceedance
-            first_third_m = self.runway.length_m / 3.0
-            if len(m.touchdowns) == 1:
-                if along_m < 0.0 or along_m > first_third_m:
+            is_emergency_off_field = self.emergency_mode and (not on_runway)
+            is_dead_stick_phase = self.emergency_mode and pilot_phase in ("EFATOForcedLanding", "EngineOutGlide")
+
+            # Grade primary touchdown precision (for paved runway landings) & survivable sink rate
+            first_third_m = td_rwy.length_m / 3.0
+            if len(m.touchdowns) == 1 and not is_emergency_off_field and not is_dead_stick_phase:
+                if td_along < 0.0 or td_along > first_third_m:
                     self._add_violation(
                         "TOUCHDOWN_ZONE_MISSED",
                         "FAIL",
                         t,
-                        f"Touchdown at {along_m:.1f}m outside first third [0, {first_third_m:.1f}]m",
-                        along_m,
+                        f"Touchdown at {td_along:.1f}m outside first third [0, {first_third_m:.1f}]m",
+                        td_along,
                         first_third_m,
                     )
-                if abs(cross_m) >= self.MAX_TOUCHDOWN_CROSS_M:
+                if abs(td_cross) >= self.MAX_TOUCHDOWN_CROSS_M:
                     self._add_violation(
                         "TOUCHDOWN_CENTERLINE_OFFSET",
                         "FAIL",
                         t,
-                        f"Touchdown centerline offset {abs(cross_m):.2f}m >= {self.MAX_TOUCHDOWN_CROSS_M:.1f}m",
-                        abs(cross_m),
+                        f"Touchdown centerline offset {abs(td_cross):.2f}m >= {self.MAX_TOUCHDOWN_CROSS_M:.1f}m",
+                        abs(td_cross),
                         self.MAX_TOUCHDOWN_CROSS_M,
                     )
                 if crab_deg >= self.MAX_TOUCHDOWN_CRAB_DEG:
@@ -459,14 +513,15 @@ class CheckrideExaminer:
                         crab_deg,
                         self.MAX_TOUCHDOWN_CRAB_DEG,
                     )
-            if sink_fpm >= self.MAX_TOUCHDOWN_SINK_FPM:
+            sink_limit = 380.0 if (is_emergency_off_field or is_dead_stick_phase) else self.MAX_TOUCHDOWN_SINK_FPM
+            if sink_fpm >= sink_limit:
                 self._add_violation(
                     "HARD_LANDING",
                     "FAIL",
                     t,
-                    f"Touchdown sink rate {sink_fpm:.1f} fpm >= {self.MAX_TOUCHDOWN_SINK_FPM:.0f} fpm",
+                    f"Touchdown sink rate {sink_fpm:.1f} fpm >= {sink_limit:.0f} fpm",
                     sink_fpm,
-                    self.MAX_TOUCHDOWN_SINK_FPM,
+                    sink_limit,
                 )
 
         # Rollout runway containment & exit tracking (covers high-speed rollout before phase switch too)

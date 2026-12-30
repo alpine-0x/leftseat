@@ -177,31 +177,55 @@ class TECSController:
 
         # Convert balance error (rad) -> pitch angle command (deg) with anti-windup integrator
         rad_to_deg = 57.2957795
-        pitch_p_deg = 0.85 * bdot_err * rad_to_deg
-        pitch_raw = self._pitch_int_deg + pitch_p_deg
+        if est.partial_panel_active:
+            # Partial-panel pitch stabilization: gently damped gains avoid exciting
+            # phugoid modes against baro/VSI lag while holding tight IAS & altitude.
+            pitch_p_deg = 0.45 * bdot_err * rad_to_deg
+            pitch_raw = self._pitch_int_deg + pitch_p_deg
+            if est.stall_warning:
+                pitch_raw = min(pitch_raw, 0.0)
+            pitch_cmd_deg = max(min_pitch_deg, min(max_pitch_deg, pitch_raw))
 
-        # Soft stall-horn nose-down override
-        if est.stall_warning:
-            pitch_raw = min(pitch_raw, 1.0)
+            at_p_hi = pitch_cmd_deg >= max_pitch_deg - 0.05 and bdot_err > 0.0
+            at_p_lo = pitch_cmd_deg <= min_pitch_deg + 0.05 and bdot_err < 0.0
+            if not at_p_hi and not at_p_lo:
+                k_i_pitch = 0.42 if (engine_out or underspeed) else 0.28
+                self._pitch_int_deg = max(
+                    min_pitch_deg,
+                    min(max_pitch_deg, self._pitch_int_deg + k_i_pitch * bdot_err * rad_to_deg * dt),
+                )
 
-        pitch_cmd_deg = max(min_pitch_deg, min(max_pitch_deg, pitch_raw))
+            pitch_err_deg = pitch_cmd_deg - est.pitch_deg
+            # Use zero-lag longitudinal acceleration (ias_dot) as additional pitch-rate damping
+            ele_cmd = 0.022 * pitch_err_deg - 0.010 * est.pitch_rate_dps + 0.020 * est.ias_dot_mps2
+            ele_cmd = max(-0.55, min(0.55, ele_cmd))
+            self._ele_trim = max(-0.55, min(0.55, self._ele_trim + 0.30 * ele_cmd * dt))
+        else:
+            pitch_p_deg = 0.85 * bdot_err * rad_to_deg
+            pitch_raw = self._pitch_int_deg + pitch_p_deg
 
-        at_p_hi = pitch_cmd_deg >= max_pitch_deg - 0.05 and bdot_err > 0.0
-        at_p_lo = pitch_cmd_deg <= min_pitch_deg + 0.05 and bdot_err < 0.0
-        if not at_p_hi and not at_p_lo:
-            k_i_pitch = 0.72 if (engine_out or underspeed) else 0.42
-            self._pitch_int_deg = max(
-                min_pitch_deg,
-                min(max_pitch_deg, self._pitch_int_deg + k_i_pitch * bdot_err * rad_to_deg * dt),
-            )
+            # Soft stall-horn nose-down override
+            if est.stall_warning:
+                pitch_raw = min(pitch_raw, 1.0)
 
-        # 6. Inner Pitch Attitude PD Loop + Auto-Trim -> Elevator
-        pitch_err_deg = pitch_cmd_deg - est.pitch_deg
-        ele_cmd = 0.056 * pitch_err_deg - 0.017 * est.pitch_rate_dps
-        ele_cmd = max(-0.80, min(0.80, ele_cmd))
+            pitch_cmd_deg = max(min_pitch_deg, min(max_pitch_deg, pitch_raw))
 
-        # Smoothly offload steady elevator deflection onto pitch trim tab
-        self._ele_trim = max(-0.55, min(0.55, self._ele_trim + 0.22 * ele_cmd * dt))
+            at_p_hi = pitch_cmd_deg >= max_pitch_deg - 0.05 and bdot_err > 0.0
+            at_p_lo = pitch_cmd_deg <= min_pitch_deg + 0.05 and bdot_err < 0.0
+            if not at_p_hi and not at_p_lo:
+                k_i_pitch = 0.72 if (engine_out or underspeed) else 0.42
+                self._pitch_int_deg = max(
+                    min_pitch_deg,
+                    min(max_pitch_deg, self._pitch_int_deg + k_i_pitch * bdot_err * rad_to_deg * dt),
+                )
+
+            # 6. Inner Pitch Attitude PD Loop + Auto-Trim -> Elevator
+            pitch_err_deg = pitch_cmd_deg - est.pitch_deg
+            ele_cmd = 0.056 * pitch_err_deg - 0.017 * est.pitch_rate_dps
+            ele_cmd = max(-0.80, min(0.80, ele_cmd))
+
+            # Smoothly offload steady elevator deflection onto pitch trim tab
+            self._ele_trim = max(-0.55, min(0.55, self._ele_trim + 0.22 * ele_cmd * dt))
 
         actuators.throttle = thr_cmd
         actuators.elevator = ele_cmd

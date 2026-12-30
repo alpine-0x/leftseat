@@ -48,21 +48,50 @@ class L1LateralController:
         max_bank_deg: float = 25.0,
         rudder_override: float | None = None,
     ) -> tuple[float, float]:
-        """Track `bank_cmd_deg` with aileron and keep turn coordinated with rudder."""
+        """Track `bank_cmd_deg` with aileron and keep turn coordinated with rudder.
+
+        Under `partial_panel_active` (vacuum AI failed), seamlessly switches inner
+        aileron stabilization to direct 28V DC Electric Turn-Coordinator rate control
+        (standard-rate turns capped at <= 16 deg bank, exploiting the canted TC's
+        zero-lag roll-rate lead).
+        """
         dt = max(1e-4, dt)
-        phi_cmd = max(-max_bank_deg, min(max_bank_deg, bank_cmd_deg))
-        roll_err = phi_cmd - est.roll_deg
+        if est.partial_panel_active and not est.weight_on_wheels:
+            eff_max_bank = min(max_bank_deg, 15.0)
+            phi_cmd = max(-eff_max_bank, min(eff_max_bank, bank_cmd_deg))
+            v_mps = max(24.0, est.ias_mps, est.groundspeed_mps)
+            omega_cmd_dps = math.degrees(G_MPS2 * math.tan(math.radians(phi_cmd)) / v_mps)
+            omega_cmd_dps = max(-3.2, min(3.2, omega_cmd_dps))
+            # Smoothly filtered turn-coordinator bank estimate + dihedral-friendly gentle aileron
+            # (no lagged derivative on aileron; yaw damper on rudder kills Dutch roll cleanly!)
+            omega_meas_dps = math.degrees(G_MPS2 * math.tan(math.radians(est.roll_deg)) / v_mps)
+            omega_err = omega_cmd_dps - omega_meas_dps
+            if abs(omega_err) < 3.5:
+                self._roll_int = max(-0.12, min(0.12, self._roll_int + 0.010 * omega_err * dt))
+            ail_cmd = 0.022 * omega_err + self._roll_int
+            ail_cmd = max(-0.22, min(0.22, ail_cmd))
+            actuators.aileron = ail_cmd
+        else:
+            omega_cmd_dps = 0.0
+            phi_cmd = max(-max_bank_deg, min(max_bank_deg, bank_cmd_deg))
+            roll_err = phi_cmd - est.roll_deg
 
-        # Gentle integrator trims out prop-torque / P-factor left-rolling tendency
-        if abs(roll_err) < 12.0:
-            self._roll_int = max(-0.18, min(0.18, self._roll_int + 0.004 * roll_err * dt))
+            # Gentle integrator trims out prop-torque / P-factor left-rolling tendency
+            if abs(roll_err) < 12.0:
+                self._roll_int = max(-0.18, min(0.18, self._roll_int + 0.004 * roll_err * dt))
 
-        ail_cmd = 0.036 * roll_err - 0.011 * est.roll_rate_dps + self._roll_int
-        ail_cmd = max(-0.80, min(0.80, ail_cmd))
-        actuators.aileron = ail_cmd
+            ail_cmd = 0.036 * roll_err - 0.011 * est.roll_rate_dps + self._roll_int
+            ail_cmd = max(-0.80, min(0.80, ail_cmd))
+            actuators.aileron = ail_cmd
 
         if rudder_override is not None:
             rud_cmd = max(-1.0, min(1.0, rudder_override))
+        elif est.partial_panel_active and not est.weight_on_wheels:
+            # Active Turn-Coordinator Yaw Damper + gentle slip-ball trim kills Dutch roll dead!
+            self._yaw_int = max(-0.22, min(0.22, self._yaw_int + 0.12 * est.slip_ball_norm * dt))
+            yd_term = 0.055 * (omega_cmd_dps - est.yaw_rate_dps)
+            rud_cmd = 0.25 * est.slip_ball_norm + self._yaw_int + yd_term + 0.18 * ail_cmd
+            rud_cmd = max(-0.65, min(0.65, rud_cmd))
         else:
             # "Step on the ball": slip_ball_norm > 0 (ball right) => +rudder (right)
             self._yaw_int = max(-0.22, min(0.22, self._yaw_int + 0.25 * est.slip_ball_norm * dt))

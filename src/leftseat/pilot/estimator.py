@@ -1,9 +1,17 @@
-"""Zero-cheat 60 Hz avionics state estimator for the LeftSeat autonomy stack.
+"""Zero-cheat 60 Hz avionics state estimator & fault-isolating voter for LeftSeat.
 
 Consumes ONLY `AvionicsSensorBus` and published `Airport` chart parameters.
 Fuses 10 Hz noisy WAAS GPS with 60 Hz dead-reckoning for sub-meter taxi precision,
 extracts low-lag vertical speed from baro/radar altimeters for TECS & flare,
-and estimates local wind from FIS-B METAR and in-flight air/ground velocity triangles.
+estimates local wind from FIS-B METAR and in-flight air/ground velocity triangles,
+and runs independent physical fault-isolation voters for:
+- `PITOT_BLOCKED`: cross-checks pitot IAS against aerodynamic model V_aero(RPM, theta,
+  flaps, hdot) and GPS-minus-wind airspeed; flags blockage > 10 kt, recommends Pitot
+  Heat ON, and seamlessly hands speed control over to synthetic IAS until thawed.
+- `VACUUM_GYRO_FAILED`: cross-checks vacuum suction (< 3.5 inHg) and vacuum AI/DG rates
+  against the 28V DC electric Turn Coordinator and GPS track; seamlessly switches inner
+  pitch/roll/heading loops to partial-panel estimation (electric TC roll, TC+GPS-wind
+  heading, and flight-path + trim-alpha pitch).
 """
 
 from __future__ import annotations
@@ -14,6 +22,7 @@ from dataclasses import dataclass
 from leftseat.core.airport import Airport
 from leftseat.core.bus import AvionicsSensorBus
 from leftseat.core.geo import (
+    G_MPS2,
     KT_TO_MPS,
     M_PER_FT,
     MPS_TO_KT,
@@ -22,6 +31,80 @@ from leftseat.core.geo import (
     wind_from_to_ne_fps,
     wrap_360,
 )
+
+
+def _flap_alpha_shift_deg(flaps_deg: float) -> float:
+    """Calibrated JSBSim C172P trim angle-of-attack shift vs flap deflection (0..30 deg)."""
+    f = max(0.0, min(30.0, flaps_deg))
+    if f <= 10.0:
+        return -1.89 * (f / 10.0)
+    if f <= 20.0:
+        return -1.89 - 1.05 * ((f - 10.0) / 10.0)
+    return -2.94 - 0.51 * ((f - 20.0) / 10.0)
+
+
+def c172p_trim_alpha_deg(ias_kt: float, flaps_deg: float, roll_deg: float = 0.0) -> float:
+    """Calibrated C172P steady 1G/banked trim angle of attack alpha(IAS, flaps, bank)."""
+    v = max(44.0, min(160.0, ias_kt))
+    cos_phi = max(0.55, math.cos(math.radians(max(-55.0, min(55.0, roll_deg)))))
+    alpha = -3.26 + 8.77 / (((v / 65.0) ** 2) * cos_phi) + _flap_alpha_shift_deg(flaps_deg)
+    return max(-3.5, min(14.5, alpha))
+
+
+def c172p_aero_model_ias_kt(
+    rpm: float,
+    pitch_deg: float,
+    roll_deg: float,
+    flaps_deg: float,
+    vs_mps: float,
+    sigma: float,
+    attitude_valid: bool = True,
+    ref_v_mps: float = 38.0,
+) -> float:
+    """Aerodynamic model airspeed estimate V_aero(RPM, theta, flaps, hdot) in KIAS.
+
+    Combines:
+    1. Power-glide energy polar (independent of vacuum gyros — works even in dual failure).
+    2. Lift-trim AoA inversion from pitch minus flight-path angle (when attitude gyro valid).
+    """
+    f = max(0.0, min(30.0, flaps_deg))
+    vs_fpm = vs_mps * (60.0 / M_PER_FT)
+    sig = max(0.45, min(1.20, sigma))
+
+    # 1. Steady power-glide polar estimate (RPM + climb/sink rate + flaps)
+    # Calibrated on JSBSim c172p:
+    # - Idle/stopped engine clean glide (-720 fpm) -> ~65 kt; steeper sink -> faster IAS
+    # - Level cruise clean: 1930 RPM -> 75 kt, 2065 RPM -> 90 kt, 2200 RPM -> 102 kt
+    if rpm < 950.0:
+        # Engine-out / idle glide polar: steeper descent than nominal -720 fpm means faster IAS
+        nominal_sink = -720.0 - 8.2 * f
+        extra_sink = max(-300.0, min(900.0, nominal_sink - vs_fpm))
+        v_power = 65.0 + 0.032 * extra_sink - 0.12 * f
+    else:
+        # Powered climb / cruise / descent polar
+        # Effective sea-level-normalized RPM for thrust/drag equilibrium
+        rpm_eff = rpm * (sig ** 0.22)
+        v_level = 65.0 + 0.088 * max(0.0, rpm_eff - 1780.0) - 0.42 * f
+        # Trading excess climb/descent rate for airspeed (~1 kt per 28 fpm)
+        v_power = v_level - 0.035 * vs_fpm
+    v_power = max(45.0, min(145.0, v_power))
+
+    if not attitude_valid:
+        return v_power
+
+    # 2. Lift-trim AoA inversion: alpha = theta - gamma -> V_lift
+    v_tas_ref = max(24.0, ref_v_mps / math.sqrt(sig))
+    gamma_deg = math.degrees(math.atan2(vs_mps, v_tas_ref))
+    alpha_obs = pitch_deg - gamma_deg
+    cos_phi = max(0.60, math.cos(math.radians(max(-50.0, min(50.0, roll_deg)))))
+    denom = (alpha_obs - _flap_alpha_shift_deg(f) + 3.26) * cos_phi
+    if denom >= 2.2:
+        v_lift = 65.0 * math.sqrt(8.77 / denom)
+        v_lift = max(45.0, min(145.0, v_lift))
+        # Blend lift-AoA and power polar (lift is crisp at low/medium speed; power stabilizes high speed)
+        w_lift = 0.65 if denom >= 3.2 else 0.40
+        return w_lift * v_lift + (1.0 - w_lift) * v_power
+    return v_power
 
 
 @dataclass(slots=True)
@@ -54,6 +137,9 @@ class EstimatedState:
     ias_kt: float = 0.0
     ias_mps: float = 0.0
     ias_dot_mps2: float = 0.0
+    raw_pitot_ias_kt: float = 0.0
+    aero_ias_kt: float = 0.0
+    gps_wind_ias_kt: float = 0.0
 
     # Attitude & angular rates
     heading_mag_deg: float = 0.0
@@ -66,7 +152,7 @@ class EstimatedState:
     yaw_rate_dps: float = 0.0
     slip_ball_norm: float = 0.0
 
-    # Airframe & engine cues
+    # Airframe, engine & electrical cues
     weight_on_wheels: bool = True
     flaps_deg: float = 0.0
     rpm: float = 0.0
@@ -77,6 +163,25 @@ class EstimatedState:
     engine_roughness_g: float = 0.0
     engine_audible_firing: bool = False
     stall_warning: bool = False
+    vacuum_inhg: float = 0.0
+    bus_voltage_v: float = 0.0
+    ammeter_a: float = 0.0
+    low_volts_annunciator: bool = False
+    avionics_powered: bool = False
+    turn_coord_powered: bool = False
+
+    # Radio nav cues (ILS)
+    ils_valid: bool = False
+    ils_gs_valid: bool = False
+    ils_ident: str = ""
+    ils_loc_dots: float = 0.0
+    ils_gs_dots: float = 0.0
+
+    # Fault-isolation voter flags (inferred strictly from AvionicsSensorBus)
+    pitot_blocked: bool = False
+    pitot_heat_recommended: bool = False
+    vacuum_gyro_failed: bool = False
+    partial_panel_active: bool = False
 
     # Wind estimate (from FIS-B METAR + in-flight wind triangle)
     wind_from_true_deg: float = 0.0
@@ -86,9 +191,17 @@ class EstimatedState:
 
 
 class StateEstimator:
-    """60 Hz zero-cheat complementary / alpha-beta state estimator."""
+    """60 Hz zero-cheat complementary / alpha-beta estimator & fault-isolating voter."""
 
     DEFAULT_RESTING_RAD_ALT_FT = 4.39
+    PITOT_DISAGREE_KT = 10.0
+    PITOT_DETECT_S = 0.75
+    PITOT_RECOVER_KT = 4.5
+    PITOT_RECOVER_S = 3.0
+    VACUUM_LOW_INHG = 3.5
+    VACUUM_FAIL_DETECT_S = 0.40
+    VACUUM_RECOVER_INHG = 4.2
+    VACUUM_RECOVER_S = 10.0
 
     def __init__(self, airport: Airport) -> None:
         self.airport = airport
@@ -97,10 +210,14 @@ class StateEstimator:
 
         self._initialized = False
         self._pos_initialized = False
+        self._airborne_s = 0.0
         self._last_gps_lat = 0.0
         self._last_gps_lon = 0.0
         self._last_gps_gs = 0.0
         self._last_gps_trk = 0.0
+        self._prev_gps_trk = 0.0
+        self._gps_trk_rate_dps = 0.0
+        self._gps_last_update_t = 0.0
 
         # Alpha-beta filter states for altitude & radar altitude
         self._baro_alt_ft = airport.elevation_ft
@@ -118,10 +235,29 @@ class StateEstimator:
         self._pitch_rate_dps = 0.0
         self._roll_rate_dps = 0.0
         self._hdg_mag_filt_deg = 0.0
+        self._prev_dg_mag_deg = 0.0
+        self._dg_rate_dps = 0.0
         self._yaw_rate_filt_dps = 0.0
         self._compass_sin_ema = 0.0
         self._compass_cos_ema = 1.0
         self._compass_initialized = False
+
+        # Fault-isolating voter states
+        self._pitot_blocked = False
+        self._pitot_disagree_s = 0.0
+        self._pitot_extreme_s = 0.0
+        self._pitot_recover_s = 0.0
+        self._pitot_blocked_alt_ft = 0.0
+        self._aero_ias_ema_kt = 0.0
+
+        self._vacuum_gyro_failed = False
+        self._vac_low_s = 0.0
+        self._gyro_disagree_s = 0.0
+        self._vac_recover_s = 0.0
+        self._pp_pitch_deg = 0.0
+        self._pp_roll_deg = 0.0
+        self._pp_hdg_true_deg = 0.0
+        self._pp_initialized = False
 
         # Wind estimate state (airmass velocity in ENU m/s)
         self._wind_east_mps = 0.0
@@ -147,6 +283,10 @@ class StateEstimator:
         self.resting_rad_alt_ft = self.DEFAULT_RESTING_RAD_ALT_FT
         self._initialized = False
         self._pos_initialized = False
+        self._airborne_s = 0.0
+        self._prev_gps_trk = 0.0
+        self._gps_trk_rate_dps = 0.0
+        self._gps_last_update_t = 0.0
         self._rad_initialized = False
         self._wind_initialized = False
         self._baro_alt_ft = self.airport.elevation_ft
@@ -158,15 +298,39 @@ class StateEstimator:
         self._pitch_rate_dps = 0.0
         self._roll_rate_dps = 0.0
         self._hdg_mag_filt_deg = 0.0
+        self._prev_dg_mag_deg = 0.0
+        self._dg_rate_dps = 0.0
         self._yaw_rate_filt_dps = 0.0
         self._compass_sin_ema = 0.0
         self._compass_cos_ema = 1.0
         self._compass_initialized = False
+        self._pitot_blocked = False
+        self._pitot_disagree_s = 0.0
+        self._pitot_extreme_s = 0.0
+        self._pitot_recover_s = 0.0
+        self._pitot_blocked_alt_ft = 0.0
+        self._aero_ias_ema_kt = 0.0
+        self._vacuum_gyro_failed = False
+        self._vac_low_s = 0.0
+        self._gyro_disagree_s = 0.0
+        self._vac_recover_s = 0.0
+        self._pp_pitch_deg = 0.0
+        self._pp_roll_deg = 0.0
+        self._pp_hdg_true_deg = 0.0
+        self._pp_initialized = False
         self._wind_east_mps = 0.0
         self._wind_north_mps = 0.0
 
+    @staticmethod
+    def _air_density_ratio(alt_msl_ft: float, oat_c: float) -> float:
+        h_ft = max(0.0, alt_msl_ft)
+        sigma_isa = max(0.45, (1.0 - 6.8756e-6 * h_ft) ** 4.256)
+        t_isa_k = max(216.65, 288.15 - 0.0019812 * h_ft)
+        t_oat_k = max(200.0, oat_c + 273.15)
+        return max(0.40, min(1.25, sigma_isa * (t_isa_k / t_oat_k)))
+
     def update(self, sensors: AvionicsSensorBus, dt: float) -> EstimatedState:
-        """Advance state estimate by one 60 Hz cycle using only `AvionicsSensorBus`."""
+        """Advance state estimate & fault voters by one 60 Hz cycle using only `AvionicsSensorBus`."""
         dt = max(1e-4, dt)
         st = self.state
         st.sim_time_s = sensors.sim_time_s
@@ -181,51 +345,348 @@ class StateEstimator:
         st.engine_audible_firing = sensors.engine_audible_firing
         st.stall_warning = sensors.stall_warning_horn
         st.slip_ball_norm = sensors.slip_ball_norm
+        st.raw_pitot_ias_kt = sensors.ias_kt
+        st.vacuum_inhg = sensors.vacuum_inhg
+        st.bus_voltage_v = sensors.bus_voltage_v
+        st.ammeter_a = sensors.ammeter_a
+        st.low_volts_annunciator = sensors.low_volts_annunciator
+        st.avionics_powered = sensors.avionics_powered
+        st.turn_coord_powered = sensors.turn_coord_powered
+        st.ils_valid = sensors.ils_valid
+        st.ils_gs_valid = sensors.ils_gs_valid
+        st.ils_ident = sensors.ils_ident
+        st.ils_loc_dots = sensors.ils_loc_dots
+        st.ils_gs_dots = sensors.ils_gs_dots
 
-        # 1. Heading & attitude with low-noise rate filtering
+        if not sensors.weight_on_wheels:
+            self._airborne_s += dt
+        else:
+            self._airborne_s = 0.0
+
+        # 1. Responsive altitude & vertical speed (baro alpha-beta + radar altimeter fusion)
+        #    Computed early so partial-panel pitch and aerodynamic V_aero have fresh VSI!
+        if not self._initialized:
+            self._baro_alt_ft = sensors.altimeter_ft
+            self._baro_vs_fps = sensors.vsi_fpm / 60.0
+        else:
+            pred_alt = self._baro_alt_ft + self._baro_vs_fps * dt
+            resid_baro = sensors.altimeter_ft - pred_alt
+            alpha_b = 0.085
+            beta_b = 0.0022
+            self._baro_alt_ft = pred_alt + alpha_b * resid_baro
+            self._baro_vs_fps = self._baro_vs_fps + (beta_b / dt) * resid_baro
+
+        st.alt_msl_ft = self._baro_alt_ft
+        st.vsi_fpm = self._baro_vs_fps * 60.0
+        st.vs_mps = self._baro_vs_fps * M_PER_FT
+
+        # Radar altimeter calibration & crisp flare sink-rate filter
+        st.radar_alt_valid = sensors.radar_alt_valid
+        if sensors.radar_alt_valid:
+            if sensors.weight_on_wheels and sensors.gps_groundspeed_kt < 2.0:
+                self.resting_rad_alt_ft += (dt / (1.0 + dt)) * (
+                    sensors.radar_alt_agl_ft - self.resting_rad_alt_ft
+                )
+            raw_wheel_agl = max(0.0, sensors.radar_alt_agl_ft - self.resting_rad_alt_ft)
+            if not self._rad_initialized:
+                self._rad_initialized = True
+                self._rad_alt_ft = raw_wheel_agl
+                self._rad_vs_fps = self._baro_vs_fps
+            else:
+                pred_r = self._rad_alt_ft + self._rad_vs_fps * dt
+                resid_r = raw_wheel_agl - pred_r
+                self._rad_alt_ft = max(0.0, pred_r + 0.16 * resid_r)
+                self._rad_vs_fps = self._rad_vs_fps + (0.0075 / dt) * resid_r
+            st.wheel_agl_ft = self._rad_alt_ft
+            st.flare_vs_fpm = self._rad_vs_fps * 60.0
+        else:
+            self._rad_initialized = False
+            st.wheel_agl_ft = max(0.0, st.alt_msl_ft - self.airport.elevation_ft - self.resting_rad_alt_ft)
+            st.flare_vs_fpm = st.vsi_fpm
+
+        # 2. Horizontal position & velocity: 60 Hz dead-reckoning + 10 Hz WAAS GPS fusion
+        #    (Also updates GPS track rate for partial-panel backup & GPS-wind airspeed!)
         raw_hdg_mag = wrap_360(sensors.dg_heading_deg)
         if not self._initialized:
             self._initialized = True
-            self._baro_alt_ft = sensors.altimeter_ft
-            self._baro_vs_fps = sensors.vsi_fpm / 60.0
             self._ias_filt_kt = sensors.ias_kt
+            self._aero_ias_ema_kt = sensors.ias_kt
             self._prev_ias_mps = sensors.ias_kt * KT_TO_MPS
             self._prev_pitch_deg = sensors.attitude_pitch_deg
             self._prev_roll_deg = sensors.attitude_roll_deg
             self._hdg_mag_filt_deg = raw_hdg_mag
+            self._prev_dg_mag_deg = raw_hdg_mag
             self._yaw_rate_filt_dps = sensors.turn_rate_dps
             st.pitch_deg = sensors.attitude_pitch_deg
             st.roll_deg = sensors.attitude_roll_deg
+            st.heading_mag_deg = raw_hdg_mag
+            st.heading_true_deg = wrap_360(raw_hdg_mag + self.airport.mag_variation_deg)
+            self._pp_pitch_deg = sensors.attitude_pitch_deg
+            self._pp_roll_deg = sensors.attitude_roll_deg
+            self._pp_hdg_true_deg = st.heading_true_deg
+            self._pp_initialized = True
+
+        # Smooth electric turn-coordinator yaw rate (survives vacuum pump failure!)
+        self._yaw_rate_filt_dps += (dt / (0.05 + dt)) * (sensors.turn_rate_dps - self._yaw_rate_filt_dps)
+        st.yaw_rate_dps = self._yaw_rate_filt_dps
+
+        # Track raw DG angular rate for gyro-tumble voting
+        dg_step = heading_diff_deg(raw_hdg_mag, self._prev_dg_mag_deg)
+        self._prev_dg_mag_deg = raw_hdg_mag
+        self._dg_rate_dps += (dt / (0.20 + dt)) * ((dg_step / dt) - self._dg_rate_dps)
+
+        # Update GPS position, velocity & track rate before attitude/pitot voters
+        if sensors.gps_valid:
+            gps_e, gps_n = self.airport.latlon_to_enu(sensors.gps_lat_deg, sensors.gps_lon_deg)
+            gps_changed = (
+                (not self._pos_initialized)
+                or (sensors.gps_lat_deg != self._last_gps_lat)
+                or (sensors.gps_lon_deg != self._last_gps_lon)
+            )
+            if not self._pos_initialized:
+                self._pos_initialized = True
+                st.east_m = gps_e
+                st.north_m = gps_n
+                st.groundspeed_kt = sensors.gps_groundspeed_kt
+                st.groundspeed_mps = sensors.gps_groundspeed_kt * KT_TO_MPS
+                st.track_true_deg = (
+                    sensors.gps_track_deg if sensors.gps_groundspeed_kt > 2.0 else st.heading_true_deg
+                )
+                self._last_gps_lat = sensors.gps_lat_deg
+                self._last_gps_lon = sensors.gps_lon_deg
+                self._last_gps_gs = sensors.gps_groundspeed_kt
+                self._last_gps_trk = sensors.gps_track_deg
+                self._prev_gps_trk = sensors.gps_track_deg
+                self._gps_last_update_t = sensors.sim_time_s
+            else:
+                if gps_changed:
+                    dt_gps = max(0.05, sensors.sim_time_s - self._gps_last_update_t)
+                    if sensors.gps_groundspeed_kt > 25.0 and dt_gps < 1.5:
+                        dtrk = heading_diff_deg(sensors.gps_track_deg, self._prev_gps_trk)
+                        self._gps_trk_rate_dps += 0.35 * ((dtrk / dt_gps) - self._gps_trk_rate_dps)
+                    self._prev_gps_trk = sensors.gps_track_deg
+                    self._gps_last_update_t = sensors.sim_time_s
+                    self._last_gps_lat = sensors.gps_lat_deg
+                    self._last_gps_lon = sensors.gps_lon_deg
+                    self._last_gps_gs = sensors.gps_groundspeed_kt
+                    self._last_gps_trk = sensors.gps_track_deg
+
+                a_gs = dt / (0.12 + dt)
+                st.groundspeed_kt += a_gs * (self._last_gps_gs - st.groundspeed_kt)
+                st.groundspeed_mps = max(0.0, st.groundspeed_kt * KT_TO_MPS)
+
+                if sensors.weight_on_wheels or st.groundspeed_kt < 4.0:
+                    travel_hdg = st.heading_true_deg
+                else:
+                    diff_trk = heading_diff_deg(self._last_gps_trk, st.track_true_deg)
+                    travel_hdg = wrap_360(st.track_true_deg + (dt / (0.12 + dt)) * diff_trk)
+                st.track_true_deg = travel_hdg
+
+                ue, un = heading_to_unit_en(travel_hdg)
+                st.vel_east_mps = st.groundspeed_mps * ue
+                st.vel_north_mps = st.groundspeed_mps * un
+
+                # 60 Hz dead-reckoning prediction
+                st.east_m += st.vel_east_mps * dt
+                st.north_m += st.vel_north_mps * dt
+
+                # 10 Hz WAAS GPS measurement update
+                if gps_changed:
+                    gain = 0.24 if sensors.weight_on_wheels else 0.42
+                    st.east_m += gain * (gps_e - st.east_m)
+                    st.north_m += gain * (gps_n - st.north_m)
+
+            st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
+            st.valid_position = True
         else:
+            # Dead-reckon position cleanly if avionics/master switched off during final forced-landing flare
+            if self._pos_initialized:
+                ue, un = heading_to_unit_en(st.heading_true_deg)
+                v_dr = max(0.0, st.ias_mps) if not sensors.weight_on_wheels else max(0.0, st.groundspeed_mps * (1.0 - 0.5 * dt))
+                st.vel_east_mps = v_dr * ue + self._wind_east_mps * (0.0 if sensors.weight_on_wheels else 1.0)
+                st.vel_north_mps = v_dr * un + self._wind_north_mps * (0.0 if sensors.weight_on_wheels else 1.0)
+                st.groundspeed_mps = math.hypot(st.vel_east_mps, st.vel_north_mps)
+                st.groundspeed_kt = st.groundspeed_mps * MPS_TO_KT
+                st.east_m += st.vel_east_mps * dt
+                st.north_m += st.vel_north_mps * dt
+                st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
+            st.valid_position = False
+
+        # 3. Vacuum Gyro Failure Voter (Suction + Electric Turn Coordinator / DG Cross-Check)
+        sigma = self._air_density_ratio(st.alt_msl_ft, st.oat_c)
+        v_tas_est_mps = max(22.0, (max(45.0, self._ias_filt_kt) * KT_TO_MPS) / math.sqrt(sigma))
+
+        if not sensors.weight_on_wheels:
+            # Criterion A: Vacuum pump suction below 3.5 inHg while airborne
+            if sensors.vacuum_inhg < self.VACUUM_LOW_INHG:
+                self._vac_low_s += dt
+            else:
+                self._vac_low_s = max(0.0, self._vac_low_s - 2.0 * dt)
+
+            # Criterion B: Vacuum AI implied turn rate vs Electric Turn Coordinator (or DG rate vs TC)
+            # Immune to gusty crosswind de-crab rudder kicks (which create transient yaw rate at low
+            # bank) while catching genuine silent AI/DG gyro tumbles without suction loss.
+            if (
+                sensors.turn_coord_powered
+                and self._airborne_s >= 2.0
+                and self._ias_filt_kt > 45.0
+                and abs(sensors.slip_ball_norm) < 0.14
+            ):
+                ai_roll_clamped = max(-65.0, min(65.0, sensors.attitude_roll_deg))
+                ai_omega_dps = math.degrees(G_MPS2 * math.tan(math.radians(ai_roll_clamped)) / v_tas_est_mps)
+                rate_disagree = (
+                    abs(sensors.attitude_roll_deg) > 18.0
+                    and abs(ai_omega_dps - self._yaw_rate_filt_dps) > 7.5
+                )
+                dg_disagree = (
+                    abs(self._yaw_rate_filt_dps) < 4.0
+                    and abs(self._dg_rate_dps - self._yaw_rate_filt_dps) > 12.0
+                )
+                if rate_disagree or dg_disagree:
+                    self._gyro_disagree_s += dt
+                else:
+                    self._gyro_disagree_s = max(0.0, self._gyro_disagree_s - 2.0 * dt)
+            else:
+                self._gyro_disagree_s = max(0.0, self._gyro_disagree_s - dt)
+
+            if (not self._vacuum_gyro_failed) and (
+                self._vac_low_s >= self.VACUUM_FAIL_DETECT_S
+                or self._gyro_disagree_s >= 1.10
+            ):
+                self._vacuum_gyro_failed = True
+                self._vac_recover_s = 0.0
+                # Seed partial-panel attitude directly from healthy independent sensors
+                # (Electric TC roll & gamma+alpha pitch) so a pre-tumbled AI never biases startup!
+                tc_src = self._yaw_rate_filt_dps if sensors.turn_coord_powered else self._gps_trk_rate_dps
+                self._pp_roll_deg = max(
+                    -45.0,
+                    min(45.0, math.degrees(math.atan2(math.radians(tc_src) * v_tas_est_mps, G_MPS2))),
+                )
+                gamma_seed = math.degrees(math.atan2(st.vs_mps, v_tas_est_mps))
+                alpha_seed = c172p_trim_alpha_deg(
+                    max(44.0, self._ias_filt_kt), st.flaps_deg, self._pp_roll_deg
+                )
+                self._pp_pitch_deg = max(-18.0, min(18.0, gamma_seed + alpha_seed))
+                self._pp_hdg_true_deg = st.track_true_deg if (sensors.gps_valid and st.groundspeed_kt > 15.0) else st.heading_true_deg
+                self._pp_initialized = True
+            elif self._vacuum_gyro_failed:
+                # Recovery only once vacuum stays healthy >= 4.2 inHg long enough for gyros to spin up
+                if sensors.vacuum_inhg >= self.VACUUM_RECOVER_INHG and self._gyro_disagree_s < 0.1:
+                    self._vac_recover_s += dt
+                    if self._vac_recover_s >= self.VACUUM_RECOVER_S:
+                        self._vacuum_gyro_failed = False
+                        self._vac_low_s = 0.0
+                        self._hdg_mag_filt_deg = raw_hdg_mag
+                else:
+                    self._vac_recover_s = 0.0
+        else:
+            self._vac_low_s = 0.0
+            self._gyro_disagree_s = 0.0
+            # Keep partial panel active through landing rollout if vacuum failed in flight;
+            # clear only if vacuum actually recovers on ground
+            if self._vacuum_gyro_failed and sensors.vacuum_inhg >= self.VACUUM_RECOVER_INHG:
+                self._vac_recover_s += dt
+                if self._vac_recover_s >= self.VACUUM_RECOVER_S:
+                    self._vacuum_gyro_failed = False
+
+        st.vacuum_gyro_failed = self._vacuum_gyro_failed
+        st.partial_panel_active = self._vacuum_gyro_failed
+
+        # 4. Attitude & Heading Estimation (Normal Vacuum Gyros vs Partial-Panel Fallback)
+        if not self._vacuum_gyro_failed:
             a_att = dt / (0.04 + dt)
             st.pitch_deg += a_att * (sensors.attitude_pitch_deg - st.pitch_deg)
             st.roll_deg += a_att * (sensors.attitude_roll_deg - st.roll_deg)
 
-            # Light circular smoothing on DG heading & turn-coordinator yaw rate
             hdg_err = heading_diff_deg(raw_hdg_mag, self._hdg_mag_filt_deg)
             if abs(hdg_err) > 15.0:
                 self._hdg_mag_filt_deg = raw_hdg_mag
             else:
-                self._hdg_mag_filt_deg = wrap_360(self._hdg_mag_filt_deg + (dt / (0.045 + dt)) * hdg_err)
-            self._yaw_rate_filt_dps += (dt / (0.05 + dt)) * (sensors.turn_rate_dps - self._yaw_rate_filt_dps)
+                self._hdg_mag_filt_deg = wrap_360(
+                    self._hdg_mag_filt_deg + (dt / (0.045 + dt)) * hdg_err
+                )
+            hdg_mag = self._hdg_mag_filt_deg
+            hdg_true = wrap_360(hdg_mag + self.airport.mag_variation_deg)
+            self._pp_pitch_deg = st.pitch_deg
+            self._pp_roll_deg = st.roll_deg
+            self._pp_hdg_true_deg = hdg_true
+        else:
+            # PARTIAL-PANEL ESTIMATION (Vacuum AI & DG tumbled -> ignore them completely!)
+            # 4a. Roll from 28V DC Electric Turn Coordinator (or GPS track rate if TC unpowered)
+            if sensors.weight_on_wheels:
+                raw_pp_roll = 0.0
+                turn_rate_src = self._yaw_rate_filt_dps if sensors.turn_coord_powered else self._gps_trk_rate_dps
+            else:
+                if sensors.turn_coord_powered:
+                    turn_rate_src = self._yaw_rate_filt_dps
+                else:
+                    turn_rate_src = self._gps_trk_rate_dps
+                raw_pp_roll = math.degrees(
+                    math.atan2(math.radians(turn_rate_src) * v_tas_est_mps, G_MPS2)
+                )
+                raw_pp_roll = max(-45.0, min(45.0, raw_pp_roll))
 
-            raw_p_rate = (st.pitch_deg - self._prev_pitch_deg) / dt
-            raw_r_rate = (st.roll_deg - self._prev_roll_deg) / dt
-            self._prev_pitch_deg = st.pitch_deg
-            self._prev_roll_deg = st.roll_deg
-            a_rate = dt / (0.07 + dt)
-            self._pitch_rate_dps += a_rate * (raw_p_rate - self._pitch_rate_dps)
-            self._roll_rate_dps += a_rate * (raw_r_rate - self._roll_rate_dps)
+            a_pp_roll = dt / (0.35 + dt)
+            self._pp_roll_deg += a_pp_roll * (raw_pp_roll - self._pp_roll_deg)
+            st.roll_deg = self._pp_roll_deg
 
-        hdg_mag = self._hdg_mag_filt_deg
-        hdg_true = wrap_360(hdg_mag + self.airport.mag_variation_deg)
+            # 4b. Heading from 60 Hz Turn-Coordinator integration + GPS-wind heading fusion
+            self._pp_hdg_true_deg = wrap_360(self._pp_hdg_true_deg + turn_rate_src * dt)
+            if sensors.gps_valid and st.groundspeed_kt > 15.0:
+                if sensors.weight_on_wheels:
+                    gps_hdg_true = st.track_true_deg
+                else:
+                    air_e = st.vel_east_mps - self._wind_east_mps
+                    air_n = st.vel_north_mps - self._wind_north_mps
+                    if math.hypot(air_e, air_n) > 12.0:
+                        gps_hdg_true = wrap_360(math.degrees(math.atan2(air_e, air_n)))
+                    else:
+                        gps_hdg_true = st.track_true_deg
+                hdg_corr = heading_diff_deg(gps_hdg_true, self._pp_hdg_true_deg)
+                tau_hdg = 0.8 if sensors.weight_on_wheels else 1.25
+                self._pp_hdg_true_deg = wrap_360(self._pp_hdg_true_deg + (dt / (tau_hdg + dt)) * hdg_corr)
+            elif abs(self._pp_roll_deg) < 4.0 and abs(turn_rate_src) < 1.5:
+                comp_true = wrap_360(st.mag_compass_avg_deg + self.airport.mag_variation_deg)
+                hdg_corr = heading_diff_deg(comp_true, self._pp_hdg_true_deg)
+                self._pp_hdg_true_deg = wrap_360(self._pp_hdg_true_deg + (dt / (2.5 + dt)) * hdg_corr)
+
+            hdg_true = self._pp_hdg_true_deg
+            hdg_mag = wrap_360(hdg_true - self.airport.mag_variation_deg)
+            self._hdg_mag_filt_deg = hdg_mag
+
+            # 4c. Pitch from flight-path angle gamma (baro/radar VSI) + calibrated trim alpha(IAS, flaps)
+            if sensors.weight_on_wheels:
+                raw_pp_pitch = 2.6
+            else:
+                vs_for_pitch_mps = (
+                    (st.flare_vs_fpm / 60.0) * M_PER_FT
+                    if (st.radar_alt_valid and st.wheel_agl_ft < 60.0)
+                    else st.vs_mps
+                )
+                gamma_deg = math.degrees(math.atan2(vs_for_pitch_mps, v_tas_est_mps))
+                alpha_est = c172p_trim_alpha_deg(
+                    max(44.0, self._ias_filt_kt), st.flaps_deg, self._pp_roll_deg
+                )
+                raw_pp_pitch = max(-18.0, min(18.0, gamma_deg + alpha_est))
+            tau_pp_pitch = 0.08 if (st.radar_alt_valid and st.wheel_agl_ft < 50.0) else 0.14
+            self._pp_pitch_deg += (dt / (tau_pp_pitch + dt)) * (raw_pp_pitch - self._pp_pitch_deg)
+            st.pitch_deg = self._pp_pitch_deg
+
+        # Attitude rate derivatives (used by TECS & L1 inner PD loops)
+        raw_p_rate = (st.pitch_deg - self._prev_pitch_deg) / dt
+        raw_r_rate = (st.roll_deg - self._prev_roll_deg) / dt
+        self._prev_pitch_deg = st.pitch_deg
+        self._prev_roll_deg = st.roll_deg
+        a_rate = dt / (0.07 + dt)
+        self._pitch_rate_dps += a_rate * (max(-60.0, min(60.0, raw_p_rate)) - self._pitch_rate_dps)
+        self._roll_rate_dps += a_rate * (max(-90.0, min(90.0, raw_r_rate)) - self._roll_rate_dps)
+
         st.heading_mag_deg = hdg_mag
         st.heading_true_deg = hdg_true
-        st.yaw_rate_dps = self._yaw_rate_filt_dps
         st.pitch_rate_dps = self._pitch_rate_dps
         st.roll_rate_dps = self._roll_rate_dps
 
-        # Noise-averaged magnetic compass (updated when reasonably level & unaccelerated to avoid ANDS/UNOS)
+        # Noise-averaged magnetic compass (updated when level & unaccelerated to avoid ANDS/UNOS)
         comp_deg = wrap_360(sensors.mag_compass_deg)
         comp_rad = math.radians(comp_deg)
         level_unaccel = (sensors.weight_on_wheels and st.groundspeed_kt < 1.5) or (
@@ -246,9 +707,93 @@ class StateEstimator:
             self._compass_cos_ema += a_comp * (math.cos(comp_rad) - self._compass_cos_ema)
         st.mag_compass_avg_deg = wrap_360(math.degrees(math.atan2(self._compass_sin_ema, self._compass_cos_ema)))
 
-        # 2. Filtered IAS and acceleration (ias_dot)
-        a_ias = dt / (0.12 + dt)
-        self._ias_filt_kt += a_ias * (sensors.ias_kt - self._ias_filt_kt)
+        # 5. Synthetic Airspeed Channels & Pitot-Blockage Fault Voter
+        # Channel A: Aerodynamic Model Airspeed V_aero(RPM, theta, flaps, hdot)
+        aero_raw_kt = c172p_aero_model_ias_kt(
+            rpm=st.rpm,
+            pitch_deg=st.pitch_deg,
+            roll_deg=st.roll_deg,
+            flaps_deg=st.flaps_deg,
+            vs_mps=st.vs_mps,
+            sigma=sigma,
+            attitude_valid=(not self._vacuum_gyro_failed) and (not sensors.weight_on_wheels),
+            ref_v_mps=max(22.0, self._ias_filt_kt * KT_TO_MPS),
+        )
+        if sensors.weight_on_wheels:
+            self._aero_ias_ema_kt = sensors.ias_kt
+        else:
+            self._aero_ias_ema_kt += (dt / (0.35 + dt)) * (aero_raw_kt - self._aero_ias_ema_kt)
+        st.aero_ias_kt = self._aero_ias_ema_kt
+
+        # Channel B: GPS-minus-Wind Airspeed
+        gps_wind_ias_kt = self._aero_ias_ema_kt
+        has_gps_wind = sensors.gps_valid and (not sensors.weight_on_wheels) and st.groundspeed_kt > 20.0
+        if has_gps_wind:
+            air_e = st.vel_east_mps - self._wind_east_mps
+            air_n = st.vel_north_mps - self._wind_north_mps
+            gps_tas_mps = math.hypot(air_e, air_n)
+            gps_wind_ias_kt = max(0.0, gps_tas_mps * math.sqrt(sigma) * MPS_TO_KT)
+        st.gps_wind_ias_kt = gps_wind_ias_kt
+
+        # Reference synthetic IAS combining independent non-pitot channels
+        if has_gps_wind:
+            w_gps = 0.78 if self._wind_initialized else 0.65
+            synth_ias_kt = w_gps * gps_wind_ias_kt + (1.0 - w_gps) * self._aero_ias_ema_kt
+        else:
+            synth_ias_kt = self._aero_ias_ema_kt
+
+        # Airspeed Integrity 2-of-3 Voter (pitot vs GPS-wind vs aerodynamic model V_aero)
+        # Requiring corroboration from V_aero prevents false triggers during sudden wind shear!
+        pitot_err_kt = abs(sensors.ias_kt - synth_ias_kt)
+        aero_err_kt = abs(sensors.ias_kt - self._aero_ias_ema_kt)
+        if (not sensors.weight_on_wheels) and self._airborne_s >= 2.5:
+            extreme_bad = (
+                (sensors.ias_kt < 25.0 and synth_ias_kt > 45.0)
+                or (sensors.ias_kt > 138.0 and synth_ias_kt < 115.0)
+            )
+            if not self._pitot_blocked:
+                if extreme_bad:
+                    self._pitot_extreme_s += dt
+                else:
+                    self._pitot_extreme_s = max(0.0, self._pitot_extreme_s - 2.0 * dt)
+
+                # Require GPS-wind + V_aero corroboration (avoids false positives during brief
+                # avionics-off starter cranking deceleration), unless reading is extreme/impossible.
+                if has_gps_wind and pitot_err_kt > self.PITOT_DISAGREE_KT and aero_err_kt > 7.5:
+                    self._pitot_disagree_s += dt
+                elif (not has_gps_wind) and abs(self._ias_dot_mps2) < 0.35 and aero_err_kt > 14.0:
+                    self._pitot_disagree_s += dt
+                else:
+                    self._pitot_disagree_s = max(0.0, self._pitot_disagree_s - 2.0 * dt)
+
+                if self._pitot_disagree_s >= self.PITOT_DETECT_S or self._pitot_extreme_s >= 0.30:
+                    self._pitot_blocked = True
+                    self._pitot_recover_s = 0.0
+                    self._pitot_blocked_alt_ft = st.alt_msl_ft
+            else:
+                # Stay on synthetic IAS until pitot agrees closely & consistently (after thawing!)
+                if pitot_err_kt <= self.PITOT_RECOVER_KT and sensors.ias_kt >= 35.0:
+                    self._pitot_recover_s += dt
+                    if self._pitot_recover_s >= self.PITOT_RECOVER_S:
+                        self._pitot_blocked = False
+                        self._pitot_disagree_s = 0.0
+                        self._pitot_extreme_s = 0.0
+                else:
+                    self._pitot_recover_s = 0.0
+        elif sensors.weight_on_wheels and st.groundspeed_kt < 15.0:
+            self._pitot_blocked = False
+            self._pitot_disagree_s = 0.0
+            self._pitot_extreme_s = 0.0
+            self._pitot_recover_s = 0.0
+
+        st.pitot_blocked = self._pitot_blocked
+        st.pitot_heat_recommended = self._pitot_blocked
+
+        # Filtered IAS & acceleration (uses synthetic IAS seamlessly when PITOT_BLOCKED!)
+        ias_source_kt = synth_ias_kt if self._pitot_blocked else sensors.ias_kt
+        tau_ias = 0.18 if self._pitot_blocked else 0.12
+        a_ias = dt / (tau_ias + dt)
+        self._ias_filt_kt += a_ias * (ias_source_kt - self._ias_filt_kt)
         ias_mps = self._ias_filt_kt * KT_TO_MPS
         raw_ias_dot = (ias_mps - self._prev_ias_mps) / dt
         self._prev_ias_mps = ias_mps
@@ -258,102 +803,8 @@ class StateEstimator:
         st.ias_mps = ias_mps
         st.ias_dot_mps2 = self._ias_dot_mps2
 
-        # 3. Responsive altitude & vertical speed (baro alpha-beta + radar altimeter fusion)
-        pred_alt = self._baro_alt_ft + self._baro_vs_fps * dt
-        resid_baro = sensors.altimeter_ft - pred_alt
-        # Alpha-beta tuned for 1.5 ft 1-sigma noise @ 60 Hz (~0.5 s effective lag, < 25 fpm jitter)
-        alpha_b = 0.085
-        beta_b = 0.0022
-        self._baro_alt_ft = pred_alt + alpha_b * resid_baro
-        self._baro_vs_fps = self._baro_vs_fps + (beta_b / dt) * resid_baro
-        st.alt_msl_ft = self._baro_alt_ft
-        st.vsi_fpm = self._baro_vs_fps * 60.0
-        st.vs_mps = self._baro_vs_fps * M_PER_FT
-
-        # Radar altimeter calibration & crisp flare sink-rate filter
-        st.radar_alt_valid = sensors.radar_alt_valid
-        if sensors.radar_alt_valid:
-            if sensors.weight_on_wheels and sensors.gps_groundspeed_kt < 2.0:
-                self.resting_rad_alt_ft += (dt / (1.0 + dt)) * (
-                    sensors.radar_alt_agl_ft - self.resting_rad_alt_ft
-                )
-            raw_wheel_agl = max(0.0, sensors.radar_alt_agl_ft - self.resting_rad_alt_ft)
-            if not self._rad_initialized:
-                self._rad_initialized = True
-                self._rad_alt_ft = raw_wheel_agl
-                self._rad_vs_fps = self._baro_vs_fps
-            else:
-                pred_r = self._rad_alt_ft + self._rad_vs_fps * dt
-                resid_r = raw_wheel_agl - pred_r
-                # Radar alt noise is only 0.35 ft -> fast, crisp vertical rate for flare!
-                self._rad_alt_ft = max(0.0, pred_r + 0.16 * resid_r)
-                self._rad_vs_fps = self._rad_vs_fps + (0.0075 / dt) * resid_r
-            st.wheel_agl_ft = self._rad_alt_ft
-            st.flare_vs_fpm = self._rad_vs_fps * 60.0
-        else:
-            self._rad_initialized = False
-            st.wheel_agl_ft = max(0.0, st.alt_msl_ft - self.airport.elevation_ft - self.resting_rad_alt_ft)
-            st.flare_vs_fpm = st.vsi_fpm
-
-        # 4. Horizontal position & velocity: 60 Hz dead-reckoning + 10 Hz WAAS GPS fusion
-        if sensors.gps_valid:
-            gps_e, gps_n = self.airport.latlon_to_enu(sensors.gps_lat_deg, sensors.gps_lon_deg)
-            gps_changed = (
-                (not self._pos_initialized)
-                or (sensors.gps_lat_deg != self._last_gps_lat)
-                or (sensors.gps_lon_deg != self._last_gps_lon)
-            )
-            if not self._pos_initialized:
-                self._pos_initialized = True
-                st.east_m = gps_e
-                st.north_m = gps_n
-                st.groundspeed_kt = sensors.gps_groundspeed_kt
-                st.groundspeed_mps = sensors.gps_groundspeed_kt * KT_TO_MPS
-                st.track_true_deg = sensors.gps_track_deg if sensors.gps_groundspeed_kt > 2.0 else hdg_true
-                self._last_gps_lat = sensors.gps_lat_deg
-                self._last_gps_lon = sensors.gps_lon_deg
-                self._last_gps_gs = sensors.gps_groundspeed_kt
-                self._last_gps_trk = sensors.gps_track_deg
-            else:
-                # Smooth groundspeed & track on new GPS update
-                if gps_changed:
-                    self._last_gps_lat = sensors.gps_lat_deg
-                    self._last_gps_lon = sensors.gps_lon_deg
-                    self._last_gps_gs = sensors.gps_groundspeed_kt
-                    self._last_gps_trk = sensors.gps_track_deg
-
-                a_gs = dt / (0.12 + dt)
-                st.groundspeed_kt += a_gs * (self._last_gps_gs - st.groundspeed_kt)
-                st.groundspeed_mps = max(0.0, st.groundspeed_kt * KT_TO_MPS)
-
-                if sensors.weight_on_wheels or st.groundspeed_kt < 4.0:
-                    # On ground, tires move along fuselage heading (no crab), immune to GPS track noise!
-                    travel_hdg = hdg_true
-                else:
-                    diff_trk = heading_diff_deg(self._last_gps_trk, st.track_true_deg)
-                    travel_hdg = wrap_360(st.track_true_deg + (dt / (0.12 + dt)) * diff_trk)
-                st.track_true_deg = travel_hdg
-
-                ue, un = heading_to_unit_en(travel_hdg)
-                st.vel_east_mps = st.groundspeed_mps * ue
-                st.vel_north_mps = st.groundspeed_mps * un
-
-                # 60 Hz dead-reckoning prediction
-                st.east_m += st.vel_east_mps * dt
-                st.north_m += st.vel_north_mps * dt
-
-                # 10 Hz WAAS GPS measurement update (suppresses 1.5 m Gaussian jitter cleanly)
-                if gps_changed:
-                    gain = 0.24 if sensors.weight_on_wheels else 0.42
-                    st.east_m += gain * (gps_e - st.east_m)
-                    st.north_m += gain * (gps_n - st.north_m)
-
-            st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
-            st.valid_position = True
-        else:
-            st.valid_position = False
-
-        # 5. Wind estimation (FIS-B METAR on ground/startup + in-flight wind triangle)
+        # 6. Wind estimation (FIS-B METAR on ground + in-flight wind triangle)
+        #    FREEZE wind-triangle updates whenever pitot or vacuum gyros are suspect/failed!
         if sensors.fisb_metar is not None and not self._wind_initialized:
             vn_fps, ve_fps = wind_from_to_ne_fps(
                 sensors.fisb_metar.wind_dir_deg, sensors.fisb_metar.wind_speed_kt
@@ -371,18 +822,16 @@ class StateEstimator:
         elif (
             not sensors.weight_on_wheels
             and sensors.gps_valid
+            and not self._pitot_blocked
+            and not self._vacuum_gyro_failed
+            and self._pitot_disagree_s < 0.10
+            and (not self._wind_initialized or aero_err_kt < 7.5)
+            and sensors.vacuum_inhg >= 4.0
             and st.ias_kt > 45.0
             and abs(st.roll_deg) < 8.0
             and abs(sensors.slip_ball_norm) < 0.12
             and st.wheel_agl_ft > 60.0
         ):
-            # In-flight wind triangle (only when coordinated & above flare/de-crab sideslip!)
-            # Account for cockpit OAT so hot high-DA airports (e.g. KTVL) get accurate TAS
-            h_ft = max(0.0, st.alt_msl_ft)
-            sigma_isa = max(0.45, (1.0 - 6.8756e-6 * h_ft) ** 4.256)
-            t_isa_k = max(216.65, 288.15 - 0.0019812 * h_ft)
-            t_oat_k = max(200.0, st.oat_c + 273.15)
-            sigma = max(0.40, min(1.25, sigma_isa * (t_isa_k / t_oat_k)))
             tas_mps = st.ias_mps / math.sqrt(sigma)
             he, hn = heading_to_unit_en(st.heading_true_deg)
             w_e_meas = st.vel_east_mps - tas_mps * he
