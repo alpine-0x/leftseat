@@ -1,0 +1,143 @@
+import type { PilotMindSnapshot } from "../types/telemetry";
+
+interface MindViewPanelProps {
+  pilot: PilotMindSnapshot;
+  events: string[];
+  glideRingPoints: number;
+}
+
+export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelProps) {
+  const v = pilot.voter;
+  const activeFlags = [
+    pilot.unusual_attitude_recovery_active && { label: "UA RECOVERY", cls: "flag-amber" },
+    pilot.pitot_fault_detected && { label: "PITOT FAULT VOTED", cls: "flag-amber" },
+    pilot.partial_panel_active && { label: "PARTIAL PANEL IMC", cls: "flag-red" },
+    pilot.electrical_load_shed_active && { label: "ELEC LOAD SHED", cls: "flag-amber" },
+    pilot.inflight_carb_ice_detected && { label: "CARB ICE CLEARING", cls: "flag-amber" },
+    pilot.engine_failure_detected && { label: "ENGINE OUT GLIDE", cls: "flag-red" },
+    pilot.efato_turnback_rejected && { label: "EFATO TURNBACK REJECTED", cls: "flag-cyan" },
+    pilot.weather_diversion_active && {
+      label: `DIVERTING → ${pilot.diversion_airport_icao ?? "ALT"}`,
+      cls: "flag-amber",
+    },
+    pilot.ils_approach_active && { label: "ILS AUTOLAND", cls: "flag-cyan" },
+    pilot.cruise_mixture_leaned && { label: "PEAK-EGT LEANED", cls: "flag-green" },
+  ].filter(Boolean) as { label: string; cls: string }[];
+
+  return (
+    <div className="panel-card">
+      <div className="panel-header">
+        <span>LEFTSEAT MIND VIEW (ZERO-CHEAT)</span>
+        <span className={`mode-pill ${pilot.control_mode === "MANUAL" ? "pill-amber" : "pill-cyan"}`}>
+          {pilot.control_mode}
+        </span>
+      </div>
+
+      {/* Phase & Mission Status */}
+      <div className="mind-kv-grid">
+        <div>
+          <label>PHASE</label>
+          <strong>{pilot.phase}</strong>
+        </div>
+        <div>
+          <label>CHECKLIST</label>
+          <strong>{pilot.active_checklist || "—"}</strong>
+        </div>
+        <div>
+          <label>ROUTE</label>
+          <strong>
+            {pilot.departure_icao} → {pilot.diversion_airport_icao ?? pilot.destination_icao} RWY{" "}
+            {pilot.diversion_runway_id ?? pilot.destination_runway_id}
+          </strong>
+        </div>
+        <div>
+          <label>OUTCOME / WP</label>
+          <strong>
+            {pilot.outcome === "IN_PROGRESS" ? pilot.active_waypoint || "IN PROGRESS" : pilot.outcome}
+          </strong>
+        </div>
+      </div>
+
+      {/* Active Behavior Tree Path */}
+      <div className="bt-path-box">
+        <span className="section-mini-label">BEHAVIOR TREE ACTIVE PATH</span>
+        <div className="bt-crumbs">
+          {pilot.bt_active_path.map((node, idx) => (
+            <span key={`${node}-${idx}`} className="bt-crumb">
+              {idx > 0 && <span className="bt-sep">›</span>}
+              <span className={idx === pilot.bt_active_path.length - 1 ? "bt-leaf" : ""}>{node}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {activeFlags.length > 0 && (
+        <div className="flag-strip">
+          {activeFlags.map((f) => (
+            <span key={f.label} className={`status-flag ${f.cls}`}>
+              {f.label}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Fault-Isolating Sensor Voter */}
+      <div className="voter-box">
+        <span className="section-mini-label">SENSOR FUSION & FAULT VOTER (60 HZ)</span>
+        <div className="voter-grid">
+          <div>
+            <label>PITOT IAS</label>
+            <strong className={v.pitot_blocked ? "txt-red" : ""}>
+              {v.raw_pitot_ias_kt.toFixed(1)} kt {v.pitot_blocked ? "(REJECTED)" : ""}
+            </strong>
+          </div>
+          <div>
+            <label>AERO V_hat</label>
+            <strong className={v.pitot_blocked ? "txt-green" : ""}>{v.aero_ias_kt.toFixed(1)} kt</strong>
+          </div>
+          <div>
+            <label>GPS-WIND</label>
+            <strong>{v.gps_wind_ias_kt.toFixed(1)} kt</strong>
+          </div>
+          <div>
+            <label>VOTED IAS</label>
+            <strong className="txt-cyan">{v.estimated_ias_kt.toFixed(1)} kt</strong>
+          </div>
+          <div>
+            <label>ATTITUDE SOURCE</label>
+            <strong className={v.vacuum_gyro_failed ? "txt-amber" : "txt-green"}>
+              {v.vacuum_gyro_failed ? "ELECTRIC TC + GPS" : "VACUUM AI/DG"}
+            </strong>
+          </div>
+          <div>
+            <label>GLIDE RING</label>
+            <strong>
+              {glideRingPoints > 0
+                ? `${pilot.emergency_landing_site_id || "ACTIVE"} (${glideRingPoints} pts)`
+                : "ON GROUND"}
+            </strong>
+          </div>
+        </div>
+      </div>
+
+      {/* Executive Event Stream */}
+      <div className="events-box">
+        <span className="section-mini-label">EXECUTIVE EVENTS</span>
+        <div className="events-list">
+          {events.length === 0 ? (
+            <div className="muted-line">Awaiting events...</div>
+          ) : (
+            events
+              .slice(-8)
+              .reverse()
+              .map((ev, i) => (
+                <div key={`${ev}-${i}`} className="event-line">
+                  • {ev}
+                </div>
+              ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

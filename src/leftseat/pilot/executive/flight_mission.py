@@ -2007,6 +2007,12 @@ class GateToGatePilot:
         self._pitot_fault_logged = False
         self._vac_fault_logged = False
 
+        # Phase 5 Manual Takeover -> Engage LeftSeat Unusual-Attitude Recovery state
+        self._ua_recovery_active = False
+        self._ua_stable_s = 0.0
+        self._ua_elapsed_s = 0.0
+        self._ua_pre_phase = ""
+
         effective_timeout = (
             max(mission_timeout_s, 2600.0) if self.flight_plan.is_cross_country else mission_timeout_s
         )
@@ -2335,6 +2341,236 @@ class GateToGatePilot:
         else:
             self._imc_detect_s = 0.0
 
+    @property
+    def unusual_attitude_recovery_active(self) -> bool:
+        return self._ua_recovery_active
+
+    def active_bt_path(self) -> list[str]:
+        """Return currently active Behavior-Tree node path for live Mind View introspection."""
+        if self._ua_recovery_active:
+            return ["UnusualAttitudeRecovery", "StabilizeAttitudeAndAirspeed"]
+        if self._active_emergency_node is not None:
+            return self._active_emergency_node.active_path()
+        return self.tree.active_path()
+
+    def step_manual_shadow(
+        self,
+        sensors: AvionicsSensorBus,
+        manual_actuators: CockpitActuatorBus,
+        dt: float,
+    ) -> EstimatedState:
+        """Shadow manual flight at 60 Hz strictly across AvionicsSensorBus so re-engage is bumpless."""
+        est = self.estimator.update(sensors, dt)
+        self.radio.update(sensors)
+        self.bb.sensors = sensors
+        self.bb.dt = dt
+        self.bb.actuators = manual_actuators
+
+        if (not est.weight_on_wheels) and est.wheel_agl_ft >= 25.0:
+            self._has_been_airborne = True
+
+        # Keep 2 Hz reachable glide-footprint ring & fault-voter flags fresh during manual flight
+        self.bb.pitot_fault_detected = self.bb.pitot_fault_detected or est.pitot_blocked
+        self.bb.vacuum_fault_detected = self.bb.vacuum_fault_detected or est.vacuum_gyro_failed
+        self.bb.partial_panel_active = est.partial_panel_active
+        if self._has_been_airborne and (not est.weight_on_wheels) and est.valid_position:
+            sol = self.glide_solver.maybe_update(
+                sim_time_s=est.sim_time_s,
+                lat_deg=est.lat_deg,
+                lon_deg=est.lon_deg,
+                alt_msl_ft=est.alt_msl_ft,
+                heading_true_deg=est.heading_true_deg,
+                wind_east_mps=est.wind_east_mps,
+                wind_north_mps=est.wind_north_mps,
+                oat_c=est.oat_c,
+                flaps_deg=est.flaps_deg,
+                force=False,
+            )
+            self.bb.glide_footprint_ring = sol.footprint_ring_latlon
+        return est
+
+    def engage_from_manual(
+        self,
+        sensors: AvionicsSensorBus,
+        current_actuators: CockpitActuatorBus,
+    ) -> bool:
+        """Hand authority back from Manual Takeover to LeftSeat with automatic upset recovery.
+
+        Strictly zero-cheat: inspects ONLY `EstimatedState` and `AvionicsSensorBus`.
+        Returns True if an Unusual-Attitude Recovery maneuver was armed.
+        """
+        est = self.estimator.state
+        self.bb.sensors = sensors
+        self.bb.actuators = current_actuators
+
+        self.lateral.reset()
+        self.tecs.reset(
+            initial_throttle=max(0.20, min(1.0, current_actuators.throttle)),
+            initial_pitch_deg=max(-10.0, min(12.0, est.pitch_deg)),
+            initial_trim=max(-0.55, min(0.55, current_actuators.elevator_trim)),
+        )
+
+        airborne = (not est.weight_on_wheels) and (est.wheel_agl_ft >= 25.0)
+        if airborne:
+            self._has_been_airborne = True
+            if self.last_status != Status.RUNNING and not self.bb.flight_completed:
+                self.last_status = Status.RUNNING
+
+            upset = (
+                abs(est.roll_deg) > 20.0
+                or abs(est.pitch_deg) > 12.0
+                or est.ias_kt < 60.0
+                or est.ias_kt > 120.0
+                or sensors.stall_warning_horn
+                or abs(est.vsi_fpm) > 1200.0
+            )
+            if upset:
+                self._ua_recovery_active = True
+                self._ua_stable_s = 0.0
+                self._ua_elapsed_s = 0.0
+                self._ua_pre_phase = self.bb.phase
+                self.bb.phase = "UnusualAttitudeRecovery"
+                self.bb.active_checklist = "UnusualAttitudeRecovery"
+                self.bb.log_event("ENGAGE_LEFTSEAT_UA_RECOVERY")
+                return True
+
+        self._ua_recovery_active = False
+        self.bb.log_event("ENGAGE_LEFTSEAT_NOMINAL")
+        return False
+
+    def _step_unusual_attitude_recovery(
+        self,
+        est: EstimatedState,
+        act: CockpitActuatorBus,
+        dt: float,
+    ) -> bool:
+        """Execute zero-cheat FAA POH Unusual-Attitude Recovery until wings-level & safe speed.
+
+        Returns True while recovery is still running, False once stabilized.
+        """
+        self._ua_elapsed_s += dt
+        if est.weight_on_wheels:
+            self._ua_recovery_active = False
+            return False
+
+        self.bb.phase = "UnusualAttitudeRecovery"
+        self.bb.active_checklist = "UnusualAttitudeRecovery"
+
+        # Protect flaps from overspeed while recovering
+        if act.flaps_detent_deg > 10 and est.ias_kt > 82.0:
+            act.flaps_detent_deg = 10
+        elif act.flaps_detent_deg > 0 and est.ias_kt > 104.0:
+            act.flaps_detent_deg = 0
+
+        # Ensure engine controls are safe for powered recovery
+        if act.mixture < 0.80:
+            act.mixture = 1.0
+        act.parking_brake = False
+        act.left_brake = 0.0
+        act.right_brake = 0.0
+
+        nose_high_or_slow = (
+            est.pitch_deg > 10.0
+            or est.ias_kt < 64.0
+            or est.stall_warning
+        )
+        nose_low_or_fast = (
+            est.pitch_deg < -8.0
+            or est.ias_kt > 108.0
+            or est.vsi_fpm < -1100.0
+        )
+
+        # Always roll wings level smoothly & keep turn coordinated
+        self.lateral.apply_bank_and_yaw(
+            est=est,
+            actuators=act,
+            dt=dt,
+            bank_cmd_deg=0.0,
+            max_bank_deg=35.0,
+        )
+
+        if nose_high_or_slow:
+            # FAA POH Nose-High / Slow recovery: Power FULL, unload AoA smoothly, roll wings level
+            act.carb_heat = False
+            act.throttle = 1.0
+            target_pitch = -4.0 if (est.stall_warning or est.ias_kt < 56.0) else 0.0
+            pitch_err = target_pitch - est.pitch_deg
+            ele_cmd = max(-0.65, min(0.55, 0.055 * pitch_err - 0.018 * est.pitch_rate_dps))
+            act.elevator = ele_cmd
+        elif nose_low_or_fast:
+            # FAA POH Nose-Low / Fast recovery: Power IDLE/reduced, ROLL WINGS LEVEL FIRST, then gentle G-limited pull-up!
+            act.throttle = 0.05 if est.ias_kt > 108.0 else 0.30
+            # Dynamic-pressure scaling keeps pull-out well inside C172P +3.8G structural envelope
+            v_kt = max(85.0, est.ias_kt)
+            q_scale = (85.0 / v_kt) ** 2
+            if abs(est.roll_deg) > 18.0:
+                # Never pull hard into a banked graveyard spiral — hold gentle pitch while rolling level
+                target_pitch = min(0.0, est.pitch_deg + 2.0)
+                max_pull = min(0.14, 0.16 * q_scale)
+            else:
+                # Wings nearly level -> smooth G-limited recovery to slight nose-up horizon
+                target_pitch = 2.5 if est.vsi_fpm < -400.0 else 1.0
+                max_pull = min(0.30, 0.28 * q_scale)
+            pitch_err = target_pitch - est.pitch_deg
+            # Rate-limit pitch-up velocity to <= 7.5 deg/s at high speed (~2.1 G max)
+            q_damp = 0.032 * est.pitch_rate_dps
+            ele_cmd = max(-0.35, min(max_pull, 0.036 * q_scale * pitch_err - q_damp))
+            act.elevator = ele_cmd
+        else:
+            # Steep bank or residual rate stabilization -> wings level at 85 KIAS level flight
+            target_alt = max(est.alt_msl_ft, self.bb.pattern_alt_msl_ft)
+            self.tecs.step(
+                est=est,
+                actuators=act,
+                dt=dt,
+                target_ias_kt=85.0,
+                target_alt_ft=target_alt,
+                min_vs_fpm=-500.0,
+                max_vs_fpm=650.0,
+                min_pitch_deg=-5.0,
+                max_pitch_deg=9.0,
+            )
+
+        # Gently relax trim toward neutral during recovery so elevator authority stays centered
+        act.elevator_trim = max(-0.35, min(0.35, act.elevator_trim * (1.0 - 0.6 * dt)))
+
+        stabilized = (
+            abs(est.roll_deg) < 7.0
+            and -5.5 <= est.pitch_deg <= 10.5
+            and 64.0 <= est.ias_kt <= 114.0
+            and (not est.stall_warning)
+            and abs(est.vsi_fpm) < 950.0
+        )
+        if stabilized:
+            self._ua_stable_s += dt
+        else:
+            self._ua_stable_s = max(0.0, self._ua_stable_s - 2.0 * dt)
+
+        if self._ua_stable_s >= 1.2 or (self._ua_elapsed_s >= 20.0 and abs(est.roll_deg) < 12.0):
+            self._ua_recovery_active = False
+            self.lateral.reset()
+            self.tecs.reset(
+                initial_throttle=max(0.35, min(0.90, act.throttle)),
+                initial_pitch_deg=max(-4.0, min(8.0, est.pitch_deg)),
+                initial_trim=act.elevator_trim,
+            )
+            if self._ua_pre_phase and self._ua_pre_phase not in (
+                "ColdAndDark",
+                "EngineStart",
+                "PostStartCheck",
+                "TaxiToRunup",
+                "RunupDiagnostics",
+                "HoldShort",
+                "UnusualAttitudeRecovery",
+            ):
+                self.bb.phase = self._ua_pre_phase
+            else:
+                self.bb.phase = "CruiseNavigation"
+            self.bb.log_event("UNUSUAL_ATTITUDE_RECOVERED")
+            return False
+
+        return True
+
     def step(self, sensors: AvionicsSensorBus, dt: float) -> tuple[CockpitActuatorBus, bool]:
         """Single 60 Hz zero-cheat pilot cycle: AvionicsSensorBus -> CockpitActuatorBus."""
         est = self.estimator.update(sensors, dt)
@@ -2379,6 +2615,16 @@ class GateToGatePilot:
         # Run Phase 4 zero-cheat fault & emergency monitors before ticking active tree
         self._update_emergency_monitors(sensors, est, dt)
 
+        # Unusual-attitude recovery takes priority over nominal flight unless engine is dead
+        in_dead_stick = isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+        if self._ua_recovery_active and not in_dead_stick:
+            if self._step_unusual_attitude_recovery(est, self.bb.actuators, dt):
+                if self.enable_emergencies and self.bb.actuators.master_bat:
+                    if self._auto_pitot_heat:
+                        self.bb.actuators.pitot_heat = True
+                    self._alt_supervisor.update(est, self.bb)
+                return self.bb.actuators, False
+
         if self._active_emergency_node is not None:
             em_status = self._active_emergency_node.tick(self.bb)
             if em_status != Status.RUNNING:
@@ -2422,9 +2668,15 @@ class GateToGatePilot:
         if self.enable_emergencies and not in_dead_stick and self.bb.actuators.master_bat:
             if self._auto_pitot_heat:
                 self.bb.actuators.pitot_heat = True
-            # Airborne carb-ice clearing outside nominal cruise leaning (and during climb/diversion)
-            if self._has_been_airborne and (not est.weight_on_wheels) and self.bb.phase != "CruiseNavigation":
-                self._carb_ice_supervisor.update(est, self.bb)
+            # Airborne carb-ice clearing (in CruiseNavigation require observable engine roughness
+            # or already-active clearing so high-DA cruise leaning is never false-triggered)
+            if self._has_been_airborne and (not est.weight_on_wheels):
+                if (
+                    self.bb.phase != "CruiseNavigation"
+                    or est.engine_roughness_g >= 0.075
+                    or self._carb_ice_supervisor._active
+                ):
+                    self._carb_ice_supervisor.update(est, self.bb)
             # Alternator reset & electrical load-shedding mask (applied LAST so non-essential loads stay OFF)
             self._alt_supervisor.update(est, self.bb)
 

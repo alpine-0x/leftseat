@@ -635,6 +635,23 @@ class CheckrideExaminer:
         self._prev_wow = truth.weight_on_wheels
         self._prev_vs_fpm = truth.vertical_speed_fpm
 
+    def snapshot(self) -> CheckrideReport:
+        """Return a non-mutating live `CheckrideReport` suitable for streaming telemetry."""
+        m = self.metrics
+        fail_count = sum(1 for v in self._violations if v.severity == "FAIL")
+        warn_count = sum(1 for v in self._violations if v.severity == "WARNING")
+        score = max(0.0, 100.0 - 20.0 * fail_count - 5.0 * warn_count)
+        if m.touchdowns:
+            td = m.touchdowns[0]
+            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - abs(td.cross_m) * 0.5)
+        score = max(0.0, min(100.0, score))
+        return CheckrideReport(
+            passed=(fail_count == 0),
+            score=score,
+            violations=list(self._violations),
+            metrics=m,
+        )
+
     def finalize(self) -> CheckrideReport:
         """Evaluate aggregate tolerances, gate-to-gate completion, and compute CheckrideReport."""
         m = self.metrics

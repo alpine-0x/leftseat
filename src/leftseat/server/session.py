@@ -1,0 +1,990 @@
+"""Stateful live C172P simulation session with Chaos Injection & Manual Takeover arbitration.
+
+Enforces the Zero-Cheat Hardware Boundary: `pilot` only ever sees `AvionicsSensorBus`
+and writes `CockpitActuatorBus`, even during Manual Takeover shadowing and
+Unusual-Attitude Recovery.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from leftseat.core.bus import (
+    CockpitActuatorBus,
+    FuelSelector,
+    MagnetoPosition,
+)
+from leftseat.core.geo import enu_to_latlon, wind_ne_fps_to_from_kt
+from leftseat.core.telemetry import (
+    ActiveFaultsSnapshot,
+    ActuatorsSnapshot,
+    AdsbTargetSnapshot,
+    CheckrideSnapshot,
+    CheckrideViolationSnapshot,
+    FlightTelemetryFrame,
+    InstrumentsSnapshot,
+    PilotMindSnapshot,
+    RadioLogSnapshot,
+    SensorVoterSnapshot,
+    TouchdownSnapshot,
+    WeatherCloudSnapshot,
+)
+from leftseat.pilot.executive.flight_mission import GateToGatePilot
+from leftseat.sim.atc_traffic import AtcEngine, TrafficAircraft, TrafficManager
+from leftseat.sim.examiner import CheckrideExaminer
+from leftseat.sim.simulation import C172PSimulation
+from leftseat.sim.truth import FaultConfig
+from leftseat.sim.world import WeatherCell, WindModel, WorldModel
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioSpec:
+    """Metadata and setup specification for a runnable Web Console scenario."""
+
+    id: str
+    name: str
+    description: str
+    departure_icao: str
+    destination_icao: str
+    departure_runway: str
+    destination_runway: str
+    start_airborne: bool = False
+    force_ils_approach: bool = False
+    cruise_alt_msl_ft: float | None = None
+    crosswind_kt: float = 0.0
+    gust_kt: float = 0.0
+    oat_c: float = 15.0
+    spawn_pattern_traffic: bool = True
+    seed: int = 42
+
+
+SCENARIOS: dict[str, ScenarioSpec] = {
+    "airborne_bay_cruise": ScenarioSpec(
+        id="airborne_bay_cruise",
+        name="Bay Area Cruise (KPAO → KHAF)",
+        description="Airborne at 3,500 ft MSL crossing the Peninsula toward Half Moon Bay. Ideal for Chaos Injection & Manual Takeover.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=14.0,
+        spawn_pattern_traffic=True,
+        seed=501,
+    ),
+    "kpao_gate_to_gate": ScenarioSpec(
+        id="kpao_gate_to_gate",
+        name="Palo Alto Cold-and-Dark Gate-to-Gate",
+        description="Full autonomous ramp-to-ramp flight at KPAO: cold startup, 1700 RPM run-up, taxi, takeoff, traffic pattern, landing, and shutdown.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=False,
+        crosswind_kt=0.0,
+        gust_kt=0.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=True,
+        seed=42,
+    ),
+    "kpao_crosswind": ScenarioSpec(
+        id="kpao_crosswind",
+        name="Palo Alto 12 kt Gusty Crosswind",
+        description="Full gate-to-gate flight at KPAO in a 12 kt gusting crosswind testing crosswind taxi, crabbed final, and wing-low de-crab flare.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=False,
+        crosswind_kt=12.0,
+        gust_kt=4.0,
+        oat_c=16.0,
+        spawn_pattern_traffic=False,
+        seed=108,
+    ),
+    "airborne_kpao_pattern": ScenarioSpec(
+        id="airborne_kpao_pattern",
+        name="KPAO Traffic Pattern (Downwind)",
+        description="Airborne on KPAO RWY 31 left downwind at 1,004 ft MSL. Great for testing Runway Incursion Go-Arounds & Flare.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=1004.0,
+        crosswind_kt=6.0,
+        gust_kt=2.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=True,
+        seed=502,
+    ),
+    "imc_ksjc_ils": ScenarioSpec(
+        id="imc_ksjc_ils",
+        name="San Jose IMC ILS 30L Approach",
+        description="Airborne in coastal IMC intercepting KSJC ILS 30L. Try failing the Vacuum Pump for partial-panel IMC autoland.",
+        departure_icao="KSJC",
+        destination_icao="KSJC",
+        departure_runway="30L",
+        destination_runway="30L",
+        start_airborne=True,
+        force_ils_approach=True,
+        cruise_alt_msl_ft=2500.0,
+        crosswind_kt=6.0,
+        gust_kt=1.5,
+        oat_c=12.0,
+        spawn_pattern_traffic=False,
+        seed=503,
+    ),
+    "kpao_to_khaf_xc": ScenarioSpec(
+        id="kpao_to_khaf_xc",
+        name="Cross-Country KPAO → KHAF (Cold & Dark)",
+        description="Complete ramp-to-ramp NorCal cross-country over the Santa Cruz Mountains to non-towered Half Moon Bay.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=False,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=True,
+        seed=504,
+    ),
+    "ktvl_high_da": ScenarioSpec(
+        id="ktvl_high_da",
+        name="South Lake Tahoe High-DA (6,268 ft)",
+        description="Mountain departure & pattern at KTVL testing high-density-altitude takeoff & cruise mixture leaning.",
+        departure_icao="KTVL",
+        destination_icao="KTVL",
+        departure_runway="18",
+        destination_runway="18",
+        start_airborne=False,
+        crosswind_kt=4.0,
+        gust_kt=1.5,
+        oat_c=22.0,
+        spawn_pattern_traffic=False,
+        seed=505,
+    ),
+}
+
+
+def _copy_actuators(src: CockpitActuatorBus) -> CockpitActuatorBus:
+    return copy.copy(src)
+
+
+class SimulationSession:
+    """Live 60 Hz simulation controller backing the FastAPI WebSocket & REST API."""
+
+    def __init__(self, initial_scenario: str = "airborne_bay_cruise") -> None:
+        self._lock = threading.RLock()
+        self.scenario_id: str = initial_scenario
+        self.control_mode: str = "AUTONOMOUS"  # "AUTONOMOUS" or "MANUAL"
+        self.time_warp: float = 1.0
+        self.paused: bool = False
+        self.server_events: list[str] = []
+        self._chaos_fog_active: bool = False
+        self._world_cache: dict[str, Any] | None = None
+
+        self.world: WorldModel
+        self.atc: AtcEngine
+        self.sim: C172PSimulation
+        self.pilot: GateToGatePilot
+        self.examiner: CheckrideExaminer
+        self.manual_actuators: CockpitActuatorBus = CockpitActuatorBus.cold_and_dark()
+
+        self.load_scenario(initial_scenario)
+
+    def list_scenarios(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "departure_icao": s.departure_icao,
+                "destination_icao": s.destination_icao,
+                "departure_runway": s.departure_runway,
+                "destination_runway": s.destination_runway,
+                "start_airborne": s.start_airborne,
+                "crosswind_kt": s.crosswind_kt,
+            }
+            for s in SCENARIOS.values()
+        ]
+
+    def load_scenario(self, scenario_id: str) -> dict[str, Any]:
+        """Reset world, physics, pilot executive, ATC, and examiner for `scenario_id`."""
+        if scenario_id not in SCENARIOS:
+            raise ValueError(f"Unknown scenario_id: {scenario_id}")
+        spec = SCENARIOS[scenario_id]
+
+        with self._lock:
+            self.scenario_id = spec.id
+            self.control_mode = "AUTONOMOUS"
+            self.paused = False
+            self.server_events.clear()
+            self._chaos_fog_active = False
+
+            base_world = WorldModel.norcal(spec.departure_icao)
+            dep_ap = base_world.airports[spec.departure_icao]
+            dst_ap = base_world.airports[spec.destination_icao]
+            _, dep_thr, _ = dep_ap.get_runway_by_end(spec.departure_runway)
+            _, dst_thr, _ = dst_ap.get_runway_by_end(spec.destination_runway)
+
+            if spec.crosswind_kt > 0.1:
+                wind = WindModel.crosswind_for_runway(
+                    dep_thr.heading_true_deg,
+                    crosswind_kt=spec.crosswind_kt,
+                    gust_kt=spec.gust_kt,
+                    from_right=True,
+                    headwind_kt=2.0,
+                    seed=spec.seed,
+                )
+            else:
+                wind = WindModel.calm()
+
+            weather_cells: list[WeatherCell] = []
+            if spec.force_ils_approach:
+                weather_cells.append(
+                    WeatherCell(
+                        name="SanJoseMarineLayer",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=22.0,
+                        wind=wind,
+                        oat_sl_c=spec.oat_c,
+                        dewpoint_sl_c=spec.oat_c - 0.5,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 450.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 3400.0,
+                        visibility_sm=1.5,
+                    )
+                )
+
+            self.world = WorldModel.norcal(
+                primary_icao=spec.departure_icao,
+                wind=wind,
+                weather_cells=weather_cells,
+                oat_c=spec.oat_c,
+                dewpoint_c=min(spec.oat_c - 3.0, 9.0),
+                seed=spec.seed,
+            )
+
+            traffic = TrafficManager()
+            if spec.spawn_pattern_traffic:
+                traffic.add(
+                    TrafficAircraft.on_pattern(
+                        icao_hex="A17201",
+                        callsign="N482SP",
+                        airport=dst_ap,
+                        runway_end_id=spec.destination_runway,
+                        stage="DOWNWIND",
+                        along_m=400.0,
+                        touch_and_go=True,
+                    )
+                )
+                if dep_ap.icao != dst_ap.icao:
+                    traffic.add(
+                        TrafficAircraft.on_pattern(
+                            icao_hex="A17202",
+                            callsign="N731CA",
+                            airport=dep_ap,
+                            runway_end_id=spec.departure_runway,
+                            stage="CROSSWIND",
+                            touch_and_go=True,
+                        )
+                    )
+
+            self.atc = AtcEngine(world=self.world, traffic=traffic, player_callsign="N172LS")
+            self.sim = C172PSimulation(
+                world=self.world,
+                parking_node_id="PARK_1",
+                seed=spec.seed,
+                noise_scale=1.0,
+                atc=self.atc,
+            )
+            self.pilot = GateToGatePilot(
+                airport=dep_ap,
+                destination_airport=dst_ap,
+                runway_end_id=spec.departure_runway,
+                destination_runway_id=spec.destination_runway,
+                parking_node_id="PARK_1",
+                destination_parking_id="PARK_1",
+                cruise_alt_msl_ft=spec.cruise_alt_msl_ft,
+                terrain=self.world.terrain,
+                use_atc=True,
+                callsign="N172LS",
+                airports_catalog=self.world.airports,
+                enable_emergencies=True,
+                start_airborne=spec.start_airborne,
+                force_ils_approach=spec.force_ils_approach,
+                stop_after_diversion_landing=True,
+            )
+
+            if spec.start_airborne:
+                if spec.force_ils_approach:
+                    # Position ~9.5 nm out on KSJC ILS 30L extended centerline at 2,500 ft MSL
+                    rwy, _, _ = dst_ap.get_runway_by_end(spec.destination_runway)
+                    e0, n0 = rwy.enu_from_local(
+                        spec.destination_runway,
+                        -15500.0,
+                        450.0,
+                        dst_ap.ref_lat_deg,
+                        dst_ap.ref_lon_deg,
+                    )
+                    init_lat, init_lon = dst_ap.enu_to_latlon(e0, n0)
+                    init_alt = spec.cruise_alt_msl_ft or (dst_thr.elevation_ft + 2400.0)
+                    init_hdg = dst_thr.heading_true_deg
+                    init_ias = 88.0
+                elif dep_ap.icao == dst_ap.icao:
+                    # Position on left downwind for KPAO RWY 31
+                    rwy, _, _ = dst_ap.get_runway_by_end(spec.destination_runway)
+                    e0, n0 = rwy.enu_from_local(
+                        spec.destination_runway,
+                        250.0,
+                        -1150.0,
+                        dst_ap.ref_lat_deg,
+                        dst_ap.ref_lon_deg,
+                    )
+                    init_lat, init_lon = dst_ap.enu_to_latlon(e0, n0)
+                    init_alt = spec.cruise_alt_msl_ft or (dst_ap.elevation_ft + 1000.0)
+                    init_hdg = (dst_thr.heading_true_deg + 180.0) % 360.0
+                    init_ias = 86.0
+                else:
+                    # Bay Area cruise KPAO -> KHAF: ~2.5 nm west of KPAO heading toward KHAF
+                    init_lat = dep_ap.ref_lat_deg - 0.004
+                    init_lon = dep_ap.ref_lon_deg - 0.032
+                    init_alt = spec.cruise_alt_msl_ft or 3500.0
+                    init_hdg = 250.0
+                    init_ias = 92.0
+
+                self.sim.reset_airborne(
+                    lat_deg=init_lat,
+                    lon_deg=init_lon,
+                    alt_msl_ft=init_alt,
+                    ias_kt=init_ias,
+                    heading_true_deg=init_hdg,
+                    pitch_deg=1.0,
+                    roll_deg=0.0,
+                    flaps_deg=0.0,
+                    throttle=0.68,
+                    seed=spec.seed,
+                )
+                # Prime estimator + glide ring for immediate crisp 3D display on frame 0
+                self.pilot.step_manual_shadow(self.sim.sensors, _copy_actuators(self.sim.actuators), self.sim.pilot_dt)
+
+            self.manual_actuators = _copy_actuators(self.sim.actuators)
+            self.examiner = CheckrideExaminer(
+                airport=dep_ap,
+                target_runway_id=spec.departure_runway,
+                parking_node_id="PARK_1",
+                cruise_alt_msl_ft=self.pilot.flight_plan.cruise_alt_msl_ft,
+                cruise_ias_kt=self.pilot.bb.cruise_ias_kt,
+                require_gate_to_gate=not spec.start_airborne,
+                destination_airport=dst_ap,
+                destination_runway_id=spec.destination_runway,
+                destination_parking_id="PARK_1",
+                alternate_airports=self.world.airports,
+            )
+            self.examiner.update(self.sim.truth, self.sim.actuators, 0.0, pilot_phase=self.pilot.bb.phase)
+            self._world_cache = None
+            self.server_events.append(f"SCENARIO_LOADED_{spec.id.upper()}")
+            return {"status": "ok", "scenario_id": spec.id}
+
+    def set_time_warp(self, factor: float) -> float:
+        with self._lock:
+            self.time_warp = max(0.25, min(20.0, float(factor)))
+            return self.time_warp
+
+    def set_paused(self, paused: bool) -> bool:
+        with self._lock:
+            self.paused = bool(paused)
+            return self.paused
+
+    def set_control_mode(self, mode: str) -> dict[str, Any]:
+        mode_u = mode.strip().upper()
+        if mode_u not in ("AUTONOMOUS", "MANUAL"):
+            raise ValueError(f"Unsupported control mode: {mode}")
+        with self._lock:
+            prev = self.control_mode
+            if mode_u == "MANUAL":
+                if prev != "MANUAL":
+                    self.manual_actuators = _copy_actuators(self.sim.actuators)
+                    self.control_mode = "MANUAL"
+                    self.server_events.append("MANUAL_TAKEOVER_ENGAGED")
+                return {"control_mode": self.control_mode, "ua_recovery_armed": False}
+
+            # Transition to AUTONOMOUS ("Engage LeftSeat")
+            ua_armed = False
+            if prev == "MANUAL":
+                ua_armed = self.pilot.engage_from_manual(
+                    self.sim.sensors,
+                    _copy_actuators(self.manual_actuators),
+                )
+                self.control_mode = "AUTONOMOUS"
+                self.server_events.append(
+                    "ENGAGE_LEFTSEAT_UA_RECOVERY" if ua_armed else "ENGAGE_LEFTSEAT_RESUMED"
+                )
+            else:
+                self.control_mode = "AUTONOMOUS"
+            return {"control_mode": self.control_mode, "ua_recovery_armed": ua_armed}
+
+    def apply_manual_input(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Update manual yoke/throttle/flaps/switches; optionally auto-switch to MANUAL."""
+        with self._lock:
+            if payload.get("takeover") and self.control_mode != "MANUAL":
+                self.manual_actuators = _copy_actuators(self.sim.actuators)
+                self.control_mode = "MANUAL"
+                self.server_events.append("MANUAL_TAKEOVER_ENGAGED")
+
+            act = self.manual_actuators
+            float_fields = (
+                "aileron",
+                "elevator",
+                "rudder",
+                "elevator_trim",
+                "left_brake",
+                "right_brake",
+                "throttle",
+                "mixture",
+                "kollsman_inhg",
+                "com_freq_mhz",
+                "nav_freq_mhz",
+                "obs_deg",
+            )
+            for key in float_fields:
+                if key in payload and payload[key] is not None:
+                    setattr(act, key, float(payload[key]))
+
+            bool_fields = (
+                "parking_brake",
+                "carb_heat",
+                "primer_locked",
+                "master_bat",
+                "master_alt",
+                "avionics_master",
+                "pitot_heat",
+                "beacon_light",
+                "nav_lights",
+                "strobe_lights",
+                "taxi_light",
+                "landing_light",
+            )
+            for key in bool_fields:
+                if key in payload and payload[key] is not None:
+                    setattr(act, key, bool(payload[key]))
+
+            if "flaps_detent_deg" in payload and payload["flaps_detent_deg"] is not None:
+                act.flaps_detent_deg = int(payload["flaps_detent_deg"])
+
+            if "primer_stroke" in payload and payload["primer_stroke"]:
+                act.primer_locked = False
+                act.primer_stroke_count += 1
+
+            if "fuel_selector" in payload and payload["fuel_selector"] is not None:
+                act.fuel_selector = FuelSelector(str(payload["fuel_selector"]).upper())
+
+            if "magneto_switch" in payload and payload["magneto_switch"] is not None:
+                act.magneto_switch = MagnetoPosition(str(payload["magneto_switch"]).upper())
+
+            act.clamp_inplace()
+            return {"control_mode": self.control_mode, "applied": True}
+
+    def inject_chaos(self, chaos_type: str) -> dict[str, Any]:
+        """Execute a one-click Chaos Injector trigger on the live simulator."""
+        key = chaos_type.strip().lower()
+        with self._lock:
+            f = self.sim.faults
+            if key == "carb_ice":
+                f.force_carb_icing_rate = 0.04
+                self.sim.engine.carb_ice_fraction = max(self.sim.engine.carb_ice_fraction, 0.48)
+                self.server_events.append("CHAOS_INJECTED_CARB_ICE")
+            elif key == "block_pitot":
+                f.pitot_blocked = True
+                self.server_events.append("CHAOS_INJECTED_PITOT_BLOCKED")
+            elif key == "fail_vacuum":
+                f.vacuum_pump_failed = True
+                self.server_events.append("CHAOS_INJECTED_VACUUM_FAILURE")
+            elif key == "fail_alternator":
+                f.alternator_failed = True
+                self.server_events.append("CHAOS_INJECTED_ALTERNATOR_FAILURE")
+            elif key == "kill_engine":
+                f.engine_seized = True
+                self.examiner.emergency_mode = True
+                self.server_events.append("CHAOS_INJECTED_ENGINE_FAILURE")
+            elif key == "coastal_fog":
+                dst_icao = self.pilot.bb.destination_icao
+                dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                # Remove any prior chaos fog cell so repeated clicks refresh cleanly
+                self.world.weather_cells = [
+                    c for c in self.world.weather_cells if c.name != "ChaosCoastalFog"
+                ]
+                self.world.weather_cells.append(
+                    WeatherCell(
+                        name="ChaosCoastalFog",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=20.0,
+                        wind=WindModel(wind_from_true_deg=290.0, speed_kt=8.0, gust_kt=2.0, seed=77),
+                        oat_sl_c=12.0,
+                        dewpoint_sl_c=11.8,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 200.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 2600.0,
+                        visibility_sm=0.5,
+                        precipitation=False,
+                    )
+                )
+                self.sim._metar_cached = None
+                self.sim._metar_cache_t = -10.0
+                self._chaos_fog_active = True
+                self.examiner.emergency_mode = True
+                self.server_events.append(f"CHAOS_INJECTED_200FT_COASTAL_FOG_{dst_ap.icao}")
+            elif key == "runway_incursion":
+                dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
+                dst_rwy = self.pilot.bb.diversion_runway_id or self.pilot.bb.destination_runway_id
+                dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                intruder = TrafficAircraft.runway_intruder(
+                    icao_hex="A99999",
+                    callsign="N911RW",
+                    airport=dst_ap,
+                    runway_end_id=dst_rwy,
+                    along_m=140.0,
+                    hold_duration_s=35.0,
+                )
+                self.atc.traffic.add(intruder)
+                self.server_events.append(f"CHAOS_INJECTED_RUNWAY_INCURSION_{dst_ap.icao}_RWY{dst_rwy}")
+            elif key == "clear_faults":
+                f.pitot_blocked = False
+                f.static_port_blocked = False
+                f.vacuum_pump_failed = False
+                f.alternator_failed = False
+                f.alternator_overvoltage = False
+                f.engine_seized = False
+                f.force_carb_icing_rate = 0.0
+                self.sim.engine.carb_ice_fraction = 0.0
+                self.world.weather_cells = [
+                    c for c in self.world.weather_cells if c.name != "ChaosCoastalFog"
+                ]
+                self.sim._metar_cached = None
+                self.sim._metar_cache_t = -10.0
+                self._chaos_fog_active = False
+                self.atc.traffic.aircraft = [
+                    ac for ac in self.atc.traffic.aircraft if ac.stage != "RUNWAY_INCURSION"
+                ]
+                self.server_events.append("CHAOS_FAULTS_CLEARED")
+            else:
+                raise ValueError(f"Unknown chaos_type: {chaos_type}")
+
+            return {"status": "ok", "chaos_type": key, "active_faults": self._active_faults_snapshot().model_dump()}
+
+    def step_once(self) -> None:
+        """Advance simulation by one 60 Hz pilot cycle (2 x 120 Hz JSBSim substeps)."""
+        with self._lock:
+            if self.paused:
+                return
+            dt = self.sim.pilot_dt
+            if self.control_mode == "MANUAL":
+                self.pilot.step_manual_shadow(self.sim.sensors, self.manual_actuators, dt)
+                self.sim.step_pilot_cycle(
+                    self.manual_actuators,
+                    examiner=self.examiner,
+                    pilot_phase="ManualTakeover",
+                )
+            else:
+                actuators, _done = self.pilot.step(self.sim.sensors, dt)
+                self.sim.step_pilot_cycle(
+                    actuators,
+                    examiner=self.examiner,
+                    pilot_phase=self.pilot.bb.phase,
+                )
+                # Keep manual_actuators synced so pressing Manual Takeover is always bumpless
+                self.manual_actuators = _copy_actuators(actuators)
+
+    def step_n(self, count: int) -> None:
+        """Advance `count` 60 Hz pilot cycles (used by time-warp and deterministic tests)."""
+        for _ in range(max(0, count)):
+            self.step_once()
+
+    def _active_faults_snapshot(self) -> ActiveFaultsSnapshot:
+        f = self.sim.faults
+        has_incursion = any(
+            ac.active and ac.stage == "RUNWAY_INCURSION" for ac in self.atc.traffic.aircraft
+        )
+        return ActiveFaultsSnapshot(
+            carb_ice=(f.force_carb_icing_rate > 0.0 or self.sim.engine.carb_ice_fraction > 0.08),
+            carb_ice_fraction=round(float(self.sim.engine.carb_ice_fraction), 3),
+            pitot_blocked=bool(f.pitot_blocked),
+            vacuum_pump_failed=bool(f.vacuum_pump_failed),
+            alternator_failed=bool(f.alternator_failed),
+            engine_seized=bool(f.engine_seized),
+            coastal_fog=bool(self._chaos_fog_active),
+            runway_incursion=has_incursion,
+        )
+
+    def telemetry_frame(self) -> FlightTelemetryFrame:
+        """Build a complete deterministic `FlightTelemetryFrame` snapshot."""
+        with self._lock:
+            t = self.sim.truth
+            s = self.sim.sensors
+            a = self.sim.actuators
+            bb = self.pilot.bb
+            est = self.pilot.estimator.state
+            bt_path = self.pilot.active_bt_path()
+            active_node = bt_path[-1] if bt_path else ""
+
+            w_dir, w_spd = wind_ne_fps_to_from_kt(t.env.wind_north_fps, t.env.wind_east_fps)
+
+            instruments = InstrumentsSnapshot(
+                ias_kt=round(s.ias_kt, 2),
+                altimeter_ft=round(s.altimeter_ft, 1),
+                vsi_fpm=round(s.vsi_fpm, 1),
+                attitude_pitch_deg=round(s.attitude_pitch_deg, 2),
+                attitude_roll_deg=round(s.attitude_roll_deg, 2),
+                dg_heading_deg=round(s.dg_heading_deg, 2),
+                vacuum_inhg=round(s.vacuum_inhg, 2),
+                turn_rate_dps=round(s.turn_rate_dps, 2),
+                slip_ball_norm=round(s.slip_ball_norm, 3),
+                turn_coord_powered=bool(s.turn_coord_powered),
+                mag_compass_deg=round(s.mag_compass_deg, 2),
+                tach_rpm=round(s.tach_rpm, 1),
+                oil_pressure_psi=round(s.oil_pressure_psi, 1),
+                oil_temp_f=round(s.oil_temp_f, 1),
+                cht_f=round(s.cht_f, 1),
+                egt_f=round(s.egt_f, 1),
+                fuel_left_gal=round(s.fuel_left_gal, 2),
+                fuel_right_gal=round(s.fuel_right_gal, 2),
+                fuel_flow_gph=round(s.fuel_flow_gph, 2),
+                engine_roughness_g=round(s.engine_roughness_g, 3),
+                engine_audible_firing=bool(s.engine_audible_firing),
+                bus_voltage_v=round(s.bus_voltage_v, 2),
+                ammeter_a=round(s.ammeter_a, 1),
+                low_volts_annunciator=bool(s.low_volts_annunciator),
+                flaps_position_deg=round(s.flaps_position_deg, 1),
+                oat_c=round(s.oat_c, 1),
+                avionics_powered=bool(s.avionics_powered),
+                gps_valid=bool(s.gps_valid),
+                gps_groundspeed_kt=round(s.gps_groundspeed_kt, 1),
+                gps_track_deg=round(s.gps_track_deg, 1),
+                radar_alt_valid=bool(s.radar_alt_valid),
+                radar_alt_agl_ft=round(s.radar_alt_agl_ft, 1),
+                ils_valid=bool(s.ils_valid),
+                ils_gs_valid=bool(s.ils_gs_valid),
+                ils_ident=s.ils_ident,
+                ils_loc_dots=round(s.ils_loc_dots, 3),
+                ils_gs_dots=round(s.ils_gs_dots, 3),
+                vor_valid=bool(s.vor_valid),
+                vor_ident=s.vor_ident,
+                vor_radial_deg=round(s.vor_radial_deg, 1),
+                vor_cdi_dots=round(s.vor_cdi_dots, 3),
+                vor_to_from=s.vor_to_from,
+                dme_nm=round(s.dme_nm, 2),
+                stall_warning_horn=bool(s.stall_warning_horn),
+                weight_on_wheels=bool(s.weight_on_wheels),
+            )
+
+            actuators_snap = ActuatorsSnapshot(
+                aileron=round(a.aileron, 3),
+                elevator=round(a.elevator, 3),
+                rudder=round(a.rudder, 3),
+                elevator_trim=round(a.elevator_trim, 3),
+                left_brake=round(a.left_brake, 3),
+                right_brake=round(a.right_brake, 3),
+                parking_brake=bool(a.parking_brake),
+                flaps_detent_deg=int(a.flaps_detent_deg),
+                throttle=round(a.throttle, 3),
+                mixture=round(a.mixture, 3),
+                carb_heat=bool(a.carb_heat),
+                primer_stroke_count=int(a.primer_stroke_count),
+                primer_locked=bool(a.primer_locked),
+                fuel_selector=a.fuel_selector.value,
+                magneto_switch=a.magneto_switch.value,
+                master_bat=bool(a.master_bat),
+                master_alt=bool(a.master_alt),
+                avionics_master=bool(a.avionics_master),
+                pitot_heat=bool(a.pitot_heat),
+                beacon_light=bool(a.beacon_light),
+                nav_lights=bool(a.nav_lights),
+                strobe_lights=bool(a.strobe_lights),
+                taxi_light=bool(a.taxi_light),
+                landing_light=bool(a.landing_light),
+                kollsman_inhg=round(a.kollsman_inhg, 2),
+                com_freq_mhz=round(a.com_freq_mhz, 3),
+                nav_freq_mhz=round(a.nav_freq_mhz, 3),
+                obs_deg=round(a.obs_deg, 1),
+            )
+
+            voter = SensorVoterSnapshot(
+                pitot_blocked=bool(est.pitot_blocked),
+                pitot_heat_recommended=bool(est.pitot_heat_recommended),
+                vacuum_gyro_failed=bool(est.vacuum_gyro_failed),
+                partial_panel_active=bool(est.partial_panel_active),
+                raw_pitot_ias_kt=round(est.raw_pitot_ias_kt, 1),
+                aero_ias_kt=round(est.aero_ias_kt, 1),
+                gps_wind_ias_kt=round(est.gps_wind_ias_kt, 1),
+                estimated_ias_kt=round(est.ias_kt, 1),
+                estimated_pitch_deg=round(est.pitch_deg, 2),
+                estimated_roll_deg=round(est.roll_deg, 2),
+                estimated_heading_true_deg=round(est.heading_true_deg, 1),
+                estimated_alt_msl_ft=round(est.alt_msl_ft, 1),
+                estimated_vsi_fpm=round(est.vsi_fpm, 1),
+                wind_from_true_deg=round(est.wind_from_true_deg, 1),
+                wind_speed_kt=round(est.wind_speed_kt, 1),
+            )
+
+            pilot_snap = PilotMindSnapshot(
+                control_mode=self.control_mode,
+                phase="ManualTakeover" if self.control_mode == "MANUAL" else bb.phase,
+                active_checklist="ManualFlight" if self.control_mode == "MANUAL" else bb.active_checklist,
+                active_node="ManualControl" if self.control_mode == "MANUAL" else active_node,
+                bt_active_path=["ManualTakeover"] if self.control_mode == "MANUAL" else bt_path,
+                outcome=bb.outcome,
+                abort_reason=bb.abort_reason,
+                active_waypoint=bb.active_waypoint,
+                departure_icao=bb.departure_icao,
+                destination_icao=bb.destination_icao,
+                destination_runway_id=bb.destination_runway_id,
+                diversion_airport_icao=bb.diversion_airport_icao,
+                diversion_runway_id=bb.diversion_runway_id,
+                emergency_landing_site_id=bb.emergency_landing_site_id,
+                go_around_count=bb.go_around_count,
+                unusual_attitude_recovery_active=bool(self.pilot.unusual_attitude_recovery_active),
+                pitot_fault_detected=bool(bb.pitot_fault_detected),
+                vacuum_fault_detected=bool(bb.vacuum_fault_detected),
+                partial_panel_active=bool(bb.partial_panel_active),
+                alternator_failed_detected=bool(bb.alternator_failed_detected),
+                electrical_load_shed_active=bool(bb.electrical_load_shed_active),
+                inflight_carb_ice_detected=bool(bb.inflight_carb_ice_detected),
+                engine_failure_detected=bool(bb.engine_failure_detected),
+                engine_restart_attempted=bool(bb.engine_restart_attempted),
+                engine_restarted=bool(bb.engine_restarted),
+                efato_triggered=bool(bb.efato_triggered),
+                efato_turnback_rejected=bool(bb.efato_turnback_rejected),
+                weather_diversion_active=bool(bb.weather_diversion_active),
+                ils_approach_active=bool(bb.ils_approach_active),
+                ils_loc_captured=bool(bb.ils_loc_captured),
+                ils_gs_captured=bool(bb.ils_gs_captured),
+                cruise_mixture_leaned=bool(bb.cruise_mixture_leaned),
+                voter=voter,
+            )
+
+            # Use live traffic targets from AtcEngine for 3D rendering (even if avionics off)
+            traffic_targets = self.atc.traffic.current_adsb_targets()
+            adsb_list = [
+                AdsbTargetSnapshot(
+                    icao_hex=tgt.icao_hex,
+                    callsign=tgt.callsign,
+                    lat_deg=round(tgt.lat_deg, 6),
+                    lon_deg=round(tgt.lon_deg, 6),
+                    alt_msl_ft=round(tgt.alt_msl_ft, 1),
+                    groundspeed_kt=round(tgt.groundspeed_kt, 1),
+                    track_deg=round(tgt.track_deg, 1),
+                    vertical_rate_fpm=round(tgt.vertical_rate_fpm, 1),
+                    on_ground=bool(tgt.on_ground),
+                )
+                for tgt in traffic_targets
+            ]
+
+            clouds = [
+                WeatherCloudSnapshot(
+                    name=c.name,
+                    center_lat_deg=round(c.center_lat_deg, 5),
+                    center_lon_deg=round(c.center_lon_deg, 5),
+                    radius_nm=round(c.radius_nm, 2),
+                    cloud_base_msl_ft=round(c.cloud_base_msl_ft, 1),
+                    cloud_top_msl_ft=round(c.cloud_top_msl_ft, 1),
+                    visibility_sm=round(c.visibility_sm, 2),
+                    precipitation=bool(c.precipitation),
+                )
+                for c in self.world.weather_cells
+            ]
+
+            radio_entries = [
+                RadioLogSnapshot(
+                    sim_time_s=round(e.sim_time_s, 1),
+                    direction=e.direction,
+                    freq_mhz=round(e.freq_mhz, 3),
+                    sender=e.sender,
+                    recipient=e.recipient,
+                    intent=e.intent.value,
+                    phraseology=e.llm_phraseology or e.phraseology,
+                )
+                for e in self.pilot.radio.log[-30:]
+            ]
+
+            rep = self.examiner.snapshot()
+            m = rep.metrics
+            checkride_snap = CheckrideSnapshot(
+                passed=bool(rep.passed),
+                score=round(rep.score, 1),
+                duration_s=round(m.duration_s, 1),
+                max_ias_kt=round(m.max_ias_kt, 1),
+                max_load_factor_g=round(m.max_load_factor_g, 2),
+                min_load_factor_g=round(m.min_load_factor_g, 2),
+                taxi_max_straight_kt=round(m.taxi_max_straight_kt, 1),
+                taxi_max_turn_kt=round(m.taxi_max_turn_kt, 1),
+                taxi_centerline_rms_m=round(m.taxi_centerline_rms_m, 2),
+                started_cold_and_dark=bool(m.started_cold_and_dark),
+                engine_started=bool(m.engine_started),
+                took_off=bool(m.took_off),
+                landed_on_runway=bool(m.landed_on_runway),
+                exited_runway=bool(m.exited_runway),
+                returned_to_parking=bool(m.returned_to_parking),
+                shutdown_secured=bool(m.shutdown_secured),
+                runup_mag_right_checked=bool(m.runup_mag_right_checked),
+                runup_mag_left_checked=bool(m.runup_mag_left_checked),
+                runup_carb_heat_checked=bool(m.runup_carb_heat_checked),
+                carb_heat_used_on_approach=bool(m.carb_heat_used_on_approach),
+                high_da_mixture_leaned=bool(m.high_da_mixture_leaned),
+                touchdowns=[
+                    TouchdownSnapshot(
+                        sim_time_s=round(td.sim_time_s, 1),
+                        runway_end_id=td.runway_end_id,
+                        along_m=round(td.along_m, 1),
+                        cross_m=round(td.cross_m, 2),
+                        sink_rate_fpm=round(td.sink_rate_fpm, 1),
+                        crab_deg=round(td.crab_deg, 2),
+                        ias_kt=round(td.ias_kt, 1),
+                    )
+                    for td in m.touchdowns[:5]
+                ],
+                violations=[
+                    CheckrideViolationSnapshot(
+                        code=v.code,
+                        severity=v.severity,
+                        sim_time_s=round(v.sim_time_s, 1),
+                        message=v.message,
+                        measured=round(v.measured, 2),
+                        limit=round(v.limit, 2),
+                    )
+                    for v in rep.violations[-20:]
+                ],
+            )
+
+            glide_ring = [
+                [round(lat, 5), round(lon, 5)]
+                for (lat, lon) in bb.glide_footprint_ring
+            ]
+
+            merged_events = list(bb.events[-24:]) + list(self.server_events[-12:])
+
+            return FlightTelemetryFrame(
+                sim_time_s=round(t.sim_time_s, 3),
+                lat_deg=round(t.lat_deg, 7),
+                lon_deg=round(t.lon_deg, 7),
+                alt_msl_ft=round(t.alt_msl_ft, 2),
+                alt_agl_ft=round(t.alt_agl_ft, 2),
+                heading_true_deg=round(t.heading_true_deg, 2),
+                pitch_deg=round(t.pitch_deg, 2),
+                roll_deg=round(t.roll_deg, 2),
+                tas_kt=round(t.tas_kt, 2),
+                ias_kt=round(s.ias_kt, 2),
+                groundspeed_kt=round(t.groundspeed_kt, 2),
+                vertical_speed_fpm=round(t.vertical_speed_fpm, 1),
+                load_factor_g=round(t.load_factor_g, 2),
+                alpha_deg=round(t.alpha_deg, 2),
+                weight_on_wheels=bool(t.weight_on_wheels),
+                rpm=round(t.rpm, 1),
+                oil_pressure_psi=round(t.oil_pressure_psi, 1),
+                oil_temp_f=round(t.oil_temp_f, 1),
+                cht_f=round(t.cht_f, 1),
+                egt_f=round(t.egt_f, 1),
+                bus_voltage_v=round(t.bus_voltage_v, 2),
+                ammeter_a=round(t.battery_current_a, 1),
+                fuel_left_gal=round(t.fuel_left_gal, 2),
+                fuel_right_gal=round(t.fuel_right_gal, 2),
+                wind_from_deg=round(w_dir, 1),
+                wind_speed_kt=round(w_spd, 1),
+                visibility_sm=round(t.env.visibility_sm, 2),
+                ceiling_agl_ft=round(t.env.ceiling_agl_ft, 0),
+                pilot_phase=pilot_snap.phase,
+                active_checklist=pilot_snap.active_checklist,
+                active_node=pilot_snap.active_node,
+                events=merged_events[-30:],
+                scenario_id=self.scenario_id,
+                time_warp=round(self.time_warp, 2),
+                paused=self.paused,
+                instruments=instruments,
+                actuators=actuators_snap,
+                pilot=pilot_snap,
+                adsb_targets=adsb_list,
+                glide_footprint_ring=glide_ring,
+                weather_clouds=clouds,
+                radio_log=radio_entries,
+                checkride=checkride_snap,
+                active_faults=self._active_faults_snapshot(),
+            )
+
+    def world_data(self) -> dict[str, Any]:
+        """Serialize static NorCal terrain mesh, 7 airports, emergency fields, and active flight plan."""
+        with self._lock:
+            if self._world_cache is not None:
+                return self._world_cache
+
+            ref_ap = self.world.airport
+            ref_lat = ref_ap.ref_lat_deg
+            ref_lon = ref_ap.ref_lon_deg
+
+            # Build compact 72x72 local terrain grid (~120 km x 120 km) centered on active region
+            terrain_payload: dict[str, Any] | None = None
+            if self.world.terrain is not None:
+                tg = self.world.terrain
+                span_m = 65000.0
+                n_grid = 72
+                e_vals = np.linspace(-span_m, span_m, n_grid)
+                n_vals = np.linspace(-span_m, span_m, n_grid)
+                elev_rows: list[list[float]] = []
+                for north_m in n_vals:
+                    row: list[float] = []
+                    for east_m in e_vals:
+                        lat, lon = enu_to_latlon(float(east_m), float(north_m), ref_lat, ref_lon)
+                        z_ft = tg.elevation_ft(lat, lon)
+                        row.append(round(float(z_ft), 1))
+                    elev_rows.append(row)
+                terrain_payload = {
+                    "ref_lat_deg": ref_lat,
+                    "ref_lon_deg": ref_lon,
+                    "span_m": span_m,
+                    "grid_size": n_grid,
+                    "elev_ft": elev_rows,
+                    "emergency_fields": [ef.to_dict() for ef in tg.emergency_fields],
+                }
+
+            airports_payload = [ap.to_dict() for ap in self.world.airports.values()]
+            fp = self.pilot.flight_plan
+            waypoints = [
+                {
+                    "name": wp.name,
+                    "lat_deg": round(wp.lat_deg, 6),
+                    "lon_deg": round(wp.lon_deg, 6),
+                    "alt_msl_ft": round(wp.target_alt_msl_ft, 1),
+                }
+                for wp in fp.waypoints
+            ]
+
+            self._world_cache = {
+                "scenario_id": self.scenario_id,
+                "origin": {
+                    "icao": ref_ap.icao,
+                    "lat_deg": ref_lat,
+                    "lon_deg": ref_lon,
+                    "elevation_ft": ref_ap.elevation_ft,
+                },
+                "airports": airports_payload,
+                "terrain": terrain_payload,
+                "flight_plan": {
+                    "departure_icao": fp.departure.icao,
+                    "destination_icao": fp.destination.icao,
+                    "departure_runway_id": fp.departure_runway_id,
+                    "destination_runway_id": fp.destination_runway_id,
+                    "cruise_alt_msl_ft": round(fp.cruise_alt_msl_ft, 1),
+                    "waypoints": waypoints,
+                },
+            }
+            return self._world_cache

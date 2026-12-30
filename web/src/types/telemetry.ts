@@ -1,0 +1,381 @@
+export interface InstrumentsSnapshot {
+  ias_kt: number;
+  altimeter_ft: number;
+  vsi_fpm: number;
+  attitude_pitch_deg: number;
+  attitude_roll_deg: number;
+  dg_heading_deg: number;
+  vacuum_inhg: number;
+  turn_rate_dps: number;
+  slip_ball_norm: number;
+  turn_coord_powered: boolean;
+  mag_compass_deg: number;
+  tach_rpm: number;
+  oil_pressure_psi: number;
+  oil_temp_f: number;
+  cht_f: number;
+  egt_f: number;
+  fuel_left_gal: number;
+  fuel_right_gal: number;
+  fuel_flow_gph: number;
+  engine_roughness_g: number;
+  engine_audible_firing: boolean;
+  bus_voltage_v: number;
+  ammeter_a: number;
+  low_volts_annunciator: boolean;
+  flaps_position_deg: number;
+  oat_c: number;
+  avionics_powered: boolean;
+  gps_valid: boolean;
+  gps_groundspeed_kt: number;
+  gps_track_deg: number;
+  radar_alt_valid: boolean;
+  radar_alt_agl_ft: number;
+  ils_valid: boolean;
+  ils_gs_valid: boolean;
+  ils_ident: string;
+  ils_loc_dots: number;
+  ils_gs_dots: number;
+  vor_valid: boolean;
+  vor_ident: string;
+  vor_radial_deg: number;
+  vor_cdi_dots: number;
+  vor_to_from: string;
+  dme_nm: number;
+  stall_warning_horn: boolean;
+  weight_on_wheels: boolean;
+}
+
+export interface ActuatorsSnapshot {
+  aileron: number;
+  elevator: number;
+  rudder: number;
+  elevator_trim: number;
+  left_brake: number;
+  right_brake: number;
+  parking_brake: boolean;
+  flaps_detent_deg: number;
+  throttle: number;
+  mixture: number;
+  carb_heat: boolean;
+  primer_stroke_count: number;
+  primer_locked: boolean;
+  fuel_selector: string;
+  magneto_switch: string;
+  master_bat: boolean;
+  master_alt: boolean;
+  avionics_master: boolean;
+  pitot_heat: boolean;
+  beacon_light: boolean;
+  nav_lights: boolean;
+  strobe_lights: boolean;
+  taxi_light: boolean;
+  landing_light: boolean;
+  kollsman_inhg: number;
+  com_freq_mhz: number;
+  nav_freq_mhz: number;
+  obs_deg: number;
+}
+
+export interface SensorVoterSnapshot {
+  pitot_blocked: boolean;
+  pitot_heat_recommended: boolean;
+  vacuum_gyro_failed: boolean;
+  partial_panel_active: boolean;
+  raw_pitot_ias_kt: number;
+  aero_ias_kt: number;
+  gps_wind_ias_kt: number;
+  estimated_ias_kt: number;
+  estimated_pitch_deg: number;
+  estimated_roll_deg: number;
+  estimated_heading_true_deg: number;
+  estimated_alt_msl_ft: number;
+  estimated_vsi_fpm: number;
+  wind_from_true_deg: number;
+  wind_speed_kt: number;
+}
+
+export interface PilotMindSnapshot {
+  control_mode: "AUTONOMOUS" | "MANUAL";
+  phase: string;
+  active_checklist: string;
+  active_node: string;
+  bt_active_path: string[];
+  outcome: string;
+  abort_reason: string | null;
+  active_waypoint: string;
+  departure_icao: string;
+  destination_icao: string;
+  destination_runway_id: string;
+  diversion_airport_icao: string | null;
+  diversion_runway_id: string | null;
+  emergency_landing_site_id: string | null;
+  go_around_count: number;
+  unusual_attitude_recovery_active: boolean;
+  pitot_fault_detected: boolean;
+  vacuum_fault_detected: boolean;
+  partial_panel_active: boolean;
+  alternator_failed_detected: boolean;
+  electrical_load_shed_active: boolean;
+  inflight_carb_ice_detected: boolean;
+  engine_failure_detected: boolean;
+  engine_restart_attempted: boolean;
+  engine_restarted: boolean;
+  efato_triggered: boolean;
+  efato_turnback_rejected: boolean;
+  weather_diversion_active: boolean;
+  ils_approach_active: boolean;
+  ils_loc_captured: boolean;
+  ils_gs_captured: boolean;
+  cruise_mixture_leaned: boolean;
+  voter: SensorVoterSnapshot;
+}
+
+export interface AdsbTargetSnapshot {
+  icao_hex: string;
+  callsign: string;
+  lat_deg: number;
+  lon_deg: number;
+  alt_msl_ft: number;
+  groundspeed_kt: number;
+  track_deg: number;
+  vertical_rate_fpm: number;
+  on_ground: boolean;
+}
+
+export interface RadioLogSnapshot {
+  sim_time_s: number;
+  direction: string;
+  freq_mhz: number;
+  sender: string;
+  recipient: string;
+  intent: string;
+  phraseology: string;
+}
+
+export interface WeatherCloudSnapshot {
+  name: string;
+  center_lat_deg: number;
+  center_lon_deg: number;
+  radius_nm: number;
+  cloud_base_msl_ft: number;
+  cloud_top_msl_ft: number;
+  visibility_sm: number;
+  precipitation: boolean;
+}
+
+export interface CheckrideViolationSnapshot {
+  code: string;
+  severity: string;
+  sim_time_s: number;
+  message: string;
+  measured: number;
+  limit: number;
+}
+
+export interface TouchdownSnapshot {
+  sim_time_s: number;
+  runway_end_id: string;
+  along_m: number;
+  cross_m: number;
+  sink_rate_fpm: number;
+  crab_deg: number;
+  ias_kt: number;
+}
+
+export interface CheckrideSnapshot {
+  passed: boolean;
+  score: number;
+  duration_s: number;
+  max_ias_kt: number;
+  max_load_factor_g: number;
+  min_load_factor_g: number;
+  taxi_max_straight_kt: number;
+  taxi_max_turn_kt: number;
+  taxi_centerline_rms_m: number;
+  started_cold_and_dark: boolean;
+  engine_started: boolean;
+  took_off: boolean;
+  landed_on_runway: boolean;
+  exited_runway: boolean;
+  returned_to_parking: boolean;
+  shutdown_secured: boolean;
+  runup_mag_right_checked: boolean;
+  runup_mag_left_checked: boolean;
+  runup_carb_heat_checked: boolean;
+  carb_heat_used_on_approach: boolean;
+  high_da_mixture_leaned: boolean;
+  touchdowns: TouchdownSnapshot[];
+  violations: CheckrideViolationSnapshot[];
+}
+
+export interface ActiveFaultsSnapshot {
+  carb_ice: boolean;
+  carb_ice_fraction: number;
+  pitot_blocked: boolean;
+  vacuum_pump_failed: boolean;
+  alternator_failed: boolean;
+  engine_seized: boolean;
+  coastal_fog: boolean;
+  runway_incursion: boolean;
+}
+
+export interface FlightTelemetryFrame {
+  sim_time_s: number;
+  lat_deg: number;
+  lon_deg: number;
+  alt_msl_ft: number;
+  alt_agl_ft: number;
+  heading_true_deg: number;
+  pitch_deg: number;
+  roll_deg: number;
+  tas_kt: number;
+  ias_kt: number;
+  groundspeed_kt: number;
+  vertical_speed_fpm: number;
+  load_factor_g: number;
+  alpha_deg: number;
+  weight_on_wheels: boolean;
+  rpm: number;
+  oil_pressure_psi: number;
+  oil_temp_f: number;
+  cht_f: number;
+  egt_f: number;
+  bus_voltage_v: number;
+  ammeter_a: number;
+  fuel_left_gal: number;
+  fuel_right_gal: number;
+  wind_from_deg: number;
+  wind_speed_kt: number;
+  visibility_sm: number;
+  ceiling_agl_ft: number;
+  pilot_phase: string;
+  active_checklist: string;
+  active_node: string;
+  events: string[];
+  scenario_id: string;
+  time_warp: number;
+  paused: boolean;
+  instruments: InstrumentsSnapshot;
+  actuators: ActuatorsSnapshot;
+  pilot: PilotMindSnapshot;
+  adsb_targets: AdsbTargetSnapshot[];
+  glide_footprint_ring: [number, number][];
+  weather_clouds: WeatherCloudSnapshot[];
+  radio_log: RadioLogSnapshot[];
+  checkride: CheckrideSnapshot;
+  active_faults: ActiveFaultsSnapshot;
+}
+
+export interface ScenarioSummary {
+  id: string;
+  name: string;
+  description: string;
+  departure_icao: string;
+  destination_icao: string;
+  departure_runway: string;
+  destination_runway: string;
+  start_airborne: boolean;
+  crosswind_kt: number;
+}
+
+export interface AirportNodeData {
+  id: string;
+  node_type: string;
+  lat_deg: number;
+  lon_deg: number;
+  heading_deg: number | null;
+  name: string;
+  runway_id: string | null;
+}
+
+export interface TaxiwayEdgeData {
+  u: string;
+  v: string;
+  name: string;
+  width_m: number;
+  is_runway: boolean;
+}
+
+export interface RunwayThresholdData {
+  id: string;
+  lat_deg: number;
+  lon_deg: number;
+  elevation_ft: number;
+  heading_true_deg: number;
+  heading_mag_deg: number;
+  papi?: { lat_deg: number; lon_deg: number; glidepath_deg: number } | null;
+  ils?: { ident: string; freq_mhz: number; course_true_deg: number; gs_deg: number } | null;
+}
+
+export interface RunwayData {
+  name: string;
+  width_m: number;
+  length_m: number;
+  end_a: RunwayThresholdData;
+  end_b: RunwayThresholdData;
+}
+
+export interface AirportData {
+  icao: string;
+  name: string;
+  ref_lat_deg: number;
+  ref_lon_deg: number;
+  elevation_ft: number;
+  nodes: AirportNodeData[];
+  edges: TaxiwayEdgeData[];
+  runways: RunwayData[];
+}
+
+export interface EmergencyFieldData {
+  id: string;
+  name: string;
+  lat_deg: number;
+  lon_deg: number;
+  elevation_ft: number;
+  heading_true_deg: number;
+  length_ft: number;
+  width_ft: number;
+  surface: string;
+}
+
+export interface WorldTerrainData {
+  ref_lat_deg: number;
+  ref_lon_deg: number;
+  span_m: number;
+  grid_size: number;
+  elev_ft: number[][];
+  emergency_fields: EmergencyFieldData[];
+}
+
+export interface WorldData {
+  scenario_id: string;
+  origin: {
+    icao: string;
+    lat_deg: number;
+    lon_deg: number;
+    elevation_ft: number;
+  };
+  airports: AirportData[];
+  terrain: WorldTerrainData | null;
+  flight_plan: {
+    departure_icao: string;
+    destination_icao: string;
+    departure_runway_id: string;
+    destination_runway_id: string;
+    cruise_alt_msl_ft: number;
+    waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
+  };
+}
+
+export type CameraMode = "chase" | "cockpit" | "orbit" | "tower";
+
+export type ChaosType =
+  | "carb_ice"
+  | "block_pitot"
+  | "fail_vacuum"
+  | "fail_alternator"
+  | "kill_engine"
+  | "coastal_fog"
+  | "runway_incursion"
+  | "clear_faults";

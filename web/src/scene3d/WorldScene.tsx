@@ -1,0 +1,203 @@
+import { useMemo, useRef } from "react";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { OrbitControls, Sky } from "@react-three/drei";
+import * as THREE from "three";
+import type { CameraMode, FlightTelemetryFrame, WorldData } from "../types/telemetry";
+import { AirportsLayer } from "./AirportsLayer";
+import { C172AircraftModel } from "./C172AircraftModel";
+import { TerrainMesh } from "./TerrainMesh";
+import { TrajectoryAndGlide } from "./TrajectoryAndGlide";
+import { WeatherAndTraffic } from "./WeatherAndTraffic";
+import { M_PER_NM, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
+
+interface WorldSceneProps {
+  frame: FlightTelemetryFrame | null;
+  world: WorldData | null;
+  trail: [number, number, number][];
+  cameraMode: CameraMode;
+}
+
+function CameraRig({
+  aircraftPos,
+  headingTrueDeg,
+  pitchDeg,
+  rollDeg,
+  cameraMode,
+}: {
+  aircraftPos: [number, number, number];
+  headingTrueDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  cameraMode: CameraMode;
+}) {
+  const { camera } = useThree();
+  const targetVec = useRef(new THREE.Vector3());
+  const desiredPos = useRef(new THREE.Vector3());
+
+  useFrame((_, delta) => {
+    const [ax, ay, az] = aircraftPos;
+    targetVec.current.set(ax, ay + 0.8, az);
+
+    if (cameraMode === "orbit") {
+      return;
+    }
+
+    const hdgRad = degToRad(headingTrueDeg);
+    const sinH = Math.sin(hdgRad);
+    const cosH = Math.cos(hdgRad);
+
+    if (cameraMode === "chase") {
+      // Smooth trailing chase camera behind & slightly above tail
+      const backM = 20.0;
+      const upM = 6.2;
+      desiredPos.current.set(ax - sinH * backM, ay + upM, az + cosH * backM);
+      const lerp = 1 - Math.exp(-6.0 * Math.min(0.1, delta));
+      camera.position.lerp(desiredPos.current, lerp);
+      camera.lookAt(targetVec.current);
+    } else if (cameraMode === "cockpit") {
+      // Pilot left-seat eye view looking out over engine cowling
+      const euler = new THREE.Euler(
+        degToRad(pitchDeg),
+        -hdgRad,
+        -degToRad(rollDeg),
+        "YXZ"
+      );
+      const eyeOffset = new THREE.Vector3(-0.24, 0.56, -0.85).applyEuler(euler);
+      const lookAhead = new THREE.Vector3(0, 0.35, -60).applyEuler(euler);
+      camera.position.set(ax + eyeOffset.x, ay + eyeOffset.y, az + eyeOffset.z);
+      camera.lookAt(ax + lookAhead.x, ay + lookAhead.y, az + lookAhead.z);
+    } else if (cameraMode === "tower") {
+      // Fixed tower view near origin looking toward aircraft
+      camera.position.set(160, 42, -90);
+      camera.lookAt(targetVec.current);
+    }
+  });
+
+  return cameraMode === "orbit" ? (
+    <OrbitControls target={aircraftPos} maxDistance={65000} minDistance={8} enableDamping />
+  ) : null;
+}
+
+export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps) {
+  const origin: GeoOrigin = useMemo(
+    () =>
+      world?.origin ?? {
+        lat_deg: 37.4611,
+        lon_deg: -122.115,
+      },
+    [world]
+  );
+
+  const aircraftPos: [number, number, number] = useMemo(() => {
+    if (!frame) return [0, 2, 0];
+    return geoToScenePos(frame.lat_deg, frame.lon_deg, frame.alt_msl_ft, origin);
+  }, [frame, origin]);
+
+  const visMeters = useMemo(() => {
+    const sm = frame?.visibility_sm ?? 10.0;
+    return Math.max(450, Math.min(85000, sm * 1609.34 * 2.2));
+  }, [frame?.visibility_sm]);
+
+  const foggy = (frame?.visibility_sm ?? 10) < 3.0;
+  const fogColor = foggy ? "#cbd5e1" : "#8fbce6";
+
+  return (
+    <div style={{ width: "100%", height: "100%", position: "relative" }}>
+      <Canvas
+        shadows
+        camera={{ fov: 55, near: 0.4, far: 180000, position: [-18, 12, 18] }}
+        gl={{ antialias: true, logarithmicDepthBuffer: true }}
+      >
+        <color attach="background" args={[fogColor]} />
+        <fog attach="fog" args={[fogColor, Math.min(180, visMeters * 0.12), visMeters]} />
+
+        {!foggy && <Sky sunPosition={[100, 42, -60]} turbidity={4.5} rayleigh={1.2} />}
+
+        <ambientLight intensity={foggy ? 0.85 : 0.55} />
+        <directionalLight position={[1200, 2400, -900]} intensity={1.15} castShadow />
+        <hemisphereLight args={["#bae6fd", "#1e293b", 0.5]} />
+
+        <TerrainMesh terrain={world?.terrain ?? null} />
+
+        {world && (
+          <AirportsLayer
+            airports={world.airports}
+            emergencyFields={world.terrain?.emergency_fields ?? []}
+            origin={origin}
+            activeDestinationIcao={frame?.pilot.destination_icao ?? world.flight_plan.destination_icao}
+            diversionIcao={frame?.pilot.diversion_airport_icao ?? null}
+          />
+        )}
+
+        {frame && (
+          <C172AircraftModel
+            position={aircraftPos}
+            headingTrueDeg={frame.heading_true_deg}
+            pitchDeg={frame.pitch_deg}
+            rollDeg={frame.roll_deg}
+            rpm={frame.rpm}
+            flapsDeg={frame.instruments.flaps_position_deg}
+            actuators={frame.actuators}
+          />
+        )}
+
+        <TrajectoryAndGlide
+          origin={origin}
+          trail={trail}
+          waypoints={world?.flight_plan.waypoints ?? []}
+          glideRingLatLon={frame?.glide_footprint_ring ?? []}
+          aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
+          engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
+        />
+
+        <WeatherAndTraffic
+          origin={origin}
+          clouds={frame?.weather_clouds ?? []}
+          adsbTargets={frame?.adsb_targets ?? []}
+        />
+
+        <CameraRig
+          aircraftPos={aircraftPos}
+          headingTrueDeg={frame?.heading_true_deg ?? 310}
+          pitchDeg={frame?.pitch_deg ?? 0}
+          rollDeg={frame?.roll_deg ?? 0}
+          cameraMode={cameraMode}
+        />
+      </Canvas>
+
+      {/* Lightweight HUD overlay in top-left corner of 3D viewport */}
+      {frame && (
+        <div className="viewport-hud">
+          <span>
+            ALT <strong>{Math.round(frame.alt_msl_ft)}</strong> ft MSL (
+            <strong>{Math.round(frame.alt_agl_ft)}</strong> AGL)
+          </span>
+          <span>
+            IAS <strong>{frame.instruments.ias_kt.toFixed(0)}</strong> kt
+          </span>
+          <span>
+            HDG <strong>{Math.round(frame.heading_true_deg).toString().padStart(3, "0")}°</strong>
+          </span>
+          <span>
+            VS <strong>{frame.vertical_speed_fpm >= 0 ? "+" : ""}{Math.round(frame.vertical_speed_fpm)}</strong> fpm
+          </span>
+          <span>
+            G <strong>{frame.load_factor_g.toFixed(2)}</strong>
+          </span>
+          <span>
+            WND <strong>{Math.round(frame.wind_from_deg).toString().padStart(3, "0")}°/{Math.round(frame.wind_speed_kt)}kt</strong>
+          </span>
+          {frame.pilot.unusual_attitude_recovery_active && (
+            <span className="hud-alert">UPSET RECOVERY ACTIVE</span>
+          )}
+          {frame.instruments.stall_warning_horn && (
+            <span className="hud-danger">STALL HORN</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Keep unused constant imported cleanly for readability
+export const _SCENE_NM_SCALE = M_PER_NM;
