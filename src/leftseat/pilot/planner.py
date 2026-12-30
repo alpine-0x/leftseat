@@ -12,7 +12,6 @@ from dataclasses import dataclass
 
 from leftseat.core.airport import Airport
 from leftseat.core.geo import (
-    FT_PER_M,
     M_PER_FT,
     bearing_deg,
     distance_m,
@@ -216,7 +215,6 @@ def build_flight_plan(
         ),
     )
 
-    _ = (FT_PER_M, wrap_360)
     return FlightPlan(
         departure=departure,
         destination=dest,

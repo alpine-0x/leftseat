@@ -19,7 +19,6 @@ from leftseat.core.geo import (
     heading_diff_deg,
     wrap_360,
 )
-from leftseat.core.nav import M_PER_NM
 from leftseat.core.radio import RadioFacility, RadioIntent, RadioMessage
 from leftseat.sim.truth import SimTruthState
 from leftseat.sim.world import WorldModel
