@@ -567,13 +567,15 @@ class WorldModel:
                     best_ils_dist = rd.distance_nm
 
         best_vor = VorReading(valid=False)
-        best_vor_dist = float("inf")
+        best_vor_dist_m = float("inf")
         for vor in self.vors:
             if abs(nav_freq_mhz - vor.freq_mhz) <= 0.025:
                 rd = compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg=obs_deg)
-                if rd.valid and rd.dme_nm < best_vor_dist:
-                    best_vor = rd
-                    best_vor_dist = rd.dme_nm
+                if rd.valid:
+                    d_m = distance_m(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg)
+                    if d_m < best_vor_dist_m:
+                        best_vor = rd
+                        best_vor_dist_m = d_m
 
         return best_ils, best_vor
 

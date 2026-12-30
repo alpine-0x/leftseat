@@ -120,8 +120,9 @@ class TerrainGrid:
         corridor_half_width_deg: float = 0.015,
     ) -> float:
         """Sample maximum terrain elevation along a route corridor between two points."""
-        n = max(2, samples)
-        max_elev = 0.0
+        seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg)
+        n = max(2, samples, int(math.ceil(seg_dist_m / 1500.0)))
+        max_elev = -math.inf
         dlat = lat2_deg - lat1_deg
         dlon = lon2_deg - lon1_deg
         seg_len = math.hypot(dlat, dlon)
@@ -139,7 +140,7 @@ class TerrainGrid:
                 z = self.elevation_ft(lat + s * plat, lon + s * plon)
                 if z > max_elev:
                     max_elev = z
-        return max_elev
+        return 0.0 if max_elev == -math.inf else max_elev
 
     def nearby_emergency_fields(
         self,
@@ -300,30 +301,8 @@ def build_norcal_terrain_grid(
     elev *= inland
     elev = np.maximum(0.0, elev)
 
-    # 10. Exact airport flattening pads (~0.025 deg core, smooth blend to 0.055 deg)
-    default_pads = [
-        (37.4611, -122.1150, 4.0),    # KPAO
-        (37.5119, -122.2495, 5.0),    # KSQL
-        (37.5134, -122.5012, 66.0),   # KHAF
-        (37.3626, -121.9290, 62.0),   # KSJC
-        (37.6934, -121.8204, 400.0),  # KLVK
-        (36.5870, -121.8430, 257.0),  # KMRY
-        (38.8939, -119.9953, 6268.0), # KTVL
-    ]
-    for ap_lat, ap_lon, ap_elev in (airport_flattening or default_pads):
-        dist_deg = np.hypot(LAT - ap_lat, (LON - ap_lon) * math.cos(math.radians(ap_lat)))
-        # Flat plateau within 0.028 deg (~3.1 km), smooth cosine taper out to 0.060 deg
-        blend = np.where(
-            dist_deg <= 0.028,
-            1.0,
-            np.where(
-                dist_deg >= 0.060,
-                0.0,
-                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.028) / (0.060 - 0.028))),
-            ),
-        )
-        elev = elev * (1.0 - blend) + ap_elev * blend
-
+    # 10. Tagged flat emergency landing fields & local flattening pads (applied before airport pads
+    # so airports always preserve exact elevation while forced-landing fields match the terrain grid)
     emergency_fields = (
         EmergencyField(
             id="EF_PAO_BAYLANDS",
@@ -393,7 +372,45 @@ def build_norcal_terrain_grid(
         ),
     )
 
-    return TerrainGrid(
+    for ef in emergency_fields:
+        dist_deg = np.hypot(LAT - ef.lat_deg, (LON - ef.lon_deg) * math.cos(math.radians(ef.lat_deg)))
+        # Flat emergency strip pad within 0.022 deg (~2.4 km, covering >=1 grid cell), cosine taper to 0.044 deg
+        blend = np.where(
+            dist_deg <= 0.022,
+            1.0,
+            np.where(
+                dist_deg >= 0.044,
+                0.0,
+                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.022) / (0.044 - 0.022))),
+            ),
+        )
+        elev = elev * (1.0 - blend) + ef.elevation_ft * blend
+
+    # 11. Exact airport flattening pads (~0.028 deg core, smooth blend to 0.060 deg)
+    default_pads = [
+        (37.4611, -122.1150, 4.0),    # KPAO
+        (37.5119, -122.2495, 5.0),    # KSQL
+        (37.5134, -122.5012, 66.0),   # KHAF
+        (37.3626, -121.9290, 62.0),   # KSJC
+        (37.6934, -121.8204, 400.0),  # KLVK
+        (36.5870, -121.8430, 257.0),  # KMRY
+        (38.8939, -119.9953, 6268.0), # KTVL
+    ]
+    for ap_lat, ap_lon, ap_elev in (airport_flattening or default_pads):
+        dist_deg = np.hypot(LAT - ap_lat, (LON - ap_lon) * math.cos(math.radians(ap_lat)))
+        # Flat plateau within 0.028 deg (~3.1 km), smooth cosine taper out to 0.060 deg
+        blend = np.where(
+            dist_deg <= 0.028,
+            1.0,
+            np.where(
+                dist_deg >= 0.060,
+                0.0,
+                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.028) / (0.060 - 0.028))),
+            ),
+        )
+        elev = elev * (1.0 - blend) + ap_elev * blend
+
+    grid = TerrainGrid(
         lat_min_deg=lat_min,
         lat_max_deg=lat_max,
         lon_min_deg=lon_min,
@@ -401,6 +418,22 @@ def build_norcal_terrain_grid(
         elev_ft_grid=elev.astype(np.float32),
         emergency_fields=emergency_fields,
     )
+    synced_fields = tuple(
+        EmergencyField(
+            id=ef.id,
+            name=ef.name,
+            lat_deg=ef.lat_deg,
+            lon_deg=ef.lon_deg,
+            elevation_ft=round(grid.elevation_ft(ef.lat_deg, ef.lon_deg), 1),
+            heading_true_deg=ef.heading_true_deg,
+            length_ft=ef.length_ft,
+            width_ft=ef.width_ft,
+            surface=ef.surface,
+        )
+        for ef in emergency_fields
+    )
+    grid.emergency_fields = synced_fields
+    return grid
 
 
 def load_norcal_terrain(terrain_dir: Path | None = None) -> TerrainGrid:

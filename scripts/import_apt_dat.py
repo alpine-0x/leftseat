@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,7 @@ from leftseat.core.geo import (
     distance_m,
     enu_to_latlon,
     heading_to_unit_en,
+    latlon_to_enu_m,
     wrap_360,
 )
 from leftseat.core.nav import AirportFrequencies, IlsApproach, compute_ils_reading
@@ -131,7 +133,7 @@ def _synthesize_parallel_taxi_graph(
 
     # Along-runway geometry scaled cleanly to runway length (2,400 ft .. 11,000 ft)
     lineup_a = 36.0
-    exit_mid = min(max(430.0, 0.56 * rwy_len_m), rwy_len_m - 260.0)
+    exit_mid = min(max(430.0, 0.56 * rwy_len_m), 950.0, rwy_len_m - 260.0)
     lineup_b = rwy_len_m - 75.0
     exit_end = rwy_len_m - 60.0
     ramp_along = max(180.0, min(exit_mid - 85.0, 0.44 * rwy_len_m))
@@ -201,12 +203,15 @@ def _synthesize_parallel_taxi_graph(
         mk(f"RWY_{id_a}_F2", NodeType.RUNWAY_ENTRY, 17.0, f2_cross, name=f"RWY {id_a} Entry Fillet 2", runway_id=id_a),
         mk(f"RWY_{id_a}_LINEUP", NodeType.RUNWAY_THRESHOLD, lineup_a, 0.0, heading_deg=hdg_a, name=f"RWY {id_a} Lineup", runway_id=id_a),
         mk("RWY_EXIT_MID", NodeType.RUNWAY_EXIT, exit_mid, 0.0, heading_deg=hdg_a, name=f"RWY {id_a} Mid Exit", runway_id=id_a),
+        mk("RWY_EXIT_MID_B", NodeType.RUNWAY_EXIT, exit_mid + 60.0, 0.0, heading_deg=hdg_b, name=f"RWY {id_b} Mid Exit", runway_id=id_b),
         mk(f"RWY_{id_b}_LINEUP", NodeType.RUNWAY_THRESHOLD, lineup_b, 0.0, heading_deg=hdg_b, name=f"RWY {id_b} Lineup", runway_id=id_b),
         mk("RWY_EXIT_END", NodeType.RUNWAY_EXIT, exit_end, 0.0, heading_deg=hdg_a, name=f"RWY {id_a} End Exit", runway_id=id_a),
 
-        # Mid-Field Runway Exit Connector (Taxiway B) back to Taxiway Alpha
+        # Mid-Field Runway Exit Connector (Taxiway B) back to Taxiway Alpha (smooth fillets for both ends)
         mk("EXIT_MID_F1", NodeType.TAXIWAY, exit_mid + 17.0, exit_f1_cross, name="Taxiway B Fillet 1"),
         mk("EXIT_MID_F2", NodeType.TAXIWAY, exit_mid + 27.0, exit_f2_cross, name="Taxiway B Fillet 2"),
+        mk("EXIT_MID_B_F1", NodeType.TAXIWAY, exit_mid + 43.0, exit_f1_cross, name="Taxiway B Reciprocal Fillet 1"),
+        mk("EXIT_MID_B_F2", NodeType.TAXIWAY, exit_mid + 33.0, exit_f2_cross, name="Taxiway B Reciprocal Fillet 2"),
         mk("HOLD_EXIT_MID", NodeType.HOLD_SHORT, exit_mid + 30.0, hold_cross, heading_deg=hdg_toward_ramp, name="Hold Short B", runway_id=id_a),
         mk("EXIT_MID_C", NodeType.TAXIWAY, exit_mid + 30.0, conn_cross, name="Taxiway B Connector"),
         mk("EXIT_MID_A_F", NodeType.TAXIWAY, exit_mid + 22.0, fillet_twy_cross, name="Taxiway B/A Fillet"),
@@ -250,13 +255,17 @@ def _synthesize_parallel_taxi_graph(
 
         # Runway spine
         TaxiwayEdge(f"RWY_{id_a}_LINEUP", "RWY_EXIT_MID", name=f"RWY{id_a}", width_m=primary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
-        TaxiwayEdge("RWY_EXIT_MID", f"RWY_{id_b}_LINEUP", name=f"RWY{id_a}", width_m=primary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+        TaxiwayEdge("RWY_EXIT_MID", "RWY_EXIT_MID_B", name=f"RWY{id_a}", width_m=primary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+        TaxiwayEdge("RWY_EXIT_MID_B", f"RWY_{id_b}_LINEUP", name=f"RWY{id_a}", width_m=primary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
         TaxiwayEdge(f"RWY_{id_b}_LINEUP", "RWY_EXIT_END", name=f"RWY{id_b}", width_m=primary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
 
-        # Mid Exit (Taxiway B) -> Alpha
+        # Mid Exit (Taxiway B) -> Alpha (both End A and End B directions)
         TaxiwayEdge("RWY_EXIT_MID", "EXIT_MID_F1", name="B", max_speed_kt=6.0),
         TaxiwayEdge("EXIT_MID_F1", "EXIT_MID_F2", name="B", max_speed_kt=6.0),
         TaxiwayEdge("EXIT_MID_F2", "HOLD_EXIT_MID", name="B", max_speed_kt=6.0),
+        TaxiwayEdge("RWY_EXIT_MID_B", "EXIT_MID_B_F1", name="B", max_speed_kt=6.0),
+        TaxiwayEdge("EXIT_MID_B_F1", "EXIT_MID_B_F2", name="B", max_speed_kt=6.0),
+        TaxiwayEdge("EXIT_MID_B_F2", "HOLD_EXIT_MID", name="B", max_speed_kt=6.0),
         TaxiwayEdge("HOLD_EXIT_MID", "EXIT_MID_C", name="B", max_speed_kt=8.0),
         TaxiwayEdge("EXIT_MID_C", "EXIT_MID_A_F", name="B", max_speed_kt=5.0),
         TaxiwayEdge("EXIT_MID_A_F", "A_MID_N", name="A", max_speed_kt=5.0),
@@ -271,6 +280,195 @@ def _synthesize_parallel_taxi_graph(
         TaxiwayEdge("EXIT_END_A_F", "A_END", name="A", max_speed_kt=5.0),
     ]
     return nodes, edges
+
+
+def _attach_secondary_parallel_runway(
+    nodes: dict[str, AirportNode],
+    edges: list[TaxiwayEdge],
+    primary_rwy: Runway,
+    secondary_rwy: Runway,
+    ramp_side: float,
+) -> None:
+    """Attach full Stanley-ready run-up, hold-short, lineup, and exit nodes for a parallel runway.
+
+    Connects a parallel Taxiway P between `primary_rwy` and `secondary_rwy` to Taxiway Alpha
+    via a smooth end-around perimeter taxiway past primary End A (`along = -95 m`) so A* routing
+    with `allow_runway=False` never crosses the primary active runway.
+    """
+    p_thr = primary_rwy.end_a
+    s_thr_a = secondary_rwy.end_a
+    s_thr_b = secondary_rwy.end_b
+    ue, un = heading_to_unit_en(p_thr.heading_true_deg)
+    re, rn = un, -ue
+
+    # Secondary runway offset in primary runway local frame
+    e_off, n_off = latlon_to_enu_m(s_thr_a.lat_deg, s_thr_a.lon_deg, p_thr.lat_deg, p_thr.lon_deg)
+    sec_along0 = e_off * ue + n_off * un
+    sec_cross = e_off * re + n_off * rn
+    sec_len = secondary_rwy.length_m
+    sec_half_w = secondary_rwy.width_m * 0.5
+    p_half_w = primary_rwy.width_m * 0.5
+
+    # Side of secondary runway facing primary runway
+    s_to_p = -1.0 if sec_cross > 0.0 else 1.0
+    twy_p_cross = 0.5 * sec_cross  # Centered midway between primary and secondary runways
+    hold_gap = max(28.0, sec_half_w + 18.0)
+    if abs(sec_cross - twy_p_cross) < hold_gap + 35.0:
+        # Ensure enough lateral room between Taxiway P and secondary runway
+        twy_p_cross = sec_cross + s_to_p * (hold_gap + 42.0)
+
+    # Primary Taxiway Alpha lateral position
+    a_e, a_n = latlon_to_enu_m(nodes["A_1_N"].lat_deg, nodes["A_1_N"].lon_deg, p_thr.lat_deg, p_thr.lon_deg)
+    twy_a_cross = a_e * re + a_n * rn
+    s_ramp = -1.0 if ramp_side < 0 else 1.0
+
+    hold_cross = sec_cross + s_to_p * hold_gap
+    runup_cross = sec_cross + s_to_p * (hold_gap + 20.0)
+    conn_cross = twy_p_cross - s_to_p * min(18.0, max(8.0, abs(runup_cross - twy_p_cross) * 0.4))
+    fillet_twy_cross = twy_p_cross - s_to_p * 8.0
+    f1_cross = sec_cross + s_to_p * max(12.0, sec_half_w * 0.6)
+    f2_cross = sec_cross + s_to_p * 3.0
+    exit_f1_cross = sec_cross + s_to_p * max(6.0, sec_half_w * 0.35)
+    exit_f2_cross = sec_cross + s_to_p * max(18.0, hold_gap - 12.0)
+
+    id_a = s_thr_a.id
+    id_b = s_thr_b.id
+    hdg_a = s_thr_a.heading_true_deg
+    hdg_b = s_thr_b.heading_true_deg
+    hdg_toward_rwy = wrap_360(hdg_a + (90.0 if s_to_p < 0 else -90.0))
+    hdg_toward_p = wrap_360(hdg_toward_rwy + 180.0)
+
+    exit_mid = min(max(430.0, 0.56 * sec_len), 950.0, sec_len - 260.0)
+    lineup_a = 36.0
+    lineup_b = sec_len - 75.0
+    exit_end = sec_len - 60.0
+
+    def mk_p(
+        nid: str,
+        ntype: NodeType,
+        along_prim: float,
+        cross_prim: float,
+        heading_deg: float | None = None,
+        name: str = "",
+        runway_id: str | None = None,
+    ) -> None:
+        e = along_prim * ue + cross_prim * re
+        n = along_prim * un + cross_prim * rn
+        lat, lon = enu_to_latlon(e, n, p_thr.lat_deg, p_thr.lon_deg)
+        nodes[nid] = AirportNode(
+            id=nid,
+            node_type=ntype,
+            lat_deg=lat,
+            lon_deg=lon,
+            heading_deg=heading_deg,
+            name=name,
+            runway_id=runway_id,
+        )
+
+    pfx = f"P_{id_a}"
+    # End-around perimeter taxiway past primary End A (along = -95 m, well clear of primary runway)
+    perim_along = -95.0
+    turn_dir = -s_ramp  # Direction from Taxiway A toward Taxiway P
+    mk_p(f"{pfx}_EA_A1", NodeType.TAXIWAY, -70.0, twy_a_cross, name="End-Around Alpha South")
+    mk_p(f"{pfx}_EA_AF", NodeType.TAXIWAY, -87.0, twy_a_cross + turn_dir * 8.0, name="End-Around Alpha Fillet")
+    mk_p(f"{pfx}_EA_A2", NodeType.TAXIWAY, perim_along, twy_a_cross + turn_dir * 25.0, name="End-Around West")
+    mk_p(f"{pfx}_EA_P2", NodeType.TAXIWAY, perim_along, twy_p_cross - turn_dir * 25.0, name="End-Around East")
+    mk_p(f"{pfx}_EA_PF", NodeType.TAXIWAY, -87.0, twy_p_cross - turn_dir * 8.0, name="End-Around P Fillet")
+    mk_p(f"{pfx}_EA_P1", NodeType.TAXIWAY, -70.0, twy_p_cross, name="Taxiway P South")
+
+    # Parallel Taxiway P spine & End A entry (smooth fillets from BOTH south end-around and north spine)
+    mk_p(f"{pfx}_1_S", NodeType.TAXIWAY, sec_along0 - 25.0, twy_p_cross, name="Taxiway P South of End A")
+    mk_p(f"{pfx}_1_SF", NodeType.TAXIWAY, sec_along0 - 8.0, fillet_twy_cross, name="Taxiway P1 South Fillet")
+    mk_p(f"{pfx}_1_N", NodeType.TAXIWAY, sec_along0 + 25.0, twy_p_cross, name="Taxiway P North of End A")
+    mk_p(f"{pfx}_1_F", NodeType.TAXIWAY, sec_along0 + 8.0, fillet_twy_cross, name="Taxiway P1 North Fillet")
+    mk_p(f"{pfx}_1_C", NodeType.TAXIWAY, sec_along0, conn_cross, name="Connector P1")
+    mk_p(f"RUNUP_{id_a}", NodeType.RUNUP_PAD, sec_along0, runup_cross, heading_deg=hdg_toward_rwy, name=f"Runway {id_a} Run-Up Pad", runway_id=id_a)
+    mk_p(f"HOLD_{id_a}", NodeType.HOLD_SHORT, sec_along0, hold_cross, heading_deg=hdg_toward_rwy, name=f"Hold Short RWY {id_a}", runway_id=id_a)
+    mk_p(f"RWY_{id_a}_F1", NodeType.RUNWAY_ENTRY, sec_along0 + 5.0, f1_cross, name=f"RWY {id_a} Entry Fillet 1", runway_id=id_a)
+    mk_p(f"RWY_{id_a}_F2", NodeType.RUNWAY_ENTRY, sec_along0 + 17.0, f2_cross, name=f"RWY {id_a} Entry Fillet 2", runway_id=id_a)
+    mk_p(f"RWY_{id_a}_LINEUP", NodeType.RUNWAY_THRESHOLD, sec_along0 + lineup_a, sec_cross, heading_deg=hdg_a, name=f"RWY {id_a} Lineup", runway_id=id_a)
+
+    # Secondary runway centerline exits & End B lineup
+    mk_p(f"RWY_{id_a}_EXIT_MID", NodeType.RUNWAY_EXIT, sec_along0 + exit_mid, sec_cross, heading_deg=hdg_a, name=f"RWY {id_a} Mid Exit", runway_id=id_a)
+    mk_p(f"RWY_{id_b}_EXIT_MID", NodeType.RUNWAY_EXIT, sec_along0 + exit_mid + 60.0, sec_cross, heading_deg=hdg_b, name=f"RWY {id_b} Mid Exit", runway_id=id_b)
+    mk_p(f"RWY_{id_b}_LINEUP", NodeType.RUNWAY_THRESHOLD, sec_along0 + lineup_b, sec_cross, heading_deg=hdg_b, name=f"RWY {id_b} Lineup", runway_id=id_b)
+    mk_p(f"RWY_{id_a}_EXIT_END", NodeType.RUNWAY_EXIT, sec_along0 + exit_end, sec_cross, heading_deg=hdg_a, name=f"RWY {id_a} End Exit", runway_id=id_a)
+
+    # Mid exit connectors back to Taxiway P
+    mk_p(f"{pfx}_EM_F1", NodeType.TAXIWAY, sec_along0 + exit_mid + 17.0, exit_f1_cross, name="P Mid Fillet 1")
+    mk_p(f"{pfx}_EM_F2", NodeType.TAXIWAY, sec_along0 + exit_mid + 27.0, exit_f2_cross, name="P Mid Fillet 2")
+    mk_p(f"{pfx}_EMB_F1", NodeType.TAXIWAY, sec_along0 + exit_mid + 43.0, exit_f1_cross, name="P Mid Recip Fillet 1")
+    mk_p(f"{pfx}_EMB_F2", NodeType.TAXIWAY, sec_along0 + exit_mid + 33.0, exit_f2_cross, name="P Mid Recip Fillet 2")
+    mk_p(f"HOLD_EXIT_MID_{id_a}", NodeType.HOLD_SHORT, sec_along0 + exit_mid + 30.0, hold_cross, heading_deg=hdg_toward_p, name=f"Hold Short Mid {id_a}", runway_id=id_a)
+    mk_p(f"{pfx}_EM_C", NodeType.TAXIWAY, sec_along0 + exit_mid + 30.0, conn_cross, name="P Mid Connector")
+    mk_p(f"{pfx}_EM_AF", NodeType.TAXIWAY, sec_along0 + exit_mid + 22.0, fillet_twy_cross, name="P Mid/P Fillet")
+    mk_p(f"{pfx}_MID_N", NodeType.TAXIWAY, sec_along0 + exit_mid + 5.0, twy_p_cross, name="Taxiway P Mid")
+
+    # End B connector back to Taxiway P
+    mk_p(f"{pfx}_EE_F1", NodeType.TAXIWAY, sec_along0 + exit_end + 17.0, exit_f1_cross, name="P End Fillet 1")
+    mk_p(f"{pfx}_EE_F2", NodeType.TAXIWAY, sec_along0 + exit_end + 27.0, exit_f2_cross, name="P End Fillet 2")
+    mk_p(f"HOLD_{id_b}", NodeType.HOLD_SHORT, sec_along0 + exit_end + 30.0, hold_cross, heading_deg=hdg_toward_rwy, name=f"Hold Short RWY {id_b}", runway_id=id_b)
+    mk_p(f"RUNUP_{id_b}", NodeType.RUNUP_PAD, sec_along0 + exit_end + 30.0, runup_cross, heading_deg=hdg_toward_rwy, name=f"Runway {id_b} Run-Up Pad", runway_id=id_b)
+    mk_p(f"{pfx}_EE_C", NodeType.TAXIWAY, sec_along0 + exit_end + 30.0, conn_cross, name="P End Connector")
+    mk_p(f"{pfx}_EE_AF", NodeType.TAXIWAY, sec_along0 + exit_end + 22.0, fillet_twy_cross, name="P End/P Fillet")
+    mk_p(f"{pfx}_END", NodeType.TAXIWAY, sec_along0 + exit_end + 5.0, twy_p_cross, name="Taxiway P End")
+
+    _ = p_half_w
+    edges.extend([
+        # End-around perimeter connection from Taxiway A (A_1_N) to Taxiway P
+        TaxiwayEdge("A_1_N", f"{pfx}_EA_A1", name="A", max_speed_kt=10.0),
+        TaxiwayEdge(f"{pfx}_EA_A1", f"{pfx}_EA_AF", name="P", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EA_AF", f"{pfx}_EA_A2", name="P", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EA_A2", f"{pfx}_EA_P2", name="P", max_speed_kt=10.0),
+        TaxiwayEdge(f"{pfx}_EA_P2", f"{pfx}_EA_PF", name="P", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EA_PF", f"{pfx}_EA_P1", name="P", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EA_P1", f"{pfx}_1_S", name="P", max_speed_kt=10.0),
+
+        # Parallel Taxiway P spine
+        TaxiwayEdge(f"{pfx}_1_S", f"{pfx}_1_N", name="P", max_speed_kt=10.0),
+        TaxiwayEdge(f"{pfx}_1_N", f"{pfx}_MID_N", name="P", max_speed_kt=10.0),
+        TaxiwayEdge(f"{pfx}_MID_N", f"{pfx}_END", name="P", max_speed_kt=10.0),
+
+        # End A connector (smooth fillets from south AND north)
+        TaxiwayEdge(f"{pfx}_1_S", f"{pfx}_1_SF", name="P1", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_1_SF", f"{pfx}_1_C", name="P1", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_1_N", f"{pfx}_1_F", name="P1", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_1_F", f"{pfx}_1_C", name="P1", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_1_C", f"RUNUP_{id_a}", name="P1", max_speed_kt=6.0),
+        TaxiwayEdge(f"RUNUP_{id_a}", f"HOLD_{id_a}", name="P1", max_speed_kt=6.0),
+        TaxiwayEdge(f"HOLD_{id_a}", f"RWY_{id_a}_F1", name="P1", max_speed_kt=6.0),
+        TaxiwayEdge(f"RWY_{id_a}_F1", f"RWY_{id_a}_F2", name="P1", max_speed_kt=6.0),
+        TaxiwayEdge(f"RWY_{id_a}_F2", f"RWY_{id_a}_LINEUP", name=f"RWY{id_a}", max_speed_kt=6.0),
+
+        # Secondary runway spine
+        TaxiwayEdge(f"RWY_{id_a}_LINEUP", f"RWY_{id_a}_EXIT_MID", name=f"RWY{id_a}", width_m=secondary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+        TaxiwayEdge(f"RWY_{id_a}_EXIT_MID", f"RWY_{id_b}_EXIT_MID", name=f"RWY{id_a}", width_m=secondary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+        TaxiwayEdge(f"RWY_{id_b}_EXIT_MID", f"RWY_{id_b}_LINEUP", name=f"RWY{id_a}", width_m=secondary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+        TaxiwayEdge(f"RWY_{id_b}_LINEUP", f"RWY_{id_a}_EXIT_END", name=f"RWY{id_b}", width_m=secondary_rwy.width_m, max_speed_kt=65.0, is_runway=True),
+
+        # Mid exit (both directions) -> Taxiway P
+        TaxiwayEdge(f"RWY_{id_a}_EXIT_MID", f"{pfx}_EM_F1", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EM_F1", f"{pfx}_EM_F2", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EM_F2", f"HOLD_EXIT_MID_{id_a}", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"RWY_{id_b}_EXIT_MID", f"{pfx}_EMB_F1", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EMB_F1", f"{pfx}_EMB_F2", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EMB_F2", f"HOLD_EXIT_MID_{id_a}", name="P2", max_speed_kt=6.0),
+        TaxiwayEdge(f"HOLD_EXIT_MID_{id_a}", f"{pfx}_EM_C", name="P2", max_speed_kt=8.0),
+        TaxiwayEdge(f"{pfx}_EM_C", f"{pfx}_EM_AF", name="P2", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EM_AF", f"{pfx}_MID_N", name="P", max_speed_kt=5.0),
+
+        # End B exit/entry -> Taxiway P
+        TaxiwayEdge(f"RWY_{id_a}_EXIT_END", f"{pfx}_EE_F1", name="P3", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EE_F1", f"{pfx}_EE_F2", name="P3", max_speed_kt=6.0),
+        TaxiwayEdge(f"{pfx}_EE_F2", f"HOLD_{id_b}", name="P3", max_speed_kt=6.0),
+        TaxiwayEdge(f"HOLD_{id_b}", f"RUNUP_{id_b}", name="P3", max_speed_kt=6.0),
+        TaxiwayEdge(f"RUNUP_{id_b}", f"{pfx}_EE_C", name="P3", max_speed_kt=8.0),
+        TaxiwayEdge(f"{pfx}_EE_C", f"{pfx}_EE_AF", name="P3", max_speed_kt=5.0),
+        TaxiwayEdge(f"{pfx}_EE_AF", f"{pfx}_END", name="P", max_speed_kt=5.0),
+    ])
+
+
+_RUNWAY_ID_RE = re.compile(r"^(?:0?[1-9]|[12]\d|3[0-6])[LRC]?$")
 
 
 @dataclass(slots=True)
@@ -314,7 +512,12 @@ def parse_earth_nav_dat(text: str, icao: str | None = None) -> dict[tuple[str, s
         bearing_field = float(parts[6])
         ident = parts[7].upper()
         ap_icao = parts[8].upper()
-        rwy_id = parts[9].upper()
+        # Handle both X-Plane 810 (parts[9]=rwy_id) and X-Plane 1100/1200 (parts[9]=region, parts[10]=rwy_id)
+        cand9 = parts[9].upper()
+        if len(parts) >= 11 and not _RUNWAY_ID_RE.match(cand9) and _RUNWAY_ID_RE.match(parts[10].upper()):
+            rwy_id = parts[10].upper()
+        else:
+            rwy_id = cand9
         if target and ap_icao != target:
             continue
 
@@ -380,15 +583,16 @@ def parse_apt_dat(
         parts = line.split()
         code = parts[0]
 
-        if code == "1" and len(parts) >= 6:
-            row_icao = parts[4].upper()
+        if code in ("1", "16", "17", "99"):
             if in_target:
                 break
-            if target_icao is None or row_icao == target_icao:
-                in_target = True
-                found_icao = row_icao
-                ap_elev_ft = float(parts[1])
-                ap_name = " ".join(parts[5:])
+            if code == "1" and len(parts) >= 6:
+                row_icao = parts[4].upper()
+                if target_icao is None or row_icao == target_icao:
+                    in_target = True
+                    found_icao = row_icao
+                    ap_elev_ft = float(parts[1])
+                    ap_name = " ".join(parts[5:])
             continue
 
         if not in_target:
@@ -435,13 +639,14 @@ def parse_apt_dat(
             )
         elif code == "21" and len(parts) >= 7:
             lat, lon = float(parts[1]), float(parts[2])
+            papi_type = parts[3]
             gs_deg = float(parts[5])
             rwy_end = parts[6].upper()
             papi_map[rwy_end] = PapiLights(
                 lat_deg=lat,
                 lon_deg=lon,
                 glidepath_deg=gs_deg,
-                side="LEFT",
+                side="RIGHT" if papi_type == "3" else "LEFT",
                 along_m=100.0,
             )
         elif code in ("50", "51", "53", "54", "55", "1050", "1051", "1053", "1054", "1055") and len(parts) >= 2:
@@ -593,6 +798,18 @@ def parse_apt_dat(
                     name=pname,
                 )
                 edges.append(TaxiwayEdge(pid, nearest_id, name="Ramp", max_speed_kt=6.0))
+        # Use parsed 1201/1202 network only if it provides all required semantic roles;
+        # otherwise synthesize a validated parallel GA taxiway graph around primary_rwy.
+        present_types = {n.node_type for n in nodes.values()}
+        required_types = {
+            NodeType.PARKING,
+            NodeType.RUNUP_PAD,
+            NodeType.HOLD_SHORT,
+            NodeType.RUNWAY_THRESHOLD,
+            NodeType.RUNWAY_EXIT,
+        }
+        if not required_types.issubset(present_types):
+            nodes, edges = _synthesize_parallel_taxi_graph(ref_lat, ref_lon, primary_rwy)
     else:
         nodes, edges = _synthesize_parallel_taxi_graph(ref_lat, ref_lon, primary_rwy)
 
@@ -684,13 +901,14 @@ def validate_airport_graph(airport: Airport) -> list[str]:
                 continue
             ils = thr.ils
             ue, un = heading_to_unit_en(ils.course_true_deg)
-            # Point 3 nm (5556 m) back from GS antenna along inbound course on 3.0 deg glidepath
+            # Place test aircraft 3 nm (5556 m) back from threshold along inbound localizer centerline
             dist_m = 5556.0
-            lat_f, lon_f = enu_to_latlon(-dist_m * ue, -dist_m * un, ils.gs_lat_deg, ils.gs_lon_deg)
-            # Place on localizer centerline (project from loc_lat/loc_lon)
             e_cl, n_cl = -dist_m * ue, -dist_m * un
             lat_f, lon_f = enu_to_latlon(e_cl, n_cl, thr.lat_deg, thr.lon_deg)
-            alt_f = ils.gs_elev_ft + (dist_m + 280.0) * math.tan(math.radians(ils.glideslope_deg)) * FT_PER_M
+            # Compute actual along-track distance to glideslope antenna (supports arbitrary real-world GS offsets)
+            e_gs, n_gs = latlon_to_enu_m(lat_f, lon_f, ils.gs_lat_deg, ils.gs_lon_deg)
+            gs_dist_m = -(e_gs * ue + n_gs * un)
+            alt_f = ils.gs_elev_ft + gs_dist_m * math.tan(math.radians(ils.glideslope_deg)) * FT_PER_M
             rd = compute_ils_reading(ils, lat_f, lon_f, alt_f)
             if not rd.valid or not rd.gs_valid:
                 errors.append(f"{airport.icao} RWY {thr.id} ILS {ils.ident}: invalid on 3 nm final")
@@ -856,6 +1074,7 @@ def build_norcal_airports() -> dict[str, Airport]:
         surface="CONCRETE", cross_offset_m=215.0, ils_a=("ISJX", 110.30),
     )
     nodes_sjc, edges_sjc = _synthesize_parallel_taxi_graph(37.3626, -121.9290, rwy_sjc_l, ramp_side=-1.0)
+    _attach_secondary_parallel_runway(nodes_sjc, edges_sjc, rwy_sjc_l, rwy_sjc_r, ramp_side=-1.0)
     airports["KSJC"] = Airport(
         icao="KSJC",
         name="Norman Y. Mineta San Jose International Airport",
@@ -888,6 +1107,7 @@ def build_norcal_airports() -> dict[str, Airport]:
         surface="ASPHALT", cross_offset_m=-165.0,
     )
     nodes_lvk, edges_lvk = _synthesize_parallel_taxi_graph(37.6934, -121.8204, rwy_lvk_r, ramp_side=1.0)
+    _attach_secondary_parallel_runway(nodes_lvk, edges_lvk, rwy_lvk_r, rwy_lvk_l, ramp_side=1.0)
     airports["KLVK"] = Airport(
         icao="KLVK",
         name="Livermore Municipal Airport",

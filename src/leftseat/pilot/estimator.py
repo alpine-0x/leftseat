@@ -225,13 +225,14 @@ class StateEstimator:
         st.pitch_rate_dps = self._pitch_rate_dps
         st.roll_rate_dps = self._roll_rate_dps
 
-        # Noise-averaged magnetic compass (updated only when level & unaccelerated to avoid ANDS/UNOS)
+        # Noise-averaged magnetic compass (updated when reasonably level & unaccelerated to avoid ANDS/UNOS)
         comp_deg = wrap_360(sensors.mag_compass_deg)
         comp_rad = math.radians(comp_deg)
         level_unaccel = (sensors.weight_on_wheels and st.groundspeed_kt < 1.5) or (
-            abs(st.roll_deg) < 2.0
-            and abs(st.ias_dot_mps2) < 0.25
-            and abs(st.yaw_rate_dps) < 1.5
+            abs(st.roll_deg) < 3.5
+            and abs(st.ias_dot_mps2) < 0.35
+            and abs(st.yaw_rate_dps) < 1.8
+            and abs(st.vsi_fpm) < 250.0
         )
         cur_avg_deg = wrap_360(math.degrees(math.atan2(self._compass_sin_ema, self._compass_cos_ema)))
         if (not self._compass_initialized) or (not level_unaccel) or abs(heading_diff_deg(comp_deg, cur_avg_deg)) > 12.0:
@@ -376,7 +377,12 @@ class StateEstimator:
             and st.wheel_agl_ft > 60.0
         ):
             # In-flight wind triangle (only when coordinated & above flare/de-crab sideslip!)
-            sigma = max(0.5, (1.0 - 6.8756e-6 * max(0.0, st.alt_msl_ft)) ** 4.256)
+            # Account for cockpit OAT so hot high-DA airports (e.g. KTVL) get accurate TAS
+            h_ft = max(0.0, st.alt_msl_ft)
+            sigma_isa = max(0.45, (1.0 - 6.8756e-6 * h_ft) ** 4.256)
+            t_isa_k = max(216.65, 288.15 - 0.0019812 * h_ft)
+            t_oat_k = max(200.0, st.oat_c + 273.15)
+            sigma = max(0.40, min(1.25, sigma_isa * (t_isa_k / t_oat_k)))
             tas_mps = st.ias_mps / math.sqrt(sigma)
             he, hn = heading_to_unit_en(st.heading_true_deg)
             w_e_meas = st.vel_east_mps - tas_mps * he

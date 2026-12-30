@@ -626,6 +626,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._dest_baro_synced = False
         self._lean_logged = False
         self._cruise_stable_s = 0.0
+        self._carb_heat_timer_s = 0.0
+        self._carb_heat_cooldown_s = 0.0
         self._last_dg_sync_t = -1000.0
         self._level_unaccel_s = 0.0
 
@@ -779,12 +781,39 @@ class CrossCountryEnrouteNode(BTNode):
                 speed_priority=True,
             )
         elif self._stage == "CRUISE":
-            bb.actuators.carb_heat = False
-            mix_st = self._mixture_ctrl.step_cruise_lean(bb.sensors, bb.actuators, bb.dt)
-            if mix_st.leaned and not self._lean_logged:
-                self._lean_logged = True
-                bb.cruise_mixture_leaned = True
-                bb.log_event(f"CRUISE_MIXTURE_LEANED_PEAK_EGT_{mix_st.commanded_mixture:.2f}")
+            # Zero-cheat cruise carburetor icing detection & clearing:
+            # High throttle with sagging RPM in cool/moist air indicates venturi ice constriction.
+            # Never interrupt an active Peak-EGT leaning sweep, and allow a short settle cooldown
+            # after turning carb heat off so intake density recovers before re-checking.
+            if self._carb_heat_timer_s > 0.0:
+                self._carb_heat_timer_s = max(0.0, self._carb_heat_timer_s - bb.dt)
+                bb.actuators.carb_heat = True
+                if self._carb_heat_timer_s <= 0.0:
+                    self._carb_heat_cooldown_s = 12.0
+            else:
+                bb.actuators.carb_heat = False
+                if self._carb_heat_cooldown_s > 0.0:
+                    self._carb_heat_cooldown_s = max(0.0, self._carb_heat_cooldown_s - bb.dt)
+                if (
+                    not self._mixture_ctrl.is_sweeping
+                    and self._carb_heat_cooldown_s <= 0.0
+                    and est.oat_c < 25.0
+                    and est.ias_kt > 70.0
+                    and (
+                        (bb.actuators.throttle >= 0.82 and est.rpm < 2130.0)
+                        or (bb.actuators.throttle >= 0.92 and est.rpm < 2200.0)
+                    )
+                ):
+                    self._carb_heat_timer_s = 22.0
+                    bb.actuators.carb_heat = True
+                    bb.log_event("CRUISE_CARB_ICE_DETECTED_HEAT_ON")
+
+            if not bb.actuators.carb_heat:
+                mix_st = self._mixture_ctrl.step_cruise_lean(bb.sensors, bb.actuators, bb.dt)
+                if mix_st.leaned and not self._lean_logged:
+                    self._lean_logged = True
+                    bb.cruise_mixture_leaned = True
+                    bb.log_event(f"CRUISE_MIXTURE_LEANED_PEAK_EGT_{mix_st.commanded_mixture:.2f}")
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
@@ -798,16 +827,17 @@ class CrossCountryEnrouteNode(BTNode):
             )
             # Periodic POH DG-to-compass sync during straight & level cruise
             level_steady = (
-                abs(est.roll_deg) < 1.2
-                and abs(est.yaw_rate_dps) < 0.7
-                and abs(est.ias_dot_mps2) < 0.15
+                abs(est.roll_deg) < 2.5
+                and abs(est.yaw_rate_dps) < 1.2
+                and abs(est.ias_dot_mps2) < 0.25
+                and abs(est.vsi_fpm) < 150.0
             )
             if level_steady:
                 self._level_unaccel_s += bb.dt
             else:
-                self._level_unaccel_s = 0.0
+                self._level_unaccel_s = max(0.0, self._level_unaccel_s - 2.0 * bb.dt)
             if (
-                self._level_unaccel_s >= 4.0
+                self._level_unaccel_s >= 3.5
                 and (bb.sensors.sim_time_s - self._last_dg_sync_t) >= 180.0
             ):
                 delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
@@ -821,18 +851,19 @@ class CrossCountryEnrouteNode(BTNode):
                 bb.actuators.dg_sync_heading_deg = None
         else:
             # Smooth Top-of-Descent to destination pattern altitude
-            # Also sync DG if wings-level & unaccelerated during descent (eliminates XC precession before pattern!)
+            # Sync DG only once leveled & unaccelerated (avoid compass errors during active descent/turns)
             desc_steady = (
-                abs(est.roll_deg) < 1.2
-                and abs(est.yaw_rate_dps) < 0.6
-                and abs(est.ias_dot_mps2) < 0.12
+                abs(est.roll_deg) < 2.5
+                and abs(est.yaw_rate_dps) < 1.2
+                and abs(est.ias_dot_mps2) < 0.22
+                and abs(est.vsi_fpm) < 150.0
             )
             if desc_steady:
                 self._level_unaccel_s += bb.dt
             else:
-                self._level_unaccel_s = 0.0
+                self._level_unaccel_s = max(0.0, self._level_unaccel_s - 2.0 * bb.dt)
             if (
-                self._level_unaccel_s >= 3.5
+                self._level_unaccel_s >= 3.0
                 and (bb.sensors.sim_time_s - self._last_dg_sync_t) >= 120.0
             ):
                 delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
@@ -909,6 +940,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._dest_baro_synced = False
         self._lean_logged = False
         self._cruise_stable_s = 0.0
+        self._carb_heat_timer_s = 0.0
+        self._carb_heat_cooldown_s = 0.0
         self._last_dg_sync_t = -1000.0
         self._level_unaccel_s = 0.0
 
@@ -1105,21 +1138,29 @@ class PatternAndLandingNode(BTNode):
                     bb.log_event("CRUISE_DOWNWIND_ESTABLISHED")
 
             # POH Before-Landing DG-to-compass sync when wings-level & unaccelerated
-            # (compass dip errors vanish whenever roll ~ 0, yaw_rate ~ 0, ias_dot ~ 0)
+            # (gentle decay prevents brief Dryden gusts from resetting progress, while the
+            # instantaneous sync trigger requires low bank/accel so UNOS/ANDS errors are < 0.5 deg)
             level_steady = (
-                abs(est.roll_deg) < 1.2
-                and abs(est.yaw_rate_dps) < 0.7
-                and abs(est.ias_dot_mps2) < 0.14
+                abs(est.roll_deg) < 2.8
+                and abs(est.yaw_rate_dps) < 1.4
+                and abs(est.ias_dot_mps2) < 0.25
+                and abs(est.vsi_fpm) < 180.0
                 and (bb.is_cross_country or (alt_ok and ias_ok and trk_ok and lat_ok))
             )
             if level_steady:
                 self._level_unaccel_s += bb.dt
             else:
-                self._level_unaccel_s = 0.0
+                self._level_unaccel_s = max(0.0, self._level_unaccel_s - 1.5 * bb.dt)
 
-            sync_wait = 2.5 if bb.is_cross_country else 6.0
-            sync_max_delta = 6.0 if bb.is_cross_country else 2.0
-            if (not self._downwind_dg_synced) and self._level_unaccel_s >= sync_wait:
+            sync_now_ok = (
+                abs(est.roll_deg) < 1.5
+                and abs(est.yaw_rate_dps) < 0.8
+                and abs(est.ias_dot_mps2) < 0.16
+                and abs(est.vsi_fpm) < 140.0
+            )
+            sync_wait = 3.5
+            sync_max_delta = 6.0
+            if (not self._downwind_dg_synced) and self._level_unaccel_s >= sync_wait and sync_now_ok:
                 delta_deg = heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)
                 if abs(delta_deg) <= sync_max_delta:
                     bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg

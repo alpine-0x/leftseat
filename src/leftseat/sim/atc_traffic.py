@@ -513,8 +513,12 @@ class AtcEngine:
             self.transcript.append(player_tx)
             self._handle_player_tx(player_tx, sim_time_s, truth, emitted)
 
-        # 2. Proactive Tower clearance when holding short & traffic clears
-        if self._holding_short_airport is not None:
+        # 2. Proactive Tower clearance when holding short & traffic clears (deliver only while player is tuned)
+        if (
+            self._holding_short_airport is not None
+            and avionics_powered
+            and abs(com_freq_mhz - self._holding_short_freq) <= 0.025
+        ):
             ap = self.world.airports.get(self._holding_short_airport)
             if ap is not None:
                 occ = self.traffic.runway_occupancy(ap, self._holding_short_rwy)
@@ -539,8 +543,12 @@ class AtcEngine:
                         ),
                     )
 
-        # 3. Proactive Tower base/landing clearance when extending downwind & spacing opens
-        if self._extending_downwind_airport is not None:
+        # 3. Proactive Tower base/landing clearance when extending downwind & spacing opens (deliver only while tuned)
+        if (
+            self._extending_downwind_airport is not None
+            and avionics_powered
+            and abs(com_freq_mhz - self._extending_downwind_freq) <= 0.025
+        ):
             ap = self.world.airports.get(self._extending_downwind_airport)
             if ap is not None:
                 occ = self.traffic.runway_occupancy(ap, self._extending_downwind_rwy)

@@ -321,17 +321,18 @@ def test_active_adsb_traffic_hold_short_pattern_spacing_and_runway_incursion_go_
                 )
             )
 
-        # 2. Abeam threshold on first downwind, spawn traffic on final so Tower issues EXTEND_DOWNWIND & pilot spaces
+        # 2. On entering left downwind (BEFORE midfield downwind report), spawn traffic on long base/final
+        # so Tower ACTUALLY issues EXTEND_DOWNWIND and traffic is still landing past normal base turn
         if (
             not spawned_spacing_traffic
             and pilot.bb.go_around_count == 0
-            and "ABEAM_THRESHOLD_CARB_HEAT_ON_FLAPS_10" in pilot.bb.events
+            and "PATTERN_LEFT_DOWNWIND" in pilot.bb.events
         ):
             spawned_spacing_traffic = True
             traffic.clear()
             traffic.add(
                 TrafficAircraft.on_pattern(
-                    "A50002", "N502SP", kpao, "31", stage="FINAL", along_m=-1800.0, touch_and_go=False
+                    "A50002", "N502SP", kpao, "31", stage="BASE", along_m=-3000.0, cross_m=-1150.0, touch_and_go=False
                 )
             )
 
@@ -368,7 +369,135 @@ def test_active_adsb_traffic_hold_short_pattern_spacing_and_runway_incursion_go_
     assert pilot.bb.outcome == "FLIGHT_COMPLETE"
     assert pilot.bb.atc_hold_short_waited
     assert pilot.bb.pattern_downwind_extended
+    assert any(e.direction == "RX" and e.intent.value == "EXTEND_DOWNWIND" for e in pilot.radio.log)
     assert pilot.bb.go_around_count == 1
     assert pilot.bb.last_go_around_reason in ("ATC_DIRECTED_GO_AROUND", "RUNWAY_OCCUPIED_ADSB", "RUNWAY_INCURSION_ADSB")
     assert report.passed, report.summary()
     assert len(report.violations) == 0
+
+
+def test_ktvl_high_da_12kt_gusty_crosswind_and_dryden_turbulence_checkride() -> None:
+    """High-DA KTVL (~8,200 ft DA) with 12 kt gusty crosswind + 0.35 Dryden turbulence."""
+    world0 = WorldModel.norcal("KTVL")
+    _, thr18, _ = world0.airports["KTVL"].get_runway_by_end("18")
+    world = WorldModel.norcal(
+        "KTVL",
+        wind=WindModel.crosswind_for_runway(
+            thr18.heading_true_deg,
+            crosswind_kt=12.0,
+            gust_kt=4.0,
+            from_right=True,
+            headwind_kt=2.0,
+            seed=401,
+        ),
+        oat_c=18.0,
+        turbulence_intensity=0.35,
+        seed=401,
+    )
+    ktvl = world.airports["KTVL"]
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, parking_node_id="PARK_1", seed=401, noise_scale=1.0, atc=atc)
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="18",
+        cruise_ias_kt=90.0,
+        terrain=world.terrain,
+        use_atc=True,
+        mission_timeout_s=1800.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="18",
+        parking_node_id="PARK_1",
+        cruise_alt_msl_ft=ktvl.elevation_ft + 1000.0,
+        cruise_ias_kt=90.0,
+        require_gate_to_gate=True,
+        require_high_da_leaning=True,
+    )
+    sim.run_headless(
+        pilot.step,
+        max_sim_seconds=1800.0,
+        examiner=examiner,
+        phase_fn=lambda: pilot.bb.phase,
+    )
+    report = examiner.finalize()
+    assert pilot.last_status == Status.SUCCESS, f"phase={pilot.bb.phase}, events={pilot.bb.events[-10:]}"
+    assert pilot.bb.takeoff_mixture_leaned
+    assert report.passed, report.summary()
+    assert len(report.violations) == 0
+    td = report.metrics.touchdowns[0]
+    assert abs(td.cross_m) < 3.0
+    assert td.sink_rate_fpm < 250.0
+    assert td.crab_deg < 3.0
+
+
+def test_xc_ksql_to_klvk_reciprocal_runway_with_cruise_carb_ice_clearing_and_ksjc_parallel_rwy() -> None:
+    """Verifies KSQL->KLVK 07L reciprocal arrival + cruise carb-ice clearing, AND KSJC 30R parallel runway."""
+    # 1. KSQL 30 -> KLVK 07L (cool moist lapse at 3,500 ft induces cruise carb ice, cleared autonomously)
+    world1 = WorldModel.norcal("KSQL", wind=WindModel.calm(), oat_c=15.0, seed=412)
+    ksql = world1.airports["KSQL"]
+    klvk = world1.airports["KLVK"]
+    sim1 = C172PSimulation(
+        world=world1,
+        parking_node_id="PARK_1",
+        seed=412,
+        atc=AtcEngine(world=world1, traffic=TrafficManager()),
+    )
+    pilot1 = GateToGatePilot(
+        airport=ksql,
+        runway_end_id="30",
+        destination_airport=klvk,
+        destination_runway_id="07L",
+        cruise_alt_msl_ft=3500.0,
+        cruise_ias_kt=90.0,
+        terrain=world1.terrain,
+        use_atc=True,
+        mission_timeout_s=2600.0,
+    )
+    ex1 = CheckrideExaminer(
+        airport=ksql,
+        target_runway_id="30",
+        destination_airport=klvk,
+        destination_runway_id="07L",
+        cruise_alt_msl_ft=3500.0,
+        cruise_ias_kt=90.0,
+        require_gate_to_gate=True,
+        require_high_da_leaning=True,
+    )
+    sim1.run_headless(pilot1.step, max_sim_seconds=2600.0, examiner=ex1, phase_fn=lambda: pilot1.bb.phase)
+    rep1 = ex1.finalize()
+    assert pilot1.last_status == Status.SUCCESS, f"phase={pilot1.bb.phase}, events={pilot1.bb.events[-10:]}"
+    assert "CRUISE_CARB_ICE_DETECTED_HEAT_ON" in pilot1.bb.events
+    assert rep1.passed, rep1.summary()
+    assert len(rep1.violations) == 0
+
+    # 2. KSJC secondary parallel runway 30R ramp-to-ramp checkride (end-around taxiway + ISJX ILS)
+    world2 = WorldModel.norcal("KSJC", wind=WindModel.calm(), oat_c=15.0, seed=414)
+    ksjc = world2.airports["KSJC"]
+    sim2 = C172PSimulation(
+        world=world2,
+        parking_node_id="PARK_1",
+        seed=414,
+        atc=AtcEngine(world=world2, traffic=TrafficManager()),
+    )
+    pilot2 = GateToGatePilot(
+        airport=ksjc,
+        runway_end_id="30R",
+        cruise_ias_kt=90.0,
+        terrain=world2.terrain,
+        use_atc=True,
+        mission_timeout_s=2200.0,
+    )
+    ex2 = CheckrideExaminer(
+        airport=ksjc,
+        target_runway_id="30R",
+        cruise_alt_msl_ft=ksjc.elevation_ft + 1000.0,
+        cruise_ias_kt=90.0,
+        require_gate_to_gate=True,
+    )
+    sim2.run_headless(pilot2.step, max_sim_seconds=2200.0, examiner=ex2, phase_fn=lambda: pilot2.bb.phase)
+    rep2 = ex2.finalize()
+    assert pilot2.last_status == Status.SUCCESS, f"phase={pilot2.bb.phase}, events={pilot2.bb.events[-10:]}"
+    assert rep2.passed, rep2.summary()
+    assert len(rep2.violations) == 0
+    assert rep2.metrics.taxi_centerline_rms_m < 1.5

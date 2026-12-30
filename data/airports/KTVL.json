@@ -61,8 +61,8 @@
     {
       "id": "PARK_1",
       "node_type": "PARKING",
-      "lat_deg": 38.89499267,
-      "lon_deg": -119.99305725,
+      "lat_deg": 38.89747253,
+      "lon_deg": -119.99244033,
       "heading_deg": 281.0,
       "name": "GA Ramp Spot 1",
       "runway_id": null
@@ -70,8 +70,8 @@
     {
       "id": "RAMP_1",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89505283,
-      "lon_deg": -119.99345333,
+      "lat_deg": 38.89753268,
+      "lon_deg": -119.99283642,
       "heading_deg": null,
       "name": "Ramp Connector",
       "runway_id": null
@@ -79,8 +79,8 @@
     {
       "id": "RAMP_F_S",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89515279,
-      "lon_deg": -119.99362812,
+      "lat_deg": 38.89763264,
+      "lon_deg": -119.9930112,
       "heading_deg": null,
       "name": "Ramp South Fillet",
       "runway_id": null
@@ -88,8 +88,8 @@
     {
       "id": "RAMP_F_N",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89501131,
-      "lon_deg": -119.99366332,
+      "lat_deg": 38.89749116,
+      "lon_deg": -119.9930464,
       "heading_deg": null,
       "name": "Ramp North Fillet",
       "runway_id": null
@@ -97,8 +97,8 @@
     {
       "id": "A_RAMP_S",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89531686,
-      "lon_deg": -119.99368126,
+      "lat_deg": 38.89779671,
+      "lon_deg": -119.99306434,
       "heading_deg": null,
       "name": "Taxiway A South of Ramp",
       "runway_id": null
@@ -106,8 +106,8 @@
     {
       "id": "A_RAMP_N",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89487474,
-      "lon_deg": -119.99379124,
+      "lat_deg": 38.89735459,
+      "lon_deg": -119.99317433,
       "heading_deg": null,
       "name": "Taxiway A North of Ramp",
       "runway_id": null
@@ -115,8 +115,8 @@
     {
       "id": "A_2",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.90016006,
-      "lon_deg": -119.9924764,
+      "lat_deg": 38.90139999,
+      "lon_deg": -119.99216794,
       "heading_deg": null,
       "name": "Taxiway A Mid-South",
       "runway_id": null
@@ -196,11 +196,20 @@
     {
       "id": "RWY_EXIT_MID",
       "node_type": "RUNWAY_EXIT",
-      "lat_deg": 38.89251886,
-      "lon_deg": -119.99564406,
+      "lat_deg": 38.89700944,
+      "lon_deg": -119.99452693,
       "heading_deg": 191.0,
       "name": "RWY 18 Mid Exit",
       "runway_id": "18"
+    },
+    {
+      "id": "RWY_EXIT_MID_B",
+      "node_type": "RUNWAY_EXIT",
+      "lat_deg": 38.89647889,
+      "lon_deg": -119.99465891,
+      "heading_deg": 11.0,
+      "name": "RWY 36 Mid Exit",
+      "runway_id": "36"
     },
     {
       "id": "RWY_36_LINEUP",
@@ -223,8 +232,8 @@
     {
       "id": "EXIT_MID_F1",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89235479,
-      "lon_deg": -119.99559091,
+      "lat_deg": 38.89684537,
+      "lon_deg": -119.99447378,
       "heading_deg": null,
       "name": "Taxiway B Fillet 1",
       "runway_id": null
@@ -232,17 +241,35 @@
     {
       "id": "EXIT_MID_F2",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89222707,
-      "lon_deg": -119.99535422,
+      "lat_deg": 38.89671765,
+      "lon_deg": -119.99423709,
       "heading_deg": null,
       "name": "Taxiway B Fillet 2",
       "runway_id": null
     },
     {
+      "id": "EXIT_MID_B_F1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 38.89661546,
+      "lon_deg": -119.99453097,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 1",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_B_F2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 38.8966646,
+      "lon_deg": -119.99425029,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 2",
+      "runway_id": null
+    },
+    {
       "id": "HOLD_EXIT_MID",
       "node_type": "HOLD_SHORT",
-      "lat_deg": 38.89217992,
-      "lon_deg": -119.99522502,
+      "lat_deg": 38.8966705,
+      "lon_deg": -119.99410789,
       "heading_deg": 101.0,
       "name": "Hold Short B",
       "runway_id": "18"
@@ -250,8 +277,8 @@
     {
       "id": "EXIT_MID_C",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89211117,
-      "lon_deg": -119.99477235,
+      "lat_deg": 38.89660175,
+      "lon_deg": -119.99365522,
       "heading_deg": null,
       "name": "Taxiway B Connector",
       "runway_id": null
@@ -259,8 +286,8 @@
     {
       "id": "EXIT_MID_A_F",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89215269,
-      "lon_deg": -119.99456237,
+      "lat_deg": 38.89664327,
+      "lon_deg": -119.99344524,
       "heading_deg": null,
       "name": "Taxiway B/A Fillet",
       "runway_id": null
@@ -268,8 +295,8 @@
     {
       "id": "A_MID_N",
       "node_type": "TAXIWAY",
-      "lat_deg": 38.89228926,
-      "lon_deg": -119.99443444,
+      "lat_deg": 38.89677984,
+      "lon_deg": -119.99331731,
       "heading_deg": null,
       "name": "Taxiway A at B",
       "runway_id": null
@@ -503,6 +530,15 @@
     },
     {
       "u": "RWY_EXIT_MID",
+      "v": "RWY_EXIT_MID_B",
+      "name": "RWY18",
+      "width_m": 45.72,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
       "v": "RWY_36_LINEUP",
       "name": "RWY18",
       "width_m": 45.72,
@@ -539,6 +575,33 @@
     },
     {
       "u": "EXIT_MID_F2",
+      "v": "HOLD_EXIT_MID",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
+      "v": "EXIT_MID_B_F1",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F1",
+      "v": "EXIT_MID_B_F2",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F2",
       "v": "HOLD_EXIT_MID",
       "name": "B",
       "width_m": 12.0,

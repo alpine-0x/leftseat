@@ -141,8 +141,11 @@ def test_norcal_srtm_terrain_and_emergency_fields() -> None:
     sierra_peak = terrain.elevation_ft(38.90, -120.15)
     assert sierra_peak >= 6800.0
 
-    # Emergency fields present and queryable
+    # Emergency fields present, queryable, and accurately aligned with SRTM terrain grid
     assert len(terrain.emergency_fields) >= 5
+    for ef in terrain.emergency_fields:
+        z_ef = terrain.elevation_ft(ef.lat_deg, ef.lon_deg)
+        assert abs(z_ef - ef.elevation_ft) < 1.0, f"{ef.id}: grid={z_ef:.1f} vs declared={ef.elevation_ft:.1f}"
     near_pao = terrain.nearby_emergency_fields(37.4611, -122.1150, radius_m=5000.0)
     assert near_pao and near_pao[0][0].id == "EF_PAO_BAYLANDS"
 
@@ -244,3 +247,47 @@ def test_apt_dat_explicit_1201_1202_and_validator_error_detection() -> None:
     errs = import_apt_dat.validate_airport_graph(broken)
     assert any("MISSING_NODE" in e for e in errs)
     assert any("RUNUP_PAD" in e for e in errs)
+
+
+def test_apt_dat_xp1100_edge_cases_and_parallel_runway_graphs() -> None:
+    # 1. X-Plane 1100/1200 earth_nav.dat (includes 2-char ICAO region column K2) + non-280m GS offset
+    loc_lat, loc_lon = enu_to_latlon(0.0, 2470.0, 37.50, -122.0)
+    gs_lat, gs_lon = enu_to_latlon(-90.0, 420.0, 37.50, -122.0)
+    apt_with_heli = """I
+1100 Version
+1 125 1 0 KXP1 XP1100 Regional
+100 30.48 1 0 0.25 0 2 0 36 37.500000 -122.000000 0 0 2 0 0 0 18 37.520000 -122.000000 0 0 2 0 0 0
+21 37.500500 -122.001000 3 0.0 3.00 36 PAPI-4R
+54 11870 TWR
+1201 37.502000 -122.002000 init 100
+1201 37.501000 -122.001000 both 101
+1202 100 101 twoway taxiway_B A
+17 50 0 0 H001 Adjacent Heliport
+54 12305 HELI_TWR
+51 12290 HELI_CTAF
+99
+"""
+    nav_xp1100 = f"""I
+1100 Version
+4 {loc_lat:.6f} {loc_lon:.6f} 125 11090 18 0.00 IXP1 KXP1 K2 36 ILS-cat-I
+6 {gs_lat:.6f} {gs_lon:.6f} 125 11090 10 300000.00 IXP1 KXP1 K2 36 GS
+99
+"""
+    ap = import_apt_dat.parse_apt_dat(apt_with_heli, icao="KXP1", nav_dat_text=nav_xp1100)
+    assert ap.frequencies.tower_mhz == pytest.approx(118.70)
+    _, thr36, _ = ap.get_runway_by_end("36")
+    assert thr36.papi is not None and thr36.papi.side == "RIGHT"
+    assert thr36.ils is not None and thr36.ils.ident == "IXP1"
+    # Unnamed 1201/1202 fell back to valid synthesized graph & arbitrary 420 m GS offset validates cleanly
+    assert not import_apt_dat.validate_airport_graph(ap)
+
+    # 2. Secondary parallel runways (KSJC 30R/12L, KLVK 25L/07R) & reciprocal mid-field exits route cleanly
+    for code, sec_ends in (("KSJC", ("30R", "12L")), ("KLVK", ("25L", "07R"))):
+        ap_n = load_airport(code)
+        assert "RWY_EXIT_MID_B" in ap_n.nodes
+        assert ap_n.route_a_star("RWY_EXIT_MID_B", "PARK_1", allow_runway=False)
+        for end_id in sec_ends:
+            assert ap_n.route_a_star("PARK_1", f"RUNUP_{end_id}", allow_runway=False)
+            assert ap_n.route_a_star(f"RUNUP_{end_id}", f"HOLD_{end_id}", allow_runway=False)
+            assert ap_n.route_a_star(f"HOLD_{end_id}", f"RWY_{end_id}_LINEUP", allow_runway=True)
+            assert ap_n.route_a_star(f"RWY_{end_id}_EXIT_MID", "PARK_1", allow_runway=False)

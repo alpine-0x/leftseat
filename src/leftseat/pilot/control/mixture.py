@@ -48,6 +48,9 @@ class MixtureLeaningController:
     def __init__(self) -> None:
         self._mode = "FULL_RICH"
         self._cmd_mix = 1.0
+        self._sweep_start_mix = 1.0
+        self._sweep_min_egt_f = 0.0
+        self._enrich_target_mix = 1.0
         self._peak_egt_f = 0.0
         self._peak_egt_mix = 1.0
         self._peak_rpm = 0.0
@@ -61,6 +64,9 @@ class MixtureLeaningController:
     def reset(self, initial_mixture: float = 1.0) -> None:
         self._mode = "FULL_RICH"
         self._cmd_mix = max(self.MIN_SAFE_MIXTURE, min(1.0, initial_mixture))
+        self._sweep_start_mix = self._cmd_mix
+        self._sweep_min_egt_f = 0.0
+        self._enrich_target_mix = 1.0
         self._peak_egt_f = 0.0
         self._peak_egt_mix = self._cmd_mix
         self._peak_rpm = 0.0
@@ -78,6 +84,10 @@ class MixtureLeaningController:
     @property
     def is_leaned(self) -> bool:
         return self._mode in ("LOCKED_ROP", "LOCKED_BEST_POWER") and self._cmd_mix < 0.92
+
+    @property
+    def is_sweeping(self) -> bool:
+        return self._mode in ("SWEEPING", "ENRICHING")
 
     def step_takeoff_lean(
         self,
@@ -104,6 +114,7 @@ class MixtureLeaningController:
             self._initialized = True
             self._mode = "SWEEPING"
             self._cmd_mix = 1.0
+            self._sweep_start_mix = 1.0
             self._egt_filt_f = sensors.egt_f
             self._rpm_filt = sensors.tach_rpm
             self._peak_rpm = sensors.tach_rpm
@@ -118,11 +129,13 @@ class MixtureLeaningController:
         self._rpm_filt += a * (sensors.tach_rpm - self._rpm_filt)
 
         if self._mode == "SWEEPING":
-            # Wait 2.0 s at full rich for static RPM to stabilize before sweeping
+            # Wait 2.0 s at full rich for static RPM/EGT to stabilize before sweeping
             if self._settle_s < 2.0:
                 self._settle_s += dt
-                self._peak_rpm = max(self._peak_rpm, self._rpm_filt)
-                self._peak_egt_f = max(self._peak_egt_f, self._egt_filt_f)
+                self._peak_rpm = self._rpm_filt
+                self._peak_rpm_mix = self._cmd_mix
+                self._peak_egt_f = self._egt_filt_f
+                self._peak_egt_mix = self._cmd_mix
                 actuators.mixture = self._cmd_mix
                 return MixtureStatus("SWEEPING", da_ft, self._cmd_mix, self._peak_egt_f, self._peak_rpm, False), False
 
@@ -135,12 +148,12 @@ class MixtureLeaningController:
                 self._peak_egt_f = self._egt_filt_f
                 self._peak_egt_mix = self._cmd_mix
 
-            # Stop sweep once RPM drops > 18 RPM past its peak (or roughness rises, or floor reached)
+            # Stop sweep once RPM drops > 18 RPM past its peak (or roughness rises after sweeping, or floor reached)
             rpm_past_peak = (self._peak_rpm - self._rpm_filt) >= 18.0 and self._cmd_mix < 0.88
             egt_past_peak = (self._peak_egt_f - self._egt_filt_f) >= 20.0 and self._cmd_mix < 0.85
-            rough = sensors.engine_roughness_g > 0.14
+            rough = sensors.engine_roughness_g > 0.14 and self._cmd_mix < 0.92
             if rpm_past_peak or egt_past_peak or rough or self._cmd_mix <= self.MIN_SAFE_MIXTURE + 0.01:
-                # Set best-power takeoff mixture: peak RPM mixture + slight rich margin (+0.03)
+                # Set best-power takeoff mixture: peak RPM mixture + slight rich margin (+0.035)
                 # (accounts for 0.6 s filter lag during sweep)
                 best_mix = max(self.MIN_SAFE_MIXTURE + 0.04, min(0.88, self._peak_rpm_mix + 0.035))
                 self._cmd_mix = best_mix
@@ -175,14 +188,28 @@ class MixtureLeaningController:
             actuators.mixture = self._cmd_mix
             return MixtureStatus("FULL_RICH", da_ft, self._cmd_mix, sensors.egt_f, sensors.tach_rpm, False)
 
-        # Re-sweep if cruise altitude changed significantly (> 800 ft) since locking
-        if self._mode == "LOCKED_ROP" and abs(sensors.altimeter_ft - self._lock_alt_ft) > 800.0:
+        # Re-sweep if cruise altitude changed significantly (> 600 ft) since locking
+        if self._mode == "LOCKED_ROP" and abs(sensors.altimeter_ft - self._lock_alt_ft) > 600.0:
+            descended = sensors.altimeter_ft < (self._lock_alt_ft - 600.0)
             self._initialized = False
+            if descended:
+                # Enrich first before re-sweeping downward at lower altitude (higher air density)
+                self._enrich_target_mix = min(1.0, max(0.85, self._cmd_mix + 0.22))
+                self._mode = "ENRICHING"
+
+        if self._mode == "ENRICHING":
+            self._cmd_mix = min(self._enrich_target_mix, self._cmd_mix + 0.08 * dt)
+            actuators.mixture = self._cmd_mix
+            if self._cmd_mix >= self._enrich_target_mix - 1e-3:
+                self._mode = "SWEEPING"
+                self._initialized = False
+            return MixtureStatus("ENRICHING", da_ft, self._cmd_mix, sensors.egt_f, sensors.tach_rpm, False)
 
         if not self._initialized:
             self._initialized = True
             self._mode = "SWEEPING"
             self._cmd_mix = max(self.MIN_SAFE_MIXTURE, min(1.0, actuators.mixture))
+            self._sweep_start_mix = self._cmd_mix
             self._egt_filt_f = sensors.egt_f
             self._rpm_filt = sensors.tach_rpm
             self._peak_egt_f = sensors.egt_f
@@ -196,17 +223,24 @@ class MixtureLeaningController:
         self._rpm_filt += a_egt * (sensors.tach_rpm - self._rpm_filt)
 
         if self._mode == "SWEEPING":
-            # Let cruise EGT settle for 3.0 s before leaning sweep
+            # Let cruise EGT settle for 3.0 s, capturing baseline valley AT END of settle
             if self._settle_s < 3.0:
                 self._settle_s += dt
-                if self._egt_filt_f > self._peak_egt_f:
-                    self._peak_egt_f = self._egt_filt_f
-                    self._peak_egt_mix = self._cmd_mix
+                self._sweep_min_egt_f = self._egt_filt_f
+                self._peak_egt_f = self._egt_filt_f
+                self._peak_egt_mix = self._cmd_mix
+                self._peak_rpm = self._rpm_filt
+                self._peak_rpm_mix = self._cmd_mix
                 actuators.mixture = self._cmd_mix
                 return MixtureStatus("SWEEPING", da_ft, self._cmd_mix, self._peak_egt_f, self._peak_rpm, False)
 
             # Sweep slowly (0.022 / s) so EGT (tau = 3.5 s) peaks cleanly without overshooting lean limit
             self._cmd_mix = max(self.MIN_SAFE_MIXTURE, self._cmd_mix - 0.022 * dt)
+            # If EGT is still cooling down from climb before rising toward stoich peak, track the valley
+            if self._peak_egt_f < self._sweep_min_egt_f + 12.0 and self._egt_filt_f < self._sweep_min_egt_f:
+                self._sweep_min_egt_f = self._egt_filt_f
+                self._peak_egt_f = self._egt_filt_f
+                self._peak_egt_mix = self._cmd_mix
             if self._egt_filt_f >= self._peak_egt_f:
                 self._peak_egt_f = self._egt_filt_f
                 self._peak_egt_mix = self._cmd_mix
@@ -214,8 +248,10 @@ class MixtureLeaningController:
                 self._peak_rpm = self._rpm_filt
                 self._peak_rpm_mix = self._cmd_mix
 
-            egt_dropped = (self._peak_egt_f - self._egt_filt_f) >= 15.0 and self._cmd_mix < 0.88
-            rough = sensors.engine_roughness_g > 0.14
+            swept_enough = (self._sweep_start_mix - self._cmd_mix) >= 0.05
+            saw_real_peak = (self._peak_egt_f - self._sweep_min_egt_f) >= 15.0
+            egt_dropped = swept_enough and saw_real_peak and (self._peak_egt_f - self._egt_filt_f) >= 15.0 and self._cmd_mix < 0.88
+            rough = swept_enough and sensors.engine_roughness_g > 0.14
             if egt_dropped or rough or self._cmd_mix <= self.MIN_SAFE_MIXTURE + 0.01:
                 # Compensate for ~3.5 s EGT thermal lag (0.022 * 3.5 ~ 0.077) + 50 F ROP margin
                 # Yields ~1.06-1.12 stoichiometric (50 F ROP / best power cruise)

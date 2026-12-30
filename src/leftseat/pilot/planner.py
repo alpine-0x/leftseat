@@ -166,9 +166,10 @@ def build_flight_plan(
     if cruise_alt_msl_ft is not None:
         chosen_alt = max(cruise_alt_msl_ft, max_terr + 900.0)
     else:
-        crs = bearing_deg(departure.ref_lat_deg, departure.ref_lon_deg, dest.ref_lat_deg, dest.ref_lon_deg)
-        eastbound = 0.0 <= crs < 180.0
-        # Round up to next VFR cruising altitude (e.g., 3500 / 4500 / 5500)
+        crs_true = bearing_deg(departure.ref_lat_deg, departure.ref_lon_deg, dest.ref_lat_deg, dest.ref_lon_deg)
+        crs_mag = wrap_360(crs_true - departure.mag_variation_deg)
+        eastbound = 0.0 <= crs_mag < 180.0
+        # Round up to next VFR cruising altitude per FAR 91.159 (odd+500 eastbound mag, even+500 westbound mag)
         base_k = int(math.ceil((min_safe_alt - 500.0) / 1000.0))
         if eastbound and (base_k % 2 == 0):
             base_k += 1
@@ -179,10 +180,12 @@ def build_flight_plan(
     # Top-of-descent distance: gentle ~2.8 deg descent (~450-500 fpm at 95 kt) from cruise to dest pattern alt
     alt_to_lose_ft = max(0.0, chosen_alt - dest_pat_alt)
     # Add 2,200 m buffer so aircraft arrives leveled at pattern altitude prior to pattern entry
-    tod_dist_m = (alt_to_lose_ft * M_PER_FT) / math.tan(math.radians(2.8)) + 2200.0
+    nominal_tod_m = (alt_to_lose_ft * M_PER_FT) / math.tan(math.radians(2.8)) + 2200.0
+    min_phys_tod_m = (alt_to_lose_ft * M_PER_FT) / math.tan(math.radians(4.8)) + 1600.0
     total_dist_m = distance_m(departure.ref_lat_deg, departure.ref_lon_deg, entry_lat, entry_lon)
-    # Cap TOD so short hops still have a meaningful cruise segment
-    tod_dist_m = min(tod_dist_m, max(4500.0, total_dist_m * 0.42))
+    # Preserve cruise segment on normal hops, while avoiding impossible >5 deg dives on high short hops
+    tod_cap_m = max(4500.0, total_dist_m * 0.42, min(total_dist_m * 0.78, min_phys_tod_m))
+    tod_dist_m = min(nominal_tod_m, tod_cap_m)
 
     # Departure climbout waypoint (1.5 nm along departure runway heading, turning smoothly on course)
     _, dep_thr, _ = departure.get_runway_by_end(dep_rwy)

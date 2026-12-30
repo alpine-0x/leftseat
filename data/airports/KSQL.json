@@ -203,6 +203,15 @@
       "runway_id": "30"
     },
     {
+      "id": "RWY_EXIT_MID_B",
+      "node_type": "RUNWAY_EXIT",
+      "lat_deg": 37.51261123,
+      "lon_deg": -122.25033245,
+      "heading_deg": 137.0,
+      "name": "RWY 12 Mid Exit",
+      "runway_id": "12"
+    },
+    {
       "id": "RWY_12_LINEUP",
       "node_type": "RUNWAY_THRESHOLD",
       "lat_deg": 37.51403791,
@@ -236,6 +245,24 @@
       "lon_deg": -122.25023862,
       "heading_deg": null,
       "name": "Taxiway B Fillet 2",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_B_F1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.51246234,
+      "lon_deg": -122.25025095,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 1",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_B_F2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.51231392,
+      "lon_deg": -122.2502849,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 2",
       "runway_id": null
     },
     {
@@ -503,6 +530,15 @@
     },
     {
       "u": "RWY_EXIT_MID",
+      "v": "RWY_EXIT_MID_B",
+      "name": "RWY30",
+      "width_m": 22.86,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
       "v": "RWY_12_LINEUP",
       "name": "RWY30",
       "width_m": 22.86,
@@ -539,6 +575,33 @@
     },
     {
       "u": "EXIT_MID_F2",
+      "v": "HOLD_EXIT_MID",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
+      "v": "EXIT_MID_B_F1",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F1",
+      "v": "EXIT_MID_B_F2",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F2",
       "v": "HOLD_EXIT_MID",
       "name": "B",
       "width_m": 12.0,

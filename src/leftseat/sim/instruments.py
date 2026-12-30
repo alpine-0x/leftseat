@@ -289,12 +289,11 @@ class InstrumentSuite:
 
         # 4. Magnetic Compass (ANDS acceleration error + UNOS northerly turning error)
         hdg_rad = math.radians(true_mag_hdg)
-        # ANDS: Accelerating on E (90) swings compass toward N (lower heading -> negative delta),
-        # Accelerating on W (270) swings toward N (higher heading -> positive delta).
-        # Wait: North is 0/360. On East (90 deg), swinging toward North decreases heading (-).
-        # On West (270 deg), swinging toward North increases heading (+).
-        # sin(90)=+1, sin(270)=-1 => delta_ands = -k_ands * (ax / g) * sin(hdg)
-        ands_err_deg = -25.0 * (truth.ax_body_fps2 / G_FPS2) * math.sin(hdg_rad)
+        # ANDS responds to horizontal linear acceleration (remove static gravity component g*sin(pitch)
+        # from JSBSim body-axis proper acceleration so steady climbs/descents have zero false ANDS bias).
+        # Accelerating East (90 deg) swings compass toward North (-), West (270 deg) toward North (+).
+        ax_horiz_fps2 = truth.ax_body_fps2 - G_FPS2 * math.sin(math.radians(truth.pitch_deg))
+        ands_err_deg = -25.0 * (ax_horiz_fps2 / G_FPS2) * math.sin(hdg_rad)
         # UNOS (Northern Hemisphere, ~61 deg dip in NorCal):
         # Banking right (+roll) on North (0 deg) makes compass lag behind (shows left of true -> negative error)
         # Banking right (+roll) on South (180 deg) makes compass lead ahead (shows right of true -> positive error)

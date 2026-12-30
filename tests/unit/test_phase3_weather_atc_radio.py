@@ -353,3 +353,131 @@ def test_avionics_power_and_frequency_gating_for_radio_ils_vor_and_high_da_exami
     rep = exam.finalize()
     assert not rep.passed
     assert any(v.code == "HIGH_DA_MIXTURE_NOT_LEANED" for v in rep.violations)
+
+
+def test_vor_non_dme_distance_atc_off_freq_clearance_llm_http_and_mixture_descent() -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from leftseat.core.bus import AvionicsSensorBus
+    from leftseat.core.nav import VorBeacon
+    from leftseat.pilot.control.lateral import L1LateralController
+    from leftseat.pilot.control.tecs import TECSController
+    from leftseat.pilot.estimator import StateEstimator
+
+    # 1. Co-frequency non-DME VOR (31 nm away) must NOT beat closer VOR-DME (1.5 nm away)
+    v_far = VorBeacon("FAR", "Far Non-DME", 37.90, -122.10, 50.0, 114.10, has_dme=False, range_nm=60.0)
+    v_near = VorBeacon("SJC", "Near SJC DME", 37.374722, -121.944722, 43.0, 114.10, has_dme=True, range_nm=60.0)
+    w_vor = WorldModel(airport=load_airport("KPAO"), vors=(v_far, v_near))
+    _, vrd = w_vor.sample_nav_aids(37.40, -121.95, 5000.0, nav_freq_mhz=114.10)
+    assert vrd.valid and vrd.ident == "SJC"
+
+    # 2. AtcEngine holds deferred takeoff clearance if player briefly switches to ATIS while traffic exits
+    w_atc = WorldModel.norcal("KSQL")
+    ksql = w_atc.airports["KSQL"]
+    tm = TrafficManager([TrafficAircraft.runway_intruder("A1", "N1", ksql, "30", along_m=100.0, hold_duration_s=1.0)])
+    atc = AtcEngine(world=w_atc, traffic=tm)
+    rad = RadioClient()
+    act = CockpitActuatorBus.cold_and_dark()
+    tr = SimTruthState(lat_deg=ksql.ref_lat_deg, lon_deg=ksql.ref_lon_deg, alt_msl_ft=10.0)
+    tx = rad.transmit(act, 1.0, ksql, "TOWER", RadioIntent.REQ_TAKEOFF, runway_id="30")
+    _, rx0 = atc.step(0.1, 1.0, tr, act.com_freq_mhz, True, tx)
+    assert any(m.intent == RadioIntent.HOLD_SHORT for m in rx0)
+    # Tune off frequency (ATIS) while intruder clears
+    for k in range(300):
+        atc.step(0.1, 1.1 + 0.1 * k, tr, 125.90, True, None)
+    # Return to Tower frequency -> deferred clearance is delivered
+    got_cleared = False
+    for k in range(20):
+        _, rx_on = atc.step(0.1, 35.0 + 0.1 * k, tr, ksql.frequencies.tower_mhz or 119.0, True, None)
+        if any(m.intent == RadioIntent.CLEARED_FOR_TAKEOFF for m in rx_on):
+            got_cleared = True
+            break
+    assert got_cleared
+
+    # 3. LLMRadioAdapter live HTTP endpoint path (non-blocking) + clean fallback on dead endpoint
+    class _MockOpenAI(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Skyhawk One Seven Two Lima Sierra, San Carlos Tower, Runway Three Zero, cleared for takeoff."
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockOpenAI)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        adapter = LLMRadioAdapter(
+            endpoint_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+            api_key="test-token",
+            timeout_s=2.0,
+        )
+        rad_http = RadioClient(callsign="N172LS", llm_adapter=adapter)
+        act_h = CockpitActuatorBus.cold_and_dark()
+        t0 = time.perf_counter()
+        rad_http.transmit(act_h, 5.0, ksql, "TOWER", RadioIntent.REQ_TAKEOFF, runway_id="30")
+        assert (time.perf_counter() - t0) < 0.02
+        for _ in range(50):
+            rad_http.update(AvionicsSensorBus())
+            if rad_http.log[0].llm_phraseology is not None:
+                break
+            time.sleep(0.01)
+        adapter.stop()
+        assert rad_http.log[0].llm_phraseology is not None
+        assert "cleared for takeoff" in rad_http.log[0].llm_phraseology.lower()
+    finally:
+        srv.shutdown()
+
+    # 4. Cruise mixture leaning at 9,500 ft -> descending to 4,500 ft enriches first and locks richer
+    world_m = WorldModel.norcal("KPAO", oat_c=15.0)
+    sim_m = C172PSimulation(world=world_m, seed=7, noise_scale=0.0)
+    s_m = sim_m.reset_airborne(37.48, -122.25, 9500.0, 90.0, 290.0, throttle=0.80)
+    est_m = StateEstimator(world_m.airport)
+    tecs_m = TECSController()
+    lat_m = L1LateralController()
+    act_m = sim_m.actuators
+    mctrl = MixtureLeaningController()
+    for _ in range(60 * 35):
+        e_s = est_m.update(s_m, 1.0 / 60.0)
+        tecs_m.step(e_s, act_m, 1.0 / 60.0, target_ias_kt=88.0, target_alt_ft=9500.0)
+        lat_m.track_heading(e_s, act_m, 1.0 / 60.0, target_heading_true_deg=290.0)
+        st_hi = mctrl.step_cruise_lean(s_m, act_m, 1.0 / 60.0)
+        s_m = sim_m.step_pilot_cycle(act_m)
+        if st_hi.leaned:
+            break
+    mix_9500 = act_m.mixture
+    assert 0.50 <= mix_9500 <= 0.72
+
+    s_m = sim_m.reset_airborne(37.48, -122.25, 4500.0, 90.0, 290.0, throttle=0.72)
+    est_m.reset()
+    tecs_m.reset()
+    lat_m.reset()
+    act_m = sim_m.actuators
+    act_m.mixture = mix_9500
+    for _ in range(60 * 40):
+        e_s = est_m.update(s_m, 1.0 / 60.0)
+        tecs_m.step(e_s, act_m, 1.0 / 60.0, target_ias_kt=90.0, target_alt_ft=4500.0)
+        lat_m.track_heading(e_s, act_m, 1.0 / 60.0, target_heading_true_deg=290.0)
+        st_lo = mctrl.step_cruise_lean(s_m, act_m, 1.0 / 60.0)
+        s_m = sim_m.step_pilot_cycle(act_m)
+    assert st_lo.leaned
+    assert act_m.mixture > mix_9500 + 0.04
