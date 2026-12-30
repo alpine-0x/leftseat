@@ -47,6 +47,8 @@ class InstrumentSuite:
 
     def __init__(self, seed: int = 42, noise_scale: float = 1.0) -> None:
         self._rng = np.random.default_rng(seed)
+        self._gauss_buf: list[float] = []
+        self._gauss_idx = 0
         self.noise_scale = noise_scale
 
         # Pitot-static internal state
@@ -84,6 +86,8 @@ class InstrumentSuite:
     def reset(self, seed: int | None = None, initial_heading_mag_deg: float | None = None) -> None:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
+        self._gauss_buf = []
+        self._gauss_idx = 0
         self.pitot_ice_fraction = 0.0
         self._trapped_pitot_psf = None
         self._trapped_static_psf = None
@@ -110,7 +114,14 @@ class InstrumentSuite:
     def _gauss(self, sigma: float) -> float:
         if self.noise_scale <= 0.0 or sigma <= 0.0:
             return 0.0
-        return float(self._rng.normal(0.0, sigma * self.noise_scale))
+        idx = self._gauss_idx
+        buf = self._gauss_buf
+        if idx >= len(buf):
+            buf = self._rng.standard_normal(4096).tolist()
+            self._gauss_buf = buf
+            idx = 0
+        self._gauss_idx = idx + 1
+        return buf[idx] * (sigma * self.noise_scale)
 
     def step(
         self,
@@ -183,10 +194,15 @@ class InstrumentSuite:
         if faults.vacuum_pump_failed or engine.rpm < 250.0:
             target_vac = 0.0
         else:
-            # Regulated dry vacuum pump: ~4.6 inHg at 1000 RPM, ~5.0 inHg at 1700-2700 RPM
-            rpm_factor = min(1.0, max(0.0, (engine.rpm - 250.0) / 850.0))
-            target_vac = 4.65 + 0.40 * min(1.0, max(0.0, (engine.rpm - 1000.0) / 1000.0))
-            target_vac *= rpm_factor
+            # Regulated positive-displacement dry vacuum pump:
+            # ~3.9-4.2 inHg at idle (550-700 RPM — sustains gyros during flare/rollout),
+            # ~4.65 inHg at 1000 RPM, regulated ~5.05 inHg at 1700-2700 RPM.
+            if engine.rpm < 550.0:
+                target_vac = 3.90 * ((engine.rpm - 250.0) / 300.0)
+            elif engine.rpm < 1000.0:
+                target_vac = 3.90 + 0.75 * ((engine.rpm - 550.0) / 450.0)
+            else:
+                target_vac = 4.65 + 0.40 * min(1.0, (engine.rpm - 1000.0) / 1000.0)
         self.vacuum_inhg += ((target_vac - self.vacuum_inhg) / 0.8) * dt
 
         if self.vacuum_inhg >= 3.5:

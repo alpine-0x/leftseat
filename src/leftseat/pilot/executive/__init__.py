@@ -22,11 +22,16 @@ from leftseat.pilot.executive.checklists import (
     build_runup_tree,
     build_shutdown_tree,
 )
+from leftseat.pilot.executive.flight_mission import (
+    GateToGatePilot,
+    build_phase2_flight_mission_tree,
+)
 
 __all__ = [
     "Action",
     "BTNode",
     "Condition",
+    "GateToGatePilot",
     "Inverter",
     "Parallel",
     "PilotBlackboard",
@@ -39,6 +44,7 @@ __all__ = [
     "WaitDuration",
     "build_cold_start_tree",
     "build_phase1_ground_mission_tree",
+    "build_phase2_flight_mission_tree",
     "build_post_start_tree",
     "build_runup_tree",
     "build_shutdown_tree",

@@ -7,7 +7,10 @@ Uses cached `FGPropertyNode` handles for 200x+ real-time headless execution.
 
 from __future__ import annotations
 
+import hashlib
 import math
+import tempfile
+from pathlib import Path
 
 import jsbsim
 
@@ -20,6 +23,65 @@ FPS_TO_KT = 0.5924838
 LBS_PER_GAL_AVGAS = 6.0
 PSF_PER_INHG = 70.7262
 
+_PATCHED_AIRCRAFT_DIR: Path | None = None
+
+_CMALPHA_TABLE = """<table>
+                        <independentVar>aero/alpha-rad</independentVar>
+                        <tableData>
+                           -3.1416    0.0000
+                           -1.5708    0.0000
+                           -0.7854   -0.3500
+                           -0.5000   -0.5000
+                            0.5000    0.5000
+                            0.7854    0.3500
+                            1.5708    0.0000
+                            3.1416    0.0000
+                        </tableData>
+                    </table>"""
+
+
+def _get_patched_c172p_aircraft_dir() -> tuple[Path, Path]:
+    """Return `(jsbsim_default_root, patched_aircraft_dir)` fixing c172p ground-wind singularities.
+
+    Upstream JSBSim `c172p.xml` multiplies `CLadot` and `Cmadot` by total `aero/qbar-psf`
+    instead of `aero/qbarUW-psf`, which causes `qbar * alphadot` to diverge whenever `u_aero -> 0`
+    in a strong crosswind during taxi, and applies untabled linear `Cmalpha * alpha-rad` out to
+    `±pi` in reverse-flow tailwinds. Patching those three terms leaves all airborne aerodynamics
+    within `|alpha| <= 28.6 deg` bit-for-bit identical while keeping ground ops physically stable.
+    """
+    global _PATCHED_AIRCRAFT_DIR
+    default_root = Path(jsbsim.get_default_root_dir())
+    if _PATCHED_AIRCRAFT_DIR is not None and (_PATCHED_AIRCRAFT_DIR / "c172p" / "c172p.xml").exists():
+        return default_root, _PATCHED_AIRCRAFT_DIR
+
+    src_xml = (default_root / "aircraft" / "c172p" / "c172p.xml").read_text(encoding="utf-8")
+    patched = src_xml
+    for fn_name in ("aero/coefficient/CLadot", "aero/coefficient/Cmadot", "aero/coefficient/Cmalpha"):
+        marker = f'<function name="{fn_name}">'
+        idx = patched.find(marker)
+        if idx == -1:
+            continue
+        end_idx = patched.find("</function>", idx)
+        if end_idx == -1:
+            continue
+        block = patched[idx:end_idx]
+        block = block.replace("<property>aero/qbar-psf</property>", "<property>aero/qbarUW-psf</property>", 1)
+        if fn_name == "aero/coefficient/Cmalpha":
+            block = block.replace("<property>aero/alpha-rad</property>", _CMALPHA_TABLE, 1)
+        patched = patched[:idx] + block + patched[end_idx:]
+
+    digest = hashlib.sha256(patched.encode("utf-8")).hexdigest()[:12]
+    out_root = Path(tempfile.gettempdir()) / f"leftseat_jsbsim_{digest}"
+    ac_dir = out_root / "c172p"
+    xml_out = ac_dir / "c172p.xml"
+    if not xml_out.exists():
+        ac_dir.mkdir(parents=True, exist_ok=True)
+        tmp_out = ac_dir / f"c172p.xml.tmp.{digest}"
+        tmp_out.write_text(patched, encoding="utf-8")
+        tmp_out.replace(xml_out)
+    _PATCHED_AIRCRAFT_DIR = out_root
+    return default_root, out_root
+
 
 class JSBSimBridge:
     """Thin, fast 120 Hz wrapper around JSBSim's `c172p` 6-DOF model."""
@@ -28,8 +90,10 @@ class JSBSimBridge:
 
     def __init__(self, dt: float = DEFAULT_DT) -> None:
         self.dt = dt
-        self.fdm = jsbsim.FGFDMExec(None)
+        default_root, patched_aircraft_dir = _get_patched_c172p_aircraft_dir()
+        self.fdm = jsbsim.FGFDMExec(str(default_root))
         self.fdm.set_debug_level(0)
+        self.fdm.set_aircraft_path(str(patched_aircraft_dir))
         ok = self.fdm.load_model("c172p")
         if not ok:
             raise RuntimeError("Failed to load JSBSim 'c172p' aircraft model")
@@ -134,12 +198,80 @@ class JSBSimBridge:
         self._n_rbrk.set_double_value(1.0)
         self._n_flap.set_double_value(0.0)
 
+        # Settle landing-gear struts cleanly before applying full surface wind so
+        # strong tailwinds cannot nudge the parked aircraft before brakes load the tires
+        if env is not None:
+            calm_settle = EnvironmentState(
+                oat_c=env.oat_c,
+                dewpoint_c=env.dewpoint_c,
+                relative_humidity=env.relative_humidity,
+                static_pressure_inhg=env.static_pressure_inhg,
+                field_elevation_ft=env.field_elevation_ft,
+                mag_variation_deg=env.mag_variation_deg,
+                visible_moisture=env.visible_moisture,
+            )
+            self._apply_environment(calm_settle)
+
+        settle_calm_steps = max(1, int(round(0.4 / self.dt)))
+        for _ in range(settle_calm_steps):
+            self.fdm.run()
+
         if env is not None:
             self._apply_environment(env)
 
         steps = max(1, int(round(settle_seconds / self.dt)))
         for _ in range(steps):
             self.fdm.run()
+
+        return self.read_truth(env or EnvironmentState(field_elevation_ft=field_elevation_ft))
+
+    def reset_airborne(
+        self,
+        lat_deg: float = 37.4611,
+        lon_deg: float = -122.1150,
+        alt_msl_ft: float = 1000.0,
+        ias_kt: float = 85.0,
+        heading_true_deg: float = 324.0,
+        pitch_deg: float = 1.0,
+        roll_deg: float = 0.0,
+        flaps_deg: float = 0.0,
+        throttle: float = 0.65,
+        field_elevation_ft: float = 4.0,
+        env: EnvironmentState | None = None,
+        fuel_left_gal: float = 20.0,
+        fuel_right_gal: float = 20.0,
+    ) -> SimTruthState:
+        """Initialize the C172P airborne at a specified pose and speed for GNC unit tests."""
+        self.sim_time_s = 0.0
+        self._jsb_engine_running = False
+        self._last_env_sig = None
+
+        self.fdm.reset_to_initial_conditions(0)
+        self.fdm.set_dt(self.dt)
+        self.fdm["ic/lat-geod-deg"] = lat_deg
+        self.fdm["ic/long-gc-deg"] = lon_deg
+        self.fdm["ic/terrain-elevation-ft"] = field_elevation_ft
+        self.fdm["ic/h-sl-ft"] = alt_msl_ft
+        self.fdm["ic/psi-true-deg"] = heading_true_deg
+        self.fdm["ic/theta-deg"] = pitch_deg
+        self.fdm["ic/phi-deg"] = roll_deg
+        self.fdm["ic/vc-kts"] = ias_kt
+        self.fdm.run_ic()
+
+        self.fdm["propulsion/fuel_freeze"] = 1
+        self._n_tank0.set_double_value(fuel_left_gal * LBS_PER_GAL_AVGAS)
+        self._n_tank1.set_double_value(fuel_right_gal * LBS_PER_GAL_AVGAS)
+        self._n_lbrk.set_double_value(0.0)
+        self._n_rbrk.set_double_value(0.0)
+        self._n_flap.set_double_value(max(0.0, min(1.0, flaps_deg / 30.0)))
+        self._n_mag.set_double_value(3.0)
+        self._n_mix.set_double_value(0.90)
+        self._n_thr.set_double_value(max(0.0, min(1.0, throttle)))
+        self._n_set_run_all.set_double_value(-1.0)
+        self._jsb_engine_running = True
+
+        if env is not None:
+            self._apply_environment(env)
 
         return self.read_truth(env or EnvironmentState(field_elevation_ft=field_elevation_ft))
 
@@ -170,7 +302,8 @@ class JSBSimBridge:
         elec: ElectricalOutput,
         engine: EngineOutput,
         env: EnvironmentState,
-    ) -> SimTruthState:
+        read_full_truth: bool = True,
+    ) -> SimTruthState | None:
         """Advance JSBSim 6-DOF aerodynamics & gear by one `self.dt` tick."""
         self._apply_environment(env)
 
@@ -225,6 +358,8 @@ class JSBSimBridge:
 
         self.fdm.run()
         self.sim_time_s += self.dt
+        if not read_full_truth:
+            return None
         return self.read_truth(env)
 
     def read_truth(self, env: EnvironmentState) -> SimTruthState:

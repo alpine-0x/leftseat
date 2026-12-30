@@ -49,6 +49,18 @@ class PilotBlackboard:
     runup_passed: bool = False
     idle_check_rpm: float = 0.0
 
+    # Phase 2 Flight mission state & diagnostics (zero-cheat)
+    runway_end_id: str = "31"
+    parking_node_id: str = "PARK_1"
+    pattern_alt_msl_ft: float = 1004.0
+    cruise_ias_kt: float = 90.0
+    go_around_count: int = 0
+    max_go_arounds: int = 2
+    last_go_around_reason: str | None = None
+    active_taxi_route: list[str] = field(default_factory=list)
+    selected_exit_node: str | None = None
+    flight_completed: bool = False
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

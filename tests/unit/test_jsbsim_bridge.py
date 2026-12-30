@@ -111,3 +111,38 @@ def test_high_altitude_ktvl_atmosphere_and_no_density_double_count() -> None:
     jsb_thrust = jsb.fdm["propulsion/engine/thrust-lbs"]
     assert 110.0 <= jsb_bhp <= 145.0
     assert 300.0 <= jsb_thrust <= 380.0
+
+
+def test_ground_crosswind_and_tailwind_aerodynamic_stability() -> None:
+    """Patched c172p CLadot/Cmadot/Cmalpha stays planted under 16 kt pure crosswind & tailwind."""
+    elec = ElectricalOutput(bus_voltage_v=28.0, flaps_deg=0.0)
+    eng = EngineOutput(running=True, rpm=900.0, bhp=12.0, fuel_left_gal=20.0, fuel_right_gal=20.0)
+    act = CockpitActuatorBus.cold_and_dark()
+    act.parking_brake = False
+    act.left_brake = 0.5
+    act.right_brake = 0.5
+
+    # Heading 140 deg: pure 16 kt crosswind (u_aero ~ 0) and pure 16 kt tailwind (alpha ~ +-180 deg)
+    for wn_fps, we_fps in [(12.0, 23.0), (-20.7, 17.4)]:
+        env = EnvironmentState(
+            field_elevation_ft=4.0,
+            oat_c=15.0,
+            wind_north_fps=wn_fps,
+            wind_east_fps=we_fps,
+        )
+        jsb = JSBSimBridge()
+        jsb.reset_parked(field_elevation_ft=4.0, heading_true_deg=140.0, env=env, settle_seconds=0.5)
+        max_pitch = -999.0
+        min_pitch = 999.0
+        max_roll = 0.0
+        max_ma = 0.0
+        for _ in range(120 * 5):
+            t = jsb.step(act, elec, eng, env)
+            assert t.weight_on_wheels
+            max_pitch = max(max_pitch, t.pitch_deg)
+            min_pitch = min(min_pitch, t.pitch_deg)
+            max_roll = max(max_roll, abs(t.roll_deg))
+            max_ma = max(max_ma, abs(jsb.fdm["moments/m-aero-lbsft"]))
+        assert -1.0 <= min_pitch and max_pitch <= 5.0
+        assert max_roll < 3.0
+        assert max_ma < 600.0

@@ -1214,6 +1214,9 @@ def build_runup_tree() -> BTNode:
         bb.actuators.parking_brake = True
         bb.actuators.left_brake = 0.85
         bb.actuators.right_brake = 0.85
+        bb.actuators.aileron = 0.0
+        bb.actuators.elevator = 0.0
+        bb.actuators.rudder = 0.0
         bb.actuators.mixture = 1.0
         bb.actuators.fuel_selector = FuelSelector.BOTH
         bb.actuators.carb_heat = False

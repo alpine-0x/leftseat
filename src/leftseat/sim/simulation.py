@@ -6,13 +6,22 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus
+from leftseat.core.bus import (
+    AdsbTarget,
+    AvionicsSensorBus,
+    CockpitActuatorBus,
+    FisbMetar,
+    FuelSelector,
+    MagnetoPosition,
+)
 from leftseat.core.telemetry import FlightTelemetryFrame
 from leftseat.sim.electrical import ElectricalSystem
 from leftseat.sim.engine_o320 import LycomingO320Engine
+from leftseat.sim.examiner import CheckrideExaminer
 from leftseat.sim.instruments import InstrumentSuite
 from leftseat.sim.jsbsim_bridge import JSBSimBridge
 from leftseat.sim.truth import EnvironmentState, FaultConfig, SimTruthState
+from leftseat.sim.world import WorldModel
 
 
 @dataclass(slots=True)
@@ -47,10 +56,22 @@ class C172PSimulation:
         warm_start: bool = False,
         fuel_left_gal: float = 20.0,
         fuel_right_gal: float = 20.0,
+        world: WorldModel | None = None,
+        parking_node_id: str | None = None,
+        lat_deg: float | None = None,
+        lon_deg: float | None = None,
+        heading_true_deg: float | None = None,
     ) -> None:
         self.physics_dt = 1.0 / self.PHYSICS_HZ
         self.pilot_dt = 1.0 / self.PILOT_HZ
-        self.env = env or EnvironmentState()
+        self.world = world
+        self.adsb_targets: tuple[AdsbTarget, ...] = ()
+        if env is not None:
+            self.env = env
+        elif world is not None:
+            self.env = world.sample_env(0.0, 0.0)
+        else:
+            self.env = EnvironmentState()
         self.faults = faults or FaultConfig()
 
         self.jsb = JSBSimBridge(dt=self.physics_dt)
@@ -66,6 +87,16 @@ class C172PSimulation:
         self.truth = SimTruthState(env=self.env)
         self.sensors = AvionicsSensorBus()
 
+        init_lat = 37.4611 if lat_deg is None else lat_deg
+        init_lon = -122.1150 if lon_deg is None else lon_deg
+        init_hdg = 310.0 if heading_true_deg is None else heading_true_deg
+        if world is not None and parking_node_id is not None:
+            node = world.airport.nodes[parking_node_id]
+            init_lat = node.lat_deg
+            init_lon = node.lon_deg
+            if node.heading_deg is not None:
+                init_hdg = node.heading_deg
+
         self.reset(
             env=self.env,
             faults=self.faults,
@@ -73,7 +104,13 @@ class C172PSimulation:
             warm_start=warm_start,
             fuel_left_gal=fuel_left_gal,
             fuel_right_gal=fuel_right_gal,
+            lat_deg=init_lat,
+            lon_deg=init_lon,
+            heading_true_deg=init_hdg,
         )
+
+    def _current_metar(self) -> FisbMetar | None:
+        return self.world.metar() if self.world is not None else None
 
     def reset(
         self,
@@ -89,6 +126,8 @@ class C172PSimulation:
     ) -> AvionicsSensorBus:
         if env is not None:
             self.env = env
+        elif self.world is not None:
+            self.env = self.world.sample_env(0.0, 0.0)
         if faults is not None:
             self.faults = faults
 
@@ -101,6 +140,9 @@ class C172PSimulation:
             faults=self.faults,
             warm_start=warm_start,
         )
+        has_wind = (
+            abs(self.env.wind_north_fps) > 1.0 or abs(self.env.wind_east_fps) > 1.0
+        )
         self.truth = self.jsb.reset_parked(
             lat_deg=lat_deg,
             lon_deg=lon_deg,
@@ -109,7 +151,7 @@ class C172PSimulation:
             env=self.env,
             fuel_left_gal=fuel_left_gal,
             fuel_right_gal=fuel_right_gal,
-            settle_seconds=0.5,
+            settle_seconds=1.5 if has_wind else 0.5,
         )
         mag_hdg = (self.truth.heading_true_deg - self.env.mag_variation_deg) % 360.0
         self.instruments.reset(seed=seed, initial_heading_mag_deg=mag_hdg)
@@ -124,6 +166,104 @@ class C172PSimulation:
             engine=self.engine.last_output,
             env=self.env,
             faults=self.faults,
+            adsb_targets=self.adsb_targets,
+            fisb_metar=self._current_metar(),
+        )
+        return self.sensors
+
+    def reset_airborne(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        alt_msl_ft: float,
+        ias_kt: float,
+        heading_true_deg: float,
+        pitch_deg: float = 1.0,
+        roll_deg: float = 0.0,
+        flaps_deg: float = 0.0,
+        throttle: float = 0.65,
+        seed: int | None = None,
+    ) -> AvionicsSensorBus:
+        """Reset simulation in-flight with warmed engine, powered avionics, and spun-up gyros."""
+        if self.world is not None:
+            self.env = self.world.sample_env(0.0, max(0.0, alt_msl_ft - self.env.field_elevation_ft))
+
+        self.actuators = CockpitActuatorBus(
+            parking_brake=False,
+            flaps_detent_deg=int(round(flaps_deg)),
+            throttle=throttle,
+            mixture=1.0,
+            carb_heat=False,
+            fuel_selector=FuelSelector.BOTH,
+            magneto_switch=MagnetoPosition.BOTH,
+            master_bat=True,
+            master_alt=True,
+            avionics_master=True,
+            beacon_light=True,
+            nav_lights=True,
+            strobe_lights=True,
+            kollsman_inhg=self.env.static_pressure_inhg,
+        )
+        self.electrical.reset(
+            initial_soc=self.faults.battery_initial_soc,
+            initial_flaps_deg=flaps_deg,
+        )
+        self.engine.reset(
+            initial_fuel_left_gal=18.0,
+            initial_fuel_right_gal=18.0,
+            ambient_c=self.env.oat_c,
+            faults=self.faults,
+            warm_start=True,
+        )
+        self.engine.running = True
+        self.engine.rpm = 1400.0 + 1100.0 * throttle
+        self.engine._oil_gallery_prime = 1.0
+        self.engine.oil_pressure_psi = 65.0
+        self.engine.egt_f = 1250.0
+        self.engine.cht_f = 320.0
+        self.engine.oil_temp_f = 180.0
+
+        self.truth = self.jsb.reset_airborne(
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            alt_msl_ft=alt_msl_ft,
+            ias_kt=ias_kt,
+            heading_true_deg=heading_true_deg,
+            pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            flaps_deg=flaps_deg,
+            throttle=throttle,
+            field_elevation_ft=self.env.field_elevation_ft,
+            env=self.env,
+        )
+        mag_hdg = (self.truth.heading_true_deg - self.env.mag_variation_deg) % 360.0
+        self.instruments.reset(seed=seed, initial_heading_mag_deg=mag_hdg)
+        self.instruments.vacuum_inhg = 5.0
+        self.instruments.gyro_spin_fraction = 1.0
+        self.instruments._tc_spin_fraction = 1.0
+
+        # Run 1 electrical + engine step to populate last_output cleanly
+        elec_out = self.electrical.step(self.physics_dt, self.actuators, self.engine.rpm, self.faults)
+        eng_out = self.engine.step(
+            self.physics_dt,
+            self.actuators,
+            elec_out,
+            self.env,
+            self.faults,
+            tas_kt=self.truth.tas_kt,
+            air_density_slug_ft3=self.truth.air_density_slug_ft3,
+        )
+        self._sync_subsystem_truth()
+        self.sensors = self.instruments.step(
+            dt=self.physics_dt,
+            truth=self.truth,
+            actuators=self.actuators,
+            elec=elec_out,
+            engine=eng_out,
+            env=self.env,
+            faults=self.faults,
+            adsb_targets=self.adsb_targets,
+            fisb_metar=self._current_metar(),
         )
         return self.sensors
 
@@ -163,11 +303,23 @@ class C172PSimulation:
         t.egt_f = g.egt_f
         t.roughness = g.roughness
 
-    def step_physics(self, actuators: CockpitActuatorBus | None = None) -> AvionicsSensorBus:
+    def step_physics(
+        self,
+        actuators: CockpitActuatorBus | None = None,
+        update_world_wind: bool = True,
+        update_instruments: bool = True,
+        instrument_dt: float | None = None,
+        clamp_actuators: bool = True,
+        read_full_truth: bool = True,
+    ) -> AvionicsSensorBus:
         """Advance physics by one 120 Hz step and update `AvionicsSensorBus`."""
         if actuators is not None:
             self.actuators = actuators
-        self.actuators.clamp_inplace()
+        if clamp_actuators:
+            self.actuators.clamp_inplace()
+
+        if update_world_wind and self.world is not None:
+            self.env = self.world.sample_env(self.jsb.sim_time_s, self.truth.alt_agl_ft)
 
         elec_out = self.electrical.step(
             dt=self.physics_dt,
@@ -185,35 +337,94 @@ class C172PSimulation:
             air_density_slug_ft3=self.truth.air_density_slug_ft3,
             slip_ball_norm=self.instruments.physical_slip_ball_norm,
         )
-        self.truth = self.jsb.step(
+        new_truth = self.jsb.step(
             actuators=self.actuators,
             elec=elec_out,
             engine=eng_out,
             env=self.env,
+            read_full_truth=read_full_truth,
         )
-        self._sync_subsystem_truth()
+        if new_truth is not None:
+            self.truth = new_truth
+            self._sync_subsystem_truth()
+        if update_instruments:
+            self.sensors = self.instruments.step(
+                dt=self.physics_dt if instrument_dt is None else instrument_dt,
+                truth=self.truth,
+                actuators=self.actuators,
+                elec=elec_out,
+                engine=eng_out,
+                env=self.env,
+                faults=self.faults,
+                adsb_targets=self.adsb_targets,
+                fisb_metar=self._current_metar(),
+            )
+        return self.sensors
+
+    def step_pilot_cycle(
+        self,
+        actuators: CockpitActuatorBus,
+        examiner: CheckrideExaminer | None = None,
+        pilot_phase: str = "",
+    ) -> AvionicsSensorBus:
+        """Advance 120 Hz JSBSim (2 substeps) + 60 Hz subsystems/instruments for one pilot cycle."""
+        self.actuators = actuators
+        self.actuators.clamp_inplace()
+        if self.world is not None:
+            self.env = self.world.sample_env(self.jsb.sim_time_s, self.truth.alt_agl_ft)
+
+        elec_out = self.electrical.step(
+            dt=self.pilot_dt,
+            actuators=self.actuators,
+            engine_rpm=self.engine.rpm,
+            faults=self.faults,
+        )
+        eng_out = self.engine.step(
+            dt=self.pilot_dt,
+            actuators=self.actuators,
+            elec=elec_out,
+            env=self.env,
+            faults=self.faults,
+            tas_kt=self.truth.tas_kt,
+            air_density_slug_ft3=self.truth.air_density_slug_ft3,
+            slip_ball_norm=self.instruments.physical_slip_ball_norm,
+        )
+
+        last_idx = self.SUBSTEPS_PER_PILOT_TICK - 1
+        for substep in range(self.SUBSTEPS_PER_PILOT_TICK):
+            is_last = substep == last_idx
+            new_truth = self.jsb.step(
+                actuators=self.actuators,
+                elec=elec_out,
+                engine=eng_out,
+                env=self.env,
+                read_full_truth=is_last,
+            )
+            if new_truth is not None:
+                self.truth = new_truth
+                self._sync_subsystem_truth()
+
         self.sensors = self.instruments.step(
-            dt=self.physics_dt,
+            dt=self.pilot_dt,
             truth=self.truth,
             actuators=self.actuators,
             elec=elec_out,
             engine=eng_out,
             env=self.env,
             faults=self.faults,
+            adsb_targets=self.adsb_targets,
+            fisb_metar=self._current_metar(),
         )
-        return self.sensors
-
-    def step_pilot_cycle(self, actuators: CockpitActuatorBus) -> AvionicsSensorBus:
-        """Advance 2 physics substeps (1/60 s) for a single 60 Hz pilot cycle."""
-        self.actuators = actuators
-        for _ in range(self.SUBSTEPS_PER_PILOT_TICK):
-            self.step_physics(self.actuators)
+        if examiner is not None:
+            examiner.update(self.truth, self.actuators, self.pilot_dt, pilot_phase=pilot_phase)
         return self.sensors
 
     def run_headless(
         self,
         pilot_step_fn: Callable[[AvionicsSensorBus, float], tuple[CockpitActuatorBus, bool]],
         max_sim_seconds: float = 240.0,
+        examiner: CheckrideExaminer | None = None,
+        phase_fn: Callable[[], str] | None = None,
     ) -> SimulationRunResult:
         """Run 120 Hz physics + 60 Hz pilot callback until `done=True` or `max_sim_seconds`."""
         t_wall_start = time.perf_counter()
@@ -221,9 +432,18 @@ class C172PSimulation:
         max_pilot_steps = int(round(max_sim_seconds * self.PILOT_HZ))
         steps_done = 0
 
+        if examiner is not None:
+            examiner.update(
+                self.truth,
+                self.actuators,
+                0.0,
+                pilot_phase=phase_fn() if phase_fn is not None else "",
+            )
+
         for _ in range(max_pilot_steps):
             actuators, done = pilot_step_fn(self.sensors, self.pilot_dt)
-            self.step_pilot_cycle(actuators)
+            phase_str = phase_fn() if phase_fn is not None else ""
+            self.step_pilot_cycle(actuators, examiner=examiner, pilot_phase=phase_str)
             steps_done += 1
             if done:
                 break

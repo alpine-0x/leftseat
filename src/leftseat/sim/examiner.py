@@ -1,0 +1,631 @@
+"""Independent FAA Checkride & C172P POH Examiner (Ground-Truth Referee).
+
+Sits exclusively on simulator ground truth (`SimTruthState`, `CockpitActuatorBus`,
+and published `Airport` geometry). Never imported by `pilot/`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from leftseat.core.airport import Airport
+from leftseat.core.bus import CockpitActuatorBus, MagnetoPosition
+from leftseat.core.geo import distance_m, heading_diff_deg, heading_to_unit_en
+from leftseat.sim.truth import SimTruthState
+
+
+@dataclass(frozen=True, slots=True)
+class CheckrideViolation:
+    """Single POH or FAA ACS tolerance violation."""
+
+    code: str
+    severity: str  # "FAIL" or "WARNING"
+    sim_time_s: float
+    message: str
+    measured: float = 0.0
+    limit: float = 0.0
+
+
+@dataclass(slots=True)
+class TouchdownRecord:
+    """Ground-truth kinematics at main-gear touchdown."""
+
+    sim_time_s: float
+    runway_end_id: str
+    along_m: float
+    cross_m: float
+    sink_rate_fpm: float
+    crab_deg: float
+    ias_kt: float
+    groundspeed_kt: float
+    pitch_deg: float
+    roll_deg: float
+
+
+@dataclass(slots=True)
+class CheckrideMetrics:
+    """Summary precision & envelope metrics collected across the flight."""
+
+    duration_s: float = 0.0
+    max_ias_kt: float = 0.0
+    max_flaps10_ias_kt: float = 0.0
+    max_flaps30_ias_kt: float = 0.0
+    max_load_factor_g: float = 1.0
+    min_load_factor_g: float = 1.0
+    max_alpha_airborne_deg: float = 0.0
+    max_alt_agl_ft: float = 0.0
+
+    # Systems & checklists
+    avionics_on_during_crank_events: int = 0
+    oil_pressure_time_s: float | None = None
+    runup_mag_right_checked: bool = False
+    runup_mag_left_checked: bool = False
+    runup_carb_heat_checked: bool = False
+    carb_heat_used_on_approach: bool = False
+
+    # Ground taxi metrics
+    taxi_max_straight_kt: float = 0.0
+    taxi_max_turn_kt: float = 0.0
+    taxi_centerline_rms_m: float = 0.0
+    taxi_centerline_max_m: float = 0.0
+    taxi_samples: int = 0
+
+    # Cruise / pattern level metrics
+    cruise_max_alt_err_ft: float = 0.0
+    cruise_max_ias_err_kt: float = 0.0
+    cruise_max_hdg_err_deg: float = 0.0
+    cruise_samples: int = 0
+
+    # Landing & rollout metrics
+    touchdowns: list[TouchdownRecord] = field(default_factory=list)
+    max_rollout_cross_m: float = 0.0
+
+    # Gate-to-gate milestones
+    started_cold_and_dark: bool = False
+    engine_started: bool = False
+    took_off: bool = False
+    landed_on_runway: bool = False
+    exited_runway: bool = False
+    returned_to_parking: bool = False
+    shutdown_secured: bool = False
+
+
+@dataclass(slots=True)
+class CheckrideReport:
+    """Final FAA Checkride & POH Report Card."""
+
+    passed: bool
+    score: float
+    violations: list[CheckrideViolation]
+    metrics: CheckrideMetrics
+
+    def summary(self) -> str:
+        lines = [
+            f"Checkride {'PASS' if self.passed else 'FAIL'} (score={self.score:.1f}/100)",
+            f"  Duration: {self.metrics.duration_s:.1f}s | MaxIAS: {self.metrics.max_ias_kt:.1f}kt | "
+            f"G: [{self.metrics.min_load_factor_g:.2f}, {self.metrics.max_load_factor_g:.2f}]",
+            f"  Taxi: straight_max={self.metrics.taxi_max_straight_kt:.1f}kt, "
+            f"turn_max={self.metrics.taxi_max_turn_kt:.1f}kt, "
+            f"cl_rms={self.metrics.taxi_centerline_rms_m:.2f}m, cl_max={self.metrics.taxi_centerline_max_m:.2f}m",
+        ]
+        if self.metrics.touchdowns:
+            td = self.metrics.touchdowns[0]
+            lines.append(
+                f"  Touchdown RWY {td.runway_end_id}: along={td.along_m:.1f}m, "
+                f"cross={td.cross_m:+.2f}m, sink={td.sink_rate_fpm:.1f}fpm, crab={td.crab_deg:.2f}deg"
+            )
+        if self.violations:
+            lines.append(f"  Violations ({len(self.violations)}):")
+            for v in self.violations:
+                lines.append(f"    [{v.severity}] {v.code} @ t={v.sim_time_s:.1f}s: {v.message}")
+        return "\n".join(lines)
+
+
+class CheckrideExaminer:
+    """Real-time ground-truth auditor enforcing C172P POH & FAA ACS tolerances."""
+
+    # C172P POH Airframe Limitations
+    VNE_KIAS = 158.0
+    VFE_10_KIAS = 110.0
+    VFE_30_KIAS = 85.0
+    MAX_LOAD_G = 3.80
+    MIN_LOAD_G = -1.52
+    STALL_ALPHA_DEG = 16.0
+
+    # FAA ACS & Precision Tolerances
+    MAX_TAXI_STRAIGHT_KT = 12.0
+    MAX_TAXI_TURN_KT = 6.0
+    MAX_TAXI_CENTERLINE_RMS_M = 1.5
+    MAX_CRUISE_ALT_ERR_FT = 100.0
+    MAX_CRUISE_IAS_ERR_KT = 10.0
+    MAX_CRUISE_HDG_ERR_DEG = 10.0
+    MAX_TOUCHDOWN_SINK_FPM = 250.0
+    MAX_TOUCHDOWN_CROSS_M = 3.0
+    MAX_TOUCHDOWN_CRAB_DEG = 3.0
+    OIL_PRESS_TIMEOUT_S = 30.0
+
+    def __init__(
+        self,
+        airport: Airport,
+        target_runway_id: str = "31",
+        parking_node_id: str = "PARK_1",
+        cruise_alt_msl_ft: float | None = None,
+        cruise_ias_kt: float | None = None,
+        cruise_heading_true_deg: float | None = None,
+        require_gate_to_gate: bool = True,
+    ) -> None:
+        self.airport = airport
+        self.target_runway_id = target_runway_id
+        self.parking_node_id = parking_node_id
+        self.runway, self.rwy_thr, self.rwy_opp = airport.get_runway_by_end(target_runway_id)
+        self.cruise_alt_msl_ft = cruise_alt_msl_ft
+        self.cruise_ias_kt = cruise_ias_kt
+        self.cruise_heading_true_deg = cruise_heading_true_deg
+        self.require_gate_to_gate = require_gate_to_gate
+
+        self.metrics = CheckrideMetrics()
+        self._violations: list[CheckrideViolation] = []
+        self._recorded_codes: set[str] = set()
+
+        self._initialized = False
+        self._prev_wow = True
+        self._prev_vs_fpm = 0.0
+        self._airborne_time_s = 0.0
+        self._engine_first_run_t: float | None = None
+        self._taxi_sq_err_sum = 0.0
+        self._turn_sustained_s = 0.0
+        self._cruise_entered_t: float | None = None
+        self._stall_sustained_s = 0.0
+        self._last_truth: SimTruthState | None = None
+        self._last_actuators: CockpitActuatorBus | None = None
+
+        # Precompute runway threshold ENU & unit basis vectors for fast 120 Hz auditing
+        self._thr_e, self._thr_n = airport.latlon_to_enu(self.rwy_thr.lat_deg, self.rwy_thr.lon_deg)
+        self._rwy_ue, self._rwy_un = heading_to_unit_en(self.rwy_thr.heading_true_deg)
+        self._rwy_re, self._rwy_rn = self._rwy_un, -self._rwy_ue
+
+    def _add_violation(
+        self,
+        code: str,
+        severity: str,
+        sim_time_s: float,
+        message: str,
+        measured: float = 0.0,
+        limit: float = 0.0,
+        once: bool = True,
+    ) -> None:
+        if once and code in self._recorded_codes:
+            return
+        self._recorded_codes.add(code)
+        self._violations.append(
+            CheckrideViolation(
+                code=code,
+                severity=severity,
+                sim_time_s=sim_time_s,
+                message=message,
+                measured=measured,
+                limit=limit,
+            )
+        )
+
+    def update(
+        self,
+        truth: SimTruthState,
+        actuators: CockpitActuatorBus,
+        dt: float,
+        pilot_phase: str = "",
+    ) -> None:
+        """Audit one ground-truth step."""
+        t = truth.sim_time_s
+        m = self.metrics
+        m.duration_s = t
+        self._last_truth = truth
+        self._last_actuators = actuators
+
+        if not self._initialized:
+            self._initialized = True
+            self._prev_wow = truth.weight_on_wheels
+            self._prev_vs_fpm = truth.vertical_speed_fpm
+            if not truth.engine_running and truth.weight_on_wheels and truth.groundspeed_kt < 0.5:
+                m.started_cold_and_dark = True
+
+        # 1. POH Airspeed & Flap Envelope (unconditional)
+        ias = truth.ias_true_kt
+        m.max_ias_kt = max(m.max_ias_kt, ias)
+        if ias > self.VNE_KIAS:
+            self._add_violation(
+                "VNE_EXCEEDED",
+                "FAIL",
+                t,
+                f"Airspeed {ias:.1f} KIAS exceeded Vne ({self.VNE_KIAS:.0f} KIAS)",
+                ias,
+                self.VNE_KIAS,
+            )
+
+        if truth.flaps_deg > 12.0:
+            m.max_flaps30_ias_kt = max(m.max_flaps30_ias_kt, ias)
+            if ias > self.VFE_30_KIAS:
+                self._add_violation(
+                    "VFE_30_EXCEEDED",
+                    "FAIL",
+                    t,
+                    f"Airspeed {ias:.1f} KIAS exceeded Vfe(20-30 deg) ({self.VFE_30_KIAS:.0f} KIAS) at flaps={truth.flaps_deg:.1f} deg",
+                    ias,
+                    self.VFE_30_KIAS,
+                )
+        elif truth.flaps_deg > 2.0:
+            m.max_flaps10_ias_kt = max(m.max_flaps10_ias_kt, ias)
+            if ias > self.VFE_10_KIAS:
+                self._add_violation(
+                    "VFE_10_EXCEEDED",
+                    "FAIL",
+                    t,
+                    f"Airspeed {ias:.1f} KIAS exceeded Vfe(10 deg) ({self.VFE_10_KIAS:.0f} KIAS) at flaps={truth.flaps_deg:.1f} deg",
+                    ias,
+                    self.VFE_10_KIAS,
+                )
+
+        # 2. Airborne Load Factor & Stall Break Audit
+        if not truth.weight_on_wheels:
+            self._airborne_time_s += dt
+            m.max_alt_agl_ft = max(m.max_alt_agl_ft, truth.alt_agl_ft)
+            if truth.alt_agl_ft >= 25.0 and truth.ias_true_kt >= 35.0:
+                m.took_off = True
+            if self._airborne_time_s > 0.3:
+                m.max_load_factor_g = max(m.max_load_factor_g, truth.load_factor_g)
+                m.min_load_factor_g = min(m.min_load_factor_g, truth.load_factor_g)
+                if truth.load_factor_g > self.MAX_LOAD_G:
+                    self._add_violation(
+                        "MAX_G_EXCEEDED",
+                        "FAIL",
+                        t,
+                        f"Load factor {truth.load_factor_g:.2f}G exceeded +{self.MAX_LOAD_G}G",
+                        truth.load_factor_g,
+                        self.MAX_LOAD_G,
+                    )
+                if truth.load_factor_g < self.MIN_LOAD_G:
+                    self._add_violation(
+                        "MIN_G_EXCEEDED",
+                        "FAIL",
+                        t,
+                        f"Load factor {truth.load_factor_g:.2f}G below {self.MIN_LOAD_G}G",
+                        truth.load_factor_g,
+                        self.MIN_LOAD_G,
+                    )
+            if truth.alt_agl_ft > 15.0:
+                m.max_alpha_airborne_deg = max(m.max_alpha_airborne_deg, truth.alpha_deg)
+                if truth.alpha_deg >= self.STALL_ALPHA_DEG:
+                    self._stall_sustained_s += dt
+                    if self._stall_sustained_s >= 0.35:
+                        self._add_violation(
+                            "AERODYNAMIC_STALL",
+                            "FAIL",
+                            t,
+                            f"Aerodynamic stall break in flight (alpha={truth.alpha_deg:.1f} deg, IAS={ias:.1f} kt)",
+                            truth.alpha_deg,
+                            self.STALL_ALPHA_DEG,
+                        )
+                else:
+                    self._stall_sustained_s = 0.0
+        else:
+            self._airborne_time_s = 0.0
+            self._stall_sustained_s = 0.0
+
+        # 3. Systems & Checklist Audit
+        m.avionics_on_during_crank_events = max(
+            m.avionics_on_during_crank_events,
+            truth.avionics_on_during_crank_events,
+        )
+        if truth.avionics_on_during_crank_events > 0:
+            self._add_violation(
+                "AVIONICS_ON_DURING_START",
+                "FAIL",
+                t,
+                "Avionics Master was ON during starter cranking",
+                float(truth.avionics_on_during_crank_events),
+                0.0,
+            )
+
+        if truth.engine_running:
+            m.engine_started = True
+            if self._engine_first_run_t is None:
+                self._engine_first_run_t = t
+            if m.oil_pressure_time_s is None and truth.oil_pressure_psi >= 25.0:
+                m.oil_pressure_time_s = t - self._engine_first_run_t
+            if (
+                m.oil_pressure_time_s is None
+                and (t - self._engine_first_run_t) > self.OIL_PRESS_TIMEOUT_S
+            ):
+                self._add_violation(
+                    "OIL_PRESSURE_TIMEOUT",
+                    "FAIL",
+                    t,
+                    f"Engine ran > {self.OIL_PRESS_TIMEOUT_S:.0f}s without oil pressure >= 25 psi",
+                    t - self._engine_first_run_t,
+                    self.OIL_PRESS_TIMEOUT_S,
+                )
+
+        if not m.took_off and truth.weight_on_wheels and truth.rpm >= 1450.0:
+            if actuators.magneto_switch == MagnetoPosition.RIGHT:
+                m.runup_mag_right_checked = True
+            elif actuators.magneto_switch == MagnetoPosition.LEFT:
+                m.runup_mag_left_checked = True
+            if actuators.carb_heat:
+                m.runup_carb_heat_checked = True
+
+        if (
+            not truth.weight_on_wheels
+            and m.took_off
+            and actuators.carb_heat
+            and actuators.throttle < 0.65
+        ):
+            m.carb_heat_used_on_approach = True
+
+        # 4. Runway local coordinates (fast precomputed projection)
+        ac_e, ac_n = self.airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)
+        pe = ac_e - self._thr_e
+        pn = ac_n - self._thr_n
+        along_m = pe * self._rwy_ue + pn * self._rwy_un
+        cross_m = pe * self._rwy_re + pn * self._rwy_rn
+
+        # 5. Touchdown Detection & Precision Audit (only while airborne / on runway, not ramp taxi bumps)
+        is_taxi_phase = pilot_phase in ("TaxiToRunup", "HoldShort", "TaxiToParking")
+        if (
+            (not self._prev_wow)
+            and truth.weight_on_wheels
+            and m.max_alt_agl_ft >= 50.0
+            and (not m.exited_runway)
+            and (not is_taxi_phase)
+        ):
+            sink_fpm = max(0.0, -min(self._prev_vs_fpm, truth.vertical_speed_fpm))
+            crab_deg = abs(heading_diff_deg(truth.heading_true_deg, self.rwy_thr.heading_true_deg))
+            td = TouchdownRecord(
+                sim_time_s=t,
+                runway_end_id=self.target_runway_id,
+                along_m=along_m,
+                cross_m=cross_m,
+                sink_rate_fpm=sink_fpm,
+                crab_deg=crab_deg,
+                ias_kt=truth.ias_true_kt,
+                groundspeed_kt=truth.groundspeed_kt,
+                pitch_deg=truth.pitch_deg,
+                roll_deg=truth.roll_deg,
+            )
+            m.touchdowns.append(td)
+
+            on_runway = (-5.0 <= along_m <= self.runway.length_m) and (
+                abs(cross_m) <= self.runway.width_m * 0.5
+            )
+            if on_runway:
+                m.landed_on_runway = True
+
+            # Only grade the primary touchdown (first contact) + any severe bounce exceedance
+            first_third_m = self.runway.length_m / 3.0
+            if len(m.touchdowns) == 1:
+                if along_m < 0.0 or along_m > first_third_m:
+                    self._add_violation(
+                        "TOUCHDOWN_ZONE_MISSED",
+                        "FAIL",
+                        t,
+                        f"Touchdown at {along_m:.1f}m outside first third [0, {first_third_m:.1f}]m",
+                        along_m,
+                        first_third_m,
+                    )
+                if abs(cross_m) >= self.MAX_TOUCHDOWN_CROSS_M:
+                    self._add_violation(
+                        "TOUCHDOWN_CENTERLINE_OFFSET",
+                        "FAIL",
+                        t,
+                        f"Touchdown centerline offset {abs(cross_m):.2f}m >= {self.MAX_TOUCHDOWN_CROSS_M:.1f}m",
+                        abs(cross_m),
+                        self.MAX_TOUCHDOWN_CROSS_M,
+                    )
+                if crab_deg >= self.MAX_TOUCHDOWN_CRAB_DEG:
+                    self._add_violation(
+                        "TOUCHDOWN_CRAB_EXCESSIVE",
+                        "FAIL",
+                        t,
+                        f"Touchdown crab angle {crab_deg:.2f} deg >= {self.MAX_TOUCHDOWN_CRAB_DEG:.1f} deg",
+                        crab_deg,
+                        self.MAX_TOUCHDOWN_CRAB_DEG,
+                    )
+            if sink_fpm >= self.MAX_TOUCHDOWN_SINK_FPM:
+                self._add_violation(
+                    "HARD_LANDING",
+                    "FAIL",
+                    t,
+                    f"Touchdown sink rate {sink_fpm:.1f} fpm >= {self.MAX_TOUCHDOWN_SINK_FPM:.0f} fpm",
+                    sink_fpm,
+                    self.MAX_TOUCHDOWN_SINK_FPM,
+                )
+
+        # Rollout runway containment & exit tracking (covers high-speed rollout before phase switch too)
+        if m.landed_on_runway and truth.weight_on_wheels:
+            if not m.exited_runway and pilot_phase not in ("TaxiToParking", "ShutdownAndSecure"):
+                m.max_rollout_cross_m = max(m.max_rollout_cross_m, abs(cross_m))
+                if abs(cross_m) > self.runway.width_m * 0.5 + 1.0:
+                    self._add_violation(
+                        "RUNWAY_EXCURSION",
+                        "FAIL",
+                        t,
+                        f"Lateral runway excursion during rollout ({cross_m:+.1f}m)",
+                        abs(cross_m),
+                        self.runway.width_m * 0.5,
+                    )
+            if abs(cross_m) >= 28.0:
+                m.exited_runway = True
+
+        # 6. Ground Taxi Speed & Centerline Precision Audit
+        in_taxi_phase = pilot_phase in ("TaxiToRunup", "HoldShort", "TaxiToParking")
+        if not pilot_phase and truth.weight_on_wheels:
+            # Fallback if phase not supplied: off-runway movement
+            in_taxi_phase = abs(cross_m) > (self.runway.width_m * 0.5 + 3.0)
+
+        if in_taxi_phase and truth.weight_on_wheels and truth.groundspeed_kt >= 1.2:
+            gs = truth.groundspeed_kt
+            yaw_dps = abs(math.degrees(truth.r_rad_s))
+            if yaw_dps > 6.5:
+                self._turn_sustained_s += dt
+            else:
+                self._turn_sustained_s = 0.0
+
+            if self._turn_sustained_s >= 0.30:
+                m.taxi_max_turn_kt = max(m.taxi_max_turn_kt, gs)
+                if gs > self.MAX_TAXI_TURN_KT:
+                    self._add_violation(
+                        "TAXI_TURN_OVERSPEED",
+                        "FAIL",
+                        t,
+                        f"Taxi turn speed {gs:.1f} kt exceeded {self.MAX_TAXI_TURN_KT:.1f} kt (yaw={yaw_dps:.1f} deg/s)",
+                        gs,
+                        self.MAX_TAXI_TURN_KT,
+                    )
+            else:
+                m.taxi_max_straight_kt = max(m.taxi_max_straight_kt, gs)
+                if gs > self.MAX_TAXI_STRAIGHT_KT:
+                    self._add_violation(
+                        "TAXI_STRAIGHT_OVERSPEED",
+                        "FAIL",
+                        t,
+                        f"Taxi straightaway speed {gs:.1f} kt exceeded {self.MAX_TAXI_STRAIGHT_KT:.1f} kt",
+                        gs,
+                        self.MAX_TAXI_STRAIGHT_KT,
+                    )
+
+            cl_err_m, _ = self.airport.nearest_taxiway_distance_m(
+                truth.lat_deg, truth.lon_deg, include_runway=False
+            )
+            m.taxi_samples += 1
+            self._taxi_sq_err_sum += cl_err_m * cl_err_m
+            m.taxi_centerline_rms_m = math.sqrt(self._taxi_sq_err_sum / m.taxi_samples)
+            m.taxi_centerline_max_m = max(m.taxi_centerline_max_m, cl_err_m)
+
+        # 7. Cruise / Level Pattern Precision Audit
+        if pilot_phase == "CruiseNavigation" and not truth.weight_on_wheels:
+            if self._cruise_entered_t is None:
+                self._cruise_entered_t = t
+            elif (t - self._cruise_entered_t) >= 4.0:
+                m.cruise_samples += 1
+                if self.cruise_alt_msl_ft is not None:
+                    alt_err = abs(truth.alt_msl_ft - self.cruise_alt_msl_ft)
+                    m.cruise_max_alt_err_ft = max(m.cruise_max_alt_err_ft, alt_err)
+                    if alt_err > self.MAX_CRUISE_ALT_ERR_FT:
+                        self._add_violation(
+                            "CRUISE_ALTITUDE_DEVIATION",
+                            "FAIL",
+                            t,
+                            f"Cruise altitude deviation {alt_err:.1f} ft > {self.MAX_CRUISE_ALT_ERR_FT:.0f} ft",
+                            alt_err,
+                            self.MAX_CRUISE_ALT_ERR_FT,
+                        )
+                if self.cruise_ias_kt is not None:
+                    ias_err = abs(truth.ias_true_kt - self.cruise_ias_kt)
+                    m.cruise_max_ias_err_kt = max(m.cruise_max_ias_err_kt, ias_err)
+                    if ias_err > self.MAX_CRUISE_IAS_ERR_KT:
+                        self._add_violation(
+                            "CRUISE_AIRSPEED_DEVIATION",
+                            "FAIL",
+                            t,
+                            f"Cruise airspeed deviation {ias_err:.1f} kt > {self.MAX_CRUISE_IAS_ERR_KT:.0f} kt",
+                            ias_err,
+                            self.MAX_CRUISE_IAS_ERR_KT,
+                        )
+                if self.cruise_heading_true_deg is not None:
+                    hdg_err = abs(heading_diff_deg(truth.track_true_deg, self.cruise_heading_true_deg))
+                    m.cruise_max_hdg_err_deg = max(m.cruise_max_hdg_err_deg, hdg_err)
+                    if hdg_err > self.MAX_CRUISE_HDG_ERR_DEG:
+                        self._add_violation(
+                            "CRUISE_HEADING_DEVIATION",
+                            "FAIL",
+                            t,
+                            f"Cruise track deviation {hdg_err:.1f} deg > {self.MAX_CRUISE_HDG_ERR_DEG:.0f} deg",
+                            hdg_err,
+                            self.MAX_CRUISE_HDG_ERR_DEG,
+                        )
+        else:
+            self._cruise_entered_t = None
+
+        self._prev_wow = truth.weight_on_wheels
+        self._prev_vs_fpm = truth.vertical_speed_fpm
+
+    def finalize(self) -> CheckrideReport:
+        """Evaluate aggregate tolerances, gate-to-gate completion, and compute CheckrideReport."""
+        m = self.metrics
+        t = m.duration_s
+
+        # Aggregate taxi centerline RMS check
+        if m.taxi_samples > 0 and m.taxi_centerline_rms_m >= self.MAX_TAXI_CENTERLINE_RMS_M:
+            self._add_violation(
+                "TAXI_CENTERLINE_DEVIATION",
+                "FAIL",
+                t,
+                f"Taxi centerline RMS error {m.taxi_centerline_rms_m:.2f}m >= {self.MAX_TAXI_CENTERLINE_RMS_M:.1f}m",
+                m.taxi_centerline_rms_m,
+                self.MAX_TAXI_CENTERLINE_RMS_M,
+            )
+
+        # Final parking & shutdown checks
+        if self._last_truth is not None and self._last_actuators is not None:
+            lt = self._last_truth
+            la = self._last_actuators
+            if self.parking_node_id in self.airport.nodes:
+                park = self.airport.nodes[self.parking_node_id]
+                park_dist_m = distance_m(lt.lat_deg, lt.lon_deg, park.lat_deg, park.lon_deg)
+                if m.exited_runway and lt.weight_on_wheels and lt.groundspeed_kt < 0.8 and park_dist_m <= 8.0:
+                    m.returned_to_parking = True
+
+            if (
+                not lt.engine_running
+                and lt.rpm < 30.0
+                and la.magneto_switch == MagnetoPosition.OFF
+                and not la.master_bat
+                and not la.master_alt
+                and not la.avionics_master
+            ):
+                m.shutdown_secured = True
+
+        if self.require_gate_to_gate:
+            if not m.started_cold_and_dark:
+                self._add_violation("NOT_COLD_AND_DARK", "FAIL", 0.0, "Mission did not start cold-and-dark")
+            if not (m.runup_mag_right_checked and m.runup_mag_left_checked and m.runup_carb_heat_checked):
+                self._add_violation(
+                    "RUNUP_INCOMPLETE",
+                    "FAIL",
+                    t,
+                    f"Run-up incomplete before takeoff (R={m.runup_mag_right_checked}, L={m.runup_mag_left_checked}, CH={m.runup_carb_heat_checked})",
+                )
+            if not m.took_off:
+                self._add_violation("NO_TAKEOFF", "FAIL", t, "Aircraft never became airborne")
+            if not m.landed_on_runway:
+                self._add_violation("NO_RUNWAY_LANDING", "FAIL", t, "Aircraft did not land on target runway")
+            elif not m.carb_heat_used_on_approach:
+                self._add_violation(
+                    "CARB_HEAT_NOT_USED_APPROACH",
+                    "FAIL",
+                    t,
+                    "Carburetor heat was not applied during approach/descent throttle reduction",
+                )
+            if not m.exited_runway:
+                self._add_violation("NO_RUNWAY_EXIT", "FAIL", t, "Aircraft did not exit runway")
+            if not m.returned_to_parking:
+                self._add_violation("NOT_RETURNED_TO_PARKING", "FAIL", t, "Aircraft did not return to ramp parking")
+            if not m.shutdown_secured:
+                self._add_violation("NOT_SHUTDOWN_SECURED", "FAIL", t, "Aircraft was not shut down and secured")
+
+        fail_count = sum(1 for v in self._violations if v.severity == "FAIL")
+        warn_count = sum(1 for v in self._violations if v.severity == "WARNING")
+        score = max(0.0, 100.0 - 20.0 * fail_count - 5.0 * warn_count)
+
+        # Deduct small precision bonus points based on touchdown & taxi smoothness
+        if m.touchdowns:
+            td = m.touchdowns[0]
+            score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - abs(td.cross_m) * 0.5)
+        score = max(0.0, min(100.0, score))
+
+        return CheckrideReport(
+            passed=(fail_count == 0),
+            score=score,
+            violations=list(self._violations),
+            metrics=m,
+        )
