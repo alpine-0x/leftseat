@@ -4,9 +4,19 @@ interface MindViewPanelProps {
   pilot: PilotMindSnapshot;
   events: string[];
   glideRingPoints: number;
+  grossWeightLbs: number;
+  cgXIn: number;
+  propWindmilling?: boolean;
 }
 
-export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelProps) {
+export function MindViewPanel({
+  pilot,
+  events,
+  glideRingPoints,
+  grossWeightLbs,
+  cgXIn,
+  propWindmilling = false,
+}: MindViewPanelProps) {
   const v = pilot.voter;
   const activeFlags = [
     pilot.unusual_attitude_recovery_active && { label: "UA RECOVERY", cls: "flag-amber" },
@@ -15,6 +25,7 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
     pilot.electrical_load_shed_active && { label: "ELEC LOAD SHED", cls: "flag-amber" },
     pilot.inflight_carb_ice_detected && { label: "CARB ICE CLEARING", cls: "flag-amber" },
     pilot.engine_failure_detected && { label: "ENGINE OUT GLIDE", cls: "flag-red" },
+    propWindmilling && { label: "WINDMILLING GLIDE", cls: "flag-amber" },
     pilot.efato_turnback_rejected && { label: "EFATO TURNBACK REJECTED", cls: "flag-cyan" },
     pilot.weather_diversion_active && {
       label: `DIVERTING → ${pilot.diversion_airport_icao ?? "ALT"}`,
@@ -36,6 +47,14 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
     pilot.missed_approach_hold_active && { label: "MISSED APPROACH HOLD", cls: "flag-amber" },
     pilot.airspace_reroute_active && { label: "3D A* BRAVO REROUTE", cls: "flag-amber" },
     pilot.bravo_cleared && { label: "CLASS B CLEARED", cls: "flag-green" },
+    pilot.airframe_icing_detected && {
+      label: pilot.icing_escape_active ? "AIRFRAME ICING ESCAPE" : "AIRFRAME ICING DETECTED",
+      cls: "flag-red",
+    },
+    pilot.mountain_wave_escape_active && { label: "MOUNTAIN WAVE ESCAPE", cls: "flag-amber" },
+    pilot.fuel_balance_active && { label: "FUEL BALANCING", cls: "flag-cyan" },
+    pilot.field_ops_mode !== "NORMAL" && { label: pilot.field_ops_mode, cls: "flag-cyan" },
+    !pilot.wb_within_envelope && { label: "W&B REJECTED", cls: "flag-red" },
   ].filter(Boolean) as { label: string; cls: string }[];
 
   return (
@@ -141,6 +160,12 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
               {glideRingPoints > 0
                 ? `${pilot.emergency_landing_site_id || "ACTIVE"} (${glideRingPoints} pts)`
                 : "ON GROUND"}
+            </strong>
+          </div>
+          <div>
+            <label>WEIGHT & CG</label>
+            <strong className={!pilot.wb_within_envelope ? "txt-red" : ""}>
+              {Math.round(grossWeightLbs)} lb · {cgXIn.toFixed(1)}&quot;
             </strong>
           </div>
         </div>

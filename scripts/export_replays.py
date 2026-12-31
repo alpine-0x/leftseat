@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -98,7 +99,7 @@ def _extract_highlights(
         if "CARB_ICE_CLEARED_HEAT_OFF" in evs:
             _add_once("carb_ice_clear", t, "Carb Ice Cleared", "recovery")
 
-        if "PLUG_BURNOFF_STARTED" in evs or fr.pilot_phase == "PlugBurnoff":
+        if "PLUG_BURNOFF_STARTED" in evs or fr.pilot.phase == "PlugBurnoff":
             _add_once("plug_burnoff", t, "Fouled Plug Burnoff", "warning")
 
         if "MAG_CHECK_PASSED" in evs and "plug_burnoff" in seen_keys:
@@ -107,7 +108,7 @@ def _extract_highlights(
         if "RUNUP_PASSED" in evs:
             _add_once("runup_pass", t, "Run-Up Passed", "milestone")
 
-        if fr.pilot_phase == "TakeoffRoll":
+        if fr.pilot.phase == "TakeoffRoll":
             _add_once("takeoff_roll", t, "Takeoff Roll", "milestone")
 
         if (
@@ -194,7 +195,7 @@ def _extract_highlights(
         if "ENGINE_RESTART_FAILED_COMMITTING_DEAD_STICK" in evs:
             _add_once("dead_stick_commit", t, "Restart Failed (Dead-Stick)", "warning")
 
-        if fr.pilot.water_ditching_active or fr.pilot_phase == "WaterDitching":
+        if fr.pilot.water_ditching_active or fr.pilot.phase == "WaterDitching":
             _add_once("water_ditching", t, "Water Ditching Initiated", "emergency")
 
         if fr.pilot.efato_turnback_rejected:
@@ -222,7 +223,7 @@ def _extract_highlights(
 
         if "GO_AROUND_WIND_SHEAR_ESCAPE" in evs:
             _add_once("windshear_escape", t, "Wind-Shear Escape", "emergency")
-        elif fr.pilot_phase == "GoAround" or any(
+        elif fr.pilot.phase == "GoAround" or any(
             e.startswith("GO_AROUND_") and e not in ("GO_AROUND_RESEQUENCING_PATTERN", "GO_AROUND_WIND_SHEAR_ESCAPE")
             for e in evs
         ):
@@ -260,6 +261,21 @@ def _extract_highlights(
 
         if any("PATTERN_RIGHT_DOWNWIND" in e for e in evs):
             _add_once("right_traffic", t, "Right Traffic Downwind", "milestone")
+
+        if "STRUCTURAL_AIRFRAME_ICING_DETECTED" in evs or fr.pilot.airframe_icing_detected:
+            _add_once("airframe_ice_det", t, "Structural Wing Ice Detected", "emergency")
+
+        if "AIRFRAME_ICING_ESCAPED_WARM_AIR" in evs:
+            _add_once("airframe_ice_clear", t, "Warm-Air Escape (Ice Shed)", "recovery")
+
+        if "MOUNTAIN_LEE_DOWNDRAFT_ESCAPE" in evs or fr.pilot.mountain_wave_escape_active:
+            _add_once("mtn_wave_escape", t, "Mountain Lee-Wave Escape", "warning")
+
+        if fr.pilot.fuel_balance_active:
+            _add_once("fuel_balance", t, "Active Fuel Tank Balancing", "milestone")
+
+        if "SOFT_FIELD_GROUND_EFFECT_ACCEL" in evs:
+            _add_once("soft_field_ge", t, "Soft-Field Ground Effect", "milestone")
 
         td_count = len(fr.checkride.touchdowns)
         if td_count > prev_td_count:
@@ -413,7 +429,7 @@ def _record_flight(
         highlights=highlights,
     )
     return FlightReplayArchive(
-        format_version="1.0",
+        format_version="2.0",
         meta=meta,
         world=world_dict,
         frames=frames,
@@ -484,7 +500,7 @@ def _export_nominal_kpao_khaf_xc(sample_hz: float) -> FlightReplayArchive:
         examiner=examiner,
         world=world,
         atc=atc,
-        max_sim_seconds=2500.0,
+        max_sim_seconds=2850.0,
         sample_hz=sample_hz,
     )
 
@@ -2125,6 +2141,231 @@ def _export_khaf_rnav_missed_approach_hold(sample_hz: float) -> FlightReplayArch
     return archive
 
 
+def _export_sierra_lee_wave_and_ridge_lift(sample_hz: float) -> FlightReplayArchive:
+    wind = WindModel(wind_from_true_deg=270.0, speed_kt=26.0, gust_kt=4.0, seed=1001)
+    to_rad = math.radians((wind.wind_from_true_deg + 180.0) % 360.0)
+    spd_mps = wind.speed_kt * 0.514444
+    we, wn = spd_mps * math.sin(to_rad), spd_mps * math.cos(to_rad)
+    world = WorldModel.norcal("KTVL", wind=wind, oat_c=8.0, seed=1001)
+    ktvl = world.airports["KTVL"]
+    ktrk = world.airports["KTRK"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=1001, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(
+        lat_deg=39.08,
+        lon_deg=-120.08,
+        alt_msl_ft=9500.0,
+        ias_kt=88.0,
+        heading_true_deg=345.0,
+        throttle=0.78,
+        seed=1001,
+    )
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="36",
+        destination_airport=ktrk,
+        destination_runway_id="29",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=9500.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        use_atc=True,
+        start_airborne=True,
+        wind_east_mps=we,
+        wind_north_mps=wn,
+        mission_timeout_s=2400.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="36",
+        destination_airport=ktrk,
+        destination_runway_id="29",
+        require_gate_to_gate=False,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        alternate_airports=world.airports,
+        airspace=world.airspace,
+        atc=atc,
+    )
+    archive = _record_flight(
+        spec_id="sierra_lee_wave_and_ridge_lift",
+        title="Sierra Lee-Wave & Ridge Lift Crossing (KTVL → KTRK 29)",
+        subtitle="26 kt Cross-Sierra Wind · DEM Orographic Lift & 1.35x Lee Downdrafts · Wind-Aligned KTRK 29",
+        description=(
+            "High-wind Sierra crossing from Lake Tahoe to Truckee in a 26 kt westerly flow generating "
+            "continuous DEM-gradient ridge lift, 1.35x lee-wave downdrafts, and lee-rotor Dryden turbulence, "
+            "terminating in a crisp headwind landing on KTRK Runway 29."
+        ),
+        category="Study Physics",
+        seed=1001,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2350.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"Sierra wave replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_freezing_imc_structural_icing_escape(sample_hz: float) -> FlightReplayArchive:
+    base_world = WorldModel.norcal("KPVF")
+    kpvf_ref = base_world.airports["KPVF"]
+    wind = WindModel(wind_from_true_deg=240.0, speed_kt=6.0, gust_kt=1.5, seed=1002)
+    ice_cell = WeatherCell(
+        name="SierraFreezingStratusIcing",
+        center_lat_deg=kpvf_ref.ref_lat_deg,
+        center_lon_deg=kpvf_ref.ref_lon_deg,
+        radius_nm=24.0,
+        wind=wind,
+        oat_sl_c=9.5,
+        dewpoint_sl_c=9.1,
+        cloud_base_msl_ft=5200.0,
+        cloud_top_msl_ft=9600.0,
+        visibility_sm=1.4,
+        precipitation=True,
+    )
+    world = WorldModel.norcal("KPVF", wind=wind, weather_cells=[ice_cell], oat_c=9.5, seed=1002)
+    kpvf = world.airports["KPVF"]
+    ksac = world.airports["KSAC"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=1002, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(
+        lat_deg=38.72,
+        lon_deg=-120.78,
+        alt_msl_ft=7500.0,
+        ias_kt=88.0,
+        heading_true_deg=255.0,
+        throttle=0.75,
+        seed=1002,
+    )
+    pilot = GateToGatePilot(
+        airport=kpvf,
+        runway_end_id="23",
+        destination_airport=ksac,
+        destination_runway_id="20",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=7500.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        use_atc=True,
+        start_airborne=True,
+        stop_after_diversion_landing=True,
+        mission_timeout_s=2900.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpvf,
+        target_runway_id="23",
+        destination_airport=ksac,
+        destination_runway_id="20",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        alternate_airports=world.airports,
+        airspace=world.airspace,
+        atc=atc,
+    )
+    archive = _record_flight(
+        spec_id="freezing_imc_structural_icing_escape",
+        title="Supercooled IMC Structural Icing → Warm-Valley Escape (KPVF → KSAC)",
+        subtitle="-5°C Supercooled Cloud · Zero-Cheat Performance-Deficit Detector · <=10° Flaps · Ice Shed",
+        description=(
+            "Sierra foothills cruise entering a -5°C supercooled cloud deck that accretes structural wing ice "
+            "unaffected by pitot/carb heat. LeftSeat infers wing ice purely from cockpit performance deficit, "
+            "caps flaps <= 10°, executes an expeditious descent into warm Sacramento Valley air to shed ice, "
+            "and lands cleanly at KSAC Runway 20 with zero stalls."
+        ),
+        category="Study Physics",
+        seed=1002,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2850.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"Icing escape replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_o22_columbia_soft_field_turf(sample_hz: float) -> FlightReplayArchive:
+    wind = WindModel(wind_from_true_deg=180.0, speed_kt=4.0, gust_kt=1.0, seed=1003)
+    world = WorldModel.norcal("O22", wind=wind, oat_c=16.0, seed=1003)
+    o22 = world.airports["O22"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, parking_node_id="PARK_1", seed=1003, noise_scale=1.0, atc=atc)
+    pilot = GateToGatePilot(
+        airport=o22,
+        runway_end_id="17G",
+        destination_airport=o22,
+        destination_runway_id="17G",
+        parking_node_id="PARK_1",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        use_atc=True,
+        field_ops_mode="AUTO",
+        mission_timeout_s=1950.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=o22,
+        target_runway_id="17G",
+        destination_airport=o22,
+        destination_runway_id="17G",
+        parking_node_id="PARK_1",
+        destination_parking_id="PARK_1",
+        require_gate_to_gate=True,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        alternate_airports=world.airports,
+        airspace=world.airspace,
+        atc=atc,
+    )
+    archive = _record_flight(
+        spec_id="o22_columbia_soft_field_turf",
+        title="Columbia (O22) Grass Runway 17G Soft-Field Gate-to-Gate",
+        subtitle="Real Sierra Foothills Turf Strip (2,600 ft) · Aft-Stick Turf Taxi · Ground-Effect Liftoff",
+        description=(
+            "Complete cold-and-dark gate-to-gate POH Soft-Field operation on Columbia Airport's real turf "
+            "runway 17G (2,600x100 ft, 2,121 ft MSL): elevated turf rolling resistance, aft-stick taxi, "
+            "early nosewheel lift & ground-effect acceleration, high-DA pattern leaning, and power-cushioned turf touchdown."
+        ),
+        category="Study Physics",
+        seed=1003,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1900.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"O22 turf replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
 CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
     "nominal_kpao_khaf_xc": CuratedReplaySpec(
         id="nominal_kpao_khaf_xc",
@@ -2315,6 +2556,34 @@ CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
         sample_hz=2.0,
         runner=_export_khaf_rnav_missed_approach_hold,
     ),
+    # Phase 10: Study Physics, Mountain Winds, Airframe Icing & Turf Soft-Field Operations
+    "sierra_lee_wave_and_ridge_lift": CuratedReplaySpec(
+        id="sierra_lee_wave_and_ridge_lift",
+        title="Sierra Lee-Wave & Ridge Lift Crossing (KTVL → KTRK 29)",
+        subtitle="26 kt Cross-Sierra Wind · DEM Orographic Lift & 1.35x Lee Downdrafts · Wind-Aligned KTRK 29",
+        description="High-wind Sierra crossing experiencing real DEM-gradient ridge lift, lee-wave downdrafts & rotor turbulence.",
+        category="Study Physics",
+        sample_hz=1.0,
+        runner=_export_sierra_lee_wave_and_ridge_lift,
+    ),
+    "freezing_imc_structural_icing_escape": CuratedReplaySpec(
+        id="freezing_imc_structural_icing_escape",
+        title="Supercooled IMC Structural Icing → Warm-Valley Escape (KPVF → KSAC)",
+        subtitle="-5°C Supercooled Cloud · Zero-Cheat Performance-Deficit Detector · <=10° Flaps · Ice Shed",
+        description="Foothills cruise in -5°C supercooled stratus executing zero-cheat wing icing detection & warm-valley escape.",
+        category="Study Physics",
+        sample_hz=1.0,
+        runner=_export_freezing_imc_structural_icing_escape,
+    ),
+    "o22_columbia_soft_field_turf": CuratedReplaySpec(
+        id="o22_columbia_soft_field_turf",
+        title="Columbia (O22) Grass Runway 17G Soft-Field Gate-to-Gate",
+        subtitle="Real Sierra Foothills Turf Strip (2,600 ft) · Aft-Stick Turf Taxi · Ground-Effect Liftoff",
+        description="Cold-and-dark gate-to-gate POH Soft-Field operations on Columbia Airport's real turf runway 17G.",
+        category="Study Physics",
+        sample_hz=1.2,
+        runner=_export_o22_columbia_soft_field_turf,
+    ),
 }
 
 
@@ -2380,7 +2649,7 @@ def export_replays(
     entries = [entries_by_id[sid] for sid in ordered_ids]
 
     manifest = ReplayManifest(
-        format_version="1.0",
+        format_version="2.0",
         generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         replays=entries,
     )

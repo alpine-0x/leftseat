@@ -1664,6 +1664,67 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_rno_r.id: rwy_rno_r, rwy_rno_l.id: rwy_rno_l},
     )
 
+    # 24. O22 — Columbia Airport (Sierra Gold Country 2,121 ft CTAF: paved 17/35 ASPHALT + turf 17G/35G)
+    rwy_o22_paved = _build_runway_from_center(
+        38.0304, -120.4146, 2121.0, 13.0, "17", "35", 4673.0, 75.0, 183.0,
+        surface="ASPHALT",
+    )
+    rwy_o22_turf = _build_runway_from_center(
+        38.0304, -120.4146, 2121.0, 13.0, "17G", "35G", 2600.0, 100.0, 183.0,
+        surface="TURF", cross_offset_m=155.0,
+    )
+    nodes_o22, edges_o22 = _synthesize_parallel_taxi_graph(38.0304, -120.4146, rwy_o22_paved, ramp_side=-1.0)
+    _attach_secondary_parallel_runway(nodes_o22, edges_o22, rwy_o22_paved, rwy_o22_turf, ramp_side=-1.0)
+    airports["O22"] = Airport(
+        icao="O22",
+        name="Columbia Airport",
+        ref_lat_deg=38.0304,
+        ref_lon_deg=-120.4146,
+        elevation_ft=2121.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=124.65,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=122.975,
+            approach_mhz=125.10,
+        ),
+        nodes=nodes_o22,
+        edges=edges_o22,
+        runways={rwy_o22_paved.id: rwy_o22_paved, rwy_o22_turf.id: rwy_o22_turf},
+    )
+
+    # 25. 1C9 — Frazier Lake Airpark (Hollister Valley 153 ft CTAF: turf 23/05 grass runway)
+    rwy_1c9 = _build_runway_from_center(
+        36.9530, -121.4622, 153.0, 13.0, "23", "05", 2500.0, 100.0, 245.0,
+        surface="TURF",
+    )
+    nodes_1c9, edges_1c9 = _synthesize_parallel_taxi_graph(36.9530, -121.4622, rwy_1c9, ramp_side=-1.0)
+    airports["1C9"] = Airport(
+        icao="1C9",
+        name="Frazier Lake Airpark",
+        ref_lat_deg=36.9530,
+        ref_lon_deg=-121.4622,
+        elevation_ft=153.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=120.50,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=122.90,
+            approach_mhz=120.10,
+        ),
+        nodes=nodes_1c9,
+        edges=edges_1c9,
+        runways={rwy_1c9.id: rwy_1c9},
+    )
+
     return airports
 
 
@@ -1671,7 +1732,7 @@ def export_norcal_dataset(
     airports_dir: Path | None = None,
     terrain_dir: Path | None = None,
 ) -> dict[str, Airport]:
-    """Generate, validate, and write all 23 NorCal airports + preserve/build SRTM terrain."""
+    """Generate, validate, and write all 25 NorCal airports + preserve/build SRTM terrain."""
     ap_dir = airports_dir or (REPO_ROOT / "data" / "airports")
     tr_dir = terrain_dir or (REPO_ROOT / "data" / "terrain")
     ap_dir.mkdir(parents=True, exist_ok=True)
@@ -1707,7 +1768,7 @@ def export_norcal_dataset(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LeftSeat FAA / X-Plane apt.dat airport importer")
-    parser.add_argument("--build-norcal", action="store_true", help="Build & validate all 23 NorCal airports + terrain")
+    parser.add_argument("--build-norcal", action="store_true", help="Build & validate all 25 NorCal airports + terrain")
     parser.add_argument("--apt-dat", type=Path, help="Path to X-Plane apt.dat file")
     parser.add_argument("--nav-dat", type=Path, help="Optional path to X-Plane earth_nav.dat file")
     parser.add_argument("--icao", type=str, help="ICAO code to import from apt.dat")

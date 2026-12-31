@@ -258,6 +258,7 @@ class WorldModel:
         airspace: AirspaceCatalog | None = None,
         procedures: ProcedureCatalog | None = None,
         turbulence_intensity: float = 0.0,
+        surface_wet: bool = False,
         seed: int = 42,
     ) -> None:
         self.airport = airport or build_kpao_airport()
@@ -286,6 +287,7 @@ class WorldModel:
             else build_norcal_procedures(self.airports, self.vors, self.terrain, self.obstacles)
         )
         self.turbulence_intensity = turbulence_intensity
+        self.surface_wet = bool(surface_wet)
         self._dryden = DrydenTurbulence(seed=seed + 777)
 
         self.oat_c = oat_c
@@ -334,6 +336,8 @@ class WorldModel:
             visible_moisture=self.visible_moisture,
             visibility_sm=self.visibility_sm,
             ceiling_agl_ft=self.ceiling_agl_ft,
+            surface_type=next(iter(self.airport.runways.values())).surface.upper() if self.airport.runways else "ASPHALT",
+            surface_wet=self.surface_wet,
         )
 
     def _rebuild_ils_index(self) -> None:
@@ -380,6 +384,17 @@ class WorldModel:
                 best_ap = ap
         return best_ap
 
+    def surface_type_at(self, lat_deg: float, lon_deg: float) -> str:
+        """Resolve ground surface type (`ASPHALT`, `CONCRETE`, `TURF`, `GRAVEL`, etc.) at `(lat, lon)`."""
+        ap = self.nearest_airport(lat_deg, lon_deg)
+        if distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg) <= 5000.0:
+            return ap.surface_at(lat_deg, lon_deg)
+        if self.terrain is not None and self.terrain.emergency_fields:
+            for ef in self.terrain.emergency_fields:
+                if distance_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg) <= max(900.0, ef.length_ft * M_PER_FT):
+                    return ef.surface.upper()
+        return "TURF"
+
     def sample_env(
         self,
         sim_time_s: float = 0.0,
@@ -401,6 +416,10 @@ class WorldModel:
             env.wind_north_fps = vn_fps
             env.wind_east_fps = ve_fps
             env.wind_down_fps = vd_fps
+            env.orographic_vertical_fpm = 0.0
+            env.surface_wet = self.surface_wet
+            if alt_agl_ft <= 35.0 and lat_deg is not None and lon_deg is not None:
+                env.surface_type = self.airport.surface_at(lat_deg, lon_deg)
             return env
 
         lat = self.airport.ref_lat_deg if lat_deg is None else lat_deg
@@ -460,6 +479,35 @@ class WorldModel:
                 base_turb = (1.0 - blend) * base_turb + blend * (c_turb * inv)
                 base_precip = c_precip
 
+        # Phase 10: Continuous DEM-Gradient Orographic Ridge Lift, Lee-Wave Downdrafts & Rotor Turbulence
+        orographic_vertical_fpm = 0.0
+        if self.terrain is not None:
+            v_h_fps = math.hypot(base_ve, base_vn)
+            if v_h_fps > 14.0 * KT_TO_FPS and h_agl > 25.0:
+                dz_de, dz_dn = self.terrain.gradient_en(lat, lon, span_m=1000.0)
+                grad_mag = math.hypot(dz_de, dz_dn)
+                if grad_mag >= 0.02:
+                    # Kinematic upslope velocity w0 = V_h . grad(h) (ft/s, + updraft, - lee downdraft)
+                    w0_fps = base_ve * dz_de + base_vn * dz_dn
+                    agl_taper = max(0.0, min(1.0, (h_agl - 25.0) / 140.0))
+                    decay = math.exp(-h_agl / 2600.0)
+                    v_h_kt = v_h_fps / KT_TO_FPS
+                    lee_amp = 1.0
+                    if w0_fps < 0.0 and v_h_kt >= 15.0 and grad_mag >= 0.05:
+                        lee_amp = 1.35
+                        if h_agl < 2500.0:
+                            rotor_h = 1.0 - (h_agl / 2500.0)
+                            spd_f = min(1.0, max(0.0, (v_h_kt - 12.0) / 18.0))
+                            slope_f = min(1.0, grad_mag / 0.14)
+                            base_turb = min(1.0, base_turb + 0.45 * spd_f * slope_f * rotor_h * agl_taper)
+                    w_oro_fps = max(-28.0, min(22.0, w0_fps * lee_amp * agl_taper * decay))
+                    # Smooth onset above 14 kt cross-slope flow (real ridge lift / mountain waves)
+                    wind_ramp = max(0.0, min(1.0, (v_h_kt - 14.0) / 4.0))
+                    w_oro_fps *= wind_ramp
+                    orographic_vertical_fpm = w_oro_fps * 60.0
+                    # wind_down_fps is positive DOWN, so positive updraft subtracts from base_vd
+                    base_vd -= w_oro_fps
+
         # Add continuous Dryden turbulence when intensity > 0
         if base_turb > 1e-4:
             dn, de, dd = self._dryden.sample(sim_time_s, base_turb, tas_kt, h_agl)
@@ -477,6 +525,8 @@ class WorldModel:
         in_cloud = (base_cloud_base_msl <= h_msl <= base_cloud_top_msl)
         vis_moisture = self.visible_moisture or in_cloud or base_precip or (base_vis < 1.0)
         ceil_agl = max(0.0, base_cloud_base_msl - terr_ft)
+        surface_wet = bool(self.surface_wet or base_precip)
+        surface_type = self.surface_type_at(lat, lon) if h_agl <= 35.0 else "ASPHALT"
 
         return EnvironmentState(
             oat_c=oat_alt_c,
@@ -489,9 +539,13 @@ class WorldModel:
             wind_east_fps=base_ve,
             wind_down_fps=base_vd,
             visible_moisture=vis_moisture,
+            precipitation=bool(base_precip),
             isa_delta_t_c=base_oat_sl - 15.0,
             visibility_sm=base_vis,
             ceiling_agl_ft=ceil_agl,
+            orographic_vertical_fpm=orographic_vertical_fpm,
+            surface_type=surface_type,
+            surface_wet=surface_wet,
         )
 
     def metar(
@@ -717,9 +771,10 @@ class WorldModel:
         dewpoint_c: float = 8.0,
         altimeter_inhg: float = 29.92,
         turbulence_intensity: float = 0.0,
+        surface_wet: bool = False,
         seed: int = 42,
     ) -> WorldModel:
-        """Construct the full 23-airport NorCal world with real SRTM DEM, 3D obstacles & VOR/ILS beacons."""
+        """Construct the full 25-airport NorCal world with real SRTM DEM, 3D obstacles & VOR/ILS beacons."""
         airports = load_norcal_airports()
         primary = airports[primary_icao.upper()]
         terrain = load_norcal_terrain()
@@ -736,6 +791,7 @@ class WorldModel:
             dewpoint_c=dewpoint_c,
             altimeter_inhg=altimeter_inhg,
             turbulence_intensity=turbulence_intensity,
+            surface_wet=surface_wet,
             seed=seed,
         )
 

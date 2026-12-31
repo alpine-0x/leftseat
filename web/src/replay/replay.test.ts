@@ -42,9 +42,13 @@ function makeFrame(
     wind_speed_kt: 6,
     visibility_sm: 10,
     ceiling_agl_ft: 12000,
-    pilot_phase: "Climb",
-    active_checklist: "Climb",
-    active_node: "ClimbOut",
+    gross_weight_lbs: 1920,
+    cg_x_in: 42.4,
+    airframe_ice_fraction: 0,
+    orographic_vertical_fpm: 0,
+    runway_surface: "ASPHALT",
+    surface_wet: false,
+    prop_windmilling: false,
     events: ["LIFTOFF"],
     scenario_id: "test_replay",
     time_warp: 1,
@@ -78,6 +82,8 @@ function makeFrame(
       oat_c: 15,
       avionics_powered: true,
       gps_valid: true,
+      gps_waas_lpv_valid: true,
+      runway_in_sight: true,
       gps_groundspeed_kt: 83,
       gps_track_deg: 350,
       radar_alt_valid: true,
@@ -159,6 +165,28 @@ function makeFrame(
       ils_loc_captured: false,
       ils_gs_captured: false,
       cruise_mixture_leaned: false,
+      static_port_fault_detected: false,
+      low_oil_pressure_inflight_detected: false,
+      flaps_inoperable_detected: false,
+      water_ditching_active: false,
+      electrical_blackout_detected: false,
+      active_procedure_id: null,
+      nav_cdi_source: "GPS",
+      nav_cdi_dots: 0,
+      nav_gp_dots: 0,
+      holding_active: false,
+      holding_fix: "",
+      holding_entry_type: "",
+      bravo_cleared: false,
+      airspace_reroute_active: false,
+      lpv_downgraded_to_lnav: false,
+      missed_approach_hold_active: false,
+      airframe_icing_detected: false,
+      icing_escape_active: false,
+      mountain_wave_escape_active: false,
+      fuel_balance_active: false,
+      field_ops_mode: "NORMAL",
+      wb_within_envelope: true,
       voter: {
         pitot_blocked: false,
         pitot_heat_recommended: false,
@@ -175,6 +203,8 @@ function makeFrame(
         estimated_vsi_fpm: 500,
         wind_from_true_deg: 310,
         wind_speed_kt: 6,
+        static_port_blocked: false,
+        nav_position_source: "GPS",
       },
     },
     adsb_targets: [
@@ -215,6 +245,7 @@ function makeFrame(
       runup_carb_heat_checked: true,
       carb_heat_used_on_approach: false,
       high_da_mixture_leaned: false,
+      airspace_bust_count: 0,
       touchdowns: [],
       violations: [],
     },
@@ -227,6 +258,17 @@ function makeFrame(
       engine_seized: false,
       coastal_fog: false,
       runway_incursion: false,
+      static_port_blocked: false,
+      oil_pump_failed: false,
+      flaps_inoperable: false,
+      microburst_active: false,
+      crosswind_gale: false,
+      gps_failed: false,
+      waas_lpv_degraded: false,
+      deny_bravo_active: false,
+      airframe_ice_active: false,
+      fuel_leak_active: false,
+      wet_runway_active: false,
     },
     ...overrides,
   };
@@ -333,7 +375,7 @@ describe("replayLoader", () => {
 
   it("decodes both plain JSON and real gzipped .flightreplay.json.gz archives", async () => {
     const sample = {
-      format_version: "1.0",
+      format_version: "2.0",
       meta: {
         id: "plain_test",
         title: "Plain Test",
@@ -394,20 +436,12 @@ describe("replayLoader", () => {
       /telemetry frame structure/i
     );
 
-    // 4. Phase 8 Dual-LOD terrain patches & 3D obstacles round-trip cleanly alongside legacy archives
-    const phase8Sample = {
+    // 4. v2.0 Dual-LOD terrain patches & 3D obstacles round-trip cleanly without legacy grid_size/span_m
+    const v2Sample = {
       ...sample,
       world: {
         ...sample.world,
         terrain: {
-          ref_lat_deg: 37.46,
-          ref_lon_deg: -122.11,
-          span_m: 65000,
-          grid_size: 2,
-          elev_ft: [
-            [0, 10],
-            [20, 30],
-          ],
           emergency_fields: [],
           patches: [
             {
@@ -445,25 +479,38 @@ describe("replayLoader", () => {
         ],
       },
     };
-    const p8Bytes = new TextEncoder().encode(JSON.stringify(phase8Sample));
-    const p8Decoded = await decodeReplayArrayBuffer(p8Bytes.buffer);
-    expect(p8Decoded.world.terrain?.patches?.length).toBe(1);
-    expect(p8Decoded.world.obstacles?.length).toBe(1);
-    expect(p8Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");
+    const v2Bytes = new TextEncoder().encode(JSON.stringify(v2Sample));
+    const v2Decoded = await decodeReplayArrayBuffer(v2Bytes.buffer);
+    expect(v2Decoded.format_version).toBe("2.0");
+    expect(v2Decoded.world.terrain?.patches.length).toBe(1);
+    expect(v2Decoded.world.obstacles?.length).toBe(1);
+    expect(v2Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");
 
-    // Phase 9 replay interpolation for RNAV LPV/LNAV CDI, VOR/DME, and airspace/procedure payload
-    const p9A = makeFrame(10, {
+    // Phase 9/10 replay interpolation for RNAV LPV/LNAV CDI, VOR/DME, W&B, airframe ice & orographic wave
+    const p10A = makeFrame(10, {
+      gross_weight_lbs: 2380,
+      cg_x_in: 46.0,
+      airframe_ice_fraction: 0.2,
+      orographic_vertical_fpm: -400,
       instruments: { ...makeFrame(10).instruments, vor_cdi_dots: -1.0, dme_nm: 4.0 },
       pilot: { ...makeFrame(10).pilot, nav_cdi_source: "LPV", nav_cdi_dots: -0.8, nav_gp_dots: 0.4 },
     });
-    const p9B = makeFrame(12, {
+    const p10B = makeFrame(12, {
+      gross_weight_lbs: 2360,
+      cg_x_in: 45.6,
+      airframe_ice_fraction: 0.4,
+      orographic_vertical_fpm: 200,
       instruments: { ...makeFrame(12).instruments, vor_cdi_dots: 1.0, dme_nm: 2.0 },
       pilot: { ...makeFrame(12).pilot, nav_cdi_source: "LPV", nav_cdi_dots: 0.8, nav_gp_dots: -0.4 },
     });
-    const p9Mid = interpolateTelemetryFrame(p9A, p9B, 0.5);
-    expect(p9Mid.instruments.vor_cdi_dots).toBeCloseTo(0.0, 5);
-    expect(p9Mid.instruments.dme_nm).toBeCloseTo(3.0, 5);
-    expect(p9Mid.pilot.nav_cdi_dots).toBeCloseTo(0.0, 5);
-    expect(p9Mid.pilot.nav_gp_dots).toBeCloseTo(0.0, 5);
+    const p10Mid = interpolateTelemetryFrame(p10A, p10B, 0.5);
+    expect(p10Mid.instruments.vor_cdi_dots).toBeCloseTo(0.0, 5);
+    expect(p10Mid.instruments.dme_nm).toBeCloseTo(3.0, 5);
+    expect(p10Mid.pilot.nav_cdi_dots).toBeCloseTo(0.0, 5);
+    expect(p10Mid.pilot.nav_gp_dots).toBeCloseTo(0.0, 5);
+    expect(p10Mid.gross_weight_lbs).toBeCloseTo(2370, 5);
+    expect(p10Mid.cg_x_in).toBeCloseTo(45.8, 5);
+    expect(p10Mid.airframe_ice_fraction).toBeCloseTo(0.3, 5);
+    expect(p10Mid.orographic_vertical_fpm).toBeCloseTo(-100, 5);
   });
 });

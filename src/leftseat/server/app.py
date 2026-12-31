@@ -37,7 +37,8 @@ class ChaosRequest(BaseModel):
         description=(
             "carb_ice | block_pitot | block_static | fail_vacuum | fail_alternator | "
             "fail_oil_pump | jam_flaps | kill_engine | coastal_fog | microburst | "
-            "crosswind_gale | runway_incursion | fail_gps | degrade_waas | deny_bravo | clear_faults"
+            "crosswind_gale | runway_incursion | fail_gps | degrade_waas | deny_bravo | "
+            "airframe_ice | fuel_leak_left | wet_runway | clear_faults"
         ),
     )
 

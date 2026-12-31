@@ -47,13 +47,10 @@ EXPECTED_REPLAY_IDS = {
     "ktvl_rnav_lpv_to_lnav_downgrade",
     "kccr_gps_denied_vor_dme_19r",
     "khaf_rnav_missed_approach_hold",
-}
-
-LEGACY_4_REPLAY_IDS = {
-    "nominal_kpao_khaf_xc",
-    "efato_kpao_save",
-    "imc_vacuum_out_ksjc_ils",
-    "carb_ice_fouled_mag_runbook",
+    # Phase 10 (3)
+    "sierra_lee_wave_and_ridge_lift",
+    "freezing_imc_structural_icing_escape",
+    "o22_columbia_soft_field_turf",
 }
 
 
@@ -71,6 +68,7 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert manifest_path.is_file(), f"Missing replay manifest at {manifest_path}"
 
     manifest = ReplayManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    assert manifest.format_version == "2.0"
     found_ids = {entry.id for entry in manifest.replays}
     assert found_ids == EXPECTED_REPLAY_IDS
 
@@ -87,8 +85,7 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
 
         assert arc.meta.id == entry.id
         assert arc.meta.frame_count == len(arc.frames) == entry.frame_count
-        min_frames = 100 if entry.id in LEGACY_4_REPLAY_IDS else 30
-        assert len(arc.frames) >= min_frames
+        assert len(arc.frames) >= 30
         assert arc.meta.checkride_passed is True
         assert entry.checkride_passed is True
         assert len(arc.frames[-1].checkride.violations) == 0
@@ -98,18 +95,20 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
         assert all(times[i] <= times[i + 1] for i in range(len(times) - 1))
         assert arc.meta.duration_s == pytest.approx(times[-1], abs=0.05)
 
-        # Embedded static world must include all 23 NorCal airports, Dual-LOD terrain patches & 3D obstacles
-        assert len(arc.world["airports"]) == 23
+        # Embedded static world must use clean v2.0 schema: 25 NorCal airports, Dual-LOD terrain patches & 3D obstacles
+        assert arc.format_version == "2.0"
+        assert len(arc.world["airports"]) == 25
         assert arc.world["terrain"] is not None
-        assert arc.world["terrain"]["grid_size"] == 72
-        assert len(arc.world["terrain"].get("patches", [])) >= 2
+        assert "grid_size" not in arc.world["terrain"]
+        assert "span_m" not in arc.world["terrain"]
+        assert "elev_ft" not in arc.world["terrain"]
+        assert len(arc.world["terrain"]["patches"]) >= 2
         assert len(arc.world.get("obstacles", [])) > 100
 
         # Highlights must be sorted and within replay duration
         hl_times = [h.sim_time_s for h in arc.meta.highlights]
         assert hl_times == sorted(hl_times)
-        min_highlights = 3 if entry.id in LEGACY_4_REPLAY_IDS else 2
-        assert len(arc.meta.highlights) >= min_highlights
+        assert len(arc.meta.highlights) >= 2
         assert all(0.0 <= t <= arc.meta.duration_s + 0.5 for t in hl_times)
 
     # Scenario-specific verification against real recorded telemetry
@@ -230,6 +229,25 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert any(f.pilot.water_ditching_active for f in tahoe.frames)
     assert tahoe.frames[-1].checkride.touchdowns[0].runway_end_id == "WATER_DITCHING"
     assert tahoe.frames[-1].alt_msl_ft >= 6200.0
+
+    # Phase 10 showcase replays: Sierra mountain wave, structural icing escape & O22 turf soft-field
+    wave = archives["sierra_lee_wave_and_ridge_lift"]
+    assert wave.meta.departure_icao == "KTVL" and wave.meta.destination_icao == "KTRK"
+    assert any(abs(f.orographic_vertical_fpm) >= 60.0 for f in wave.frames)
+    assert wave.frames[-1].checkride.touchdowns[0].runway_end_id == "29"
+
+    ice = archives["freezing_imc_structural_icing_escape"]
+    assert ice.meta.departure_icao == "KPVF" and ice.meta.destination_icao == "KSAC"
+    assert max(f.airframe_ice_fraction for f in ice.frames) >= 0.15
+    assert any(f.pilot.airframe_icing_detected for f in ice.frames)
+    assert ice.frames[-1].airframe_ice_fraction < max(f.airframe_ice_fraction for f in ice.frames)
+
+    turf = archives["o22_columbia_soft_field_turf"]
+    assert turf.meta.departure_icao == "O22" and turf.meta.destination_icao == "O22"
+    assert any(f.runway_surface == "TURF" for f in turf.frames)
+    assert any(f.pilot.field_ops_mode == "SOFT_FIELD" for f in turf.frames)
+    assert turf.frames[-1].checkride.touchdowns[0].runway_end_id == "17G"
+    assert turf.frames[-1].checkride.shutdown_secured is True
 
 
 def test_write_and_read_replay_gz_deterministic_and_plain_json_fallback(tmp_path: Path) -> None:

@@ -30,10 +30,24 @@ interface StaticAirportsGeometryProps {
 }
 
 /**
- * Memoized static 3D geometry for all 23 airports (runways, centerlines, thresholds,
- * active ILS corridors, taxiways, and surveyed emergency fields). Isolated from `aircraftPos`
- * so 60 Hz telemetry updates never re-reconcile hundreds of runway/taxiway meshes and lines.
+ * Memoized static 3D geometry for all 25 airports (runways color-coded by surface type,
+ * centerlines/boundary markers, thresholds, active ILS corridors, taxiways, and surveyed
+ * emergency fields). Isolated from `aircraftPos` so 60 Hz telemetry updates never
+ * re-reconcile hundreds of runway/taxiway meshes and lines.
  */
+function runwaySurfaceStyle(surface: string): { color: string; roughness: number; isTurf: boolean } {
+  const s = surface.toUpperCase();
+  if (s === "TURF" || s === "GRASS") {
+    return { color: "#166534", roughness: 0.96, isTurf: true };
+  }
+  if (s === "GRAVEL" || s === "DIRT") {
+    return { color: "#785c3a", roughness: 0.94, isTurf: true };
+  }
+  if (s === "CONCRETE") {
+    return { color: "#334155", roughness: 0.82, isTurf: false };
+  }
+  return { color: "#1f2937", roughness: 0.85, isTurf: false };
+}
 const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
   airports,
   emergencyFields,
@@ -54,14 +68,13 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
         const cz = (pA[2] + pB[2]) * 0.5;
         const dx = pB[0] - pA[0];
         const dz = pB[2] - pA[2];
-        const fallbackLenM =
-          rwy.length_m ?? (Number.isFinite(rwy.length_ft) ? rwy.length_ft * M_PER_FT : 750);
+        const fallbackLenM = Number.isFinite(rwy.length_ft) ? rwy.length_ft * M_PER_FT : 750;
         const length = Math.hypot(dx, dz) || fallbackLenM;
-        const rawWidthM =
-          rwy.width_m ?? (Number.isFinite(rwy.width_ft) ? rwy.width_ft * M_PER_FT : 22);
+        const rawWidthM = Number.isFinite(rwy.width_ft) ? rwy.width_ft * M_PER_FT : 22;
         const width = Math.max(16, Number.isFinite(rawWidthM) ? rawWidthM : 22);
         // Align runway box Z-axis along A->B
         const rotY = Math.atan2(dx, dz);
+        const surfStyle = runwaySurfaceStyle(rwy.surface);
 
         const ilsBeams: { key: string; pts: [number, number, number][] }[] = [];
         for (const end of [rwy.end_a, rwy.end_b]) {
@@ -72,7 +85,7 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
             const distM = 9000;
             const oppEast = -Math.sin(hdgRad) * distM;
             const oppNorth = -Math.cos(hdgRad) * distM;
-            const gsDeg = end.ils.glideslope_deg ?? end.ils.gs_deg ?? 3.0;
+            const gsDeg = end.ils.glideslope_deg || 3.0;
             const topUp = distM * Math.tan(degToRad(gsDeg));
             ilsBeams.push({
               key: `${ap.icao}-${end.id}-ils`,
@@ -85,11 +98,14 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
         }
 
         return {
-          key: `${ap.icao}-${rwy.id || rwy.name || `${rwy.end_a.id}-${rwy.end_b.id}`}`,
+          key: `${ap.icao}-${rwy.id}`,
           center: [cx, cy, cz] as [number, number, number],
           length,
           width,
           rotY,
+          surfColor: surfStyle.color,
+          surfRoughness: surfStyle.roughness,
+          isTurf: surfStyle.isTurf,
           endA: pA,
           endB: pB,
           ilsBeams,
@@ -143,19 +159,32 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
           <group key={ap.icao}>
             {runways.map((rwy) => (
               <group key={rwy.key}>
-                {/* Asphalt runway surface */}
+                {/* Surface-coded runway mesh (ASPHALT / CONCRETE / TURF / GRAVEL / DIRT) */}
                 <mesh position={rwy.center} rotation={[0, rwy.rotY, 0]}>
                   <boxGeometry args={[rwy.width, 0.3, rwy.length]} />
-                  <meshStandardMaterial color="#1f2937" roughness={0.85} />
+                  <meshStandardMaterial color={rwy.surfColor} roughness={rwy.surfRoughness} />
                 </mesh>
-                {/* White centerline */}
-                <mesh
-                  position={[rwy.center[0], rwy.center[1] + 0.18, rwy.center[2]]}
-                  rotation={[0, rwy.rotY, 0]}
-                >
-                  <boxGeometry args={[0.9, 0.05, rwy.length * 0.94]} />
-                  <meshBasicMaterial color="#e2e8f0" />
-                </mesh>
+                {/* Painted centerline on paved runways, white edge boundary markers on turf/gravel */}
+                {!rwy.isTurf ? (
+                  <mesh
+                    position={[rwy.center[0], rwy.center[1] + 0.18, rwy.center[2]]}
+                    rotation={[0, rwy.rotY, 0]}
+                  >
+                    <boxGeometry args={[0.9, 0.05, rwy.length * 0.94]} />
+                    <meshBasicMaterial color="#e2e8f0" />
+                  </mesh>
+                ) : (
+                  <group position={rwy.center} rotation={[0, rwy.rotY, 0]}>
+                    <mesh position={[-rwy.width * 0.48, 0.18, 0]}>
+                      <boxGeometry args={[0.6, 0.06, rwy.length * 0.96]} />
+                      <meshBasicMaterial color="#f8fafc" />
+                    </mesh>
+                    <mesh position={[rwy.width * 0.48, 0.18, 0]}>
+                      <boxGeometry args={[0.6, 0.06, rwy.length * 0.96]} />
+                      <meshBasicMaterial color="#f8fafc" />
+                    </mesh>
+                  </group>
+                )}
                 {/* Threshold glow beacons */}
                 <mesh position={[rwy.endA[0], rwy.endA[1] + 0.6, rwy.endA[2]]}>
                   <sphereGeometry args={[2.2, 8, 8]} />

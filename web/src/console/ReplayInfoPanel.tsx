@@ -33,6 +33,12 @@ export function ReplayInfoPanel({
   if (activeFaults.flaps_inoperable) activeFaultBadges.push("FLAPS JAMMED");
   if (activeFaults.microburst_active) activeFaultBadges.push("MICROBURST");
   if (activeFaults.crosswind_gale) activeFaultBadges.push("22KT XWIND GALE");
+  if (activeFaults.gps_failed) activeFaultBadges.push("GPS FAILED");
+  if (activeFaults.waas_lpv_degraded) activeFaultBadges.push("WAAS DEGRADED");
+  if (activeFaults.deny_bravo_active) activeFaultBadges.push("CLASS B DENIED");
+  if (activeFaults.airframe_ice_active) activeFaultBadges.push("WING ICE");
+  if (activeFaults.fuel_leak_active) activeFaultBadges.push("FUEL LEAK");
+  if (activeFaults.wet_runway_active) activeFaultBadges.push("WET RUNWAY");
 
   return (
     <div className="panel-card">

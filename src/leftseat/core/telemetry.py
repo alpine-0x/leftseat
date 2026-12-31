@@ -163,6 +163,12 @@ class PilotMindSnapshot(BaseModel):
     airspace_reroute_active: bool = False
     lpv_downgraded_to_lnav: bool = False
     missed_approach_hold_active: bool = False
+    airframe_icing_detected: bool = False
+    icing_escape_active: bool = False
+    mountain_wave_escape_active: bool = False
+    fuel_balance_active: bool = False
+    field_ops_mode: str = "NORMAL"
+    wb_within_envelope: bool = True
     voter: SensorVoterSnapshot = Field(default_factory=SensorVoterSnapshot)
 
 
@@ -276,6 +282,9 @@ class ActiveFaultsSnapshot(BaseModel):
     gps_failed: bool = False
     waas_lpv_degraded: bool = False
     deny_bravo_active: bool = False
+    airframe_ice_active: bool = False
+    fuel_leak_active: bool = False
+    wet_runway_active: bool = False
 
 
 class FlightTelemetryFrame(BaseModel):
@@ -310,16 +319,20 @@ class FlightTelemetryFrame(BaseModel):
     fuel_left_gal: float = 20.0
     fuel_right_gal: float = 20.0
 
-    # Ambient weather summary
+    # Ambient weather & Phase 10 study-physics summary
     wind_from_deg: float = 0.0
     wind_speed_kt: float = 0.0
     visibility_sm: float = 10.0
     ceiling_agl_ft: float = 12000.0
+    gross_weight_lbs: float = 1920.0
+    cg_x_in: float = 42.41
+    airframe_ice_fraction: float = 0.0
+    orographic_vertical_fpm: float = 0.0
+    runway_surface: str = "ASPHALT"
+    surface_wet: bool = False
+    prop_windmilling: bool = False
 
-    # Pilot executive summary (backwards-compatible top-level fields)
-    pilot_phase: str = "ColdAndDark"
-    active_checklist: str = ""
-    active_node: str = ""
+    # Executive event stream
     events: list[str] = Field(default_factory=list)
 
     # Console & replay metadata

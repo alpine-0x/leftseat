@@ -52,6 +52,8 @@ class EngineOutput:
     egt_f: float = 59.0
     roughness: float = 0.0
     exhaust_temp_k: float = 300.0
+    prop_drag_lbs: float = 0.0
+    prop_windmilling: bool = False
 
 
 class LycomingO320Engine:
@@ -231,6 +233,15 @@ class LycomingO320Engine:
         rho_sl = 0.0023769
         density_ratio = max(0.35, min(1.25, air_density_slug_ft3 / rho_sl))
         ambient_f = _c_to_f(env.oat_c)
+
+        # Phase 10: Asymmetric wing tank fuel leak (drains affected tank independent of selector)
+        if faults.fuel_leak_side and faults.fuel_leak_rate_gph > 0.0:
+            leak_gal = faults.fuel_leak_rate_gph * (dt / 3600.0)
+            side = faults.fuel_leak_side.strip().upper()
+            if side == "LEFT":
+                self.fuel_left_gal = max(0.0, self.fuel_left_gal - leak_gal)
+            elif side == "RIGHT":
+                self.fuel_right_gal = max(0.0, self.fuel_right_gal - leak_gal)
 
         # 1. Fuel tank selection & gravity-feed header line
         tank_feed_ok, left_feed, right_feed = self._tank_feed_available(
@@ -525,7 +536,19 @@ class LycomingO320Engine:
             # Internal mechanical & compression friction
             friction_torque = 4.5 + 0.006 * self.rpm if self.rpm > 5.0 else 0.0
 
-            net_torque = combustion_torque + starter_torque - prop_torque - friction_torque
+            # Phase 10: Aerodynamic windmilling torque when unpowered and not seized
+            v_eas_kt = max(0.0, tas_kt) * math.sqrt(density_ratio)
+            windmill_torque = 0.0
+            if (not self.running) and v_eas_kt >= 45.0:
+                rpm_wm = 13.5 * v_eas_kt
+                wm_ramp = min(1.0, (v_eas_kt - 45.0) / 5.0)
+                eq_load = (
+                    5.85e-5 * density_ratio * advance_unload * (rpm_wm ** 2)
+                    + (4.5 + 0.006 * rpm_wm)
+                )
+                windmill_torque = wm_ramp * eq_load * max(0.0, 1.0 + 0.0018 * (rpm_wm - self.rpm))
+
+            net_torque = combustion_torque + starter_torque + windmill_torque - prop_torque - friction_torque
             # Rotational inertia (prop + crankshaft + flywheel): I_eff ~ 1.6 slug*ft^2
             # d(omega)/dt = net_torque / I_eff => d(RPM)/dt = (60 / 2pi) * net_torque / I_eff
             drpm_dt = (9.5493 / 1.45) * net_torque
@@ -534,17 +557,33 @@ class LycomingO320Engine:
             if self.running and self.rpm < 300.0:
                 self.running = False
 
-        # 8. Propeller thrust (lbs) for JSBSim 6-DOF integration
-        # Static thrust of C172P @ 2340 RPM ~ 420-450 lbs; scales with RPM^2 and airspeed
-        if self.rpm > 50.0:
+        # 8. Propeller thrust vs. windmilling disc drag (lbs) for JSBSim 6-DOF integration
+        v_eas_kt = max(0.0, tas_kt) * math.sqrt(density_ratio)
+        prop_windmilling = (
+            (not self.running)
+            and (not faults.engine_seized)
+            and (self.rpm >= 350.0)
+            and (v_eas_kt >= 42.0)
+        )
+        if prop_windmilling:
+            prop_drag_lbs = (
+                23.5
+                * density_ratio
+                * ((max(0.0, tas_kt) / 65.0) ** 2)
+                * min(1.15, self.rpm / 880.0)
+            )
+            thrust_lbs = 0.0
+        elif self.running and self.rpm > 50.0:
             v_fps = max(0.0, tas_kt * 1.68781)
             # Simple momentum / blade-element fit for McCauley 75" fixed-pitch prop
             static_thrust = 445.0 * density_ratio * ((self.rpm / 2350.0) ** 2)
             # Thrust decreases with forward speed as blade angle of attack reduces
             speed_factor = max(0.15, 1.0 - 0.0024 * v_fps * (2400.0 / max(800.0, self.rpm)))
             thrust_lbs = max(0.0, static_thrust * speed_factor)
+            prop_drag_lbs = 0.0
         else:
             thrust_lbs = 0.0
+            prop_drag_lbs = 0.0
 
         # 9. Spark plug fouling accumulation & high-RPM leaned burnoff ODE
         if self.running:
@@ -652,6 +691,8 @@ class LycomingO320Engine:
             egt_f=self.egt_f,
             roughness=roughness,
             exhaust_temp_k=exhaust_temp_k,
+            prop_drag_lbs=prop_drag_lbs,
+            prop_windmilling=prop_windmilling,
         )
         self.last_output = out
         return out

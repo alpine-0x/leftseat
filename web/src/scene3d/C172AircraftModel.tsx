@@ -12,6 +12,7 @@ interface C172AircraftModelProps {
   rpm: number;
   flapsDeg: number;
   actuators: ActuatorsSnapshot;
+  airframeIceFraction?: number;
 }
 
 /**
@@ -26,6 +27,7 @@ export function C172AircraftModel({
   rpm,
   flapsDeg,
   actuators,
+  airframeIceFraction = 0,
 }: C172AircraftModelProps) {
   const propRef = useRef<THREE.Group>(null);
   const beaconRef = useRef<THREE.MeshBasicMaterial>(null);
@@ -54,6 +56,15 @@ export function C172AircraftModel({
   const elevatorAngle = degToRad(-actuators.elevator * 20);
   const rudderAngle = degToRad(actuators.rudder * 22);
   const propOpacity = Math.min(0.45, Math.max(0.0, (rpm - 300) / 2200));
+  const rawIce = Number.isFinite(airframeIceFraction) ? airframeIceFraction : 0;
+  const iceLevel = Math.max(0, Math.min(1, rawIce));
+  const hasVisibleIce = iceLevel > 0.08;
+  const strutColor = hasVisibleIce ? "#bae6fd" : "#cbd5e1";
+  const strutRadiusScale = 1 + 0.5 * iceLevel;
+  const wingIceThicknessY = 0.19 + 0.06 * iceLevel;
+  const wingIceChordZ = 0.14 + 0.12 * iceLevel;
+  const tailIceThicknessY = 0.13 + 0.04 * iceLevel;
+  const tailIceChordZ = 0.1 + 0.08 * iceLevel;
 
   return (
     <group position={position} rotation={[rx, ry, rz, "YXZ"] as unknown as THREE.Euler}>
@@ -108,14 +119,48 @@ export function C172AircraftModel({
       </mesh>
 
       {/* Wing Struts (lower cabin wall outward to high wing underside) */}
-      <mesh position={[-1.57, 0.275, -0.35]} rotation={[0, 0, 1.05]}>
+      <mesh
+        position={[-1.57, 0.275, -0.35]}
+        rotation={[0, 0, 1.05]}
+        scale={[strutRadiusScale, 1, strutRadiusScale]}
+      >
         <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
+        <meshStandardMaterial color={strutColor} metalness={hasVisibleIce ? 0.15 : 0.4} roughness={hasVisibleIce ? 0.25 : 0.4} />
       </mesh>
-      <mesh position={[1.57, 0.275, -0.35]} rotation={[0, 0, -1.05]}>
+      <mesh
+        position={[1.57, 0.275, -0.35]}
+        rotation={[0, 0, -1.05]}
+        scale={[strutRadiusScale, 1, strutRadiusScale]}
+      >
         <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
+        <meshStandardMaterial color={strutColor} metalness={hasVisibleIce ? 0.15 : 0.4} roughness={hasVisibleIce ? 0.25 : 0.4} />
       </mesh>
+
+      {/* Leading-edge structural rime/mixed airframe ice accretion overlay */}
+      <group visible={hasVisibleIce}>
+        <mesh position={[0, 0.92, -1.10]} scale={[1, wingIceThicknessY, wingIceChordZ]}>
+          <boxGeometry args={[10.8, 1, 1]} />
+          <meshStandardMaterial
+            color="#e0f2fe"
+            emissive="#38bdf8"
+            emissiveIntensity={0.22}
+            roughness={0.22}
+            transparent
+            opacity={Math.min(0.95, 0.35 + 0.6 * iceLevel)}
+          />
+        </mesh>
+        <mesh position={[0, 0.45, 3.68]} scale={[1, tailIceThicknessY, tailIceChordZ]}>
+          <boxGeometry args={[3.4, 1, 1]} />
+          <meshStandardMaterial
+            color="#e0f2fe"
+            emissive="#38bdf8"
+            emissiveIntensity={0.22}
+            roughness={0.22}
+            transparent
+            opacity={Math.min(0.95, 0.35 + 0.6 * iceLevel)}
+          />
+        </mesh>
+      </group>
 
       {/* Flaps (animated 0..30 deg downward deflection) */}
       <group position={[-1.85, 0.85, 0.42]} rotation={[flapAngle, 0, 0]}>

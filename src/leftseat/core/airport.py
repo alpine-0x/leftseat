@@ -19,11 +19,81 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_to_unit_en,
     latlon_to_enu_m,
-    project_onto_segment_m,
     wgs84_deg_to_m_scales,
     wrap_360,
 )
 from leftseat.core.nav import AirportFrequencies, IlsApproach
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceFrictionProfile:
+    """Published tire-to-runway surface rolling, static, dynamic friction & roughness profile."""
+
+    surface_key: str
+    rolling_friction: float
+    static_friction: float
+    dynamic_friction: float
+    bumpiness: float
+    is_soft_unpaved: bool
+
+
+def resolve_surface_friction(surface: str, wet: bool = False) -> SurfaceFrictionProfile:
+    """Resolve JSBSim landing-gear friction coefficients for runway/field surface & wetness."""
+    s = (surface or "ASPHALT").strip().upper()
+    if s in ("TURF", "GRASS", "PASTURE", "MEADOW", "AG_FIELD"):
+        if wet:
+            return SurfaceFrictionProfile(
+                surface_key=f"{s}_WET",
+                rolling_friction=0.078,
+                static_friction=0.34,
+                dynamic_friction=0.24,
+                bumpiness=0.04,
+                is_soft_unpaved=True,
+            )
+        return SurfaceFrictionProfile(
+            surface_key=f"{s}_DRY",
+            rolling_friction=0.058,
+            static_friction=0.52,
+            dynamic_friction=0.36,
+            bumpiness=0.03,
+            is_soft_unpaved=True,
+        )
+    if s in ("GRAVEL", "DIRT", "DIRT_LEVEE"):
+        if wet:
+            return SurfaceFrictionProfile(
+                surface_key=f"{s}_WET",
+                rolling_friction=0.064,
+                static_friction=0.36,
+                dynamic_friction=0.25,
+                bumpiness=0.04,
+                is_soft_unpaved=True,
+            )
+        return SurfaceFrictionProfile(
+            surface_key=f"{s}_DRY",
+            rolling_friction=0.048,
+            static_friction=0.55,
+            dynamic_friction=0.38,
+            bumpiness=0.04,
+            is_soft_unpaved=True,
+        )
+    # Paved surfaces: ASPHALT, CONCRETE, HIGHWAY
+    if wet:
+        return SurfaceFrictionProfile(
+            surface_key=f"{s}_WET",
+            rolling_friction=0.024,
+            static_friction=0.42,
+            dynamic_friction=0.28,
+            bumpiness=0.00,
+            is_soft_unpaved=False,
+        )
+    return SurfaceFrictionProfile(
+        surface_key=f"{s}_DRY",
+        rolling_friction=0.020,
+        static_friction=0.80,
+        dynamic_friction=0.50,
+        bumpiness=0.00,
+        is_soft_unpaved=False,
+    )
 
 
 class NodeType(str, Enum):
@@ -490,6 +560,25 @@ class Airport:
                 best_edge = edge
         return math.sqrt(best_d2), best_edge
 
+    def surface_at(self, lat_deg: float, lon_deg: float) -> str:
+        """Return runway/taxiway/off-pavement surface classification at `(lat_deg, lon_deg)`."""
+        for rwy in self.runways.values():
+            along_m, cross_m = rwy.local_frame(
+                rwy.end_a.id, lat_deg, lon_deg, self.ref_lat_deg, self.ref_lon_deg
+            )
+            if -35.0 <= along_m <= (rwy.length_m + 35.0) and abs(cross_m) <= (rwy.width_m * 0.5 + 8.0):
+                return rwy.surface.upper()
+        twy_dist_m, edge = self.nearest_taxiway_distance_m(lat_deg, lon_deg, include_runway=False)
+        if edge is not None and twy_dist_m <= max(18.0, edge.width_m * 0.5 + 10.0):
+            # All-turf airports (e.g. 1C9) have turf taxiways; mixed airports have paved ramps/taxiways
+            rwy_surfaces = {r.surface.upper() for r in self.runways.values()}
+            if len(rwy_surfaces) == 1:
+                only = next(iter(rwy_surfaces))
+                if only in ("TURF", "GRASS", "GRAVEL", "DIRT"):
+                    return only
+            return "ASPHALT"
+        return "TURF"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "icao": self.icao,
@@ -753,10 +842,11 @@ NORCAL_AIRPORT_ICAOS: tuple[str, ...] = (
     "KHAF",
     "KSFO",
     "KMRY",
-    # South Bay & Monterey Bay
+    # South Bay, Monterey Bay & Hollister Valley
     "KSJC",
     "KRHV",
     "KWVI",
+    "1C9",
     # East Bay & Tri-Valley
     "KOAK",
     "KHWD",
@@ -770,7 +860,8 @@ NORCAL_AIRPORT_ICAOS: tuple[str, ...] = (
     "KSAC",
     "KSCK",
     "KMOD",
-    # Sierra Foothills, Tahoe & Reno
+    # Sierra Foothills, Gold Country, Tahoe & Reno
+    "O22",
     "KPVF",
     "KGOO",
     "KTVL",
@@ -805,5 +896,5 @@ def load_airport(icao: str, airports_dir: Path | None = None) -> Airport:
 
 
 def load_norcal_airports(airports_dir: Path | None = None) -> dict[str, Airport]:
-    """Load all 23 curated NorCal–Bay–Valley–Sierra airports into a dict keyed by ICAO code."""
+    """Load all 25 curated NorCal–Bay–Valley–Sierra airports into a dict keyed by ICAO code."""
     return {code: load_airport(code, airports_dir=airports_dir) for code in NORCAL_AIRPORT_ICAOS}

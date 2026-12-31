@@ -51,6 +51,7 @@ from leftseat.core.procedures import (
 )
 from leftseat.core.radio import RadioIntent
 from leftseat.core.terrain import TerrainGrid
+from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.pilot.control.approach import ApproachAndLandingController
 from leftseat.pilot.control.ifr_procedures import InstrumentProcedureController
 from leftseat.pilot.control.lateral import L1LateralController
@@ -78,8 +79,11 @@ from leftseat.pilot.executive.checklists import (
 )
 from leftseat.pilot.executive.emergencies import (
     AirborneCarbIceSupervisor,
+    AirframeIcingSupervisor,
     AlternatorFailureSupervisor,
     EngineOutEmergencyNode,
+    FuelBalanceSupervisor,
+    MountainDowndraftSupervisor,
     WeatherDiversionAndIlsNode,
 )
 from leftseat.pilot.planner import (
@@ -517,6 +521,7 @@ class TaxiRouteNode(BTNode):
                 straight_speed_kt=self.straight_speed_kt,
                 turn_speed_kt=self.turn_speed_kt,
                 stop_at_end=self.stop_at_end,
+                soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
             )
             bb.phase = self.phase_name
             bb.active_checklist = self.phase_name
@@ -584,17 +589,21 @@ class TakeoffAndClimbNode(BTNode):
                 handoff_agl_ft=self.handoff_agl_ft,
                 takeoff_mixture=bb.takeoff_mixture,
                 obstacle_clearance_agl_ft=self.obstacle_clearance_agl_ft,
+                field_ops_mode=bb.field_ops_mode,
+                weight_scale_factor=self.estimator.state.weight_scale_factor,
             )
             bb.phase = "TakeoffRoll"
             bb.active_checklist = "TakeoffAndClimb"
             bb.log_event(f"TAKEOFF_ROLL_RWY_{self.runway_end_id}")
-            self._last_sub = "ROLL"
+            self._last_sub = self._ctrl._subphase
 
         st = self._ctrl.step(self.estimator.state, bb.actuators, bb.dt)
         if st.subphase != self._last_sub:
             self._last_sub = st.subphase
             if st.subphase == "ROTATE":
                 bb.log_event("TAKEOFF_ROTATE_55_KIAS")
+            elif st.subphase == "GROUND_EFFECT_ACCEL":
+                bb.log_event("SOFT_FIELD_GROUND_EFFECT_ACCEL")
             elif st.subphase == "CLIMB_VX":
                 bb.phase = "Climb"
                 bb.log_event("LIFTOFF_CLIMB_VX")
@@ -936,6 +945,8 @@ class CrossCountryEnrouteNode(BTNode):
                 self._cached_airspace_cap_ft = cap_ft
             airspace_alt_cap_ft = self._cached_airspace_cap_ft
         cruise_alt = min(cruise_alt, airspace_alt_cap_ft)
+        if bb.icing_ceiling_msl_ft is not None:
+            cruise_alt = min(cruise_alt, max(dest_pat_alt, bb.icing_ceiling_msl_ft))
         near_terminal_entry = (
             wp.name.startswith(("OVERHEAD_", "TEARDROP_", "DOWNWIND_"))
             and dist_to_dest_m <= 6500.0
@@ -1265,8 +1276,13 @@ class PatternAndLandingNode(BTNode):
         )
 
     def _pattern_mixture(self, bb: PilotBlackboard) -> float:
+        est = self.estimator.state
+        da_ft = estimate_density_altitude_ft(est.alt_msl_ft, bb.actuators.kollsman_inhg, est.oat_c)
         if self.airport.elevation_ft >= 3000.0 and bb.takeoff_mixture_leaned:
             return bb.takeoff_mixture
+        if da_ft >= 3050.0:
+            # C172P POH Section 4: lean above 3,000 ft density altitude (e.g., O22/KPVF/KGOO pattern)
+            return max(0.76, min(0.87, 1.0 - 0.000048 * (da_ft - 1000.0)))
         return 1.0
 
     def tick(self, bb: PilotBlackboard) -> Status:
@@ -1562,6 +1578,8 @@ class PatternAndLandingNode(BTNode):
                     tecs=self.tecs,
                     lateral=self.lateral,
                     approach_mixture=pat_mix,
+                    field_ops_mode=bb.field_ops_mode,
+                    wet_runway=bb.wet_runway_active,
                 )
                 bb.log_event(f"PATTERN_TURNING_FINAL_RWY_{self.runway_end_id}")
                 if self.use_atc and self.radio is not None and not self._final_reported:
@@ -1825,6 +1843,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
                     straight_speed_kt=roll_spd,
                     turn_speed_kt=2.8,
                     stop_at_end=False,
+                    soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
                 )
                 self._stage = "ROLL_TO_EXIT"
                 bb.log_event(f"ROLLING_TO_RUNWAY_EXIT_{self._exit_node_id}")
@@ -1902,6 +1921,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
             straight_speed_kt=7.2,
             turn_speed_kt=2.8,
             stop_at_end=True,
+            soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
         )
         bb.phase = "TaxiToParking"
         bb.active_checklist = "TaxiToParking"
@@ -2488,6 +2508,14 @@ class GateToGatePilot:
         avoid_class_b: bool = False,
         pattern_entry_mode: str = "AUTO",
         hold_at_iaf_circuits: int = 0,
+        weight_balance: WeightAndBalanceConfig | None = None,
+        initial_fuel_left_gal: float = 20.0,
+        initial_fuel_right_gal: float = 20.0,
+        field_ops_mode: str = "AUTO",
+        wet_runway: bool = False,
+        enforce_wb_gate: bool = True,
+        wind_east_mps: float = 0.0,
+        wind_north_mps: float = 0.0,
     ) -> None:
         self.airport = airport
         self.destination_airport = destination_airport or airport
@@ -2503,6 +2531,12 @@ class GateToGatePilot:
         self.avoid_class_b = bool(avoid_class_b)
         self.pattern_entry_mode = pattern_entry_mode
         self.hold_at_iaf_circuits = max(0, int(hold_at_iaf_circuits))
+        self.weight_balance = weight_balance if weight_balance is not None else WeightAndBalanceConfig()
+        self.initial_fuel_left_gal = float(initial_fuel_left_gal)
+        self.initial_fuel_right_gal = float(initial_fuel_right_gal)
+        self.enforce_wb_gate = bool(enforce_wb_gate)
+        self._wb_preflight_checked = False
+        self._wb_report = self.weight_balance.evaluate(self.initial_fuel_left_gal, self.initial_fuel_right_gal)
 
         dep_rwy_id = runway_end_id or next(iter(airport.runways.values())).end_a.id
         dst_rwy_id = destination_runway_id or (
@@ -2564,6 +2598,8 @@ class GateToGatePilot:
             airspace=self.airspace,
             avoid_class_b=self.avoid_class_b,
             pattern_entry_mode=self.pattern_entry_mode,
+            wind_east_mps=wind_east_mps,
+            wind_north_mps=wind_north_mps,
         )
 
         # Automatically raise Vx obstacle-clearance height when ObstacleCatalog reports
@@ -2577,7 +2613,23 @@ class GateToGatePilot:
             max(50.0, min(250.0, dep_obs_agl_ft + 35.0)) if dep_obs_agl_ft > 15.0 else 50.0
         )
 
-        _, thr, _ = self.destination_airport.get_runway_by_end(dst_rwy_id)
+        # Resolve POH Field Ops Mode ("NORMAL" | "SHORT_FIELD" | "SOFT_FIELD")
+        dep_rwy_obj, _, _ = airport.get_runway_by_end(dep_rwy_id)
+        dst_rwy_obj, thr, _ = self.destination_airport.get_runway_by_end(dst_rwy_id)
+        fmode_u = (field_ops_mode or "AUTO").strip().upper()
+        if fmode_u == "AUTO":
+            if dep_rwy_obj.surface.upper() in ("TURF", "GRASS", "GRAVEL", "DIRT") or dst_rwy_obj.surface.upper() in ("TURF", "GRASS", "GRAVEL", "DIRT"):
+                resolved_field_ops = "SOFT_FIELD"
+            elif dep_rwy_obj.length_ft <= 2800.0 and (self._wb_report.gross_weight_lbs >= 2200.0 or dep_obs_agl_ft >= 40.0):
+                resolved_field_ops = "SHORT_FIELD"
+            else:
+                resolved_field_ops = "NORMAL"
+        elif fmode_u in ("NORMAL", "SHORT_FIELD", "SOFT_FIELD"):
+            resolved_field_ops = fmode_u
+        else:
+            resolved_field_ops = "NORMAL"
+        self.field_ops_mode = resolved_field_ops
+
         self._diversion_heading_true_deg = thr.heading_true_deg
         resolved_runup, resolved_hold, resolved_lineup = _resolve_runway_ground_nodes(
             airport, dep_rwy_id, runup_node_id, hold_short_node_id, lineup_node_id
@@ -2585,7 +2637,8 @@ class GateToGatePilot:
         self.estimator = StateEstimator(
             self.destination_airport
             if (start_airborne and (force_ils_approach or self.approach_procedure is not None))
-            else airport
+            else airport,
+            weight_balance=self.weight_balance,
         )
         self.tecs = TECSController()
         self.lateral = L1LateralController()
@@ -2595,9 +2648,21 @@ class GateToGatePilot:
             airports=self.airports_catalog, terrain=terrain, obstacles=self.obstacles
         )
 
-        # Phase 4 Emergency Supervisors & Preemption State
+        # Phase 4 & Phase 10 Emergency / Systems Supervisors & Preemption State
         self._alt_supervisor = AlternatorFailureSupervisor()
         self._carb_ice_supervisor = AirborneCarbIceSupervisor()
+        self._fuel_balance_supervisor = FuelBalanceSupervisor()
+        self._airframe_icing_supervisor = AirframeIcingSupervisor(
+            tecs=self.tecs,
+            lateral=self.lateral,
+            airports=self.airports_catalog,
+            terrain=terrain,
+        )
+        self._mountain_downdraft_supervisor = MountainDowndraftSupervisor(
+            tecs=self.tecs,
+            lateral=self.lateral,
+            terrain=terrain,
+        )
         self._active_emergency_node: BTNode | None = None
         self._suspended_emergency_node: BTNode | None = None
         self._pre_engine_out_airport: Airport | None = None
@@ -2651,6 +2716,11 @@ class GateToGatePilot:
             destination_runway_id=dst_rwy_id,
             is_cross_country=self.flight_plan.is_cross_country,
             cruise_alt_msl_ft=self.flight_plan.cruise_alt_msl_ft,
+            field_ops_mode=self.field_ops_mode,
+            wet_runway_active=bool(wet_runway),
+            wb_within_envelope=self._wb_report.within_normal_envelope,
+            gross_weight_lbs=self._wb_report.gross_weight_lbs,
+            cg_x_in=self._wb_report.cg_x_in,
         )
 
         if start_airborne:
@@ -2825,6 +2895,59 @@ class GateToGatePilot:
         )
         self._active_emergency_node = WeatherDiversionAndIlsNode(
             "LowOilPrecautionaryDiversion",
+            diversion=div,
+            estimator=self.estimator,
+            tecs=self.tecs,
+            lateral=self.lateral,
+            terrain=self.terrain,
+            radio=self.radio,
+            use_atc=self.use_atc,
+            stop_after_landing=self.stop_after_diversion_landing,
+        )
+
+    def _trigger_warm_valley_diversion(self, est: EstimatedState, warm_ap: Airport) -> None:
+        """Preempt high-elevation freezing destination with a warm-valley airport diversion."""
+        wind_dir = est.wind_from_true_deg if est.wind_speed_kt > 2.0 else 310.0
+        best_score = -1e12
+        best_rwy_id = next(iter(warm_ap.runways.values())).end_a.id
+        for rwy in warm_ap.runways.values():
+            for thr in (rwy.end_a, rwy.end_b):
+                hw = math.cos(math.radians(heading_diff_deg(wind_dir, thr.heading_true_deg)))
+                ils_bonus = 200.0 if thr.ils is not None else 0.0
+                paved_bonus = 150.0 if rwy.surface.upper() in ("ASPHALT", "CONCRETE") else 0.0
+                score = 300.0 * hw + ils_bonus + paved_bonus + min(250.0, rwy.length_ft * 0.04)
+                if score > best_score:
+                    best_score = score
+                    best_rwy_id = thr.id
+        rwy_obj, thr, _ = warm_ap.get_runway_by_end(best_rwy_id)
+        iaf_dist_m = 4500.0
+        iaf_e, iaf_n = rwy_obj.enu_from_local(
+            best_rwy_id, -iaf_dist_m, 0.0, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg
+        )
+        iaf_lat, iaf_lon = warm_ap.enu_to_latlon(iaf_e, iaf_n)
+        gs_deg = thr.ils.glideslope_deg if thr.ils is not None else 3.0
+        iaf_alt = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
+        iaf_alt = max(thr.elevation_ft + 800.0, min(thr.elevation_ft + 1500.0, iaf_alt))
+        if self.terrain is not None:
+            iaf_terr = self.terrain.elevation_ft(iaf_lat, iaf_lon)
+            iaf_alt = max(iaf_alt, iaf_terr + 600.0)
+        div = DiversionPlan(
+            reason="AIRFRAME_ICING_WARM_VALLEY_DIVERSION",
+            alternate_airport=warm_ap,
+            runway_end_id=best_rwy_id,
+            ils=thr.ils,
+            iaf_lat_deg=iaf_lat,
+            iaf_lon_deg=iaf_lon,
+            iaf_alt_msl_ft=iaf_alt,
+            course_true_deg=thr.heading_true_deg,
+            distance_m=distance_m(est.lat_deg, est.lon_deg, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg),
+        )
+        self.destination_airport = warm_ap
+        self.bb.destination_icao = warm_ap.icao
+        self.bb.destination_runway_id = best_rwy_id
+        self.bb.log_event(f"AIRFRAME_ICING_DIVERTING_TO_{warm_ap.icao}_RWY_{best_rwy_id}")
+        self._active_emergency_node = WeatherDiversionAndIlsNode(
+            "AirframeIcingWarmDiversion",
             diversion=div,
             estimator=self.estimator,
             tecs=self.tecs,
@@ -3053,6 +3176,9 @@ class GateToGatePilot:
                     oat_c=est.oat_c,
                     flaps_deg=est.flaps_deg,
                     force=False,
+                    prop_windmilling=est.prop_windmilling,
+                    weight_scale_factor=est.weight_scale_factor,
+                    airframe_icing_suspected=est.airframe_icing_suspected,
                 )
                 self.bb.glide_footprint_ring = sol.footprint_ring_latlon
 
@@ -3295,6 +3421,9 @@ class GateToGatePilot:
                 oat_c=est.oat_c,
                 flaps_deg=est.flaps_deg,
                 force=False,
+                prop_windmilling=est.prop_windmilling,
+                weight_scale_factor=est.weight_scale_factor,
+                airframe_icing_suspected=est.airframe_icing_suspected,
             )
             self.bb.glide_footprint_ring = sol.footprint_ring_latlon
         return est
@@ -3578,6 +3707,28 @@ class GateToGatePilot:
             self._dg_sync_pulse_active = False
         self._dg_sync_cooldown_s = max(0.0, self._dg_sync_cooldown_s - dt)
 
+        # Phase 10: Preflight POH Section 6 Weight & Balance Gate (rejects illegal overweight/CG dispatch)
+        if not self._wb_preflight_checked:
+            self._wb_preflight_checked = True
+            if self.enforce_wb_gate and (not self.start_airborne) and (not self._wb_report.within_normal_envelope):
+                self.bb.wb_within_envelope = False
+                self.bb.phase = "PreflightRejected"
+                self.bb.active_checklist = "PreflightWeightAndBalance"
+                self.bb.outcome = "PREFLIGHT_WB_REJECTED"
+                self.bb.abort_reason = f"PREFLIGHT_WB_REJECTED: {self._wb_report.violation_reason}"
+                self.bb.flight_completed = True
+                self.bb.log_event("PREFLIGHT_WB_REJECTED")
+                self.bb.actuators = CockpitActuatorBus.cold_and_dark()
+                self.last_status = Status.FAILURE
+                return self.bb.actuators, True
+
+        # Keep live manifest W&B readout synced with sensed fuel quantity when gauges powered
+        if sensors.bus_voltage_v >= 12.0 and (sensors.fuel_left_gal > 0.05 or sensors.fuel_right_gal > 0.05):
+            live_wb = self.weight_balance.evaluate(sensors.fuel_left_gal, sensors.fuel_right_gal)
+            self.bb.gross_weight_lbs = live_wb.gross_weight_lbs
+            self.bb.cg_x_in = live_wb.cg_x_in
+            self.bb.wb_within_envelope = live_wb.within_normal_envelope
+
         if self.last_status != Status.RUNNING:
             if self.bb.outcome == "DIVERTED_MAX_GO_AROUNDS":
                 act = self.bb.actuators
@@ -3662,7 +3813,24 @@ class GateToGatePilot:
                 else:
                     self.last_status = em_status
         else:
-            self.last_status = self.tree.tick(self.bb)
+            # Phase 10: Airframe Icing Warm-Air Escape & Severe Mountain Downdraft Escape overrides
+            ice_escape_active = (
+                self.enable_emergencies
+                and self._has_been_airborne
+                and self._airframe_icing_supervisor.update(est, self.bb, self.destination_airport)
+            )
+            warm_div_ap = self._airframe_icing_supervisor.consume_warm_diversion_airport()
+            if warm_div_ap is not None and self._active_emergency_node is None and est.valid_position:
+                self._trigger_warm_valley_diversion(est, warm_div_ap)
+                ice_escape_active = True
+            mtn_escape_active = (
+                (not ice_escape_active)
+                and self.enable_emergencies
+                and self._has_been_airborne
+                and self._mountain_downdraft_supervisor.update(est, self.bb)
+            )
+            if not ice_escape_active and not mtn_escape_active:
+                self.last_status = self.tree.tick(self.bb)
             if self.enable_emergencies and self._active_emergency_node is None and len(self.airports_catalog) > 1:
                 wind_ga_reasons = (
                     "EXCESSIVE_CROSSWIND_LIMIT",
@@ -3726,6 +3894,9 @@ class GateToGatePilot:
                     or self._carb_ice_supervisor._active
                 ):
                     self._carb_ice_supervisor.update(est, self.bb)
+            # Phase 10: Active LEFT/RIGHT wing-tank fuel balancing & single-tank leak isolation
+            if self._has_been_airborne and (not est.weight_on_wheels):
+                self._fuel_balance_supervisor.update(est, self.bb)
             # Alternator reset & electrical load-shedding mask (applied LAST so non-essential loads stay OFF)
             self._alt_supervisor.update(est, self.bb)
 

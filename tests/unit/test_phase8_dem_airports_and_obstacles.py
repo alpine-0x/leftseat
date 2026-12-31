@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -21,11 +20,7 @@ from leftseat.core.airport import (  # noqa: E402
 from leftseat.core.bus import CockpitActuatorBus  # noqa: E402
 from leftseat.core.geo import FT_PER_M, distance_m, enu_to_latlon, heading_to_unit_en  # noqa: E402
 from leftseat.core.nav import NORCAL_VORS, compute_ils_reading  # noqa: E402
-from leftseat.core.obstacles import (  # noqa: E402
-    ObstacleCatalog,
-    VerticalObstacle,
-    build_norcal_obstacles,
-)
+from leftseat.core.obstacles import build_norcal_obstacles  # noqa: E402
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain  # noqa: E402
 from leftseat.pilot.control.lateral import L1LateralController  # noqa: E402
 from leftseat.pilot.control.takeoff import TakeoffController  # noqa: E402
@@ -43,7 +38,7 @@ from leftseat.sim.world import WorldModel  # noqa: E402
 
 
 def test_all_23_airports_validate_routing_dem_pads_and_ils_reception() -> None:
-    assert len(NORCAL_AIRPORT_ICAOS) == 23
+    assert len(NORCAL_AIRPORT_ICAOS) == 25
     airports = load_norcal_airports()
     terrain = load_norcal_terrain()
     assert set(airports.keys()) == set(NORCAL_AIRPORT_ICAOS)
@@ -425,7 +420,7 @@ def test_dual_lod_world_data_serialization_and_png_decoder_filters() -> None:
         obstacles=world.obstacles,
     )
     wd = build_world_data(world=world, flight_plan=fp, scenario_id="ksfo_to_ktvl_sierra_xc")
-    assert len(wd["airports"]) == 23
+    assert len(wd["airports"]) == 25
     assert len(wd["obstacles"]) == len(world.obstacles)
     patches = wd["terrain"]["patches"]
     assert patches[0]["lod"] == "regional"

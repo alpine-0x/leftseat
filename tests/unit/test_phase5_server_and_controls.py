@@ -36,7 +36,7 @@ def test_rest_endpoints_world_scenarios_and_error_handling() -> None:
         r = client.get("/api/world")
         assert r.status_code == 200
         world = r.json()
-        assert len(world["airports"]) == 23
+        assert len(world["airports"]) == 25
         for ap in world["airports"]:
             assert len(ap["runways"]) >= 1
             for rwy in ap["runways"]:
@@ -44,8 +44,10 @@ def test_rest_endpoints_world_scenarios_and_error_handling() -> None:
                 assert rwy["length_ft"] > 1000.0
                 assert rwy["width_ft"] > 30.0
         assert world["terrain"] is not None
-        assert world["terrain"]["grid_size"] == 72
-        assert len(world["terrain"]["elev_ft"]) == 72
+        assert "grid_size" not in world["terrain"]
+        assert "span_m" not in world["terrain"]
+        assert "elev_ft" not in world["terrain"]
+        assert len(world["terrain"]["patches"]) >= 2
         assert len(world["terrain"]["emergency_fields"]) >= 1
         assert world["flight_plan"]["departure_icao"] == "KPAO"
         assert world["flight_plan"]["destination_icao"] == "KHAF"
@@ -216,6 +218,12 @@ EXPECTED_24_SCENARIOS = {
     "ktvl_rnav_lpv_18_mountain_imc",
     "kccr_vor_dme_19r_gps_denied",
     "khaf_rnav_missed_approach_hold",
+    # Phase 10 (5)
+    "sierra_mountain_wave_escape_xc",
+    "freezing_imc_structural_icing_escape",
+    "o22_columbia_soft_field_turf_gate_to_gate",
+    "heavy_gross_weight_short_field_fuel_balance",
+    "windmilling_vs_seized_wet_runway_landing",
 }
 
 
@@ -263,8 +271,11 @@ def test_all_12_chaos_triggers_and_clear_faults_restore_state() -> None:
         ("jam_flaps", lambda f: f.active_faults.flaps_inoperable is True),
         ("microburst", lambda f: f.active_faults.microburst_active is True and any(c.name == "ChaosMicroburst" for c in f.weather_clouds)),
         ("crosswind_gale", lambda f: f.active_faults.crosswind_gale is True and sess.world.wind.speed_kt >= 20.0),
+        ("airframe_ice", lambda f: f.active_faults.airframe_ice_active is True and f.airframe_ice_fraction >= 0.20),
+        ("fuel_leak_left", lambda f: f.active_faults.fuel_leak_active is True),
+        ("wet_runway", lambda f: f.active_faults.wet_runway_active is True and f.surface_wet is True),
     ]
-    assert len(chaos_assertions) == 12
+    assert len(chaos_assertions) == 15
 
     for chaos_key, predicate in chaos_assertions:
         sess.load_scenario("airborne_bay_cruise")
@@ -292,7 +303,10 @@ def test_all_12_chaos_triggers_and_clear_faults_restore_state() -> None:
         assert not f_clr.active_faults.flaps_inoperable
         assert not f_clr.active_faults.microburst_active
         assert not f_clr.active_faults.crosswind_gale
-        assert not any(c.name in ("ChaosCoastalFog", "ChaosMicroburst") for c in sess.world.weather_cells)
+        assert not f_clr.active_faults.airframe_ice_active
+        assert not f_clr.active_faults.fuel_leak_active
+        assert not f_clr.active_faults.wet_runway_active
+        assert not any(c.name in ("ChaosCoastalFog", "ChaosMicroburst", "ChaosFreezingCloud") for c in sess.world.weather_cells)
         assert not any(t.icao_hex == "A99999" for t in f_clr.adsb_targets)
         assert sess.world.wind.wind_from_true_deg == pytest.approx(base_wind_dir)
         assert sess.world.wind.speed_kt == pytest.approx(base_wind_spd)
