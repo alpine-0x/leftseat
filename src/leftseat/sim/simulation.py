@@ -154,7 +154,14 @@ class C172PSimulation:
                 player_tx=self.actuators.radio_tx,
             )
         elif self.traffic is not None:
-            traffic_targets, _ = self.traffic.step(dt, self.truth.sim_time_s)
+            player_pos = (
+                self.truth.lat_deg,
+                self.truth.lon_deg,
+                self.truth.alt_msl_ft,
+                self.truth.heading_true_deg,
+                self.truth.weight_on_wheels,
+            )
+            traffic_targets, _ = self.traffic.step(dt, self.truth.sim_time_s, player_pos=player_pos)
 
         all_adsb = (
             self.adsb_targets + traffic_targets

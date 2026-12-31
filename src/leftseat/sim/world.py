@@ -35,6 +35,7 @@ from leftseat.core.nav import (
 from leftseat.core.obstacles import ObstacleCatalog, build_norcal_obstacles
 from leftseat.core.procedures import ProcedureCatalog, build_norcal_procedures
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
+from leftseat.core.tracon import TraconSectorCatalog, build_norcal_tracon_catalog
 from leftseat.sim.truth import EnvironmentState
 
 
@@ -257,6 +258,7 @@ class WorldModel:
         vors: tuple[VorBeacon, ...] = NORCAL_VORS,
         airspace: AirspaceCatalog | None = None,
         procedures: ProcedureCatalog | None = None,
+        tracon: TraconSectorCatalog | None = None,
         turbulence_intensity: float = 0.0,
         surface_wet: bool = False,
         seed: int = 42,
@@ -285,6 +287,9 @@ class WorldModel:
             procedures
             if procedures is not None
             else build_norcal_procedures(self.airports, self.vors, self.terrain, self.obstacles)
+        )
+        self.tracon: TraconSectorCatalog = (
+            tracon if tracon is not None else build_norcal_tracon_catalog()
         )
         self.turbulence_intensity = turbulence_intensity
         self.surface_wet = bool(surface_wet)

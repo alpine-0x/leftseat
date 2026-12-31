@@ -20,6 +20,7 @@ from leftseat.core.geo import (
     heading_to_unit_en,
     latlon_to_enu_m,
 )
+from leftseat.core.nav import M_PER_NM
 from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 from leftseat.core.terrain import TerrainGrid
 from leftseat.core.weight_balance import (
@@ -91,6 +92,11 @@ class CheckrideMetrics:
     max_gross_weight_lbs: float = 1920.0
     final_fuel_imbalance_gal: float = 0.0
     wb_within_envelope: bool = True
+
+    # Phase 11: Multi-sector TRACON & traffic separation metrics
+    min_airborne_traffic_sep_nm: float = 999.0
+    min_ground_traffic_sep_m: float = 9999.0
+    atc_handoffs_completed: int = 0
 
     # Ground taxi metrics
     taxi_max_straight_kt: float = 0.0
@@ -225,6 +231,7 @@ class CheckrideExaminer:
         self.enforce_airspace = bool(enforce_airspace)
         self.allow_fuel_imbalance = bool(allow_fuel_imbalance)
         self._severe_ice_s = 0.0
+        self._taxi_route_dev_s = 0.0
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -664,6 +671,65 @@ class CheckrideExaminer:
                             shelf.floor_msl_ft,
                         )
 
+        # 3e. Phase 11: Airborne NMAC, Surface Ground Collision, Handoff & Explicit Taxi Route Audits
+        if self.atc is not None:
+            m.atc_handoffs_completed = max(m.atc_handoffs_completed, self.atc.atc_handoffs_completed)
+
+            # Check missed TRACON / Tower frequency handoff (> 35 s without retuning COM1)
+            if (
+                (not self.emergency_mode)
+                and self.atc.pending_handoff_freq_mhz is not None
+                and self.atc.pending_handoff_issued_t is not None
+                and truth.bus_voltage_v >= 18.0
+                and actuators.avionics_master
+            ):
+                if (
+                    (t - self.atc.pending_handoff_issued_t) > 35.0
+                    and abs(actuators.com_freq_mhz - self.atc.pending_handoff_freq_mhz) > 0.025
+                ):
+                    self._add_violation(
+                        "ATC_HANDOFF_MISSED",
+                        "FAIL",
+                        t,
+                        f"Failed to retune COM1 to handoff frequency {self.atc.pending_handoff_freq_mhz:.2f} MHz within 35 s",
+                        t - self.atc.pending_handoff_issued_t,
+                        35.0,
+                    )
+
+            # Check airborne NMAC (< 500 ft horiz & < 200 ft vert) and ground wingtip collision (< 15 m)
+            if self.atc.traffic.aircraft:
+                for ac in self.atc.traffic.aircraft:
+                    if not ac.active:
+                        continue
+                    tgt = ac.to_adsb_target()
+                    d_horiz_m = distance_m(truth.lat_deg, truth.lon_deg, tgt.lat_deg, tgt.lon_deg)
+                    if truth.weight_on_wheels and tgt.on_ground:
+                        if d_horiz_m < m.min_ground_traffic_sep_m:
+                            m.min_ground_traffic_sep_m = d_horiz_m
+                        if d_horiz_m < 15.0 and t > 0.5:
+                            self._add_violation(
+                                "GROUND_TRAFFIC_COLLISION",
+                                "FAIL",
+                                t,
+                                f"Ground wingtip/taxi collision with {tgt.callsign} (sep={d_horiz_m:.1f} m < 15.0 m)",
+                                d_horiz_m,
+                                15.0,
+                            )
+                    elif (not truth.weight_on_wheels) and (not tgt.on_ground):
+                        d_horiz_nm = d_horiz_m / M_PER_NM
+                        d_vert_ft = abs(truth.alt_msl_ft - tgt.alt_msl_ft)
+                        if d_vert_ft <= 1000.0 and d_horiz_nm < m.min_airborne_traffic_sep_nm:
+                            m.min_airborne_traffic_sep_nm = d_horiz_nm
+                        if d_horiz_m < (500.0 * M_PER_FT) and d_vert_ft < 200.0 and t > 1.0:
+                            self._add_violation(
+                                "NEAR_MIDAIR_COLLISION",
+                                "FAIL",
+                                t,
+                                f"Near mid-air collision with {tgt.callsign} (horiz={d_horiz_m * FT_PER_M:.0f} ft, vert={d_vert_ft:.0f} ft)",
+                                d_horiz_m * FT_PER_M,
+                                500.0,
+                            )
+
         # 4. Destination runway local coordinates (fast precomputed projection)
         ac_e, ac_n = self.dest_airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)
         pe = ac_e - self._thr_e
@@ -877,7 +943,7 @@ class CheckrideExaminer:
                     )
 
             taxi_airport = self.dest_airport if pilot_phase == "TaxiToParking" else self.airport
-            cl_err_m, _ = taxi_airport.nearest_taxiway_distance_m(
+            cl_err_m, nearest_twy_edge = taxi_airport.nearest_taxiway_distance_m(
                 truth.lat_deg, truth.lon_deg, include_runway=False
             )
             m.taxi_samples += 1
@@ -885,9 +951,40 @@ class CheckrideExaminer:
             m.taxi_centerline_rms_m = math.sqrt(self._taxi_sq_err_sum / m.taxi_samples)
             m.taxi_centerline_max_m = max(m.taxi_centerline_max_m, cl_err_m)
 
+            # Phase 11: Audit unauthorized deviation from ATC explicit taxiway clearance
+            if self.atc is not None and gs >= 2.0 and nearest_twy_edge is not None and cl_err_m <= 12.0:
+                cleared_seq = self.atc.active_taxi_clearances.get(taxi_airport.icao.upper(), ())
+                ename = nearest_twy_edge.name.strip().upper()
+                is_neutral = (not ename) or ename == "RAMP" or ename.startswith("RWY")
+                if cleared_seq and (not is_neutral) and (ename not in cleared_seq):
+                    # Exempt FAR 91.3 collision-avoidance reroutes when a cleared taxiway is blocked
+                    occ_twys = self.atc.traffic.occupied_taxiways(taxi_airport)
+                    cleared_blocked = any(c in occ_twys for c in cleared_seq)
+                    if not cleared_blocked:
+                        self._taxi_route_dev_s += dt
+                        if self._taxi_route_dev_s > 4.5:
+                            self._add_violation(
+                                "TAXI_ROUTE_DEVIATION",
+                                "FAIL",
+                                t,
+                                f"Taxied on uncleared taxiway '{ename}' for {self._taxi_route_dev_s:.1f}s (cleared via {cleared_seq})",
+                                self._taxi_route_dev_s,
+                                4.5,
+                            )
+                    else:
+                        self._taxi_route_dev_s = 0.0
+                else:
+                    self._taxi_route_dev_s = 0.0
+        else:
+            self._taxi_route_dev_s = 0.0
+
         # 7. Cruise / Level Pattern Precision Audit
+        in_vector_or_avoid = pilot_phase in ("RadarVectors", "TrafficAvoidance") or (
+            self.atc is not None and self.atc.radar_vector_stage != "NONE"
+        )
         if (
             pilot_phase == "CruiseNavigation"
+            and not in_vector_or_avoid
             and not truth.weight_on_wheels
             and not self.emergency_mode
             and m.max_airframe_ice_fraction < 0.12

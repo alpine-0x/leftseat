@@ -164,6 +164,7 @@ class StanleyTaxiController:
         est: EstimatedState,
         actuators: CockpitActuatorBus,
         dt: float,
+        traffic_speed_cap_kt: float | None = None,
     ) -> TaxiStatus:
         """Compute one 60 Hz taxi control update into `actuators`."""
         if not self._started:
@@ -250,8 +251,38 @@ class StanleyTaxiController:
 
         self._stopped_since = None
 
+        # Phase 11: Reactive ground-traffic full hold stop (never reports arrived=True while yielding!)
+        if traffic_speed_cap_kt is not None and traffic_speed_cap_kt <= 0.05:
+            actuators.throttle = 0.0
+            actuators.rudder = self._slew(self._prev_rudder, 0.0, max_rate=2.2, dt=dt)
+            self._prev_rudder = actuators.rudder
+            actuators.elevator = max(0.10, actuators.elevator)
+            if est.groundspeed_kt <= self.STOP_SPEED_KT:
+                actuators.parking_brake = True
+                actuators.left_brake = 0.0
+                actuators.right_brake = 0.0
+                self._prev_lbrk = 0.0
+                self._prev_rbrk = 0.0
+            else:
+                actuators.parking_brake = False
+                brk = 0.58 if est.groundspeed_kt > 1.5 else 0.72
+                self._prev_lbrk = self._slew(self._prev_lbrk, brk, max_rate=3.0, dt=dt)
+                self._prev_rbrk = self._slew(self._prev_rbrk, brk, max_rate=3.0, dt=dt)
+                actuators.left_brake = self._prev_lbrk
+                actuators.right_brake = self._prev_rbrk
+            return TaxiStatus(
+                arrived=False,
+                remaining_dist_m=rem_m,
+                cross_track_err_m=cross_m,
+                heading_err_deg=hdg_err_deg,
+                target_speed_kt=0.0,
+                active_segment_idx=self._seg_idx,
+            )
+
         # 1. Target speed scheduling: crisp straightaways, early deceleration before turns & stops
         target_kt = self.straight_speed_kt
+        if traffic_speed_cap_kt is not None:
+            target_kt = min(target_kt, max(0.0, float(traffic_speed_cap_kt)))
         if est.wind_speed_kt > 8.0:
             # Moderate straightaway speed in strong/gusty winds while preserving timely ramp-to-ramp taxi
             target_kt = min(target_kt, 6.4)

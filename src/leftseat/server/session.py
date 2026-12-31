@@ -20,7 +20,8 @@ from leftseat.core.bus import (
     FuelSelector,
     MagnetoPosition,
 )
-from leftseat.core.geo import distance_m, wind_ne_fps_to_from_kt
+from leftseat.core.geo import distance_m, enu_to_latlon, heading_to_unit_en, wind_ne_fps_to_from_kt
+from leftseat.core.nav import M_PER_NM
 from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.core.telemetry import (
     ActiveFaultsSnapshot,
@@ -36,6 +37,7 @@ from leftseat.core.telemetry import (
     TouchdownSnapshot,
     WeatherCloudSnapshot,
 )
+from leftseat.pilot.control.traffic_avoidance import compute_traffic_cpa
 from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.sim.atc_traffic import AtcEngine, TrafficAircraft, TrafficManager
 from leftseat.sim.examiner import CheckrideExaminer
@@ -84,6 +86,10 @@ class ScenarioSpec:
     wind_from_true_deg: float | None = None
     wind_speed_kt: float = 0.0
     allow_fuel_imbalance: bool = False
+    assigned_departure_taxiways: tuple[str, ...] = ()
+    assigned_arrival_taxiways: tuple[str, ...] = ()
+    radar_vectors_arrival: bool = False
+    traffic_profile: str | None = None
 
 
 SCENARIOS: dict[str, ScenarioSpec] = {
@@ -864,6 +870,132 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             "ias_kt": 84.0,
         },
     ),
+    "tracon_multi_sector_vectors_ils_ksjc": ScenarioSpec(
+        id="tracon_multi_sector_vectors_ils_ksjc",
+        name="Multi-Sector TRACON Handoffs & Vectors to KSJC ILS 30L",
+        description="Departs Concord (KCCR) under NCT East Bay (119.90/125.35) with discrete Mode C squawk, hands off across sector boundary to NCT South Bay (120.10), flies MVA-safe downwind/base/30° final radar vectors onto KSJC ILS 30L, and transfers to KSJC Tower (124.00).",
+        departure_icao="KCCR",
+        destination_icao="KSJC",
+        departure_runway="19R",
+        destination_runway="30L",
+        start_airborne=True,
+        cruise_alt_msl_ft=4500.0,
+        crosswind_kt=0.0,
+        wind_from_true_deg=320.0,
+        wind_speed_kt=5.0,
+        gust_kt=1.5,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=1101,
+        category="Phase 11 / TRACON & Traffic",
+        radar_vectors_arrival=True,
+        enforce_airspace=True,
+        airborne_preset={
+            "lat_deg": 37.8200,
+            "lon_deg": -121.9800,
+            "alt_msl_ft": 4500.0,
+            "ias_kt": 92.0,
+            "heading_true_deg": 172.0,
+            "throttle": 0.72,
+        },
+    ),
+    "enroute_far91113_headon_and_crossing_xc": ScenarioSpec(
+        id="enroute_far91113_headon_and_crossing_xc",
+        name="FAR 91.113 Enroute CPA Gauntlet (KLVK → KMOD)",
+        description="Cross-country cruise from Livermore to Modesto encountering a non-cooperative head-on intruder (§91.113(e)) and a right-crossing converging aircraft (§91.113(d)); executes zero-cheat 3D ADS-B CPA right-hand avoidance and clean route re-intercept.",
+        departure_icao="KLVK",
+        destination_icao="KMOD",
+        departure_runway="25R",
+        destination_runway="28R",
+        start_airborne=True,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=17.0,
+        spawn_pattern_traffic=False,
+        seed=1102,
+        category="Phase 11 / TRACON & Traffic",
+        traffic_profile="far91113_gauntlet_klvk_kmod",
+        airborne_preset={
+            "lat_deg": 37.6870,
+            "lon_deg": -121.4870,
+            "alt_msl_ft": 3500.0,
+            "ias_kt": 92.0,
+            "heading_true_deg": 105.0,
+            "throttle": 0.72,
+        },
+    ),
+    "explicit_taxi_clearance_and_ground_yield_ksjc": ScenarioSpec(
+        id="explicit_taxi_clearance_and_ground_yield_ksjc",
+        name="Explicit Taxi Clearance (via Delta) & Ground Yield (KSJC)",
+        description="Cold-and-dark gate-to-gate at KSJC: Ground assigns outer Taxilane Delta ('via Delta, Alpha-1') with AIM 4-3-18 readback while lead surface traffic queues ahead at Hold Short 30L, verifying 24 m progressive braking standoff and zero route deviation.",
+        departure_icao="KSJC",
+        destination_icao="KSJC",
+        departure_runway="30L",
+        destination_runway="30L",
+        start_airborne=False,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=16.0,
+        spawn_pattern_traffic=False,
+        seed=1103,
+        category="Phase 11 / TRACON & Traffic",
+        assigned_departure_taxiways=("D", "A1"),
+        traffic_profile="ksjc_ground_queue_and_alpha_busy",
+    ),
+    "untowered_ctaf_overtake_and_ground_khaf": ScenarioSpec(
+        id="untowered_ctaf_overtake_and_ground_khaf",
+        name="FAR 91.113(f) Overtake & Untowered CTAF Sequencing (KSQL → KHAF)",
+        description="Crosses from San Carlos to untowered Half Moon Bay: overtakes a slower 68 kt coastal aircraft on the right (§91.113(f)), receives TRACON frequency change approved (squawk 1200), and sequences onto KHAF CTAF.",
+        departure_icao="KSQL",
+        destination_icao="KHAF",
+        departure_runway="30",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=3000.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=1104,
+        category="Phase 11 / TRACON & Traffic",
+        traffic_profile="coastal_overtake_ksql_khaf",
+        airborne_preset={
+            "lat_deg": 37.5125,
+            "lon_deg": -122.2650,
+            "alt_msl_ft": 3000.0,
+            "ias_kt": 94.0,
+            "heading_true_deg": 270.0,
+            "throttle": 0.74,
+        },
+    ),
+    "sierra_zoa_center_handoff_to_reno_krno": ScenarioSpec(
+        id="sierra_zoa_center_handoff_to_reno_krno",
+        name="High-Sierra ZOA Center (127.95) → Reno Approach (119.20) → KRNO ILS 17R",
+        description="High-Sierra departure from Truckee (KTRK) under Oakland Center (127.95) with mountain MVA protection, handing off to Reno Approach (119.20) for terminal radar vectors onto KRNO Class C ILS 17R and Reno Tower (118.70).",
+        departure_icao="KTRK",
+        destination_icao="KRNO",
+        departure_runway="29",
+        destination_runway="17R",
+        start_airborne=True,
+        cruise_alt_msl_ft=9500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=12.0,
+        spawn_pattern_traffic=False,
+        seed=1105,
+        category="Phase 11 / TRACON & Traffic",
+        radar_vectors_arrival=True,
+        enforce_airspace=True,
+        airborne_preset={
+            "lat_deg": 39.4600,
+            "lon_deg": -120.1100,
+            "alt_msl_ft": 9500.0,
+            "ias_kt": 88.0,
+            "heading_true_deg": 78.0,
+            "throttle": 0.85,
+        },
+    ),
 }
 
 
@@ -884,6 +1016,15 @@ def _build_active_faults_snapshot(
         world is not None
         and any(getattr(c, "downdraft_fpm", 0.0) >= 500.0 for c in world.weather_cells)
     )
+    has_enroute_conflict = bool(
+        atc is not None
+        and any(ac.active and ac.icao_hex == "A88888" for ac in atc.traffic.aircraft)
+    )
+    has_ground_conflict = bool(
+        atc is not None
+        and any(ac.active and ac.icao_hex == "A77777" for ac in atc.traffic.aircraft)
+    )
+    has_radar_vector = bool(atc is not None and atc.radar_vector_stage != "NONE")
     return ActiveFaultsSnapshot(
         carb_ice=(f.force_carb_icing_rate > 0.0 or sim.engine.carb_ice_fraction > 0.08),
         carb_ice_fraction=round(float(sim.engine.carb_ice_fraction), 3),
@@ -904,6 +1045,9 @@ def _build_active_faults_snapshot(
         airframe_ice_active=bool(f.force_airframe_icing_rate > 0.0 or sim.airframe_ice_fraction > 0.08),
         fuel_leak_active=bool(f.fuel_leak_side is not None and f.fuel_leak_rate_gph > 0.0),
         wet_runway_active=bool(f.force_wet_runway or (world is not None and world.surface_wet)),
+        enroute_traffic_conflict=has_enroute_conflict,
+        atc_radar_vector_active=has_radar_vector,
+        ground_taxi_conflict=has_ground_conflict,
     )
 
 
@@ -1014,6 +1158,7 @@ def build_telemetry_frame(
         com_freq_mhz=round(a.com_freq_mhz, 3),
         nav_freq_mhz=round(a.nav_freq_mhz, 3),
         obs_deg=round(a.obs_deg, 1),
+        squawk_code=int(a.squawk_code),
     )
 
     voter = SensorVoterSnapshot(
@@ -1089,26 +1234,54 @@ def build_telemetry_frame(
         icing_escape_active=bool(getattr(bb, "icing_escape_active", False)),
         mountain_wave_escape_active=bool(getattr(bb, "mountain_wave_escape_active", False)),
         fuel_balance_active=bool(getattr(bb, "fuel_balance_active", False)),
-        field_ops_mode=str(getattr(bb, "field_ops_mode", "NORMAL")),
-        wb_within_envelope=bool(getattr(bb, "wb_within_envelope", True)),
+        field_ops_mode=str(bb.field_ops_mode),
+        wb_within_envelope=bool(bb.wb_within_envelope),
+        active_tracon_sector=str(bb.active_tracon_sector),
+        radar_vectors_active=bool(bb.radar_vectors_active),
+        vector_heading_mag_deg=(
+            None if bb.vector_heading_mag_deg is None else round(float(bb.vector_heading_mag_deg), 1)
+        ),
+        vector_alt_msl_ft=(
+            None if bb.vector_alt_msl_ft is None else round(float(bb.vector_alt_msl_ft), 0)
+        ),
+        assigned_taxi_route=list(bb.assigned_taxi_route),
+        active_taxi_route=list(bb.active_taxi_route),
+        traffic_alert_level=str(bb.traffic_alert_level),
+        traffic_threat_callsign=str(bb.traffic_threat_callsign),
+        traffic_cpa_nm=(None if bb.traffic_cpa_nm is None else round(float(bb.traffic_cpa_nm), 2)),
+        traffic_cpa_time_s=(None if bb.traffic_cpa_time_s is None else round(float(bb.traffic_cpa_time_s), 1)),
+        traffic_avoidance_active=bool(bb.traffic_avoidance_active),
+        ground_traffic_yield_active=bool(bb.ground_traffic_yield_active),
         voter=voter,
     )
 
     traffic_targets = atc.traffic.current_adsb_targets() if atc is not None else []
-    adsb_list = [
-        AdsbTargetSnapshot(
-            icao_hex=tgt.icao_hex,
-            callsign=tgt.callsign,
-            lat_deg=round(tgt.lat_deg, 6),
-            lon_deg=round(tgt.lon_deg, 6),
-            alt_msl_ft=round(tgt.alt_msl_ft, 1),
-            groundspeed_kt=round(tgt.groundspeed_kt, 1),
-            track_deg=round(tgt.track_deg, 1),
-            vertical_rate_fpm=round(tgt.vertical_rate_fpm, 1),
-            on_ground=bool(tgt.on_ground),
+    own_trk = t.track_true_deg if t.groundspeed_kt >= 10.0 else t.heading_true_deg
+    adsb_list = []
+    for tgt in traffic_targets:
+        cpa = compute_traffic_cpa(
+            t.lat_deg,
+            t.lon_deg,
+            t.alt_msl_ft,
+            t.groundspeed_kt,
+            own_trk,
+            t.vertical_speed_fpm,
+            tgt,
         )
-        for tgt in traffic_targets
-    ]
+        adsb_list.append(
+            AdsbTargetSnapshot(
+                icao_hex=tgt.icao_hex,
+                callsign=tgt.callsign,
+                lat_deg=round(tgt.lat_deg, 6),
+                lon_deg=round(tgt.lon_deg, 6),
+                alt_msl_ft=round(tgt.alt_msl_ft, 1),
+                groundspeed_kt=round(tgt.groundspeed_kt, 1),
+                track_deg=round(tgt.track_deg, 1),
+                vertical_rate_fpm=round(tgt.vertical_rate_fpm, 1),
+                on_ground=bool(tgt.on_ground),
+                threat_level=cpa.threat_level,
+            )
+        )
 
     clouds = [
         WeatherCloudSnapshot(
@@ -1161,7 +1334,10 @@ def build_telemetry_frame(
         runup_carb_heat_checked=bool(m.runup_carb_heat_checked),
         carb_heat_used_on_approach=bool(m.carb_heat_used_on_approach),
         high_da_mixture_leaned=bool(m.high_da_mixture_leaned),
-        airspace_bust_count=int(getattr(m, "airspace_bust_count", 0)),
+        airspace_bust_count=int(m.airspace_bust_count),
+        min_airborne_traffic_sep_nm=round(float(m.min_airborne_traffic_sep_nm), 2),
+        min_ground_traffic_sep_m=round(float(m.min_ground_traffic_sep_m), 1),
+        atc_handoffs_completed=int(m.atc_handoffs_completed),
         touchdowns=[
             TouchdownSnapshot(
                 sim_time_s=round(td.sim_time_s, 1),
@@ -1406,6 +1582,7 @@ def build_world_data(
         "terrain": terrain_payload,
         "obstacles": obstacles_payload,
         "airspace": world.airspace.to_list(),
+        "tracon_sectors": world.tracon.to_list(),
         "procedure": procedure.to_dict() if procedure is not None else None,
         "flight_plan": {
             "departure_icao": flight_plan.departure.icao,
@@ -1661,14 +1838,16 @@ class SimulationSession:
 
             traffic = TrafficManager()
             if spec.spawn_pattern_traffic:
+                pat_stage = "CROSSWIND" if (spec.start_airborne and dep_ap.icao == dst_ap.icao) else "DOWNWIND"
+                pat_along = 0.0 if pat_stage == "CROSSWIND" else 400.0
                 traffic.add(
                     TrafficAircraft.on_pattern(
                         icao_hex="A17201",
                         callsign="N482SP",
                         airport=dst_ap,
                         runway_end_id=spec.destination_runway,
-                        stage="DOWNWIND",
-                        along_m=400.0,
+                        stage=pat_stage,
+                        along_m=pat_along,
                         touch_and_go=True,
                     )
                 )
@@ -1706,12 +1885,86 @@ class SimulationSession:
                 else (18.0 if spec.start_airborne else 20.0)
             )
 
+            if spec.traffic_profile == "far91113_gauntlet_klvk_kmod":
+                # Sequential non-cooperative head-on intruder + right-crossing intruder along KLVK -> KMOD (east of R-2531)
+                traffic.add(
+                    TrafficAircraft.enroute(
+                        icao_hex="A11001",
+                        callsign="N913HO",
+                        waypoints=[
+                            (37.6700, -121.3503, 3500.0),
+                            (37.6870, -121.4870, 3500.0),
+                            (37.6955, -121.5554, 3500.0),
+                        ],
+                        speed_kt=100.0,
+                        cooperative_far91113=False,
+                    )
+                )
+                traffic.add(
+                    TrafficAircraft.enroute(
+                        icao_hex="A11002",
+                        callsign="N913CR",
+                        waypoints=[
+                            (37.5080, -121.2900, 3500.0),
+                            (37.8200, -121.2900, 3500.0),
+                        ],
+                        speed_kt=95.0,
+                        cooperative_far91113=False,
+                    )
+                )
+            elif spec.traffic_profile == "ksjc_ground_queue_and_alpha_busy":
+                # Busy Alpha traffic + lead aircraft queued on A1 ahead of HOLD_30L -> departs runway cleanly
+                alpha_route = dep_ap.route_a_star("A_END", "A_RAMP_S", allow_runway=False)
+                traffic.add(
+                    TrafficAircraft.on_ground_taxi(
+                        icao_hex="A11010",
+                        callsign="N412AL",
+                        airport=dep_ap,
+                        route_nodes=alpha_route,
+                        speed_kt=5.0,
+                        hold_at_index=1,
+                        hold_duration_s=160.0,
+                    )
+                )
+                lead_route = dep_ap.route_a_star("D_2", f"HOLD_{spec.departure_runway}", allow_runway=False)
+                traffic.add(
+                    TrafficAircraft.on_ground_taxi(
+                        icao_hex="A11011",
+                        callsign="N618LD",
+                        airport=dep_ap,
+                        route_nodes=lead_route,
+                        speed_kt=3.4,
+                        hold_at_index=len(lead_route) - 2,
+                        hold_duration_s=45.0,
+                        depart_runway_id=spec.departure_runway,
+                    )
+                )
+            elif spec.traffic_profile == "coastal_overtake_ksql_khaf":
+                # Slower 68 kt coastal traffic directly ahead along KSQL -> KHAF for FAR 91.113(f) right overtake
+                traffic.add(
+                    TrafficAircraft.enroute(
+                        icao_hex="A11020",
+                        callsign="N680SL",
+                        waypoints=[
+                            (37.5128, -122.3050, 3000.0),
+                            (37.5140, -122.5800, 3000.0),
+                        ],
+                        speed_kt=68.0,
+                        cooperative_far91113=False,
+                    )
+                )
+
             self.atc = AtcEngine(
                 world=self.world,
                 traffic=traffic,
                 player_callsign="N172LS",
                 deny_bravo_transition=spec.deny_bravo_transition,
                 hold_next_arrival_circuits=spec.hold_at_iaf_circuits,
+                assigned_departure_taxiways=spec.assigned_departure_taxiways,
+                assigned_arrival_taxiways=spec.assigned_arrival_taxiways,
+                radar_vectors_arrival=spec.radar_vectors_arrival,
+                destination_icao=spec.destination_icao,
+                destination_runway_id=spec.destination_runway,
             )
             self.sim = C172PSimulation(
                 world=self.world,
@@ -1959,6 +2212,9 @@ class SimulationSession:
             if "flaps_detent_deg" in payload and payload["flaps_detent_deg"] is not None:
                 act.flaps_detent_deg = int(payload["flaps_detent_deg"])
 
+            if "squawk_code" in payload and payload["squawk_code"] is not None:
+                act.squawk_code = int(payload["squawk_code"])
+
             if "primer_stroke" in payload and payload["primer_stroke"]:
                 act.primer_locked = False
                 act.primer_stroke_count += 1
@@ -2180,6 +2436,56 @@ class SimulationSession:
                 self.world.surface_wet = True
                 self.pilot.bb.wet_runway_active = True
                 self.server_events.append("CHAOS_INJECTED_WET_RUNWAY")
+            elif key == "enroute_traffic_conflict":
+                t = self.sim.truth
+                hdg = t.track_true_deg if t.groundspeed_kt >= 15.0 else t.heading_true_deg
+                ue, un = heading_to_unit_en(hdg)
+                spawn_m = 2.8 * M_PER_NM
+                i_lat, i_lon = enu_to_latlon(spawn_m * ue, spawn_m * un, t.lat_deg, t.lon_deg)
+                end_lat, end_lon = enu_to_latlon(-2.5 * M_PER_NM * ue, -2.5 * M_PER_NM * un, t.lat_deg, t.lon_deg)
+                alt_ft = max(1500.0, t.alt_msl_ft)
+                self.atc.traffic.aircraft = [
+                    ac for ac in self.atc.traffic.aircraft if ac.icao_hex != "A88888"
+                ]
+                self.atc.traffic.add(
+                    TrafficAircraft.enroute(
+                        icao_hex="A88888",
+                        callsign="N888TR",
+                        waypoints=[(i_lat, i_lon, alt_ft), (end_lat, end_lon, alt_ft)],
+                        speed_kt=105.0,
+                        cooperative_far91113=False,
+                    )
+                )
+                self.server_events.append("CHAOS_INJECTED_ENROUTE_TRAFFIC_CONFLICT")
+            elif key == "atc_radar_vector":
+                self.atc.issue_custom_vector(
+                    sim_time_s=self.sim.truth.sim_time_s,
+                    truth=self.sim.truth,
+                    heading_delta_deg=35.0,
+                    duration_s=45.0,
+                    freq_mhz=self.sim.actuators.com_freq_mhz,
+                )
+                self.server_events.append("CHAOS_INJECTED_ATC_RADAR_VECTOR")
+            elif key == "ground_taxi_conflict":
+                near_ap = self.world.nearest_airport(self.sim.truth.lat_deg, self.sim.truth.lon_deg)
+                self.atc.traffic.aircraft = [
+                    ac for ac in self.atc.traffic.aircraft if ac.icao_hex != "A77777"
+                ]
+                try:
+                    blk_route = near_ap.route_a_star("A_1_N", "A_RAMP_N", allow_runway=False)
+                except Exception:
+                    blk_route = [near_ap.nodes[nid] for nid in list(near_ap.nodes.keys())[:2]]
+                self.atc.traffic.add(
+                    TrafficAircraft.on_ground_taxi(
+                        icao_hex="A77777",
+                        callsign="N777TX",
+                        airport=near_ap,
+                        route_nodes=blk_route,
+                        speed_kt=4.5,
+                        yield_to_others=True,
+                    )
+                )
+                self.server_events.append(f"CHAOS_INJECTED_GROUND_TAXI_CONFLICT_{near_ap.icao}")
             elif key == "clear_faults":
                 f.pitot_blocked = False
                 f.static_port_blocked = False
@@ -2219,8 +2525,16 @@ class SimulationSession:
                 self.atc.traffic.aircraft = [
                     ac
                     for ac in self.atc.traffic.aircraft
-                    if ac.stage != "RUNWAY_INCURSION" and ac.icao_hex != "A99999"
+                    if ac.stage != "RUNWAY_INCURSION" and ac.icao_hex not in ("A99999", "A88888", "A77777")
                 ]
+                if self.atc.radar_vector_stage == "CUSTOM":
+                    self.atc.radar_vector_stage = "NONE"
+                    self.atc.radar_vector_heading_mag_deg = None
+                    self.atc.radar_vector_alt_msl_ft = None
+                    self.atc._custom_vector_release_t = None
+                self.pilot.radio.state.radar_vector_active = False
+                self.pilot.radio.state.vector_heading_mag_deg = None
+                self.pilot.radio.state.vector_alt_msl_ft = None
                 self.server_events.append("CHAOS_FAULTS_CLEARED")
             else:
                 raise ValueError(f"Unknown chaos_type: {chaos_type}")

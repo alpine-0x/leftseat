@@ -18,6 +18,8 @@ interface AirportsLayerProps {
   activeDestinationIcao: string;
   diversionIcao: string | null;
   cameraMode: CameraMode;
+  activeTaxiRoute: string[];
+  isTaxiPhase: boolean;
 }
 
 interface StaticAirportsGeometryProps {
@@ -254,6 +256,8 @@ export function AirportsLayer({
   activeDestinationIcao,
   diversionIcao,
   cameraMode,
+  activeTaxiRoute,
+  isTaxiPhase,
 }: AirportsLayerProps) {
   const airportCenters = useMemo(() => {
     return airports.map((ap) => ({
@@ -261,6 +265,27 @@ export function AirportsLayer({
       apCenter: geoToScenePos(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft, origin),
     }));
   }, [airports, origin]);
+
+  // Phase 11: Glowing cyan 3D cleared taxiway ribbon over the active airport's taxiway graph
+  const clearedTaxiRibbonPts = useMemo(() => {
+    if (!isTaxiPhase || activeTaxiRoute.length < 2) return null;
+    // Match whichever active airport contains the route nodes (departure or arrival)
+    const candidateIcaos = [departureIcao, activeDestinationIcao, diversionIcao].filter(Boolean);
+    for (const icao of candidateIcaos) {
+      const ap = airports.find((a) => a.icao === icao);
+      if (!ap) continue;
+      const nodeMap = new Map(ap.nodes.map((n) => [n.id, n]));
+      const pts: [number, number, number][] = [];
+      for (const nid of activeTaxiRoute) {
+        const node = nodeMap.get(nid);
+        if (!node) continue;
+        const p = geoToScenePos(node.lat_deg, node.lon_deg, ap.elevation_ft, origin);
+        pts.push([p[0], p[1] + 0.55, p[2]]);
+      }
+      if (pts.length >= 2) return pts;
+    }
+    return null;
+  }, [isTaxiPhase, activeTaxiRoute, airports, departureIcao, activeDestinationIcao, diversionIcao, origin]);
 
   return (
     <group>
@@ -272,6 +297,16 @@ export function AirportsLayer({
         activeDestinationIcao={activeDestinationIcao}
         diversionIcao={diversionIcao}
       />
+
+      {clearedTaxiRibbonPts && (
+        <Line
+          points={clearedTaxiRibbonPts}
+          color="#22d3ee"
+          lineWidth={4.0}
+          transparent
+          opacity={0.95}
+        />
+      )}
 
       {/* Lightweight distance-culled screen-space airport ICAO badges (no runaway distanceFactor scaling) */}
       {airportCenters.map(({ icao, apCenter }) => {

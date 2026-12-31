@@ -47,6 +47,7 @@ export function SwitchPanel({
       <div className="panel-header">
         <span>C172P SWITCHES & ENGINE LEVERS</span>
         <span className="subtle-tag">
+          XPDR {String(actuators.squawk_code).padStart(4, "0")} ·{" "}
           {readOnly
             ? "RECORDED REPLAY"
             : isManual

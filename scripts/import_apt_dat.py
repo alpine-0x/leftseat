@@ -123,6 +123,9 @@ def _synthesize_parallel_taxi_graph(
 
     # Taxiway Alpha offset scales gently with runway width so hold-short clears wide Class C runways
     twy_cross = s * (ramp_offset_m if ramp_offset_m is not None else max(95.0, rwy_half_w + 85.0))
+    delta_cross = s * (abs(twy_cross) + 40.0)
+    delta_ramp_fillet_cross = s * (abs(delta_cross) + 8.0)
+    delta_ad_mid_cross = s * (abs(twy_cross) + 20.0)
     hold_cross = s * max(28.0, rwy_half_w + 20.0)
     runup_cross = s * (abs(hold_cross) + 24.0)
     conn_cross = s * (abs(twy_cross) - 25.0)
@@ -138,6 +141,9 @@ def _synthesize_parallel_taxi_graph(
     exit_end = rwy_len_m - 60.0
     ramp_along = max(180.0, min(exit_mid - 85.0, 0.44 * rwy_len_m))
     mid_south_along = 0.5 * (25.0 + (ramp_along - 25.0))
+    park2_along = ramp_along - 40.0
+    d_p2_s_along = park2_along - 25.0
+    d_2_s_along = max(60.0, mid_south_along - 45.0)
 
     # Directions perpendicular to runway: toward runway vs toward ramp
     hdg_toward_rwy = wrap_360(hdg_a + (90.0 if s < 0 else -90.0))
@@ -225,6 +231,34 @@ def _synthesize_parallel_taxi_graph(
         mk("EXIT_END_C", NodeType.TAXIWAY, exit_end + 30.0, conn_cross, name="Taxiway C Connector"),
         mk("EXIT_END_A_F", NodeType.TAXIWAY, exit_end + 22.0, fillet_twy_cross, name="Taxiway C/A Fillet"),
         mk("A_END", NodeType.TAXIWAY, exit_end + 5.0, twy_cross, name="Taxiway A at C"),
+
+        # Phase 11: Secondary GA Ramp Spot 2 & Parallel Outer Taxilane Delta (40 m outboard of Alpha)
+        mk("PARK_2", NodeType.PARKING, park2_along, ramp_cross, heading_deg=hdg_toward_rwy, name="GA Ramp Spot 2"),
+        mk("D_RAMP_FS", NodeType.TAXIWAY, ramp_along - 8.0, delta_ramp_fillet_cross, name="Ramp to Delta South Fillet"),
+        mk("D_RAMP_FN", NodeType.TAXIWAY, ramp_along + 8.0, delta_ramp_fillet_cross, name="Ramp to Delta North Fillet"),
+        mk("D_P2_FS", NodeType.TAXIWAY, park2_along - 8.0, delta_ramp_fillet_cross, name="Park 2 to Delta South Fillet"),
+        mk("D_P2_FN", NodeType.TAXIWAY, park2_along + 8.0, delta_ramp_fillet_cross, name="Park 2 to Delta North Fillet"),
+        mk("D_END", NodeType.TAXIWAY, exit_end + 5.0, delta_cross, name="Taxiway D at C"),
+        mk("D_MID_N", NodeType.TAXIWAY, exit_mid + 5.0, delta_cross, name="Taxiway D at B"),
+        mk("D_RAMP_N", NodeType.TAXIWAY, ramp_along + 25.0, delta_cross, name="Taxiway D North of Ramp"),
+        mk("D_RAMP_S", NodeType.TAXIWAY, ramp_along - 25.0, delta_cross, name="Taxiway D South of Ramp"),
+        mk("D_P2_S", NodeType.TAXIWAY, d_p2_s_along, delta_cross, name="Taxiway D South of Park 2"),
+        mk("D_2", NodeType.TAXIWAY, mid_south_along, delta_cross, name="Taxiway D Mid-South"),
+        mk("D_2_S", NodeType.TAXIWAY, d_2_s_along, delta_cross, name="Taxiway D Mid-South Crossover"),
+        mk("D_1_N", NodeType.TAXIWAY, 25.0, delta_cross, name="Taxiway D Approach Turn"),
+        mk("D_1_S", NodeType.TAXIWAY, -5.0, delta_cross, name="Taxiway D End A Loop Start"),
+        mk("D_1_F1", NodeType.TAXIWAY, -20.0, s * (abs(delta_cross) - 8.0), name="Taxiway D1 Fillet 1"),
+        mk("D_1_F2", NodeType.TAXIWAY, -26.0, s * (abs(delta_cross) - 23.0), name="Taxiway D1 Fillet 2"),
+        mk("D_1_F3", NodeType.TAXIWAY, -22.0, s * abs(twy_cross), name="Taxiway D1 Fillet 3"),
+        mk("D_1_F4", NodeType.TAXIWAY, -10.0, s * (abs(conn_cross) + 12.0), name="Taxiway D1 Fillet 4"),
+        mk("AD_RAMP_F", NodeType.TAXIWAY, 0.5 * ((ramp_along - 25.0) + d_p2_s_along), delta_ad_mid_cross, name="Alpha-Delta Ramp Crossover"),
+        mk("AD_MID_F", NodeType.TAXIWAY, 0.5 * (mid_south_along + d_2_s_along), delta_ad_mid_cross, name="Alpha-Delta Mid Crossover"),
+        mk("B_D_1", NodeType.TAXIWAY, exit_mid + 37.0, s * (abs(twy_cross) - 5.0), name="Taxiway B to D Connector 1"),
+        mk("B_D_2", NodeType.TAXIWAY, exit_mid + 41.0, s * (abs(twy_cross) + 15.0), name="Taxiway B to D Connector 2"),
+        mk("B_D_F", NodeType.TAXIWAY, exit_mid + 31.0, s * (abs(delta_cross) - 8.0), name="Taxiway B to D Fillet"),
+        mk("C_D_1", NodeType.TAXIWAY, exit_end + 37.0, s * (abs(twy_cross) - 5.0), name="Taxiway C to D Connector 1"),
+        mk("C_D_2", NodeType.TAXIWAY, exit_end + 41.0, s * (abs(twy_cross) + 15.0), name="Taxiway C to D Connector 2"),
+        mk("C_D_F", NodeType.TAXIWAY, exit_end + 31.0, s * (abs(delta_cross) - 8.0), name="Taxiway C to D Fillet"),
     ]
 
     nodes = {n.id: n for n in node_list}
@@ -278,6 +312,49 @@ def _synthesize_parallel_taxi_graph(
         TaxiwayEdge(f"RUNUP_{id_b}", "EXIT_END_C", name="C", max_speed_kt=8.0),
         TaxiwayEdge("EXIT_END_C", "EXIT_END_A_F", name="C", max_speed_kt=5.0),
         TaxiwayEdge("EXIT_END_A_F", "A_END", name="A", max_speed_kt=5.0),
+
+        # Phase 11: Parallel Outer Taxilane Delta (40 m outboard of Alpha) & PARK_2
+        TaxiwayEdge("PARK_1", "D_RAMP_FS", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_RAMP_FS", "D_RAMP_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_1", "D_RAMP_FN", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_RAMP_FN", "D_RAMP_N", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_2", "D_P2_FS", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_P2_FS", "D_P2_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_2", "D_P2_FN", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_P2_FN", "D_RAMP_S", name="D", max_speed_kt=5.0),
+
+        # Delta spine
+        TaxiwayEdge("D_END", "D_MID_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_MID_N", "D_RAMP_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_RAMP_N", "D_RAMP_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_RAMP_S", "D_P2_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_P2_S", "D_2", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_2", "D_2_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_2_S", "D_1_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_1_N", "D_1_S", name="D", max_speed_kt=8.0),
+
+        # Delta -> Connector A1 loop
+        TaxiwayEdge("D_1_S", "D_1_F1", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F1", "D_1_F2", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F2", "D_1_F3", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F3", "D_1_F4", name="A1", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F4", "A_1_C", name="A1", max_speed_kt=5.0),
+
+        # Alpha <-> Delta smooth crossovers (for mid-taxi dynamic blocker reroutes)
+        TaxiwayEdge("A_RAMP_S", "AD_RAMP_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("AD_RAMP_F", "D_P2_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("A_2", "AD_MID_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("AD_MID_F", "D_2_S", name="D", max_speed_kt=5.0),
+
+        # Connectors B & C <-> Delta
+        TaxiwayEdge("EXIT_MID_C", "B_D_1", name="B", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_1", "B_D_2", name="B", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_2", "B_D_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_F", "D_MID_N", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("EXIT_END_C", "C_D_1", name="C", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_1", "C_D_2", name="C", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_2", "C_D_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_F", "D_END", name="D", max_speed_kt=5.0),
     ]
     return nodes, edges
 

@@ -18,6 +18,9 @@ FORBIDDEN_IDENTIFIERS = {
     "SimTruthState",
     "FaultConfig",
     "EnvironmentState",
+    "TrafficAircraft",
+    "TrafficManager",
+    "AtcEngine",
 }
 
 

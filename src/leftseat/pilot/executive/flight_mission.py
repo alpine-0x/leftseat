@@ -35,6 +35,7 @@ from leftseat.core.geo import (
     FT_PER_M,
     G_MPS2,
     MPS_TO_KT,
+    bearing_deg,
     distance_m,
     enu_to_latlon,
     heading_diff_deg,
@@ -51,14 +52,20 @@ from leftseat.core.procedures import (
 )
 from leftseat.core.radio import RadioIntent
 from leftseat.core.terrain import TerrainGrid
+from leftseat.core.tracon import TraconSectorCatalog, build_norcal_tracon_catalog
 from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.pilot.control.approach import ApproachAndLandingController
 from leftseat.pilot.control.ifr_procedures import InstrumentProcedureController
+from leftseat.pilot.control.ils import IlsApproachController
 from leftseat.pilot.control.lateral import L1LateralController
 from leftseat.pilot.control.mixture import MixtureLeaningController, estimate_density_altitude_ft
 from leftseat.pilot.control.takeoff import TakeoffController
 from leftseat.pilot.control.taxi import StanleyTaxiController
 from leftseat.pilot.control.tecs import TECSController
+from leftseat.pilot.control.traffic_avoidance import (
+    Far91113TrafficSupervisor,
+    GroundTrafficYieldAdvisor,
+)
 from leftseat.pilot.estimator import EstimatedState, StateEstimator
 from leftseat.pilot.executive.blackboard import PilotBlackboard
 from leftseat.pilot.executive.bt import (
@@ -262,8 +269,27 @@ class AtcTaxiClearanceNode(BTNode):
                 return Status.SUCCESS
 
         if self.airport.icao.upper() in self.radio.state.taxi_cleared_airports:
+            icao = self.airport.icao.upper()
             if self.radio.state.last_altimeter_inhg is not None:
                 bb.actuators.kollsman_inhg = self.radio.state.last_altimeter_inhg
+            assigned_route = self.radio.state.assigned_taxi_routes.get(icao, ())
+            hold_short = self.radio.state.assigned_hold_short.get(icao, f"Runway {self.runway_end_id}")
+            bb.assigned_taxi_route = list(assigned_route)
+            # Mandatory AIM 4-3-18 taxi route & hold-short readback
+            route_lbl = ", ".join(assigned_route) if assigned_route else "Alpha"
+            self.radio.transmit(
+                bb.actuators,
+                now,
+                self.airport,
+                "GROUND",
+                RadioIntent.READBACK,
+                runway_id=self.runway_end_id,
+                phraseology=(
+                    f"Runway {self.runway_end_id}, taxi via {route_lbl}, "
+                    f"hold short {hold_short}, {self.radio.callsign}."
+                ),
+                min_repeat_s=0.0,
+            )
             bb.log_event(f"ATC_TAXI_CLEARED_{self.airport.icao}")
             self.reset()
             self.last_status = Status.SUCCESS
@@ -476,7 +502,7 @@ class HoldShortClearanceNode(BTNode):
 
 
 class TaxiRouteNode(BTNode):
-    """Follows an A* taxiway route using `StanleyTaxiController`."""
+    """Follows an explicit ATC or A* taxiway route with reactive ground-traffic yielding & rerouting."""
 
     def __init__(
         self,
@@ -492,6 +518,9 @@ class TaxiRouteNode(BTNode):
         turn_speed_kt: float = 2.8,
         allow_runway: bool = False,
         lights_mode: str = "TAXI",
+        radio: RadioClient | None = None,
+        use_atc: bool = False,
+        honor_assigned_route: bool = True,
     ) -> None:
         super().__init__(name)
         self.airport = airport
@@ -505,27 +534,45 @@ class TaxiRouteNode(BTNode):
         self.turn_speed_kt = turn_speed_kt
         self.allow_runway = allow_runway
         self.lights_mode = lights_mode
+        self.radio = radio
+        self.use_atc = use_atc
+        self.honor_assigned_route = honor_assigned_route
         self._ctrl: StanleyTaxiController | None = None
+        self._yield_advisor = GroundTrafficYieldAdvisor()
+        self._blocked_taxiways: set[str] = set()
+        self._yield_logged = False
+
+    def _build_controller(self, start_id: str, bb: PilotBlackboard, pref_twys: tuple[str, ...]) -> StanleyTaxiController:
+        route = self.airport.route_a_star(
+            start_id,
+            self.goal_node_id,
+            allow_runway=self.allow_runway,
+            preferred_taxiways=pref_twys,
+            blocked_taxiways=frozenset(self._blocked_taxiways),
+        )
+        bb.active_taxi_route = [n.id for n in route]
+        return StanleyTaxiController(
+            airport=self.airport,
+            route=route,
+            stop_before_m=self.stop_before_m,
+            straight_speed_kt=self.straight_speed_kt,
+            turn_speed_kt=self.turn_speed_kt,
+            stop_at_end=self.stop_at_end,
+            soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
+        )
 
     def tick(self, bb: PilotBlackboard) -> Status:
+        est = self.estimator.state
+        icao = self.airport.icao.upper()
         if self._ctrl is None:
-            route = self.airport.route_a_star(
-                self.start_node_id,
-                self.goal_node_id,
-                allow_runway=self.allow_runway,
-            )
-            self._ctrl = StanleyTaxiController(
-                airport=self.airport,
-                route=route,
-                stop_before_m=self.stop_before_m,
-                straight_speed_kt=self.straight_speed_kt,
-                turn_speed_kt=self.turn_speed_kt,
-                stop_at_end=self.stop_at_end,
-                soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
-            )
+            pref_twys: tuple[str, ...] = ()
+            if self.honor_assigned_route and self.radio is not None and not self.allow_runway:
+                pref_twys = self.radio.state.assigned_taxi_routes.get(icao, ())
+                if pref_twys:
+                    bb.assigned_taxi_route = list(pref_twys)
+            self._ctrl = self._build_controller(self.start_node_id, bb, pref_twys)
             bb.phase = self.phase_name
             bb.active_checklist = self.phase_name
-            bb.active_taxi_route = [n.id for n in route]
             bb.actuators.mixture = bb.takeoff_mixture if bb.takeoff_mixture_leaned else 1.0
             bb.actuators.carb_heat = False
             bb.actuators.flaps_detent_deg = 0
@@ -539,8 +586,125 @@ class TaxiRouteNode(BTNode):
                 bb.actuators.strobe_lights = True
             bb.log_event(f"TAXI_START_{self.start_node_id}_TO_{self.goal_node_id}")
 
-        st = self._ctrl.step(self.estimator.state, bb.actuators, bb.dt)
+        # Phase 11: 60 Hz Zero-Cheat Ground Traffic Yield & Head-On Blocker Dynamic Rerouting
+        speed_cap_kt: float | None = None
+        if bb.sensors.adsb_targets and not self.allow_runway:
+            advice = self._yield_advisor.step(
+                self.airport, est, self._ctrl.route, self._ctrl._seg_idx, bb.sensors.adsb_targets
+            )
+            bb.ground_traffic_yield_active = advice.yield_active
+            if advice.yield_active:
+                speed_cap_kt = advice.speed_cap_kt
+                if advice.threat_callsign:
+                    bb.traffic_alert_level = "RA" if (speed_cap_kt is not None and speed_cap_kt <= 0.05) else "TA"
+                    bb.traffic_threat_callsign = advice.threat_callsign
+                if not self._yield_logged:
+                    self._yield_logged = True
+                    bb.log_event(f"GROUND_TRAFFIC_YIELD_{advice.reason}_{advice.threat_callsign}")
+                # Dynamic A* reroute onto parallel taxilane (e.g. Delta) when blocked head-on
+                if (
+                    advice.reason == "HEAD_ON_BLOCKER"
+                    and advice.head_on_blocked_edge
+                    and advice.head_on_blocked_edge not in self._blocked_taxiways
+                ):
+                    self._blocked_taxiways.add(advice.head_on_blocked_edge)
+                    threat_tgt = next(
+                        (t for t in bb.sensors.adsb_targets if t.callsign == advice.threat_callsign),
+                        None,
+                    )
+                    cur_node = self.airport.nearest_node_id(est.lat_deg, est.lon_deg, exclude_runway=True)
+                    cand_starts: list[str] = [cur_node]
+                    for look_off in (1, 2):
+                        if self._ctrl._seg_idx + look_off < len(self._ctrl.route):
+                            nxt_id = self._ctrl.route[self._ctrl._seg_idx + look_off].id
+                            if nxt_id not in cand_starts and nxt_id in self.airport.nodes:
+                                cand_starts.append(nxt_id)
+                    rerouted = False
+                    for s_id in cand_starts:
+                        try:
+                            new_route = self.airport.route_a_star(
+                                s_id,
+                                self.goal_node_id,
+                                allow_runway=False,
+                                blocked_taxiways=frozenset(self._blocked_taxiways),
+                            )
+                            new_seq = self.airport.extract_taxiway_sequence(new_route)
+                            if (
+                                len(new_route) >= 2
+                                and advice.head_on_blocked_edge not in new_seq
+                            ):
+                                # Never route directly through the blocking intruder
+                                if threat_tgt is not None and any(
+                                    distance_m(n.lat_deg, n.lon_deg, threat_tgt.lat_deg, threat_tgt.lon_deg) < 22.0
+                                    for n in new_route
+                                ):
+                                    continue
+                                # Keep smooth intermediate nodes already ahead on current route up to s_id
+                                prefix: list[AirportNode] = []
+                                if s_id in [n.id for n in self._ctrl.route[self._ctrl._seg_idx + 1 :]]:
+                                    for n in self._ctrl.route[self._ctrl._seg_idx + 1 :]:
+                                        if n.id == s_id:
+                                            break
+                                        prefix.append(n)
+                                candidate_path = [*prefix, *new_route]
+                                # Ensure we don't immediately reverse 180 deg across the ramp
+                                target_check = (
+                                    candidate_path[1]
+                                    if distance_m(est.lat_deg, est.lon_deg, candidate_path[0].lat_deg, candidate_path[0].lon_deg) < 12.0
+                                    else candidate_path[0]
+                                )
+                                brg_next = bearing_deg(
+                                    est.lat_deg, est.lon_deg, target_check.lat_deg, target_check.lon_deg
+                                )
+                                if abs(heading_diff_deg(brg_next, est.heading_true_deg)) <= 115.0:
+                                    # Keep current position cleanly anchored if > 4 m from candidate_path[0]
+                                    if distance_m(est.lat_deg, est.lon_deg, candidate_path[0].lat_deg, candidate_path[0].lon_deg) > 4.0:
+                                        start_anchor = AirportNode(
+                                            id="_REROUTE_POS",
+                                            node_type=NodeType.TAXIWAY,
+                                            lat_deg=est.lat_deg,
+                                            lon_deg=est.lon_deg,
+                                        )
+                                        full_route = [start_anchor, *candidate_path]
+                                    else:
+                                        full_route = candidate_path
+                                    self._ctrl = StanleyTaxiController(
+                                        airport=self.airport,
+                                        route=full_route,
+                                        stop_before_m=self.stop_before_m,
+                                        straight_speed_kt=self.straight_speed_kt,
+                                        turn_speed_kt=self.turn_speed_kt,
+                                        stop_at_end=self.stop_at_end,
+                                        soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
+                                    )
+                                    bb.active_taxi_route = [n.id for n in candidate_path]
+                                    bb.log_event(f"GROUND_TRAFFIC_REROUTE_AVOID_{advice.head_on_blocked_edge}")
+                                    speed_cap_kt = 3.2
+                                    rerouted = True
+                                    break
+                        except Exception:
+                            continue
+                    if not rerouted:
+                        # Allow re-trying once closer to a crossover vertex
+                        self._blocked_taxiways.discard(advice.head_on_blocked_edge)
+            else:
+                self._yield_logged = False
+        else:
+            bb.ground_traffic_yield_active = False
+
+        # Honor intermediate ATC taxiway hold-short instruction until CONTINUE_TAXI
+        if self.use_atc and self.radio is not None and not self.allow_runway:
+            hs_id = self.radio.state.assigned_hold_short.get(icao, "")
+            if hs_id and hs_id in self.airport.nodes and not self.radio.state.continue_taxi_received:
+                hs_node = self.airport.nodes[hs_id]
+                d_hs = distance_m(est.lat_deg, est.lon_deg, hs_node.lat_deg, hs_node.lon_deg)
+                if d_hs <= 22.0:
+                    speed_cap_kt = 0.0
+                    bb.ground_traffic_yield_active = True
+
+        st = self._ctrl.step(est, bb.actuators, bb.dt, traffic_speed_cap_kt=speed_cap_kt)
         if st.arrived:
+            bb.ground_traffic_yield_active = False
             bb.log_event(f"TAXI_ARRIVED_{self.goal_node_id}")
             self.reset()
             self.last_status = Status.SUCCESS
@@ -552,6 +716,9 @@ class TaxiRouteNode(BTNode):
     def reset(self) -> None:
         super().reset()
         self._ctrl = None
+        self._yield_advisor.reset()
+        self._blocked_taxiways.clear()
+        self._yield_logged = False
 
 
 class TakeoffAndClimbNode(BTNode):
@@ -699,6 +866,10 @@ class CrossCountryEnrouteNode(BTNode):
         self._last_airspace_cap_t = -1000.0
         self._cached_airspace_cap_ft = 1e9
         self._cached_airspace_cap_key: tuple[bool, int] | None = None
+        self._traffic_supervisor = Far91113TrafficSupervisor()
+        self._avoid_was_active = False
+        self._avoid_logged_callsign = ""
+        self._vector_logged = False
 
     def _current_latlon(self) -> tuple[float, float]:
         est = self.estimator.state
@@ -796,18 +967,33 @@ class CrossCountryEnrouteNode(BTNode):
                         continue
                     if shelf.airspace_class == AirspaceClass.B and self.avoid_class_b:
                         continue
+                    # Under FAR 91.130, active Flight Following with TRACON already satisfies Class C two-way comms
+                    if shelf.airspace_class == AirspaceClass.C and self.radio.state.radar_contact_active:
+                        continue
                     if shelf.airspace_class in (AirspaceClass.B, AirspaceClass.C):
                         ap_ctrl = self.airports_catalog.get(prim)
                         if ap_ctrl is not None and ap_ctrl.frequencies.approach_mhz is not None:
                             self._requested_airspace_icaos.add(prim)
-                            self.radio.transmit(
-                                bb.actuators,
-                                now_t,
-                                ap_ctrl,
-                                "APPROACH",
-                                RadioIntent.REQ_AIRSPACE_TRANSITION,
-                                min_repeat_s=4.0,
-                            )
+                            if self.radio.state.radar_contact_active and self.radio.state.active_sector_freq_mhz > 0.0:
+                                # Request Class B clearance on active TRACON sector frequency (never leave sector freq!)
+                                self.radio.transmit_on_freq(
+                                    bb.actuators,
+                                    now_t,
+                                    self.radio.state.active_sector_freq_mhz,
+                                    "NORCAL APPROACH",
+                                    RadioIntent.REQ_AIRSPACE_TRANSITION,
+                                    airport_icao=prim,
+                                    min_repeat_s=4.0,
+                                )
+                            else:
+                                self.radio.transmit(
+                                    bb.actuators,
+                                    now_t,
+                                    ap_ctrl,
+                                    "APPROACH",
+                                    RadioIntent.REQ_AIRSPACE_TRANSITION,
+                                    min_repeat_s=4.0,
+                                )
                             bb.log_event(f"ATC_REQ_AIRSPACE_TRANSITION_{prim}")
                             break
 
@@ -849,8 +1035,8 @@ class CrossCountryEnrouteNode(BTNode):
             est = self.estimator.state
             bb.log_event(f"XC_REF_SWITCHED_{dest.icao}")
 
-        # Sync destination METAR & tune destination ILS (if published) within 18 km (~10 nm)
-        if dist_to_dest_m <= 18500.0:
+        # Sync destination METAR & tune destination ILS (if published) within 20 nm (37 km)
+        if dist_to_dest_m <= 37000.0:
             if not self._ils_tuned:
                 self._ils_tuned = True
                 _, dst_thr, _ = dest.get_runway_by_end(self.plan.destination_runway_id)
@@ -859,6 +1045,7 @@ class CrossCountryEnrouteNode(BTNode):
                     bb.actuators.obs_deg = dst_thr.ils.course_mag_deg
                     bb.log_event(f"ILS_TUNED_{dst_thr.ils.ident}_{dst_thr.ils.freq_mhz:.2f}")
 
+        if dist_to_dest_m <= 18500.0:
             if (
                 not self._dest_baro_synced
                 and bb.sensors.fisb_metar is not None
@@ -868,7 +1055,13 @@ class CrossCountryEnrouteNode(BTNode):
                 bb.actuators.kollsman_inhg = bb.sensors.fisb_metar.altimeter_inhg
                 bb.log_event(f"DEST_ALTIMETER_SET_{bb.actuators.kollsman_inhg:.2f}")
 
-            if not self._inbound_called and self.use_atc and self.radio is not None:
+            if (
+                not self._inbound_called
+                and self.use_atc
+                and self.radio is not None
+                and (not self.radio.state.radar_contact_active)
+                and (not self.radio.state.radar_vector_active)
+            ):
                 self._inbound_called = True
                 if dest.frequencies.towered:
                     self.radio.transmit(
@@ -1150,6 +1343,132 @@ class CrossCountryEnrouteNode(BTNode):
                 max_pitch_deg=9.0,
             )
 
+        # Phase 11: 60 Hz Zero-Cheat FAR 91.113 Airborne Traffic Avoidance & TRACON Radar Vector Tracking
+        leg_bearing_true = bearing_deg(ac_lat, ac_lon, wp.lat_deg, wp.lon_deg) if dist_to_wp_m > 50.0 else est.heading_true_deg
+        vec_active = bool(
+            self.use_atc
+            and self.radio is not None
+            and self.radio.state.radar_vector_active
+            and self.radio.state.vector_heading_mag_deg is not None
+        )
+        vec_hdg_true = (
+            wrap_360(self.radio.state.vector_heading_mag_deg + self.estimator.airport.mag_variation_deg)
+            if (vec_active and self.radio is not None and self.radio.state.vector_heading_mag_deg is not None)
+            else None
+        )
+        avoid_cmd = self._traffic_supervisor.step(
+            est=est,
+            adsb_targets=bb.sensors.adsb_targets,
+            nominal_track_deg=vec_hdg_true if vec_hdg_true is not None else leg_bearing_true,
+            min_agl_ft=450.0,
+        )
+        bb.traffic_alert_level = avoid_cmd.alert_level
+        bb.traffic_threat_callsign = avoid_cmd.threat_callsign
+        bb.traffic_cpa_nm = avoid_cmd.cpa_nm
+        bb.traffic_cpa_time_s = avoid_cmd.cpa_time_s
+        bb.traffic_avoidance_active = avoid_cmd.active
+
+        if avoid_cmd.active and avoid_cmd.avoid_heading_true_deg is not None:
+            bb.phase = "TrafficAvoidance"
+            bb.active_checklist = f"FAR91113_{avoid_cmd.geometry}"
+            if not self._avoid_was_active or avoid_cmd.threat_callsign != self._avoid_logged_callsign:
+                self._avoid_was_active = True
+                self._avoid_logged_callsign = avoid_cmd.threat_callsign
+                bb.log_event(f"FAR91113_AVOID_{avoid_cmd.geometry}_{avoid_cmd.threat_callsign}")
+            avoid_alt = cruise_alt + avoid_cmd.avoid_alt_offset_ft
+            avoid_alt = min(avoid_alt, airspace_alt_cap_ft)
+            if self.terrain is not None:
+                avoid_alt = max(avoid_alt, self.terrain.elevation_ft(ac_lat, ac_lon) + 700.0)
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=self.plan.cruise_ias_kt,
+                target_alt_ft=avoid_alt,
+                min_vs_fpm=-500.0,
+                max_vs_fpm=650.0,
+                min_pitch_deg=-5.0,
+                max_pitch_deg=10.0,
+            )
+            self.lateral.track_heading(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_heading_true_deg=avoid_cmd.avoid_heading_true_deg,
+                max_bank_deg=25.0,
+            )
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+        elif self._avoid_was_active:
+            self._avoid_was_active = False
+            self._avoid_logged_callsign = ""
+            # Re-anchor active L1 leg from current position so re-intercept is crisp and smooth
+            self._leg_start_lat = ac_lat
+            self._leg_start_lon = ac_lon
+            bb.log_event("FAR91113_TRAFFIC_CLEAR_RESUMING_COURSE")
+            if self._stage == "CRUISE":
+                bb.phase = "CruiseNavigation"
+
+        if vec_active and vec_hdg_true is not None and self.radio is not None:
+            bb.phase = "RadarVectors"
+            bb.active_checklist = "TerminalRadarVectors"
+            if not self._vector_logged:
+                self._vector_logged = True
+                bb.log_event(f"TRACON_RADAR_VECTORS_HDG_{int(round(self.radio.state.vector_heading_mag_deg or 0)):03d}")
+            vec_alt = (
+                self.radio.state.vector_alt_msl_ft
+                if self.radio.state.vector_alt_msl_ft is not None
+                else cruise_alt
+            )
+            # Zero-cheat TAWS terrain floor guard on ATC radar vector altitude
+            if self.terrain is not None:
+                taws_floor = self.terrain.elevation_ft(ac_lat, ac_lon) + 650.0
+                if vec_alt < taws_floor:
+                    vec_alt = taws_floor
+            dest_mix = 1.0 if dest.elevation_ft < 3000.0 else max(0.72, bb.takeoff_mixture)
+            bb.actuators.mixture = min(dest_mix, bb.actuators.mixture + 0.08 * bb.dt)
+            bb.actuators.carb_heat = vec_alt < est.alt_msl_ft - 150.0
+            vec_ias = 82.0 if dist_to_dest_m <= 24000.0 else self.plan.cruise_ias_kt
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=vec_ias,
+                target_alt_ft=vec_alt,
+                min_vs_fpm=-700.0,
+                max_vs_fpm=650.0,
+                min_pitch_deg=-6.5,
+                max_pitch_deg=9.5,
+            )
+            self.lateral.track_heading(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_heading_true_deg=vec_hdg_true,
+                max_bank_deg=22.0,
+            )
+            # Check ILS / Final Approach capture gate once TRACON issues CLEARED_ILS / CLEARED_APPROACH
+            if self.radio.state.vector_cleared_approach:
+                dst_rwy_obj, dst_thr_v, _ = dest.get_runway_by_end(self.plan.destination_runway_id)
+                al_v, cr_v = dst_rwy_obj.local_frame(
+                    self.plan.destination_runway_id, ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg
+                )
+                loc_close = (est.ils_valid and abs(est.ils_loc_dots) <= 2.1) or (abs(cr_v) <= 2200.0 and al_v <= -4000.0)
+                if loc_close and dst_thr_v.ils is not None:
+                    self.radio.state.radar_vector_active = False
+                    self.radio.state.vector_cleared_approach = False
+                    self.estimator.set_reference_airport(dest)
+                    bb.ils_approach_active = True
+                    bb.actuators.carb_heat = False
+                    bb.log_event(f"TRACON_VECTOR_CAPTURED_ILS_{dest.icao}_{self.plan.destination_runway_id}")
+                    self.reset()
+                    self.last_status = Status.SUCCESS
+                    return Status.SUCCESS
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+        else:
+            self._vector_logged = False
+
         # Lateral L1 guidance along active leg in current estimator ENU frame
         e1, n1 = self.estimator.airport.latlon_to_enu(self._leg_start_lat, self._leg_start_lon)
         e2, n2 = self.estimator.airport.latlon_to_enu(wp.lat_deg, wp.lon_deg)
@@ -1206,6 +1525,10 @@ class CrossCountryEnrouteNode(BTNode):
         self._last_airspace_cap_t = -1000.0
         self._cached_airspace_cap_ft = 1e9
         self._cached_airspace_cap_key = None
+        self._traffic_supervisor.reset()
+        self._avoid_was_active = False
+        self._avoid_logged_callsign = ""
+        self._vector_logged = False
 
 
 class PatternAndLandingNode(BTNode):
@@ -1718,6 +2041,9 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         self._exit_node_id: str = "RWY_EXIT_MID"
         self._clear_reported = False
         self._blackout_stop_s = 0.0
+        self._yield_advisor = GroundTrafficYieldAdvisor()
+        self._arrival_route_applied = False
+        self._blocked_taxiways: set[str] = set()
 
     def _select_runway_exit(self, along_m: float) -> str:
         """Select the next forward runway exit node with a smooth taxiway exit angle."""
@@ -1866,7 +2192,82 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
             return Status.RUNNING
 
         assert self._taxi_ctrl is not None
-        st = self._taxi_ctrl.step(est, bb.actuators, bb.dt)
+        # Phase 11: Apply explicit ATC arrival taxi route once TAXI_TO_PARKING arrives
+        icao = self.airport.icao.upper()
+        if (
+            self._clear_reported
+            and not self._arrival_route_applied
+            and self.use_atc
+            and self.radio is not None
+            and icao in self.radio.state.taxi_to_parking_airports
+        ):
+            self._arrival_route_applied = True
+            assigned_arr = self.radio.state.assigned_taxi_routes.get(icao, ())
+            if assigned_arr:
+                bb.assigned_taxi_route = list(assigned_arr)
+                cur_seq = self.airport.extract_taxiway_sequence(self._taxi_ctrl.route)
+                if cur_seq != assigned_arr:
+                    cur_node = self.airport.nearest_node_id(est.lat_deg, est.lon_deg, exclude_runway=True)
+                    try:
+                        new_route = self.airport.route_a_star(
+                            cur_node,
+                            self.parking_node_id,
+                            allow_runway=False,
+                            preferred_taxiways=assigned_arr,
+                            blocked_taxiways=frozenset(self._blocked_taxiways),
+                        )
+                        if len(new_route) >= 2:
+                            self._taxi_ctrl = StanleyTaxiController(
+                                airport=self.airport,
+                                route=new_route,
+                                stop_before_m=0.0,
+                                straight_speed_kt=7.2,
+                                turn_speed_kt=2.8,
+                                stop_at_end=True,
+                                soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
+                            )
+                            bb.active_taxi_route = [n.id for n in new_route]
+                    except Exception:
+                        pass
+
+        # Phase 11: 60 Hz Zero-Cheat Ground Traffic Yield on arrival taxi
+        speed_cap_kt: float | None = None
+        if bb.sensors.adsb_targets and abs(cross_m) >= max(24.0, self.runway.width_m * 0.5 + 6.0):
+            advice = self._yield_advisor.step(
+                self.airport, est, self._taxi_ctrl.route, self._taxi_ctrl._seg_idx, bb.sensors.adsb_targets
+            )
+            bb.ground_traffic_yield_active = advice.yield_active
+            if advice.yield_active:
+                speed_cap_kt = advice.speed_cap_kt
+                if advice.reason == "HEAD_ON_BLOCKER" and advice.head_on_blocked_edge and advice.head_on_blocked_edge not in self._blocked_taxiways:
+                    self._blocked_taxiways.add(advice.head_on_blocked_edge)
+                    cur_node = self.airport.nearest_node_id(est.lat_deg, est.lon_deg, exclude_runway=True)
+                    try:
+                        new_route = self.airport.route_a_star(
+                            cur_node,
+                            self.parking_node_id,
+                            allow_runway=False,
+                            blocked_taxiways=frozenset(self._blocked_taxiways),
+                        )
+                        if len(new_route) >= 2:
+                            self._taxi_ctrl = StanleyTaxiController(
+                                airport=self.airport,
+                                route=new_route,
+                                stop_before_m=0.0,
+                                straight_speed_kt=7.2,
+                                turn_speed_kt=2.8,
+                                stop_at_end=True,
+                                soft_surface=(bb.field_ops_mode == "SOFT_FIELD"),
+                            )
+                            bb.active_taxi_route = [n.id for n in new_route]
+                            speed_cap_kt = 3.2
+                            bb.log_event(f"ARRIVAL_TAXI_REROUTE_AVOID_{advice.head_on_blocked_edge}")
+                    except Exception:
+                        pass
+        else:
+            bb.ground_traffic_yield_active = False
+
+        st = self._taxi_ctrl.step(est, bb.actuators, bb.dt, traffic_speed_cap_kt=speed_cap_kt)
         clear_dist_m = max(26.0, self.runway.width_m * 0.5 + 8.0)
         if bb.actuators.landing_light and abs(cross_m) >= clear_dist_m:
             bb.actuators.landing_light = False
@@ -1899,6 +2300,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
                     )
 
         if st.arrived:
+            bb.ground_traffic_yield_active = False
             bb.flight_completed = True
             bb.log_event(f"ARRIVED_AT_PARKING_{self.parking_node_id}")
             self.reset()
@@ -1935,6 +2337,114 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         self._taxi_ctrl = None
         self._clear_reported = False
         self._blackout_stop_s = 0.0
+        self._yield_advisor.reset()
+        self._arrival_route_applied = False
+        self._blocked_taxiways.clear()
+
+
+class VectoredIlsApproachNode(BTNode):
+    """Captures & flies precision ILS approach after TRACON terminal radar vectors (`CLEARED_ILS`)."""
+
+    def __init__(
+        self,
+        name: str,
+        airport: Airport,
+        runway_end_id: str,
+        estimator: StateEstimator,
+        tecs: TECSController,
+        lateral: L1LateralController,
+        radio: RadioClient | None = None,
+        use_atc: bool = False,
+    ) -> None:
+        super().__init__(name)
+        self.airport = airport
+        self.runway_end_id = runway_end_id
+        self.estimator = estimator
+        self.tecs = tecs
+        self.lateral = lateral
+        self.radio = radio
+        self.use_atc = use_atc
+        self._ctrl: IlsApproachController | None = None
+        self._final_called = False
+
+    def tick(self, bb: PilotBlackboard) -> Status:
+        est = self.estimator.state
+        act = bb.actuators
+        if self._ctrl is None:
+            self.estimator.set_reference_airport(self.airport)
+            rwy, thr, _ = self.airport.get_runway_by_end(self.runway_end_id)
+            if thr.ils is not None:
+                act.nav_freq_mhz = thr.ils.freq_mhz
+                act.obs_deg = thr.ils.course_mag_deg
+            iaf_e, iaf_n = rwy.enu_from_local(
+                self.runway_end_id, -11000.0, 0.0, self.airport.ref_lat_deg, self.airport.ref_lon_deg
+            )
+            iaf_lat, iaf_lon = self.airport.enu_to_latlon(iaf_e, iaf_n)
+            iaf_alt = (
+                bb.vector_alt_msl_ft
+                if bb.vector_alt_msl_ft is not None
+                else max(thr.elevation_ft + 2000.0, est.alt_msl_ft)
+            )
+            app_mix = (
+                bb.takeoff_mixture
+                if (self.airport.elevation_ft >= 3000.0 and bb.takeoff_mixture_leaned)
+                else (0.78 if self.airport.elevation_ft >= 3000.0 else 1.0)
+            )
+            self._ctrl = IlsApproachController(
+                airport=self.airport,
+                runway_end_id=self.runway_end_id,
+                ils=thr.ils,
+                tecs=self.tecs,
+                lateral=self.lateral,
+                iaf_lat_deg=iaf_lat,
+                iaf_lon_deg=iaf_lon,
+                iaf_alt_msl_ft=iaf_alt,
+                approach_mixture=app_mix,
+            )
+            self._ctrl._subphase = "LOC_CAPTURE"
+            bb.phase = "InstrumentApproach"
+            bb.active_checklist = f"ILS_{self.airport.icao}_{self.runway_end_id}"
+            bb.log_event(f"VECTORED_ILS_APPROACH_{self.airport.icao}_{self.runway_end_id}")
+
+        prev_sub = self._ctrl.subphase
+        atc_ga = bool(self.use_atc and self.radio is not None and self.radio.consume_go_around_directive())
+        st = self._ctrl.step(
+            est=est,
+            actuators=act,
+            dt=bb.dt,
+            adsb_targets=bb.sensors.adsb_targets,
+            allow_go_around=False,
+            atc_go_around=atc_ga,
+        )
+        bb.ils_loc_captured = bb.ils_loc_captured or st.loc_captured
+        bb.ils_gs_captured = bb.ils_gs_captured or st.gs_captured
+        if st.subphase != prev_sub:
+            bb.log_event(f"VECTORED_ILS_STAGE_{st.subphase}")
+            if st.subphase == "ILS_TRACK" and not self._final_called and self.use_atc and self.radio is not None:
+                self._final_called = True
+                if self.airport.frequencies.towered:
+                    self.radio.transmit(
+                        act,
+                        est.sim_time_s,
+                        self.airport,
+                        "TOWER",
+                        RadioIntent.REPORT_FINAL,
+                        runway_id=self.runway_end_id,
+                    )
+
+        if st.exit_ready:
+            bb.ils_approach_active = False
+            self.reset()
+            self.last_status = Status.SUCCESS
+            return Status.SUCCESS
+
+        self.last_status = Status.RUNNING
+        return Status.RUNNING
+
+    def reset(self) -> None:
+        super().reset()
+        self._ctrl = None
+        self._final_called = False
 
 
 class InstrumentApproachAndHoldNode(BTNode):
@@ -2271,16 +2781,39 @@ def build_phase2_flight_mission_tree(
     else:
         airborne_steps.extend(
             [
-                PatternAndLandingNode(
-                    "TrafficPatternAndLanding",
-                    airport=dest_airport,
-                    estimator=estimator,
-                    tecs=tecs,
-                    lateral=lateral,
-                    runway_end_id=dest_runway_id,
-                    start_on_downwind=is_xc,
-                    radio=radio,
-                    use_atc=use_atc,
+                Selector(
+                    "VectoredIlsOrPattern",
+                    [
+                        Sequence(
+                            "VectoredIlsSeq",
+                            [
+                                Condition("IsVectoredIls", lambda bb: bb.ils_approach_active),
+                                VectoredIlsApproachNode(
+                                    "VectoredIlsApproach",
+                                    airport=dest_airport,
+                                    runway_end_id=dest_runway_id,
+                                    estimator=estimator,
+                                    tecs=tecs,
+                                    lateral=lateral,
+                                    radio=radio,
+                                    use_atc=use_atc,
+                                ),
+                            ],
+                            memory=True,
+                        ),
+                        PatternAndLandingNode(
+                            "TrafficPatternAndLanding",
+                            airport=dest_airport,
+                            estimator=estimator,
+                            tecs=tecs,
+                            lateral=lateral,
+                            runway_end_id=dest_runway_id,
+                            start_on_downwind=is_xc,
+                            radio=radio,
+                            use_atc=use_atc,
+                        ),
+                    ],
+                    memory=True,
                 ),
                 RunwayExitAndTaxiToParkingNode(
                     "ExitRunwayAndTaxiToParking",
@@ -2334,6 +2867,9 @@ def build_phase2_flight_mission_tree(
                                 phase_name="TaxiToRunup",
                                 stop_before_m=0.0,
                                 stop_at_end=True,
+                                radio=radio,
+                                use_atc=use_atc,
+                                honor_assigned_route=True,
                             ),
                             build_runup_tree(),
                             Selector(
@@ -2369,6 +2905,9 @@ def build_phase2_flight_mission_tree(
                                 stop_at_end=True,
                                 straight_speed_kt=5.5,
                                 turn_speed_kt=2.8,
+                                radio=radio,
+                                use_atc=use_atc,
+                                honor_assigned_route=False,
                             ),
                             Action("BeforeTakeoffChecklist", _before_takeoff_check),
                             HoldShortClearanceNode(
@@ -2644,6 +3183,10 @@ class GateToGatePilot:
         self.lateral = L1LateralController()
         self.radio = RadioClient(callsign=callsign, llm_adapter=llm_radio_adapter)
         self.use_atc = use_atc
+        self.tracon: TraconSectorCatalog = build_norcal_tracon_catalog()
+        self._ff_requested = False
+        self._squawk_readback_code = 1200
+        self._last_vector_readback_key: tuple[float | None, float | None] = (None, None)
         self.glide_solver = GlideFootprintSolver(
             airports=self.airports_catalog, terrain=terrain, obstacles=self.obstacles
         )
@@ -3346,16 +3889,39 @@ class GateToGatePilot:
         else:
             steps.extend(
                 [
-                    PatternAndLandingNode(
-                        "TrafficPatternAndLanding",
-                        airport=self.destination_airport,
-                        estimator=self.estimator,
-                        tecs=self.tecs,
-                        lateral=self.lateral,
-                        runway_end_id=self._dst_rwy_id,
-                        start_on_downwind=True,
-                        radio=self.radio,
-                        use_atc=self.use_atc,
+                    Selector(
+                        "AirborneVectoredIlsOrPattern",
+                        [
+                            Sequence(
+                                "AirborneVectoredIlsSeq",
+                                [
+                                    Condition("IsAirborneVectoredIls", lambda bb: bb.ils_approach_active),
+                                    VectoredIlsApproachNode(
+                                        "VectoredIlsApproach",
+                                        airport=self.destination_airport,
+                                        runway_end_id=self._dst_rwy_id,
+                                        estimator=self.estimator,
+                                        tecs=self.tecs,
+                                        lateral=self.lateral,
+                                        radio=self.radio,
+                                        use_atc=self.use_atc,
+                                    ),
+                                ],
+                                memory=True,
+                            ),
+                            PatternAndLandingNode(
+                                "TrafficPatternAndLanding",
+                                airport=self.destination_airport,
+                                estimator=self.estimator,
+                                tecs=self.tecs,
+                                lateral=self.lateral,
+                                runway_end_id=self._dst_rwy_id,
+                                start_on_downwind=True,
+                                radio=self.radio,
+                                use_atc=self.use_atc,
+                            ),
+                        ],
+                        memory=True,
                     ),
                     RunwayExitAndTaxiToParkingNode(
                         "ExitRunwayAndTaxiToParking",
@@ -3694,6 +4260,186 @@ class GateToGatePilot:
 
         return True
 
+    def _step_tracon_comms(self, est: EstimatedState, sensors: AvionicsSensorBus) -> None:
+        """Zero-cheat 60 Hz TRACON Flight Following, discrete squawk, handoffs & vector readbacks."""
+        if (not self.use_atc) or self.radio is None or (not sensors.avionics_powered) or self.bb.electrical_blackout_detected:
+            return
+        st = self.radio.state
+        act = self.bb.actuators
+        now = sensors.sim_time_s
+
+        # 1. Sync cockpit transponder squawk & blackboard TRACON status
+        act.squawk_code = st.assigned_squawk
+        self.bb.active_tracon_sector = st.active_sector_id
+        self.bb.radar_vectors_active = st.radar_vector_active
+        self.bb.vector_heading_mag_deg = st.vector_heading_mag_deg
+        self.bb.vector_alt_msl_ft = st.vector_alt_msl_ft
+
+        # 2. Automatic VFR Flight Following check-in once >= 700 ft AGL on XC flights
+        if (
+            self.flight_plan.is_cross_country
+            and (not est.weight_on_wheels)
+            and est.wheel_agl_ft >= 700.0
+            and (not self._ff_requested)
+            and self._active_emergency_node is None
+            and (not self.bb.flight_completed)
+            and est.valid_position
+        ):
+            self._ff_requested = True
+            sec = self.tracon.sector_at(est.lat_deg, est.lon_deg)
+            dep_freq = sec.freq_mhz
+            self.radio.transmit_on_freq(
+                act,
+                now,
+                dep_freq,
+                sec.facility_callsign,
+                RadioIntent.REQ_FLIGHT_FOLLOWING,
+                airport_icao=self.destination_airport.icao,
+                runway_id=self._dst_rwy_id,
+                altitude_ft=self.flight_plan.cruise_alt_msl_ft,
+                sector_id=sec.id,
+                min_repeat_s=0.0,
+                enqueue_if_busy=True,
+            )
+            self.bb.log_event(f"ATC_REQ_FLIGHT_FOLLOWING_{sec.id}")
+
+        # 3. Squawk readback when discrete Mode C code is newly assigned
+        if st.assigned_squawk != 1200 and st.assigned_squawk != self._squawk_readback_code:
+            self._squawk_readback_code = st.assigned_squawk
+            rb_freq = st.active_sector_freq_mhz or act.com_freq_mhz
+            self.radio.transmit_on_freq(
+                act,
+                now,
+                rb_freq,
+                "APPROACH",
+                RadioIntent.READBACK,
+                squawk_code=st.assigned_squawk,
+                phraseology=f"Squawk {st.assigned_squawk:04d}, {self.radio.callsign}.",
+                min_repeat_s=0.0,
+                enqueue_if_busy=True,
+            )
+            self.bb.log_event(f"ATC_SQUAWK_{st.assigned_squawk:04d}")
+
+        # 4. Radar vector readback + zero-cheat TAWS terrain-floor safety check (`UNABLE_VECTOR`)
+        if st.radar_vector_active:
+            vkey = (st.vector_heading_mag_deg, st.vector_alt_msl_ft)
+            if vkey != self._last_vector_readback_key and st.vector_heading_mag_deg is not None:
+                self._last_vector_readback_key = vkey
+                rb_freq = st.active_sector_freq_mhz or act.com_freq_mhz
+                unsafe_alt = False
+                if (
+                    self.terrain is not None
+                    and est.valid_position
+                    and st.vector_alt_msl_ft is not None
+                ):
+                    taws_floor = self.terrain.elevation_ft(est.lat_deg, est.lon_deg) + 600.0
+                    if st.vector_alt_msl_ft < taws_floor:
+                        unsafe_alt = True
+                if unsafe_alt:
+                    self.radio.transmit_on_freq(
+                        act,
+                        now,
+                        rb_freq,
+                        "APPROACH",
+                        RadioIntent.UNABLE_VECTOR,
+                        altitude_ft=st.vector_alt_msl_ft,
+                        sector_id=st.active_sector_id,
+                        phraseology=f"Unable {st.vector_alt_msl_ft:.0f} due to terrain, {self.radio.callsign}.",
+                        min_repeat_s=0.0,
+                        enqueue_if_busy=True,
+                    )
+                    self.bb.log_event("ATC_VECTOR_UNABLE_TERRAIN_FLOOR")
+                else:
+                    hdg_i = int(round(st.vector_heading_mag_deg)) or 360
+                    alt_txt = f", maintain {st.vector_alt_msl_ft:.0f}" if st.vector_alt_msl_ft is not None else ""
+                    self.radio.transmit_on_freq(
+                        act,
+                        now,
+                        rb_freq,
+                        "APPROACH",
+                        RadioIntent.READBACK,
+                        sector_id=st.active_sector_id,
+                        phraseology=f"Fly heading {hdg_i:03d}{alt_txt}, {self.radio.callsign}.",
+                        min_repeat_s=0.0,
+                        enqueue_if_busy=True,
+                    )
+        else:
+            self._last_vector_readback_key = (None, None)
+
+        # 5. Execute CONTACT_FREQUENCY / FREQ_CHANGE_APPROVED handoff:
+        #    Step A: outgoing READBACK on current frequency
+        #    Step B: COM1 retune + SECTOR_CHECK_IN / REPORT_INBOUND on new frequency
+        if st.pending_handoff_freq_mhz is not None:
+            target_freq = st.pending_handoff_freq_mhz
+            target_fac = st.pending_handoff_facility or "APPROACH"
+            target_sec = st.pending_handoff_sector_id
+            target_icao = st.pending_handoff_airport_icao or self.destination_airport.icao
+            is_ctaf_release = st.freq_change_approved
+            st.pending_handoff_freq_mhz = None
+
+            out_freq = st.active_sector_freq_mhz or act.com_freq_mhz
+            self.radio.transmit_on_freq(
+                act,
+                now,
+                out_freq,
+                "APPROACH",
+                RadioIntent.READBACK,
+                phraseology=(
+                    f"Squawk VFR, frequency change to {target_freq:.2f} approved, {self.radio.callsign}."
+                    if is_ctaf_release
+                    else f"{target_fac.title()} on {target_freq:.2f}, {self.radio.callsign}."
+                ),
+                min_repeat_s=0.0,
+                enqueue_if_busy=True,
+            )
+            if is_ctaf_release:
+                self.radio.transmit_on_freq(
+                    act,
+                    now,
+                    target_freq,
+                    f"{target_icao} TRAFFIC",
+                    RadioIntent.CTAF_ADVISORY,
+                    airport_icao=target_icao,
+                    runway_id=self._dst_rwy_id,
+                    phraseology=(
+                        f"{target_icao} traffic, {self.radio.callsign} 10 miles inbound "
+                        f"for Runway {self._dst_rwy_id}."
+                    ),
+                    min_repeat_s=0.0,
+                    enqueue_if_busy=True,
+                )
+            elif "TOWER" in target_fac.upper():
+                self.radio.transmit_on_freq(
+                    act,
+                    now,
+                    target_freq,
+                    target_fac,
+                    RadioIntent.REPORT_INBOUND,
+                    airport_icao=target_icao,
+                    runway_id=self._dst_rwy_id,
+                    min_repeat_s=0.0,
+                    enqueue_if_busy=True,
+                )
+            else:
+                self.radio.transmit_on_freq(
+                    act,
+                    now,
+                    target_freq,
+                    target_fac,
+                    RadioIntent.SECTOR_CHECK_IN,
+                    airport_icao=self.destination_airport.icao,
+                    runway_id=self._dst_rwy_id,
+                    altitude_ft=round(est.alt_msl_ft / 100.0) * 100.0,
+                    sector_id=target_sec,
+                    min_repeat_s=0.0,
+                    enqueue_if_busy=True,
+                )
+            self.bb.log_event(f"ATC_HANDOFF_{target_fac.replace(' ', '_')}_{target_freq:.2f}")
+
+        # 6. Flush queued radio packets (1 per tick when COM1 TX slot is free)
+        if act.radio_tx is None:
+            self.radio.flush_pending_tx(act, now, min_gap_s=0.25)
+
     def step(self, sensors: AvionicsSensorBus, dt: float) -> tuple[CockpitActuatorBus, bool]:
         """Single 60 Hz zero-cheat pilot cycle: AvionicsSensorBus -> CockpitActuatorBus."""
         est = self.estimator.update(sensors, dt)
@@ -3915,5 +4661,6 @@ class GateToGatePilot:
                 self.bb.nav_cdi_dots = 0.0
                 self.bb.nav_gp_dots = 0.0
         self.bb.bravo_cleared = bool(self.radio.state.bravo_cleared_icaos)
+        self._step_tracon_comms(est, sensors)
 
         return self.bb.actuators, (self.last_status != Status.RUNNING)

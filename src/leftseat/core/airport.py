@@ -446,20 +446,74 @@ class Airport:
                 return rwy, rwy.end_b, rwy.end_a
         raise KeyError(f"Airport {self.icao} has no runway end '{ident}'")
 
+    def edge_between(self, u: str, v: str) -> TaxiwayEdge | None:
+        """Return the `TaxiwayEdge` connecting `u -> v`, or `None` if not adjacent."""
+        for nxt, _, edge in self._adj.get(u, ()):
+            if nxt == v:
+                return edge
+        return None
+
+    def extract_taxiway_sequence(self, route: list[AirportNode]) -> tuple[str, ...]:
+        """Return ordered, deduplicated named taxiway designators along `route` (e.g. `('D', 'A1')`)."""
+        seq: list[str] = []
+        for i in range(len(route) - 1):
+            edge = self.edge_between(route[i].id, route[i + 1].id)
+            if edge is None or edge.is_runway:
+                continue
+            name = edge.name.strip().upper()
+            if not name or name == "RAMP" or name.startswith("RWY"):
+                continue
+            if not seq or seq[-1] != name:
+                seq.append(name)
+        return tuple(seq)
+
+    def nearest_node_id(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        exclude_runway: bool = True,
+    ) -> str:
+        """Return the ID of the airport graph node closest to `(lat_deg, lon_deg)`."""
+        e, n = self.latlon_to_enu(lat_deg, lon_deg)
+        rwy_types = (NodeType.RUNWAY_THRESHOLD, NodeType.RUNWAY_EXIT, NodeType.RUNWAY_ENTRY)
+        best_id = ""
+        best_d2 = float("inf")
+        for nid, node in self.nodes.items():
+            if exclude_runway and node.node_type in rwy_types:
+                continue
+            ne, nn = self._node_enu[nid]
+            d2 = (ne - e) ** 2 + (nn - n) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_id = nid
+        if best_id:
+            return best_id
+        return min(
+            self.nodes.keys(),
+            key=lambda nid: (self._node_enu[nid][0] - e) ** 2 + (self._node_enu[nid][1] - n) ** 2,
+        )
+
     def route_a_star(
         self,
         start_id: str,
         goal_id: str,
         allow_runway: bool = False,
         turn_penalty_m: float = 12.0,
+        preferred_taxiways: tuple[str, ...] = (),
+        blocked_taxiways: frozenset[str] = frozenset(),
+        blocked_nodes: frozenset[str] = frozenset(),
     ) -> list[AirportNode]:
-        """A* shortest-path search over the taxiway graph (prefers smooth, low-turn paths)."""
+        """A* shortest-path search over the taxiway graph (supports explicit taxiway clearances)."""
         if start_id not in self.nodes:
             raise KeyError(f"Unknown start node '{start_id}' in {self.icao}")
         if goal_id not in self.nodes:
             raise KeyError(f"Unknown goal node '{goal_id}' in {self.icao}")
         if start_id == goal_id:
             return [self.nodes[start_id]]
+
+        pref_set = {t.strip().upper() for t in preferred_taxiways if t.strip()}
+        blk_twy = {t.strip().upper() for t in blocked_taxiways if t.strip()}
+        blk_nodes = set(blocked_nodes)
 
         ge, gn = self._node_enu[goal_id]
 
@@ -501,14 +555,25 @@ class Airport:
                     dot = ((ce - pe) * (ne - ce) + (cn - pn) * (nn - cn)) / (in_len * edge_dist)
                     dot = max(-1.0, min(1.0, dot))
                     turn_rad = math.acos(dot)
-                    # Penalize sharp >70 deg turns so A* naturally uses corner fillets
+                    # Penalize sharp >65 deg turns so A* naturally uses corner fillets
                     if turn_rad > math.radians(65.0):
                         turn_cost = turn_penalty_m * (turn_rad / math.pi) * 4.0
                     else:
                         turn_cost = turn_penalty_m * (turn_rad / math.pi) * 0.25
 
+                extra_cost = 0.0
+                if pref_set or blk_twy or blk_nodes:
+                    ename = edge.name.strip().upper()
+                    is_neutral = (not ename) or ename == "RAMP" or ename.startswith("RWY")
+                    if blk_twy and ename in blk_twy:
+                        extra_cost += 5000.0
+                    if blk_nodes and nxt in blk_nodes and nxt != goal_id:
+                        extra_cost += 5000.0
+                    if pref_set and (not is_neutral) and (ename not in pref_set):
+                        extra_cost += 250.0 + 3.0 * edge_dist
+
                 nxt_state = (nxt, cur)
-                tentative_g = cur_g + edge_dist + turn_cost
+                tentative_g = cur_g + edge_dist + turn_cost + extra_cost
                 if tentative_g < g_score.get(nxt_state, float("inf")):
                     g_score[nxt_state] = tentative_g
                     came_from[nxt_state] = state
@@ -761,6 +826,34 @@ def build_kpao_airport() -> Airport:
         make_node("EXIT_END_C", NodeType.TAXIWAY, 710.0, -70.0, name="Taxiway C Connector"),
         make_node("EXIT_END_A_F", NodeType.TAXIWAY, 702.0, -87.0, name="Taxiway C/A Fillet"),
         make_node("A_END", NodeType.TAXIWAY, 685.0, -95.0, name="Taxiway A at C"),
+
+        # Phase 11: Secondary GA Ramp Spot 2 & Parallel Outer Taxilane Delta (40 m outboard of Alpha)
+        make_node("PARK_2", NodeType.PARKING, 320.0, -155.0, heading_deg=hdg_ne, name="GA Ramp Spot 2"),
+        make_node("D_RAMP_FS", NodeType.TAXIWAY, 352.0, -143.0, name="Ramp to Delta South Fillet"),
+        make_node("D_RAMP_FN", NodeType.TAXIWAY, 368.0, -143.0, name="Ramp to Delta North Fillet"),
+        make_node("D_P2_FS", NodeType.TAXIWAY, 312.0, -143.0, name="Park 2 to Delta South Fillet"),
+        make_node("D_P2_FN", NodeType.TAXIWAY, 328.0, -143.0, name="Park 2 to Delta North Fillet"),
+        make_node("D_END", NodeType.TAXIWAY, 685.0, -135.0, name="Taxiway D at C"),
+        make_node("D_MID_N", NodeType.TAXIWAY, 450.0, -135.0, name="Taxiway D at B"),
+        make_node("D_RAMP_N", NodeType.TAXIWAY, 385.0, -135.0, name="Taxiway D North of Ramp"),
+        make_node("D_RAMP_S", NodeType.TAXIWAY, 335.0, -135.0, name="Taxiway D South of Ramp"),
+        make_node("D_P2_S", NodeType.TAXIWAY, 295.0, -135.0, name="Taxiway D South of Park 2"),
+        make_node("D_2", NodeType.TAXIWAY, 180.0, -135.0, name="Taxiway D Mid-South"),
+        make_node("D_2_S", NodeType.TAXIWAY, 135.0, -135.0, name="Taxiway D Mid-South Crossover"),
+        make_node("D_1_N", NodeType.TAXIWAY, 25.0, -135.0, name="Taxiway D Approach Turn"),
+        make_node("D_1_S", NodeType.TAXIWAY, -5.0, -135.0, name="Taxiway D End A Loop Start"),
+        make_node("D_1_F1", NodeType.TAXIWAY, -20.0, -127.0, name="Taxiway D1 Fillet 1"),
+        make_node("D_1_F2", NodeType.TAXIWAY, -26.0, -112.0, name="Taxiway D1 Fillet 2"),
+        make_node("D_1_F3", NodeType.TAXIWAY, -22.0, -95.0, name="Taxiway D1 Fillet 3"),
+        make_node("D_1_F4", NodeType.TAXIWAY, -10.0, -82.0, name="Taxiway D1 Fillet 4"),
+        make_node("AD_RAMP_F", NodeType.TAXIWAY, 315.0, -115.0, name="Alpha-Delta Ramp Crossover"),
+        make_node("AD_MID_F", NodeType.TAXIWAY, 158.0, -115.0, name="Alpha-Delta Mid Crossover"),
+        make_node("B_D_1", NodeType.TAXIWAY, 482.0, -90.0, name="Taxiway B to D Connector 1"),
+        make_node("B_D_2", NodeType.TAXIWAY, 486.0, -110.0, name="Taxiway B to D Connector 2"),
+        make_node("B_D_F", NodeType.TAXIWAY, 476.0, -127.0, name="Taxiway B to D Fillet"),
+        make_node("C_D_1", NodeType.TAXIWAY, 717.0, -90.0, name="Taxiway C to D Connector 1"),
+        make_node("C_D_2", NodeType.TAXIWAY, 721.0, -110.0, name="Taxiway C to D Connector 2"),
+        make_node("C_D_F", NodeType.TAXIWAY, 711.0, -127.0, name="Taxiway C to D Fillet"),
     ]
 
     nodes = {n.id: n for n in node_list}
@@ -810,6 +903,49 @@ def build_kpao_airport() -> Airport:
         TaxiwayEdge("RUNUP_13", "EXIT_END_C", name="C", max_speed_kt=8.0),
         TaxiwayEdge("EXIT_END_C", "EXIT_END_A_F", name="C", max_speed_kt=5.0),
         TaxiwayEdge("EXIT_END_A_F", "A_END", name="A", max_speed_kt=5.0),
+
+        # Phase 11: Parallel Outer Taxilane Delta (40 m outboard of Alpha) & PARK_2
+        TaxiwayEdge("PARK_1", "D_RAMP_FS", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_RAMP_FS", "D_RAMP_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_1", "D_RAMP_FN", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_RAMP_FN", "D_RAMP_N", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_2", "D_P2_FS", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_P2_FS", "D_P2_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("PARK_2", "D_P2_FN", name="Ramp", max_speed_kt=5.0),
+        TaxiwayEdge("D_P2_FN", "D_RAMP_S", name="D", max_speed_kt=5.0),
+
+        # Delta spine
+        TaxiwayEdge("D_END", "D_MID_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_MID_N", "D_RAMP_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_RAMP_N", "D_RAMP_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_RAMP_S", "D_P2_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_P2_S", "D_2", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_2", "D_2_S", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_2_S", "D_1_N", name="D", max_speed_kt=10.0),
+        TaxiwayEdge("D_1_N", "D_1_S", name="D", max_speed_kt=8.0),
+
+        # Delta -> Connector A1 loop
+        TaxiwayEdge("D_1_S", "D_1_F1", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F1", "D_1_F2", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F2", "D_1_F3", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F3", "D_1_F4", name="A1", max_speed_kt=5.0),
+        TaxiwayEdge("D_1_F4", "A_1_C", name="A1", max_speed_kt=5.0),
+
+        # Alpha <-> Delta smooth crossovers (for mid-taxi dynamic blocker reroutes)
+        TaxiwayEdge("A_RAMP_S", "AD_RAMP_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("AD_RAMP_F", "D_P2_S", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("A_2", "AD_MID_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("AD_MID_F", "D_2_S", name="D", max_speed_kt=5.0),
+
+        # Connectors B & C <-> Delta
+        TaxiwayEdge("EXIT_MID_C", "B_D_1", name="B", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_1", "B_D_2", name="B", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_2", "B_D_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("B_D_F", "D_MID_N", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("EXIT_END_C", "C_D_1", name="C", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_1", "C_D_2", name="C", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_2", "C_D_F", name="D", max_speed_kt=5.0),
+        TaxiwayEdge("C_D_F", "D_END", name="D", max_speed_kt=5.0),
     ]
 
     return Airport(

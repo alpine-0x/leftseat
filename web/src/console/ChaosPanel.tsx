@@ -126,6 +126,25 @@ const CHAOS_BUTTONS: {
     hint: "Reduces runway tire friction (μ=0.42); enables progressive slip-guarded wet rollout braking",
     isActive: (f) => f.wet_runway_active,
   },
+  {
+    type: "enroute_traffic_conflict",
+    label: "Converging Traffic",
+    hint: "Spawns a non-cooperative intruder 2.8 nm ahead on a collision course; triggers FAR 91.113 3D CPA right-hand avoidance",
+    isActive: (f) => f.enroute_traffic_conflict,
+    danger: true,
+  },
+  {
+    type: "atc_radar_vector",
+    label: "TRACON Radar Vector",
+    hint: "Issues an MVA-safe 35° traffic-sequencing TRACON heading & altitude vector (auto-resumes own nav after 45 s)",
+    isActive: (f) => f.atc_radar_vector_active,
+  },
+  {
+    type: "ground_taxi_conflict",
+    label: "Taxiway Conflict",
+    hint: "Spawns opposing surface traffic on Taxiway Alpha; triggers zero-cheat progressive braking yield & dynamic Delta reroute",
+    isActive: (f) => f.ground_taxi_conflict,
+  },
 ];
 
 export function ChaosPanel({ activeFaults, onInjectChaos }: ChaosPanelProps) {

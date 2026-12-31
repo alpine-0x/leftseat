@@ -2,8 +2,11 @@ import { useMemo } from "react";
 import { Line } from "@react-three/drei";
 import type { ProcedureData } from "../types/telemetry";
 import {
+  M_PER_FT,
+  M_PER_NM,
   buildHoldingRacetrackPoints,
   computeGlideRingElevFt,
+  degToRad,
   geoToScenePos,
   type GeoOrigin,
 } from "./geo3d";
@@ -14,12 +17,16 @@ interface TrajectoryAndGlideProps {
   trail: [number, number, number][];
   waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
   glideRingLatLon: [number, number][];
+  aircraftPos: [number, number, number];
   aircraftAltMslFt: number;
   aircraftAltAglFt: number;
   engineOut: boolean;
   procedure?: ProcedureData | null;
   holdingActive?: boolean;
   missedHoldActive?: boolean;
+  radarVectorsActive?: boolean;
+  vectorHeadingMagDeg?: number | null;
+  vectorAltMslFt?: number | null;
 }
 
 export function TrajectoryAndGlide({
@@ -28,12 +35,16 @@ export function TrajectoryAndGlide({
   trail,
   waypoints,
   glideRingLatLon,
+  aircraftPos,
   aircraftAltMslFt,
   aircraftAltAglFt,
   engineOut,
   procedure,
   holdingActive = false,
   missedHoldActive = false,
+  radarVectorsActive = false,
+  vectorHeadingMagDeg = null,
+  vectorAltMslFt = null,
 }: TrajectoryAndGlideProps) {
   const trailPoints = useMemo(() => {
     if (trail.length < 2) return null;
@@ -114,6 +125,21 @@ export function TrajectoryAndGlide({
       geoToScenePos(mh.fix_lat_deg, mh.fix_lon_deg, mh.min_alt_msl_ft, origin),
     ] as [number, number, number][];
   }, [procedure, origin]);
+
+  // Phase 11: 8 nm dashed TRACON assigned radar vector ray along vector_heading_mag_deg at vector_alt_msl_ft
+  const radarVectorRayPoints = useMemo(() => {
+    if (!radarVectorsActive || vectorHeadingMagDeg === null) return null;
+    const hdgTrueRad = degToRad((vectorHeadingMagDeg + 13.0) % 360);
+    const rayLenM = 8.0 * M_PER_NM;
+    const yAlt = vectorAltMslFt !== null ? vectorAltMslFt * M_PER_FT : aircraftPos[1];
+    const start: [number, number, number] = [aircraftPos[0], yAlt, aircraftPos[2]];
+    const end: [number, number, number] = [
+      aircraftPos[0] + Math.sin(hdgTrueRad) * rayLenM,
+      yAlt,
+      aircraftPos[2] - Math.cos(hdgTrueRad) * rayLenM,
+    ];
+    return [start, end] as [number, number, number][];
+  }, [radarVectorsActive, vectorHeadingMagDeg, vectorAltMslFt, aircraftPos]);
 
   return (
     <group>
@@ -204,6 +230,20 @@ export function TrajectoryAndGlide({
           />
         </mesh>
       ))}
+
+      {/* Phase 11: 3D TRACON Assigned Radar Vector Heading Ray (8 nm) */}
+      {radarVectorRayPoints && (
+        <Line
+          points={radarVectorRayPoints}
+          color="#10b981"
+          lineWidth={3.0}
+          dashed
+          dashSize={260}
+          gapSize={140}
+          transparent
+          opacity={0.92}
+        />
+      )}
 
       {/* 2 Hz Reachable Glide-Footprint Ring */}
       {glidePoints && (

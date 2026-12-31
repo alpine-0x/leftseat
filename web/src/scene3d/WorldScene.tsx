@@ -168,6 +168,14 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
             activeDestinationIcao={frame?.pilot.destination_icao ?? world.flight_plan.destination_icao}
             diversionIcao={frame?.pilot.diversion_airport_icao ?? null}
             cameraMode={cameraMode}
+            activeTaxiRoute={frame?.pilot.active_taxi_route ?? []}
+            isTaxiPhase={Boolean(
+              frame?.weight_on_wheels &&
+                frame?.pilot.phase &&
+                ["TaxiToRunup", "HoldShort", "RolloutAndExit", "TaxiToParking"].includes(
+                  frame.pilot.phase
+                )
+            )}
           />
         )}
 
@@ -200,12 +208,16 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           trail={trail}
           waypoints={world?.flight_plan.waypoints ?? []}
           glideRingLatLon={frame?.glide_footprint_ring ?? []}
+          aircraftPos={aircraftPos}
           aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
           aircraftAltAglFt={frame?.alt_agl_ft ?? 0}
           engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
           procedure={world?.procedure ?? null}
           holdingActive={Boolean(frame?.pilot.holding_active)}
           missedHoldActive={Boolean(frame?.pilot.missed_approach_hold_active)}
+          radarVectorsActive={Boolean(frame?.pilot.radar_vectors_active)}
+          vectorHeadingMagDeg={frame?.pilot.vector_heading_mag_deg ?? null}
+          vectorAltMslFt={frame?.pilot.vector_alt_msl_ft ?? null}
         />
 
         <WeatherAndTraffic
@@ -213,6 +225,8 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           aircraftPos={aircraftPos}
           clouds={frame?.weather_clouds ?? []}
           adsbTargets={frame?.adsb_targets ?? []}
+          trafficCpaNm={frame?.pilot.traffic_cpa_nm ?? null}
+          trafficThreatCallsign={frame?.pilot.traffic_threat_callsign ?? ""}
         />
 
         <CameraRig
@@ -284,6 +298,22 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
             >
               3D AIRSPACE {showAirspace ? "ON" : "OFF"}
             </button>
+          )}
+          <span>
+            XPDR <strong>{String(frame.actuators.squawk_code).padStart(4, "0")}</strong>
+          </span>
+          {frame.pilot.active_tracon_sector && (
+            <span>
+              ATC <strong>{frame.pilot.active_tracon_sector}</strong>
+            </span>
+          )}
+          {frame.pilot.traffic_avoidance_active && (
+            <span className="hud-danger">
+              FAR 91.113 AVOID {frame.pilot.traffic_threat_callsign}
+            </span>
+          )}
+          {frame.pilot.ground_traffic_yield_active && (
+            <span className="hud-alert">GND TRAFFIC YIELD</span>
           )}
           {frame.pilot.unusual_attitude_recovery_active && (
             <span className="hud-alert">UPSET RECOVERY ACTIVE</span>

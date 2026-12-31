@@ -240,6 +240,8 @@ export function App() {
               <CheckrideCard checkride={frame.checkride} />
               <RadioLogPanel
                 comFreqMhz={frame.actuators.com_freq_mhz}
+                squawkCode={frame.actuators.squawk_code}
+                activeTraconSector={frame.pilot.active_tracon_sector}
                 entries={frame.radio_log}
               />
             </>

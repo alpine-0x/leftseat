@@ -77,6 +77,7 @@ export interface ActuatorsSnapshot {
   com_freq_mhz: number;
   nav_freq_mhz: number;
   obs_deg: number;
+  squawk_code: number;
 }
 
 export interface SensorVoterSnapshot {
@@ -154,6 +155,18 @@ export interface PilotMindSnapshot {
   fuel_balance_active: boolean;
   field_ops_mode: string;
   wb_within_envelope: boolean;
+  active_tracon_sector: string;
+  radar_vectors_active: boolean;
+  vector_heading_mag_deg: number | null;
+  vector_alt_msl_ft: number | null;
+  assigned_taxi_route: string[];
+  active_taxi_route: string[];
+  traffic_alert_level: string;
+  traffic_threat_callsign: string;
+  traffic_cpa_nm: number | null;
+  traffic_cpa_time_s: number | null;
+  traffic_avoidance_active: boolean;
+  ground_traffic_yield_active: boolean;
   voter: SensorVoterSnapshot;
 }
 
@@ -167,6 +180,7 @@ export interface AdsbTargetSnapshot {
   track_deg: number;
   vertical_rate_fpm: number;
   on_ground: boolean;
+  threat_level: "NONE" | "PROXIMITY" | "TA" | "RA" | string;
 }
 
 export interface RadioLogSnapshot {
@@ -232,6 +246,9 @@ export interface CheckrideSnapshot {
   carb_heat_used_on_approach: boolean;
   high_da_mixture_leaned: boolean;
   airspace_bust_count: number;
+  min_airborne_traffic_sep_nm: number;
+  min_ground_traffic_sep_m: number;
+  atc_handoffs_completed: number;
   touchdowns: TouchdownSnapshot[];
   violations: CheckrideViolationSnapshot[];
 }
@@ -256,6 +273,9 @@ export interface ActiveFaultsSnapshot {
   airframe_ice_active: boolean;
   fuel_leak_active: boolean;
   wet_runway_active: boolean;
+  enroute_traffic_conflict: boolean;
+  atc_radar_vector_active: boolean;
+  ground_taxi_conflict: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -484,6 +504,21 @@ export interface ProcedureData {
   missed_hold?: HoldingPatternData | null;
 }
 
+export interface TraconSectorData {
+  id: string;
+  name: string;
+  facility_callsign: string;
+  facility_type: string;
+  freq_mhz: number;
+  alt_freqs_mhz: number[];
+  airports: string[];
+  polygon: [number, number][];
+  base_mva_ft: number;
+  is_mountainous: boolean;
+  centroid_lat_deg: number;
+  centroid_lon_deg: number;
+}
+
 export interface WorldData {
   scenario_id: string;
   origin: {
@@ -494,9 +529,10 @@ export interface WorldData {
   };
   airports: AirportData[];
   terrain: WorldTerrainData | null;
-  obstacles?: VerticalObstacleData[];
-  airspace?: AirspaceShelfData[];
-  procedure?: ProcedureData | null;
+  obstacles: VerticalObstacleData[];
+  airspace: AirspaceShelfData[];
+  tracon_sectors: TraconSectorData[];
+  procedure: ProcedureData | null;
   flight_plan: {
     departure_icao: string;
     destination_icao: string;
@@ -528,4 +564,7 @@ export type ChaosType =
   | "airframe_ice"
   | "fuel_leak_left"
   | "wet_runway"
+  | "enroute_traffic_conflict"
+  | "atc_radar_vector"
+  | "ground_taxi_conflict"
   | "clear_faults";

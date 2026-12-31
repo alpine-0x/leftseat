@@ -277,6 +277,34 @@ def _extract_highlights(
         if "SOFT_FIELD_GROUND_EFFECT_ACCEL" in evs:
             _add_once("soft_field_ge", t, "Soft-Field Ground Effect", "milestone")
 
+        if fr.pilot.active_tracon_sector and fr.actuators.squawk_code != 1200:
+            _add_once(
+                "tracon_radar_contact",
+                t,
+                f"Radar Contact (Squawk {fr.actuators.squawk_code:04d})",
+                "milestone",
+            )
+
+        for e in sorted(evs):
+            if e.startswith("ATC_HANDOFF_"):
+                parts = e.split("_")
+                lbl = " ".join(parts[2:]) if len(parts) >= 3 else e
+                _add_once(f"handoff_{e}", t, f"ATC Handoff → {lbl}", "milestone")
+            elif e.startswith("FAR91113_AVOID_"):
+                geom = e.replace("FAR91113_AVOID_", "").replace("_", " ").title()
+                _add_once(f"far91113_{e}", t, f"FAR 91.113 Avoid ({geom})", "warning")
+            elif e.startswith("GROUND_TRAFFIC_REROUTE_AVOID_"):
+                _add_once("ground_reroute", t, "Dynamic Parallel Taxiway Reroute", "recovery")
+            elif e.startswith("GROUND_TRAFFIC_YIELD_"):
+                _add_once("ground_yield", t, "Ground Traffic Yield Standoff", "warning")
+
+        if fr.pilot.phase == "RadarVectors" or fr.pilot.vector_heading_mag_deg is not None:
+            _add_once("tracon_vectors", t, "TRACON MVA Radar Vectors", "milestone")
+
+        if fr.pilot.assigned_taxi_route and "ATC_TAXI_CLEARED_" in " ".join(evs):
+            rt_str = " → ".join(fr.pilot.assigned_taxi_route)
+            _add_once("explicit_taxi_clr", t, f"Explicit Taxi Clearance ({rt_str})", "milestone")
+
         td_count = len(fr.checkride.touchdowns)
         if td_count > prev_td_count:
             td = fr.checkride.touchdowns[-1]
@@ -429,7 +457,7 @@ def _record_flight(
         highlights=highlights,
     )
     return FlightReplayArchive(
-        format_version="2.0",
+        format_version="3.0",
         meta=meta,
         world=world_dict,
         frames=frames,
@@ -2366,6 +2394,280 @@ def _export_o22_columbia_soft_field_turf(sample_hz: float) -> FlightReplayArchiv
     return archive
 
 
+def _export_tracon_multi_sector_vectors_ksjc_ils(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal(
+        primary_icao="KCCR",
+        wind=WindModel.crosswind_for_runway(320.0, crosswind_kt=5.0, gust_kt=1.5, seed=1101),
+        oat_c=15.0,
+        seed=1101,
+    )
+    kccr = world.airports["KCCR"]
+    ksjc = world.airports["KSJC"]
+
+    atc = AtcEngine(
+        world=world,
+        traffic=TrafficManager(),
+        player_callsign="N172LS",
+        radar_vectors_arrival=True,
+        destination_icao="KSJC",
+        destination_runway_id="30L",
+    )
+    sim = C172PSimulation(world=world, atc=atc, seed=1101)
+    pilot = GateToGatePilot(
+        airport=kccr,
+        destination_airport=ksjc,
+        runway_end_id="19R",
+        destination_runway_id="30L",
+        cruise_alt_msl_ft=4500.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=2400.0,
+    )
+    sim.reset_airborne(
+        lat_deg=37.8200,
+        lon_deg=-121.9800,
+        alt_msl_ft=4500.0,
+        ias_kt=92.0,
+        heading_true_deg=172.0,
+        throttle=0.72,
+        seed=1101,
+    )
+    examiner = CheckrideExaminer(
+        airport=kccr,
+        target_runway_id="19R",
+        destination_airport=ksjc,
+        destination_runway_id="30L",
+        require_gate_to_gate=False,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+    archive = _record_flight(
+        spec_id="tracon_multi_sector_vectors_ksjc_ils",
+        title="Multi-Sector NorCal TRACON Handoffs & Vectors → KSJC ILS 30L",
+        subtitle="NCT East Bay → NCT South Bay (120.10) · Discrete Squawk · MVA Vectors · KSJC Tower (124.00)",
+        description=(
+            "Full multi-sector NorCal TRACON radar flight from Concord (KCCR) to San Jose (KSJC): "
+            "receives discrete Mode C squawk, executes live sector handoff from NCT East Bay (125.35) "
+            "to NCT South Bay (120.10), flies MVA-safe downwind/base/30° final radar vectors onto "
+            "KSJC ILS Runway 30L, and transfers to KSJC Tower (124.00) for touchdown and ramp parking."
+        ),
+        category="TRACON & Traffic",
+        seed=1101,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2400.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"TRACON vectors replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    return archive
+
+
+def _export_far91113_enroute_cpa_collision_avoidance(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal(
+        primary_icao="KLVK",
+        wind=WindModel(wind_from_true_deg=300.0, speed_kt=4.0, gust_kt=1.0, seed=1102),
+        oat_c=17.0,
+        seed=1102,
+    )
+    klvk = world.airports["KLVK"]
+    kmod = world.airports["KMOD"]
+
+    traffic = TrafficManager(
+        [
+            TrafficAircraft.enroute(
+                icao_hex="A11001",
+                callsign="N913HO",
+                waypoints=[
+                    (37.6700, -121.3503, 3500.0),
+                    (37.6870, -121.4870, 3500.0),
+                    (37.6955, -121.5554, 3500.0),
+                ],
+                speed_kt=100.0,
+                cooperative_far91113=False,
+            ),
+            TrafficAircraft.enroute(
+                icao_hex="A11002",
+                callsign="N913CR",
+                waypoints=[
+                    (37.5080, -121.2900, 3500.0),
+                    (37.8200, -121.2900, 3500.0),
+                ],
+                speed_kt=95.0,
+                cooperative_far91113=False,
+            ),
+        ]
+    )
+    atc = AtcEngine(
+        world=world,
+        traffic=traffic,
+        player_callsign="N172LS",
+        destination_icao="KMOD",
+        destination_runway_id="28R",
+    )
+    sim = C172PSimulation(world=world, atc=atc, seed=1102)
+    pilot = GateToGatePilot(
+        airport=klvk,
+        destination_airport=kmod,
+        runway_end_id="25R",
+        destination_runway_id="28R",
+        cruise_alt_msl_ft=3500.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=2400.0,
+    )
+    sim.reset_airborne(
+        lat_deg=37.6870,
+        lon_deg=-121.4870,
+        alt_msl_ft=3500.0,
+        ias_kt=92.0,
+        heading_true_deg=105.0,
+        throttle=0.72,
+        seed=1102,
+    )
+    examiner = CheckrideExaminer(
+        airport=klvk,
+        target_runway_id="25R",
+        destination_airport=kmod,
+        destination_runway_id="28R",
+        require_gate_to_gate=False,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+    )
+    archive = _record_flight(
+        spec_id="far91113_enroute_cpa_collision_avoidance",
+        title="FAR 91.113 Enroute 3D CPA Collision Avoidance Gauntlet (KLVK → KMOD)",
+        subtitle="Zero-Cheat ADS-B CPA · Head-On §91.113(e) + Right-Crossing §91.113(d) · Auto Re-Intercept",
+        description=(
+            "Central Valley cruise from Livermore (KLVK) to Modesto (KMOD) encountering two non-cooperative "
+            "ADS-B intruders: a head-on reciprocal target (§91.113(e)) followed by a converging aircraft from "
+            "the right (§91.113(d)). LeftSeat computes 3D CPA purely from ADS-B vectors, executes right-hand "
+            "evasive offsets with >= 0.45 nm separation, re-intercepts the airway, and lands cleanly at KMOD 28R."
+        ),
+        category="TRACON & Traffic",
+        seed=1102,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2200.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"FAR 91.113 gauntlet replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    return archive
+
+
+def _export_ground_taxi_clearance_and_traffic_yield(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal(
+        primary_icao="KSJC",
+        wind=WindModel(wind_from_true_deg=310.0, speed_kt=4.0, gust_kt=1.0, seed=1103),
+        oat_c=16.0,
+        seed=1103,
+    )
+    ksjc = world.airports["KSJC"]
+
+    alpha_route = ksjc.route_a_star("A_END", "A_RAMP_S", allow_runway=False)
+    lead_route = ksjc.route_a_star("D_2", "HOLD_30L", allow_runway=False)
+    traffic = TrafficManager(
+        [
+            TrafficAircraft.on_ground_taxi(
+                icao_hex="A11010",
+                callsign="N412AL",
+                airport=ksjc,
+                route_nodes=alpha_route,
+                speed_kt=5.0,
+                hold_at_index=1,
+                hold_duration_s=160.0,
+            ),
+            TrafficAircraft.on_ground_taxi(
+                icao_hex="A11011",
+                callsign="N618LD",
+                airport=ksjc,
+                route_nodes=lead_route,
+                speed_kt=3.4,
+                hold_at_index=len(lead_route) - 2,
+                hold_duration_s=45.0,
+                depart_runway_id="30L",
+            ),
+        ]
+    )
+    atc = AtcEngine(
+        world=world,
+        traffic=traffic,
+        player_callsign="N172LS",
+        assigned_departure_taxiways=("D", "A1"),
+        destination_icao="KSJC",
+        destination_runway_id="30L",
+    )
+    sim = C172PSimulation(world=world, parking_node_id="PARK_1", atc=atc, seed=1103)
+    pilot = GateToGatePilot(
+        airport=ksjc,
+        destination_airport=ksjc,
+        runway_end_id="30L",
+        destination_runway_id="30L",
+        parking_node_id="PARK_1",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        airports_catalog=world.airports,
+        use_atc=True,
+        mission_timeout_s=1600.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ksjc,
+        target_runway_id="30L",
+        parking_node_id="PARK_1",
+        require_gate_to_gate=True,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+    )
+    archive = _record_flight(
+        spec_id="ground_taxi_clearance_and_traffic_yield",
+        title="Explicit Taxiway Clearance (Delta) & Ground Traffic Queue Yield (KSJC)",
+        subtitle="AIM 4-3-18 Readback · Parallel Taxilane Delta · 24 m Progressive Braking Standoff · Ramp-to-Ramp",
+        description=(
+            "Cold-and-dark gate-to-gate flight at San Jose (KSJC): with Taxiway Alpha busy, Ground assigns "
+            "outer Taxilane Delta ('taxi via Delta, Alpha-1') with mandatory AIM 4-3-18 readback. LeftSeat "
+            "follows the glowing cyan Delta clearance, yields smoothly behind lead traffic N618LD with >= 20 m "
+            "standoff until N618LD departs RWY 30L, then completes the full circuit and ramp shutdown."
+        ),
+        category="TRACON & Traffic",
+        seed=1103,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1600.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"KSJC ground taxi yield replay failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    return archive
+
+
 CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
     "nominal_kpao_khaf_xc": CuratedReplaySpec(
         id="nominal_kpao_khaf_xc",
@@ -2584,6 +2886,34 @@ CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
         sample_hz=1.2,
         runner=_export_o22_columbia_soft_field_turf,
     ),
+    # Phase 11: Multi-Sector TRACON ATC, Terminal Radar Vectors, Explicit Taxi & Reactive Traffic
+    "tracon_multi_sector_vectors_ksjc_ils": CuratedReplaySpec(
+        id="tracon_multi_sector_vectors_ksjc_ils",
+        title="Multi-Sector NorCal TRACON Handoffs & Vectors → KSJC ILS 30L",
+        subtitle="NCT East Bay → NCT South Bay (120.10) · Discrete Squawk · MVA Vectors · KSJC Tower (124.00)",
+        description="Multi-sector NorCal TRACON flight with discrete squawk, sector handoffs & MVA-safe radar vectors onto KSJC ILS 30L.",
+        category="TRACON & Traffic",
+        sample_hz=1.0,
+        runner=_export_tracon_multi_sector_vectors_ksjc_ils,
+    ),
+    "far91113_enroute_cpa_collision_avoidance": CuratedReplaySpec(
+        id="far91113_enroute_cpa_collision_avoidance",
+        title="FAR 91.113 Enroute 3D CPA Collision Avoidance Gauntlet (KLVK → KMOD)",
+        subtitle="Zero-Cheat ADS-B CPA · Head-On §91.113(e) + Right-Crossing §91.113(d) · Auto Re-Intercept",
+        description="Central Valley cruise executing zero-cheat 3D ADS-B CPA avoidance against head-on and right-crossing intruders.",
+        category="TRACON & Traffic",
+        sample_hz=1.2,
+        runner=_export_far91113_enroute_cpa_collision_avoidance,
+    ),
+    "ground_taxi_clearance_and_traffic_yield": CuratedReplaySpec(
+        id="ground_taxi_clearance_and_traffic_yield",
+        title="Explicit Taxiway Clearance (Delta) & Ground Traffic Queue Yield (KSJC)",
+        subtitle="AIM 4-3-18 Readback · Parallel Taxilane Delta · 24 m Progressive Braking Standoff · Ramp-to-Ramp",
+        description="KSJC ramp-to-ramp flight following explicit Taxilane Delta clearance while yielding behind queued surface traffic.",
+        category="TRACON & Traffic",
+        sample_hz=1.2,
+        runner=_export_ground_taxi_clearance_and_traffic_yield,
+    ),
 }
 
 
@@ -2649,7 +2979,7 @@ def export_replays(
     entries = [entries_by_id[sid] for sid in ordered_ids]
 
     manifest = ReplayManifest(
-        format_version="2.0",
+        format_version="3.0",
         generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         replays=entries,
     )

@@ -55,6 +55,22 @@ export function MindViewPanel({
     pilot.fuel_balance_active && { label: "FUEL BALANCING", cls: "flag-cyan" },
     pilot.field_ops_mode !== "NORMAL" && { label: pilot.field_ops_mode, cls: "flag-cyan" },
     !pilot.wb_within_envelope && { label: "W&B REJECTED", cls: "flag-red" },
+    pilot.radar_vectors_active && {
+      label: `TRACON VECTORS${pilot.vector_heading_mag_deg !== null ? ` HDG ${Math.round(pilot.vector_heading_mag_deg).toString().padStart(3, "0")}°` : ""}${pilot.vector_alt_msl_ft !== null ? ` ${Math.round(pilot.vector_alt_msl_ft)}FT` : ""}`,
+      cls: "flag-cyan",
+    },
+    pilot.assigned_taxi_route.length > 0 && {
+      label: `TAXI VIA ${pilot.assigned_taxi_route.join(", ")}`,
+      cls: "flag-cyan",
+    },
+    pilot.traffic_avoidance_active && {
+      label: `FAR 91.113 AVOID ${pilot.traffic_threat_callsign}${pilot.traffic_cpa_nm !== null ? ` (CPA ${pilot.traffic_cpa_nm.toFixed(2)}nm)` : ""}`,
+      cls: "flag-red",
+    },
+    pilot.ground_traffic_yield_active && {
+      label: `GND TRAFFIC YIELD${pilot.traffic_threat_callsign ? ` (${pilot.traffic_threat_callsign})` : ""}`,
+      cls: "flag-amber",
+    },
   ].filter(Boolean) as { label: string; cls: string }[];
 
   return (
@@ -168,6 +184,30 @@ export function MindViewPanel({
               {Math.round(grossWeightLbs)} lb · {cgXIn.toFixed(1)}&quot;
             </strong>
           </div>
+          {(pilot.traffic_alert_level !== "NONE" || pilot.active_tracon_sector) && (
+            <>
+              <div>
+                <label>TRACON SECTOR</label>
+                <strong className="txt-cyan">{pilot.active_tracon_sector || "UNCONTROLLED"}</strong>
+              </div>
+              <div>
+                <label>ADS-B CPA</label>
+                <strong
+                  className={
+                    pilot.traffic_alert_level === "RA"
+                      ? "txt-red"
+                      : pilot.traffic_alert_level === "TA"
+                        ? "txt-amber"
+                        : ""
+                  }
+                >
+                  {pilot.traffic_cpa_nm !== null
+                    ? `${pilot.traffic_alert_level} · ${pilot.traffic_cpa_nm.toFixed(2)} nm / ${Math.round(pilot.traffic_cpa_time_s ?? 0)}s`
+                    : pilot.traffic_alert_level}
+                </strong>
+              </div>
+            </>
+          )}
         </div>
       </div>
 

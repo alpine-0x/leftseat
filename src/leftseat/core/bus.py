@@ -102,6 +102,7 @@ class CockpitActuatorBus:
     com_freq_mhz: float = 118.60
     nav_freq_mhz: float = 114.10
     obs_deg: float = 0.0
+    squawk_code: int = 1200
     radio_tx: RadioMessage | None = None
 
     def clamp_inplace(self) -> None:
@@ -129,6 +130,17 @@ class CockpitActuatorBus:
         v = self.nav_freq_mhz
         self.nav_freq_mhz = 108.00 if v < 108.00 else (117.95 if v > 117.95 else float(v))
         self.obs_deg = float(self.obs_deg) % 360.0
+        sq = int(self.squawk_code)
+        if sq < 0 or sq > 7777:
+            sq = 1200
+        else:
+            # Ensure each Mode A/C decimal digit is in octal range 0..7
+            d0 = min(7, sq % 10)
+            d1 = min(7, (sq // 10) % 10)
+            d2 = min(7, (sq // 100) % 10)
+            d3 = min(7, (sq // 1000) % 10)
+            sq = d3 * 1000 + d2 * 100 + d1 * 10 + d0
+        self.squawk_code = sq
         f = self.flaps_detent_deg
         if f != 0 and f != 10 and f != 20 and f != 30:
             # Snap to nearest mechanical flap detent
@@ -156,6 +168,7 @@ class CockpitActuatorBus:
             strobe_lights=False,
             taxi_light=False,
             landing_light=False,
+            squawk_code=1200,
         )
 
 

@@ -130,6 +130,19 @@ class PilotBlackboard:
     gross_weight_lbs: float = 1920.0
     cg_x_in: float = 42.41
 
+    # Phase 11 Multi-Sector TRACON ATC, Radar Vectors, Explicit Taxi & FAR 91.113 Traffic (zero-cheat)
+    active_tracon_sector: str = ""
+    radar_vectors_active: bool = False
+    vector_heading_mag_deg: float | None = None
+    vector_alt_msl_ft: float | None = None
+    assigned_taxi_route: list[str] = field(default_factory=list)
+    traffic_alert_level: str = "NONE"  # "NONE" | "PROXIMITY" | "TA" | "RA"
+    traffic_threat_callsign: str = ""
+    traffic_cpa_nm: float | None = None
+    traffic_cpa_time_s: float | None = None
+    traffic_avoidance_active: bool = False
+    ground_traffic_yield_active: bool = False
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)
