@@ -18,7 +18,6 @@ from leftseat.core.geo import (
     KT_TO_MPS,
     MPS_TO_KT,
     bearing_deg,
-    distance_m,
     enu_to_latlon,
     heading_diff_deg,
     heading_to_unit_en,

@@ -32,7 +32,6 @@ from leftseat.core.geo import (
     latlon_to_enu_m,
     wrap_360,
 )
-from leftseat.core.nav import M_PER_NM
 from leftseat.core.procedures import (
     ApproachFix,
     ApproachType,

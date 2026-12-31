@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 from leftseat.core.geo import enu_to_latlon, heading_to_unit_en
 from leftseat.pilot.executive.bt import Status
 from leftseat.pilot.executive.flight_mission import GateToGatePilot
