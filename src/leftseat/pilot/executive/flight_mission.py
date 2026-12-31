@@ -2137,8 +2137,15 @@ class GateToGatePilot:
         self._ua_elapsed_s = 0.0
         self._ua_pre_phase = ""
 
+        route_dist_m = distance_m(
+            airport.ref_lat_deg,
+            airport.ref_lon_deg,
+            self.destination_airport.ref_lat_deg,
+            self.destination_airport.ref_lon_deg,
+        )
+        xc_min_timeout_s = max(2600.0, route_dist_m / 24.0 + 1800.0)
         effective_timeout = (
-            max(mission_timeout_s, 2600.0) if self.flight_plan.is_cross_country else mission_timeout_s
+            max(mission_timeout_s, xc_min_timeout_s) if self.flight_plan.is_cross_country else mission_timeout_s
         )
         self._dst_rwy_id = dst_rwy_id
         self._destination_parking_id = destination_parking_id

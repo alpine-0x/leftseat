@@ -67,6 +67,7 @@ function InstancedBatch({
 
   return (
     <instancedMesh
+      key={items.length}
       ref={meshRef}
       args={[geometry, material, items.length]}
       castShadow={castShadow}

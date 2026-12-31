@@ -701,7 +701,7 @@ def build_norcal_terrain_grid(
 
     # 3. East Bay Hills, Diablo Range & North Bay Coast Ranges
     elev += _ridge(37.90, -122.20, 37.30, -121.65, width_deg=0.085, amp=1650.0)
-    elev += _gauss_peak(37.8816, -121.9142, 0.06, 0.06, 2500.0)  # Mt. Diablo (>3,500 ft)
+    elev += _gauss_peak(37.8816, -121.9142, 0.06, 0.06, 3550.0)  # Mt. Diablo (>3,500 ft)
     elev += _gauss_peak(37.34, -121.64, 0.09, 0.09, 2650.0)  # Mt. Hamilton
     elev += _ridge(37.58, -121.62, 36.80, -121.20, width_deg=0.14, amp=1850.0)
     elev += _ridge(38.80, -122.65, 38.00, -122.55, width_deg=0.10, amp=1450.0)
@@ -720,7 +720,8 @@ def build_norcal_terrain_grid(
         _ridge(37.85, -122.37, 37.45, -122.07, width_deg=0.055, amp=1.0),
         _ridge(38.08, -122.40, 38.06, -122.00, width_deg=0.045, amp=1.0),
     )
-    elev *= 1.0 - np.clip(bay_mask * 1.15, 0.0, 1.0)
+    elev *= 1.0 - np.clip(bay_mask * 1.45, 0.0, 1.0)
+    elev[bay_mask >= 0.70] = 0.0
 
     # 7. Carve Valleys (Livermore, Santa Clara, Central Valley / Delta, Reno Basin)
     lv_valley = _gauss_peak(37.69, -121.82, 0.045, 0.075, 1.0)
@@ -796,16 +797,16 @@ def build_norcal_terrain_grid(
     for ap_lat, ap_lon, ap_elev in (airport_flattening or default_pads):
         dist_deg = np.hypot(LAT - ap_lat, (LON - ap_lon) * math.cos(math.radians(ap_lat)))
         blend = np.where(
-            dist_deg <= 0.018,
+            dist_deg <= 0.025,
             1.0,
             np.where(
-                dist_deg >= 0.038,
+                dist_deg >= 0.048,
                 0.0,
-                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.018) / (0.038 - 0.018))),
+                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.025) / (0.048 - 0.025))),
             ),
         )
         elev = elev * (1.0 - blend) + ap_elev * blend
-        water_mask[dist_deg <= 0.016] = 0
+        water_mask[dist_deg <= 0.022] = 0
 
     grid = TerrainGrid(
         lat_min_deg=lat_min,

@@ -65,6 +65,74 @@ export function isPatchCellWater(
   return elev <= 0.5;
 }
 
+/** Bilinearly sample terrain elevation (ft MSL) from a `TerrainPatchData` at `(latDeg, lonDeg)`. */
+export function samplePatchElevationFt(
+  patch: TerrainPatchData,
+  latDeg: number,
+  lonDeg: number
+): number {
+  const nLat = patch.n_lat;
+  const nLon = patch.n_lon;
+  if (nLat < 2 || nLon < 2) {
+    return patch.elev_ft[0]?.[0] ?? 0;
+  }
+  const latSpan = patch.lat_max_deg - patch.lat_min_deg;
+  const lonSpan = patch.lon_max_deg - patch.lon_min_deg;
+  const u =
+    latSpan > 1e-9
+      ? Math.max(0, Math.min(nLat - 1, ((latDeg - patch.lat_min_deg) / latSpan) * (nLat - 1)))
+      : 0;
+  const v =
+    lonSpan > 1e-9
+      ? Math.max(0, Math.min(nLon - 1, ((lonDeg - patch.lon_min_deg) / lonSpan) * (nLon - 1)))
+      : 0;
+  const i0 = Math.floor(u);
+  const j0 = Math.floor(v);
+  const i1 = Math.min(nLat - 1, i0 + 1);
+  const j1 = Math.min(nLon - 1, j0 + 1);
+  const fu = u - i0;
+  const fv = v - j0;
+  const z00 = patch.elev_ft[i0]?.[j0] ?? 0;
+  const z01 = patch.elev_ft[i0]?.[j1] ?? 0;
+  const z10 = patch.elev_ft[i1]?.[j0] ?? 0;
+  const z11 = patch.elev_ft[i1]?.[j1] ?? 0;
+  return (
+    z00 * (1 - fu) * (1 - fv) +
+    z01 * (1 - fu) * fv +
+    z10 * fu * (1 - fv) +
+    z11 * fu * fv
+  );
+}
+
+/**
+ * Return true if a regional terrain quad `[lat0..lat1] x [lon0..lon1]` lies strictly
+ * inside the high-resolution interior of any local LOD patch (inset by `insetCells`).
+ */
+export function isRegionalQuadCoveredByLocalPatches(
+  lat0: number,
+  lat1: number,
+  lon0: number,
+  lon1: number,
+  localPatches: TerrainPatchData[],
+  insetCells: number = 2
+): boolean {
+  for (const lp of localPatches) {
+    const dLat = (lp.lat_max_deg - lp.lat_min_deg) / Math.max(1, lp.n_lat - 1);
+    const dLon = (lp.lon_max_deg - lp.lon_min_deg) / Math.max(1, lp.n_lon - 1);
+    const padLat = dLat * insetCells;
+    const padLon = dLon * insetCells;
+    if (
+      lat0 >= lp.lat_min_deg + padLat &&
+      lat1 <= lp.lat_max_deg - padLat &&
+      lon0 >= lp.lon_min_deg + padLon &&
+      lon1 <= lp.lon_max_deg - padLon
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Water-mask and slope-aware biome RGB color in [0..1] for Phase 8 real DEM rendering.
  * Renders alpine lakes (Lake Tahoe at 6,225 ft MSL) in deep sapphire blue, Pacific/Bay in
@@ -168,7 +236,8 @@ export function selectNearestTowerEyePos(
         o.airport_icao?.toUpperCase() === nearestAp!.icao.toUpperCase()
     );
     if (tower) {
-      const cabAltFt = tower.base_elev_ft + tower.height_agl_ft + 6.0;
+      // Place camera eye cleanly above the tower cab & roof obstruction beacon (+16 ft)
+      const cabAltFt = tower.base_elev_ft + tower.height_agl_ft + 16.0;
       return geoToScenePos(tower.lat_deg, tower.lon_deg, cabAltFt, origin);
     }
     // Non-towered CTAF airport: elevated viewpoint abeam midfield ramp

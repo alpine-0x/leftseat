@@ -415,10 +415,17 @@ class StateEstimator:
         else:
             pred_alt = self._baro_alt_ft + self._baro_vs_fps * dt
             resid_baro = sensors.altimeter_ft - pred_alt
-            alpha_b = 0.085
-            beta_b = 0.0022
-            self._baro_alt_ft = pred_alt + alpha_b * resid_baro
-            self._baro_vs_fps = self._baro_vs_fps + (beta_b / dt) * resid_baro
+            # Guard against initial airborne high-elevation non-ISA pressure settlement jump (< 0.1 s)
+            if sensors.sim_time_s <= 0.10 and abs(resid_baro) > 50.0:
+                self._baro_alt_ft = sensors.altimeter_ft
+                self._baro_vs_fps = 0.0
+                if sensors.gps_valid and abs(sensors.altimeter_ft - sensors.gps_alt_msl_ft) < 300.0:
+                    self._baro_gps_bias_ft = sensors.altimeter_ft - sensors.gps_alt_msl_ft
+            else:
+                alpha_b = 0.085
+                beta_b = 0.0022
+                self._baro_alt_ft = pred_alt + alpha_b * resid_baro
+                self._baro_vs_fps = self._baro_vs_fps + (beta_b / dt) * resid_baro
 
         # Parallel 10 Hz WAAS GPS altitude alpha-beta filter & slow baro-GPS bias tracker
         baro_tracking_gps = (

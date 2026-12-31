@@ -475,3 +475,93 @@ def test_dual_lod_world_data_serialization_and_png_decoder_filters() -> None:
     png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw_rows))) + _chunk(b"IEND", b"")
     decoded = decode_png_rgb(png_bytes)
     assert np.array_equal(decoded, img)
+
+
+def test_bridge_obb_multi_cell_collision_offline_dem_and_non_isa_airborne_reset(tmp_path: Path) -> None:
+    """Regression tests for multi-cell bridge OBB lookup, offline DEM fallback & non-ISA airborne reset."""
+    world = WorldModel.norcal("KSFO")
+    obs_cat = world.obstacles
+
+    # 1. Every long Bay bridge span must be detected across spatial grid cell boundaries
+    #    (specifically BRG_SMH_SPAN west half crossing lon = -122.25 deg!).
+    for oid in ("BRG_SMH_SPAN", "BRG_GG_DECK", "BRG_DUMBARTON"):
+        obs = next(o for o in obs_cat.obstacles if o.id == oid)
+        ue, un = heading_to_unit_en(obs.heading_true_deg)
+        for sign in (-1.0, 1.0):
+            d = sign * obs.depth_m * 0.42
+            lat, lon = enu_to_latlon(d * ue, d * un, obs.lat_deg, obs.lon_deg)
+            near = obs_cat.obstacles_near(lat, lon, radius_m=150.0)
+            assert any(o.id == oid for o in near), f"{oid} missed at sign={sign:+.0f} ({lat:.5f},{lon:.5f})"
+            ex = CheckrideExaminer(
+                airport=world.airports["KSFO"],
+                target_runway_id="28L",
+                require_gate_to_gate=False,
+                terrain=world.terrain,
+                obstacles=obs_cat,
+            )
+            ex.update(
+                SimTruthState(
+                    sim_time_s=5.0,
+                    lat_deg=lat,
+                    lon_deg=lon,
+                    alt_msl_ft=obs.base_elev_ft + obs.height_agl_ft * 0.5,
+                    alt_agl_ft=obs.height_agl_ft * 0.5,
+                    weight_on_wheels=False,
+                    ias_true_kt=90.0,
+                ),
+                CockpitActuatorBus.cold_and_dark(),
+                0.1,
+                pilot_phase="CruiseNavigation",
+            )
+            assert any(v.code == "OBSTACLE_COLLISION" for v in ex.finalize().violations), f"{oid} missed by examiner!"
+
+    # 2. Exact OBB segment intersection: flying 600 m west of 28 m-wide Golden Gate Bridge
+    #    must NOT falsely intersect BRG_GG_DECK, while crossing directly through it MUST hit.
+    gg = next(o for o in obs_cat.obstacles if o.id == "BRG_GG_DECK")
+    ue, un = heading_to_unit_en(gg.heading_true_deg)
+    re, rn = un, -ue
+    lat1, lon1 = enu_to_latlon(-1500.0 * ue - 600.0 * re, -1500.0 * un - 600.0 * rn, gg.lat_deg, gg.lon_deg)
+    lat2, lon2 = enu_to_latlon(+1500.0 * ue - 600.0 * re, +1500.0 * un - 600.0 * rn, gg.lat_deg, gg.lon_deg)
+    assert all(o.id != "BRG_GG_DECK" for o, _ in obs_cat.obstacles_along_segment(lat1, lon1, lat2, lon2, 45.0))
+
+    lat3, lon3 = enu_to_latlon(-600.0 * re, -600.0 * rn, gg.lat_deg, gg.lon_deg)
+    lat4, lon4 = enu_to_latlon(+600.0 * re, +600.0 * rn, gg.lat_deg, gg.lon_deg)
+    cross_hits = obs_cat.obstacles_along_segment(lat3, lon3, lat4, lon4, 45.0)
+    assert any(o.id == "BRG_GG_DECK" and 500.0 <= al <= 600.0 for o, al in cross_hits)
+
+    # 3. Zero airport obstacle conflicts against any runway or taxiway across all 23 airports
+    for icao, ap in world.airports.items():
+        for obs in obs_cat.obstacles:
+            if obs.airport_icao != icao:
+                continue
+            twy_d, _ = ap.nearest_taxiway_distance_m(obs.lat_deg, obs.lon_deg, include_runway=True)
+            assert twy_d >= 0.5 * min(obs.width_m, obs.depth_m) + 12.0, f"{obs.id} too close to taxiway ({twy_d:.1f}m)"
+
+    # 4. Offline DEM builder produces valid airport pads & water masks for all 23 airports
+    from build_norcal_dem import build_and_save_norcal_dem
+
+    offline_grid = build_and_save_norcal_dem(out_dir=tmp_path, offline=True)
+    for icao, ap in world.airports.items():
+        z_ap = offline_grid.elevation_ft(ap.ref_lat_deg, ap.ref_lon_deg)
+        assert abs(z_ap - ap.elevation_ft) < 2.0, f"Offline DEM pad error at {icao}: {z_ap:.1f} vs {ap.elevation_ft:.1f}"
+        assert not offline_grid.is_water(ap.ref_lat_deg, ap.ref_lon_deg), f"Offline DEM marked {icao} water"
+    assert offline_grid.is_water(37.68, -122.28) is True  # SF Bay
+    assert offline_grid.is_water(39.09, -120.04) is True  # Lake Tahoe
+    assert offline_grid.elevation_ft(37.8816, -121.9142) > 3500.0  # Mt. Diablo
+
+    # 5. Non-ISA airborne reset at high elevation (KGOO 3,152 ft, 18 C) does not spike StateEstimator VSI
+    #    or false-trigger static-port blockage on a healthy static port!
+    from leftseat.pilot.estimator import StateEstimator
+    from leftseat.sim.simulation import C172PSimulation
+
+    w_hot = WorldModel.norcal("KGOO", oat_c=18.0, seed=820)
+    kgoo = w_hot.airports["KGOO"]
+    sim_hot = C172PSimulation(world=w_hot, seed=820, noise_scale=0.0)
+    s0 = sim_hot.reset_airborne(kgoo.ref_lat_deg, kgoo.ref_lon_deg, 4600.0, 86.0, 250.0, throttle=0.65)
+    est_hot = StateEstimator(airport=kgoo)
+    est_hot.update(s0, sim_hot.pilot_dt)
+    for _ in range(30):
+        s_step = sim_hot.step_pilot_cycle(sim_hot.actuators)
+        st_hot = est_hot.update(s_step, sim_hot.pilot_dt)
+    assert abs(st_hot.vsi_fpm) < 600.0, f"Non-ISA airborne reset spiked estimator VSI: {st_hot.vsi_fpm:.1f} fpm"
+    assert st_hot.static_port_blocked is False

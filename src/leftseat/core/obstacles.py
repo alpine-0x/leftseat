@@ -19,8 +19,6 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_to_unit_en,
     latlon_to_enu_m,
-    project_onto_segment_m,
-    wrap_360,
 )
 
 if TYPE_CHECKING:
@@ -96,8 +94,22 @@ class ObstacleCatalog:
         self._buckets: dict[tuple[int, int], list[VerticalObstacle]] = {}
         self._by_airport: dict[str, list[VerticalObstacle]] = {}
         for obs in self.obstacles:
-            key = self._cell_key(obs.lat_deg, obs.lon_deg)
-            self._buckets.setdefault(key, []).append(obs)
+            ue, un = heading_to_unit_en(obs.heading_true_deg)
+            re, rn = un, -ue
+            hw = 0.5 * obs.width_m
+            hd = 0.5 * obs.depth_m
+            half_e_m = abs(hw * re) + abs(hd * ue)
+            half_n_m = abs(hw * rn) + abs(hd * un)
+            pad_lat = half_n_m / 110500.0
+            cos_lat = max(0.2, math.cos(math.radians(obs.lat_deg)))
+            pad_lon = half_e_m / (111320.0 * cos_lat)
+            ci0 = int(math.floor((obs.lat_deg - pad_lat) / self._cell_deg))
+            ci1 = int(math.floor((obs.lat_deg + pad_lat) / self._cell_deg))
+            cj0 = int(math.floor((obs.lon_deg - pad_lon) / self._cell_deg))
+            cj1 = int(math.floor((obs.lon_deg + pad_lon) / self._cell_deg))
+            for ci in range(ci0, ci1 + 1):
+                for cj in range(cj0, cj1 + 1):
+                    self._buckets.setdefault((ci, cj), []).append(obs)
             if obs.airport_icao:
                 self._by_airport.setdefault(obs.airport_icao.upper(), []).append(obs)
 
@@ -128,15 +140,25 @@ class ObstacleCatalog:
         cj1 = int(math.floor((lon_deg + pad_lon) / self._cell_deg))
 
         out: list[VerticalObstacle] = []
+        seen: set[str] = set()
         for ci in range(ci0, ci1 + 1):
             for cj in range(cj0, cj1 + 1):
                 bucket = self._buckets.get((ci, cj))
                 if not bucket:
                     continue
                 for obs in bucket:
-                    # Include obstacle half-footprint in distance allowance for large spans/bridges
-                    eff_r = radius_m + 0.5 * math.hypot(obs.width_m, obs.depth_m)
-                    if distance_m(lat_deg, lon_deg, obs.lat_deg, obs.lon_deg) <= eff_r:
+                    if obs.id in seen:
+                        continue
+                    seen.add(obs.id)
+                    # Exact distance from query point to obstacle's oriented 2D bounding box
+                    e_o, n_o = latlon_to_enu_m(lat_deg, lon_deg, obs.lat_deg, obs.lon_deg)
+                    ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
+                    re_o, rn_o = un_o, -ue_o
+                    along_o = e_o * ue_o + n_o * un_o
+                    cross_o = e_o * re_o + n_o * rn_o
+                    dx_m = max(0.0, abs(cross_o) - 0.5 * obs.width_m)
+                    dy_m = max(0.0, abs(along_o) - 0.5 * obs.depth_m)
+                    if math.hypot(dx_m, dy_m) <= radius_m:
                         out.append(obs)
         return out
 
@@ -148,37 +170,67 @@ class ObstacleCatalog:
         lon2_deg: float,
         corridor_half_width_m: float = 120.0,
     ) -> list[tuple[VerticalObstacle, float]]:
-        """Return `(obstacle, along_m)` for all obstacles intersecting a corridor along a segment."""
+        """Return `(obstacle, along_m)` for all obstacles whose OBB intersects the segment corridor."""
         if not self.obstacles:
             return []
         seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg)
         if seg_dist_m < 1.0:
             return [(o, 0.0) for o in self.obstacles_near(lat1_deg, lon1_deg, corridor_half_width_m)]
 
-        pad_lat = (corridor_half_width_m + 400.0) / 110500.0
+        pad_lat = (corridor_half_width_m + 50.0) / 110500.0
         mid_lat = 0.5 * (lat1_deg + lat2_deg)
         cos_lat = max(0.2, math.cos(math.radians(mid_lat)))
-        pad_lon = (corridor_half_width_m + 400.0) / (111320.0 * cos_lat)
+        pad_lon = (corridor_half_width_m + 50.0) / (111320.0 * cos_lat)
 
         ci0 = int(math.floor((min(lat1_deg, lat2_deg) - pad_lat) / self._cell_deg))
         ci1 = int(math.floor((max(lat1_deg, lat2_deg) + pad_lat) / self._cell_deg))
         cj0 = int(math.floor((min(lon1_deg, lon2_deg) - pad_lon) / self._cell_deg))
         cj1 = int(math.floor((max(lon1_deg, lon2_deg) + pad_lon) / self._cell_deg))
 
-        e2, n2 = latlon_to_enu_m(lat2_deg, lon2_deg, lat1_deg, lon1_deg)
         out: list[tuple[VerticalObstacle, float]] = []
+        seen: set[str] = set()
         for ci in range(ci0, ci1 + 1):
             for cj in range(cj0, cj1 + 1):
                 bucket = self._buckets.get((ci, cj))
                 if not bucket:
                     continue
                 for obs in bucket:
-                    oe, on = latlon_to_enu_m(obs.lat_deg, obs.lon_deg, lat1_deg, lon1_deg)
-                    along_m, cross_m, _, _ = project_onto_segment_m(oe, on, 0.0, 0.0, e2, n2)
-                    obs_rad = 0.5 * math.hypot(obs.width_m, obs.depth_m)
-                    if -obs_rad <= along_m <= seg_dist_m + obs_rad:
-                        if abs(cross_m) <= corridor_half_width_m + obs_rad:
-                            out.append((obs, max(0.0, min(seg_dist_m, along_m))))
+                    if obs.id in seen:
+                        continue
+                    seen.add(obs.id)
+                    # Exact 2D segment-vs-OBB slab intersection in obstacle's local (cross, along) frame
+                    p1_e, p1_n = latlon_to_enu_m(lat1_deg, lon1_deg, obs.lat_deg, obs.lon_deg)
+                    p2_e, p2_n = latlon_to_enu_m(lat2_deg, lon2_deg, obs.lat_deg, obs.lon_deg)
+                    ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
+                    re_o, rn_o = un_o, -ue_o
+                    x1 = p1_e * re_o + p1_n * rn_o
+                    y1 = p1_e * ue_o + p1_n * un_o
+                    x2 = p2_e * re_o + p2_n * rn_o
+                    y2 = p2_e * ue_o + p2_n * un_o
+                    hx = 0.5 * obs.width_m + corridor_half_width_m
+                    hy = 0.5 * obs.depth_m + corridor_half_width_m
+
+                    t0, t1 = 0.0, 1.0
+                    hit = True
+                    for p0, dp, h in ((x1, x2 - x1, hx), (y1, y2 - y1, hy)):
+                        if abs(dp) < 1e-9:
+                            if abs(p0) > h:
+                                hit = False
+                                break
+                        else:
+                            ta = (-h - p0) / dp
+                            tb = (h - p0) / dp
+                            if ta > tb:
+                                ta, tb = tb, ta
+                            if ta > t0:
+                                t0 = ta
+                            if tb < t1:
+                                t1 = tb
+                            if t0 > t1:
+                                hit = False
+                                break
+                    if hit:
+                        out.append((obs, max(0.0, min(seg_dist_m, t0 * seg_dist_m))))
         return out
 
     def max_departure_obstacle_agl_ft(
@@ -287,10 +339,10 @@ def build_norcal_obstacles(
                 )
             )
 
-        # FBO / Passenger Terminal behind PARK_1 apron (55 m behind parking spot)
+        # FBO / Passenger Terminal behind PARK_1 apron (long axis parallel to runway/apron)
         term_h = 42.0 if ap.frequencies.airspace_class.upper() in ("B", "C") else 28.0
-        term_w = 54.0 if ap.frequencies.airspace_class.upper() in ("B", "C") else 34.0
-        term_d = 26.0 if ap.frequencies.airspace_class.upper() in ("B", "C") else 20.0
+        term_w = 26.0 if ap.frequencies.airspace_class.upper() in ("B", "C") else 20.0
+        term_d = 54.0 if ap.frequencies.airspace_class.upper() in ("B", "C") else 34.0
         term_lat, term_lon = _ap_pt(ramp_along, ramp_cross + s * 56.0)
         obs_list.append(
             VerticalObstacle(
@@ -321,8 +373,8 @@ def build_norcal_obstacles(
                     lon_deg=h_lon,
                     base_elev_ft=base_ft,
                     height_agl_ft=26.0 + 4.0 * (h_idx % 2),
-                    width_m=32.0,
-                    depth_m=22.0,
+                    width_m=22.0,
+                    depth_m=32.0,
                     heading_true_deg=hdg_a,
                     lit_beacon=False,
                     airport_icao=icao,

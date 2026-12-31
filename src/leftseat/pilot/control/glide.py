@@ -534,8 +534,14 @@ class DeadStickGlideController:
             actuators.elevator = 0.0
         actuators.aileron = 0.0
 
-        hdg_err = heading_diff_deg(target.heading_true_deg, est.heading_true_deg)
-        actuators.rudder = max(-0.65, min(0.65, 0.055 * hdg_err - 0.03 * est.yaw_rate_dps))
+        if target.site_type == "RUNWAY" and est.valid_position:
+            _, cross_m, _, _ = self._site_local_frame(est.lat_deg, est.lon_deg, target)
+            v_mps = max(4.0, est.groundspeed_mps)
+            ct_corr_deg = max(-14.0, min(14.0, math.degrees(math.atan2(0.55 * cross_m, v_mps + 4.0))))
+        else:
+            ct_corr_deg = 0.0
+        hdg_err = heading_diff_deg(target.heading_true_deg, est.heading_true_deg) - ct_corr_deg
+        actuators.rudder = max(-0.65, min(0.65, 0.065 * hdg_err - 0.035 * est.yaw_rate_dps))
 
         # Determine if stopped using GPS groundspeed (when avionics on) OR mechanical pitot ASI + timer
         spd_low = (

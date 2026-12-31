@@ -7,6 +7,8 @@ import {
   geoToScenePos,
   groupObstaclesByKind,
   isPatchCellWater,
+  isRegionalQuadCoveredByLocalPatches,
+  samplePatchElevationFt,
   selectNearestTowerEyePos,
   terrainVertexColor,
 } from "./geo3d";
@@ -157,10 +159,10 @@ describe("geo3d coordinate and attitude transforms", () => {
       },
     ];
 
-    // Aircraft near KSFO -> snaps to KSFO Control Tower cab (~209 ft MSL)
+    // Aircraft near KSFO -> snaps above KSFO Control Tower cab & beacon (~219 ft MSL)
     const sfoAc = geoToScenePos(37.62, -122.375, 500, origin);
     const sfoEye = selectNearestTowerEyePos(sfoAc, airports, obstacles, origin, 4);
-    expect(sfoEye[1]).toBeCloseTo((13 + 190 + 6) * M_PER_FT, 1);
+    expect(sfoEye[1]).toBeCloseTo((13 + 190 + 16) * M_PER_FT, 1);
 
     // Aircraft near non-towered KTVL -> uses elevated CTAF viewpoint above 6,268 ft MSL
     const tvlAc = geoToScenePos(38.895, -119.995, 7000, origin);
@@ -170,5 +172,37 @@ describe("geo3d coordinate and attitude transforms", () => {
     const grouped = groupObstaclesByKind(obstacles);
     expect(grouped.TOWER.length).toBe(1);
     expect(grouped.SKYSCRAPER.length).toBe(1);
+  });
+
+  it("samples Dual-LOD patch elevation bilinearly and masks covered regional quads to prevent valley burial", () => {
+    const localKtvl: TerrainPatchData = {
+      id: "local_ktvl",
+      lod: "local",
+      lat_min_deg: 38.75,
+      lat_max_deg: 39.03,
+      lon_min_deg: -120.16,
+      lon_max_deg: -119.84,
+      n_lat: 11,
+      n_lon: 11,
+      elev_ft: Array.from({ length: 11 }, (_, r) =>
+        Array.from({ length: 11 }, (_, c) => 6000 + r * 20 + c * 10)
+      ),
+    };
+
+    // Exact midpoint bilinear interpolation: r=5, c=5 -> 6000 + 100 + 50 = 6150 ft
+    expect(samplePatchElevationFt(localKtvl, 38.89, -120.0)).toBeCloseTo(6150, 3);
+
+    // Coarse regional quad strictly inside local_ktvl interior -> MUST be masked out!
+    expect(
+      isRegionalQuadCoveredByLocalPatches(38.84, 38.87, -120.02, -119.98, [localKtvl], 2)
+    ).toBe(true);
+
+    // Coarse regional quad straddling the outer border or outside -> MUST NOT be masked out!
+    expect(
+      isRegionalQuadCoveredByLocalPatches(38.74, 38.78, -120.02, -119.98, [localKtvl], 2)
+    ).toBe(false);
+    expect(
+      isRegionalQuadCoveredByLocalPatches(37.45, 37.48, -122.15, -122.10, [localKtvl], 2)
+    ).toBe(false);
   });
 });
