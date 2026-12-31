@@ -42,6 +42,11 @@ EXPECTED_REPLAY_IDS = {
     # Phase 8 (2)
     "sierra_crossing_kpvf_to_ktvl",
     "tahoe_alpine_water_ditching",
+    # Phase 9 (4)
+    "echo_summit_pass_right_teardrop",
+    "ktvl_rnav_lpv_to_lnav_downgrade",
+    "kccr_gps_denied_vor_dme_19r",
+    "khaf_rnav_missed_approach_hold",
 }
 
 LEGACY_4_REPLAY_IDS = {

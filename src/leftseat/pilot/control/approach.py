@@ -253,6 +253,7 @@ class ApproachAndLandingController:
         else:
             self._windshear_s = 0.0
 
+        hat_ft = est.alt_msl_ft - self.thr.elevation_ft
         # Balked-Landing / Gust-Aborted Final Guards (allow_go_around=True)
         w_cross_kt = abs(est.wind_east_mps * self._re + est.wind_north_mps * self._rn) * MPS_TO_KT
         if allow_go_around and self._subphase in ("FINAL", "FLARE") and not est.weight_on_wheels:
@@ -262,7 +263,7 @@ class ApproachAndLandingController:
                 self.trigger_go_around("LONG_FLOAT_BALKED_LANDING")
                 return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
 
-            if 25.0 <= est.wheel_agl_ft <= 200.0:
+            if 25.0 <= est.wheel_agl_ft <= 200.0 and hat_ft <= 260.0:
                 if w_cross_kt > 17.5:
                     self._xwind_limit_s += dt
                     if self._xwind_limit_s >= 0.40:
@@ -289,9 +290,9 @@ class ApproachAndLandingController:
                 else:
                     self._flare_balloon_s = max(0.0, self._flare_balloon_s - 2.0 * dt)
 
-        # Stabilized Approach Gate at 200 ft AGL
+        # Stabilized Approach Gate at 200 ft AGL (and within 260 ft HAT so rising distant terrain doesn't prematurely trip base-to-final)
         if allow_go_around and self._subphase == "FINAL":
-            if (not self._gate_checked) and est.wheel_agl_ft <= self.STABILIZED_GATE_AGL_FT:
+            if (not self._gate_checked) and est.wheel_agl_ft <= self.STABILIZED_GATE_AGL_FT and hat_ft <= 260.0:
                 self._gate_checked = True
                 ok, reason = self.check_stabilized_gate(est, cross_m, gs_err_ft, adsb_targets)
                 if (
@@ -469,11 +470,16 @@ class ApproachAndLandingController:
 
         v_cross_cmd = max(-3.5, min(3.5, -0.44 * cross_m))
         v_cross_err = v_cross_cmd - cross_vel_mps
-        self._decrab_bank_int = max(
-            -4.2,
-            min(4.2, self._decrab_bank_int + 0.42 * v_cross_err * dt * max(0.35, blend)),
-        )
-        bank_cmd_deg = ff_bank_deg + 2.0 * v_cross_err + self._decrab_bank_int
+        if est.gps_valid:
+            self._decrab_bank_int = max(
+                -4.2,
+                min(4.2, self._decrab_bank_int + 0.42 * v_cross_err * dt * max(0.35, blend)),
+            )
+            bank_cmd_deg = ff_bank_deg + 2.0 * v_cross_err + self._decrab_bank_int
+        else:
+            # GPS-denied flare: hold calibrated feed-forward upwind wing-low bank without
+            # feeding unobservable DR sideslip velocity error back into bank.
+            bank_cmd_deg = ff_bank_deg
         bank_cmd_deg = max(-max_ss_bank, min(max_ss_bank, bank_cmd_deg))
 
         # 2. Rudder focuses 100% on aligning fuselage nose with runway heading (crab -> 0 deg)

@@ -210,11 +210,17 @@ EXPECTED_24_SCENARIOS = {
     "ktvl_tahoe_offshore_ditch",
     "ridge_shadow_efato_kgoo",
     "ksjc_downtown_skyline_ils",
+    # Phase 9 (5)
+    "echo_summit_pass_astar_xc",
+    "bravo_denied_and_restricted_astar",
+    "ktvl_rnav_lpv_18_mountain_imc",
+    "kccr_vor_dme_19r_gps_denied",
+    "khaf_rnav_missed_approach_hold",
 }
 
 
 def test_all_24_scenarios_load_step_and_serialize_cleanly() -> None:
-    """Every one of the 24 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
+    """Every one of the 29 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
     assert set(SCENARIOS.keys()) == EXPECTED_24_SCENARIOS
 
     app = create_app(initial_scenario="airborne_bay_cruise", auto_run=False)

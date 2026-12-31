@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, Sky } from "@react-three/drei";
 import * as THREE from "three";
@@ -10,6 +10,7 @@ import type {
   WorldData,
 } from "../types/telemetry";
 import { AirportsLayer } from "./AirportsLayer";
+import { AirspaceLayer } from "./AirspaceLayer";
 import { BuildingsAndObstaclesLayer } from "./BuildingsAndObstaclesLayer";
 import { C172AircraftModel } from "./C172AircraftModel";
 import { TerrainMesh } from "./TerrainMesh";
@@ -115,6 +116,7 @@ function CameraRig({
 }
 
 export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps) {
+  const [showAirspace, setShowAirspace] = useState(true);
   const origin: GeoOrigin = useMemo(
     () =>
       world?.origin ?? {
@@ -173,6 +175,10 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           <BuildingsAndObstaclesLayer obstacles={world.obstacles} origin={origin} />
         )}
 
+        {world?.airspace && world.airspace.length > 0 && (
+          <AirspaceLayer shelves={world.airspace} origin={origin} visible={showAirspace} />
+        )}
+
         {frame && (
           <C172AircraftModel
             position={aircraftPos}
@@ -196,6 +202,9 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
           aircraftAltAglFt={frame?.alt_agl_ft ?? 0}
           engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
+          procedure={world?.procedure ?? null}
+          holdingActive={Boolean(frame?.pilot.holding_active)}
+          missedHoldActive={Boolean(frame?.pilot.missed_approach_hold_active)}
         />
 
         <WeatherAndTraffic
@@ -240,6 +249,26 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           <span>
             WND <strong>{Math.round(frame.wind_from_deg).toString().padStart(3, "0")}°/{Math.round(frame.wind_speed_kt)}kt</strong>
           </span>
+          {world?.airspace && world.airspace.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAirspace((v) => !v)}
+              title="Toggle 3D Class B / Class C / Restricted airspace volumes"
+              style={{
+                background: showAirspace ? "rgba(37, 99, 235, 0.35)" : "rgba(30, 41, 59, 0.65)",
+                border: showAirspace ? "1px solid #60a5fa" : "1px solid #475569",
+                color: showAirspace ? "#dbeafe" : "#94a3b8",
+                borderRadius: 4,
+                padding: "1px 6px",
+                fontSize: "10px",
+                fontFamily: "monospace",
+                cursor: "pointer",
+                pointerEvents: "auto",
+              }}
+            >
+              3D AIRSPACE {showAirspace ? "ON" : "OFF"}
+            </button>
+          )}
           {frame.pilot.unusual_attitude_recovery_active && (
             <span className="hud-alert">UPSET RECOVERY ACTIVE</span>
           )}

@@ -159,6 +159,15 @@ class C172PSimulation:
         self._last_radio_rx = radio_rx
 
         nav_kwargs: dict[str, object] = {}
+        if self.world is not None:
+            nav_kwargs["runway_in_sight"] = self.world.compute_runway_in_sight(
+                lat_deg=self.truth.lat_deg,
+                lon_deg=self.truth.lon_deg,
+                alt_msl_ft=self.truth.alt_msl_ft,
+                heading_true_deg=self.truth.heading_true_deg,
+                env=self.env,
+                weight_on_wheels=self.truth.weight_on_wheels,
+            )
         if avionics_powered and self.world is not None:
             ils_rd, vor_rd = self.world.sample_nav_aids(
                 lat_deg=self.truth.lat_deg,
@@ -167,19 +176,21 @@ class C172PSimulation:
                 nav_freq_mhz=self.actuators.nav_freq_mhz,
                 obs_deg=self.actuators.obs_deg,
             )
-            nav_kwargs = {
-                "ils_valid": ils_rd.valid,
-                "ils_gs_valid": ils_rd.gs_valid,
-                "ils_ident": ils_rd.ident,
-                "ils_loc_dots": ils_rd.loc_dots,
-                "ils_gs_dots": ils_rd.gs_dots,
-                "vor_valid": vor_rd.valid,
-                "vor_ident": vor_rd.ident,
-                "vor_radial_deg": vor_rd.radial_mag_deg,
-                "vor_cdi_dots": vor_rd.cdi_dots,
-                "vor_to_from": vor_rd.to_from,
-                "dme_nm": vor_rd.dme_nm,
-            }
+            nav_kwargs.update(
+                {
+                    "ils_valid": ils_rd.valid,
+                    "ils_gs_valid": ils_rd.gs_valid,
+                    "ils_ident": ils_rd.ident,
+                    "ils_loc_dots": ils_rd.loc_dots,
+                    "ils_gs_dots": ils_rd.gs_dots,
+                    "vor_valid": vor_rd.valid,
+                    "vor_ident": vor_rd.ident,
+                    "vor_radial_deg": vor_rd.radial_mag_deg,
+                    "vor_cdi_dots": vor_rd.cdi_dots,
+                    "vor_to_from": vor_rd.to_from,
+                    "dme_nm": vor_rd.dme_nm,
+                }
+            )
         return all_adsb, radio_rx, nav_kwargs
 
     def _effective_trim_override(self) -> float | None:

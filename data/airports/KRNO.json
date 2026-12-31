@@ -48,7 +48,8 @@
           "gs_lon_deg": -119.76705344,
           "gs_elev_ft": 4415.0,
           "range_nm": 18.0
-        }
+        },
+        "traffic_pattern": "LEFT"
       },
       "end_b": {
         "id": "35L",
@@ -65,7 +66,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       }
     },
     {
@@ -88,7 +90,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "RIGHT"
       },
       "end_b": {
         "id": "35R",
@@ -105,7 +108,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       }
     }
   ],

@@ -416,10 +416,14 @@ class AtcEngine:
         world: WorldModel,
         traffic: TrafficManager | None = None,
         player_callsign: str = "N172LS",
+        deny_bravo_transition: bool = False,
+        hold_next_arrival_circuits: int = 0,
     ) -> None:
         self.world = world
         self.traffic = traffic if traffic is not None else TrafficManager()
         self.player_callsign = player_callsign
+        self.deny_bravo_transition = bool(deny_bravo_transition)
+        self.hold_next_arrival_circuits = max(0, int(hold_next_arrival_circuits))
 
         self._msg_seq = 1
         self._last_tx_msg_id = -1
@@ -436,6 +440,21 @@ class AtcEngine:
         self._extending_downwind_freq: float = 0.0
         self._landing_cleared_keys: set[tuple[str, str]] = set()
         self._last_go_around_t: float = -100.0
+
+        # Phase 9: Airspace clearances & holding instructions
+        self.bravo_cleared_icaos: set[str] = set()
+        self.charlie_comms_icaos: set[str] = set()
+        self._pending_hold_circuits: int = 0
+        self._pending_hold_proc_id: str = ""
+        self._pending_hold_fix: str = ""
+        self._pending_hold_airport: str = ""
+        self._pending_hold_rwy: str = ""
+
+    def has_bravo_clearance(self, icao: str) -> bool:
+        return icao.upper() in self.bravo_cleared_icaos
+
+    def has_charlie_comms(self, icao: str) -> bool:
+        return icao.upper() in self.charlie_comms_icaos
 
     def _next_id(self) -> int:
         self._msg_seq += 1
@@ -664,6 +683,10 @@ class AtcEngine:
         if fac == RadioFacility.CTAF:
             return
 
+        # Record two-way radio communications with Class C facilities (satisfies FAR 91.130)
+        if ap.frequencies.airspace_class.upper() == "C":
+            self.charlie_comms_icaos.add(ap.icao.upper())
+
         if fac == RadioFacility.GROUND:
             if tx.intent == RadioIntent.REQ_TAXI:
                 self._emit(
@@ -704,14 +727,220 @@ class AtcEngine:
             return
 
         if fac == RadioFacility.APPROACH:
+            if tx.intent == RadioIntent.REQ_AIRSPACE_TRANSITION:
+                ap_cls = ap.frequencies.airspace_class.upper()
+                if ap_cls == "B":
+                    if self.deny_bravo_transition:
+                        self.bravo_cleared_icaos.discard(ap.icao.upper())
+                        self._emit(
+                            emitted,
+                            RadioMessage(
+                                sim_time_s=sim_time_s,
+                                freq_mhz=tx.freq_mhz,
+                                sender="NORCAL APPROACH",
+                                recipient=tx.sender,
+                                facility=RadioFacility.APPROACH,
+                                intent=RadioIntent.BRAVO_TRANSITION_DENIED,
+                                airport_icao=ap.icao,
+                                altimeter_inhg=metar.altimeter_inhg,
+                                phraseology=(
+                                    f"{tx.sender}, NorCal Approach, unable {ap.icao} Class Bravo transition, "
+                                    f"remain clear of Class Bravo airspace."
+                                ),
+                                msg_id=self._next_id(),
+                            ),
+                        )
+                    else:
+                        self.bravo_cleared_icaos.add(ap.icao.upper())
+                        self._emit(
+                            emitted,
+                            RadioMessage(
+                                sim_time_s=sim_time_s,
+                                freq_mhz=tx.freq_mhz,
+                                sender="NORCAL APPROACH",
+                                recipient=tx.sender,
+                                facility=RadioFacility.APPROACH,
+                                intent=RadioIntent.CLEARED_BRAVO_TRANSITION,
+                                airport_icao=ap.icao,
+                                altimeter_inhg=metar.altimeter_inhg,
+                                phraseology=(
+                                    f"{tx.sender}, NorCal Approach, cleared through the {ap.icao} Class Bravo "
+                                    f"airspace, maintain VFR, altimeter {metar.altimeter_inhg:.2f}."
+                                ),
+                                msg_id=self._next_id(),
+                            ),
+                        )
+                else:
+                    self.charlie_comms_icaos.add(ap.icao.upper())
+                    self._emit(
+                        emitted,
+                        RadioMessage(
+                            sim_time_s=sim_time_s,
+                            freq_mhz=tx.freq_mhz,
+                            sender="NORCAL APPROACH",
+                            recipient=tx.sender,
+                            facility=RadioFacility.APPROACH,
+                            intent=RadioIntent.AIRSPACE_TRANSITION_ACK,
+                            airport_icao=ap.icao,
+                            altimeter_inhg=metar.altimeter_inhg,
+                            phraseology=(
+                                f"{tx.sender}, NorCal Approach, radar contact, {ap.icao} Class Charlie "
+                                f"transition approved, altimeter {metar.altimeter_inhg:.2f}."
+                            ),
+                            msg_id=self._next_id(),
+                        ),
+                    )
+                return
+
+            if tx.intent == RadioIntent.REQ_APPROACH:
+                proc_id = tx.procedure_id or f"{ap.icao}_RNAV_{rwy_id}"
+                proc = self.world.procedures.get(proc_id)
+                if self.hold_next_arrival_circuits > 0:
+                    self._pending_hold_circuits = self.hold_next_arrival_circuits
+                    self.hold_next_arrival_circuits = 0
+                    self._pending_hold_proc_id = proc_id
+                    self._pending_hold_airport = ap.icao
+                    self._pending_hold_rwy = rwy_id
+                    hold_fix = tx.fix_name or (
+                        proc.iaf_hold.fix_name
+                        if (proc is not None and proc.iaf_hold is not None)
+                        else (proc.iaf_fixes[0].name if (proc is not None and proc.iaf_fixes) else f"{ap.icao}IAF")
+                    )
+                    hold_alt = (
+                        proc.iaf_hold.min_alt_msl_ft
+                        if (proc is not None and proc.iaf_hold is not None)
+                        else (ap.elevation_ft + 2500.0)
+                    )
+                    self._pending_hold_fix = hold_fix
+                    self._emit(
+                        emitted,
+                        RadioMessage(
+                            sim_time_s=sim_time_s,
+                            freq_mhz=tx.freq_mhz,
+                            sender="NORCAL APPROACH",
+                            recipient=tx.sender,
+                            facility=RadioFacility.APPROACH,
+                            intent=RadioIntent.HOLD_AT_FIX,
+                            airport_icao=ap.icao,
+                            runway_id=rwy_id,
+                            altimeter_inhg=metar.altimeter_inhg,
+                            altitude_ft=hold_alt,
+                            fix_name=hold_fix,
+                            procedure_id=proc_id,
+                            phraseology=(
+                                f"{tx.sender}, NorCal Approach, hold as published at {hold_fix}, "
+                                f"maintain {hold_alt:.0f}, expect further clearance for {proc_id}."
+                            ),
+                            msg_id=self._next_id(),
+                        ),
+                    )
+                else:
+                    if ap.frequencies.airspace_class.upper() == "B" and not self.deny_bravo_transition:
+                        self.bravo_cleared_icaos.add(ap.icao.upper())
+                    self._emit(
+                        emitted,
+                        RadioMessage(
+                            sim_time_s=sim_time_s,
+                            freq_mhz=tx.freq_mhz,
+                            sender="NORCAL APPROACH",
+                            recipient=tx.sender,
+                            facility=RadioFacility.APPROACH,
+                            intent=RadioIntent.CLEARED_APPROACH,
+                            airport_icao=ap.icao,
+                            runway_id=rwy_id,
+                            altimeter_inhg=metar.altimeter_inhg,
+                            procedure_id=proc_id,
+                            phraseology=(
+                                f"{tx.sender}, NorCal Approach, cleared {proc.title if proc else proc_id} "
+                                f"approach, altimeter {metar.altimeter_inhg:.2f}."
+                            ),
+                            msg_id=self._next_id(),
+                        ),
+                    )
+                return
+
+            if tx.intent == RadioIntent.REPORT_ESTABLISHED_HOLD:
+                if self._pending_hold_circuits > 1:
+                    self._pending_hold_circuits -= 1
+                    self._emit(
+                        emitted,
+                        RadioMessage(
+                            sim_time_s=sim_time_s,
+                            freq_mhz=tx.freq_mhz,
+                            sender="NORCAL APPROACH",
+                            recipient=tx.sender,
+                            facility=RadioFacility.APPROACH,
+                            intent=RadioIntent.HOLD_AT_FIX,
+                            airport_icao=ap.icao,
+                            runway_id=rwy_id,
+                            fix_name=tx.fix_name or self._pending_hold_fix,
+                            procedure_id=tx.procedure_id or self._pending_hold_proc_id,
+                            phraseology=f"{tx.sender}, roger, continue holding at {tx.fix_name or self._pending_hold_fix}.",
+                            msg_id=self._next_id(),
+                        ),
+                    )
+                else:
+                    self._pending_hold_circuits = 0
+                    proc_id = tx.procedure_id or self._pending_hold_proc_id or f"{ap.icao}_RNAV_{rwy_id}"
+                    proc = self.world.procedures.get(proc_id)
+                    self._emit(
+                        emitted,
+                        RadioMessage(
+                            sim_time_s=sim_time_s,
+                            freq_mhz=tx.freq_mhz,
+                            sender="NORCAL APPROACH",
+                            recipient=tx.sender,
+                            facility=RadioFacility.APPROACH,
+                            intent=RadioIntent.CLEARED_APPROACH,
+                            airport_icao=ap.icao,
+                            runway_id=rwy_id,
+                            altimeter_inhg=metar.altimeter_inhg,
+                            procedure_id=proc_id,
+                            phraseology=(
+                                f"{tx.sender}, NorCal Approach, cleared {proc.title if proc else proc_id} "
+                                f"approach, altimeter {metar.altimeter_inhg:.2f}."
+                            ),
+                            msg_id=self._next_id(),
+                        ),
+                    )
+                return
+
+            if tx.intent == RadioIntent.REPORT_MISSED_APPROACH:
+                proc = self.world.procedures.get(tx.procedure_id) if tx.procedure_id else None
+                mahp_name = tx.fix_name or (proc.missed_hold.fix_name if proc is not None else "MISSED HOLD")
+                mahp_alt = proc.missed_hold.min_alt_msl_ft if proc is not None else (ap.elevation_ft + 2500.0)
+                self._emit(
+                    emitted,
+                    RadioMessage(
+                        sim_time_s=sim_time_s,
+                        freq_mhz=tx.freq_mhz,
+                        sender="NORCAL APPROACH",
+                        recipient=tx.sender,
+                        facility=RadioFacility.APPROACH,
+                        intent=RadioIntent.HOLD_AT_FIX,
+                        airport_icao=ap.icao,
+                        runway_id=rwy_id,
+                        altitude_ft=mahp_alt,
+                        fix_name=mahp_name,
+                        procedure_id=tx.procedure_id,
+                        phraseology=(
+                            f"{tx.sender}, NorCal Approach, roger missed approach, climb and maintain "
+                            f"{mahp_alt:.0f}, hold as published at {mahp_name}."
+                        ),
+                        msg_id=self._next_id(),
+                    ),
+                )
+                return
+
             if tx.intent == RadioIntent.REPORT_INBOUND:
                 _, thr, _ = ap.get_runway_by_end(rwy_id)
                 has_ils = thr.ils is not None
+                pat_side = "right" if thr.traffic_pattern == "RIGHT" else "left"
                 intent = RadioIntent.CLEARED_ILS if (has_ils and metar.ceiling_agl_ft < 1200.0) else RadioIntent.ENTER_PATTERN
                 phrase = (
                     f"{tx.sender}, NorCal Approach, cleared ILS Runway {rwy_id} approach, altimeter {metar.altimeter_inhg:.2f}."
                     if intent == RadioIntent.CLEARED_ILS
-                    else f"{tx.sender}, NorCal Approach, enter left downwind Runway {rwy_id}, altimeter {metar.altimeter_inhg:.2f}, contact {ap.icao} Tower."
+                    else f"{tx.sender}, NorCal Approach, enter {pat_side} downwind Runway {rwy_id}, altimeter {metar.altimeter_inhg:.2f}, contact {ap.icao} Tower."
                 )
                 self._emit(
                     emitted,
@@ -774,6 +1003,8 @@ class AtcEngine:
                         ),
                     )
             elif tx.intent == RadioIntent.REPORT_INBOUND:
+                _, thr_in, _ = ap.get_runway_by_end(rwy_id)
+                pat_side = "right" if thr_in.traffic_pattern == "RIGHT" else "left"
                 self._emit(
                     emitted,
                     RadioMessage(
@@ -788,7 +1019,7 @@ class AtcEngine:
                         altimeter_inhg=metar.altimeter_inhg,
                         altitude_ft=ap.elevation_ft + ap.pattern_altitude_agl_ft,
                         phraseology=(
-                            f"{tx.sender}, {ap.icao} Tower, enter left downwind Runway {rwy_id}, "
+                            f"{tx.sender}, {ap.icao} Tower, enter {pat_side} downwind Runway {rwy_id}, "
                             f"report midfield, altimeter {metar.altimeter_inhg:.2f}."
                         ),
                         msg_id=self._next_id(),

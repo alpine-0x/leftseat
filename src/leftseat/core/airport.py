@@ -151,6 +151,7 @@ class RunwayThreshold:
     displaced_m: float = 0.0
     papi: PapiLights | None = None
     ils: IlsApproach | None = None
+    traffic_pattern: str = "LEFT"  # "LEFT" or "RIGHT"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,10 +164,14 @@ class RunwayThreshold:
             "displaced_m": self.displaced_m,
             "papi": None if self.papi is None else self.papi.to_dict(),
             "ils": None if self.ils is None else self.ils.to_dict(),
+            "traffic_pattern": self.traffic_pattern,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RunwayThreshold:
+        tp = str(d.get("traffic_pattern", "LEFT")).upper()
+        if tp not in ("LEFT", "RIGHT"):
+            tp = "LEFT"
         return cls(
             id=str(d["id"]),
             lat_deg=float(d["lat_deg"]),
@@ -177,6 +182,7 @@ class RunwayThreshold:
             displaced_m=float(d.get("displaced_m", 0.0)),
             papi=None if d.get("papi") is None else PapiLights.from_dict(d["papi"]),
             ils=None if d.get("ils") is None else IlsApproach.from_dict(d["ils"]),
+            traffic_pattern=tp,
         )
 
 

@@ -27,6 +27,15 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
     pilot.flaps_inoperable_detected && { label: "FLAPS INOPERABLE", cls: "flag-amber" },
     pilot.water_ditching_active && { label: "WATER DITCHING", cls: "flag-red" },
     pilot.electrical_blackout_detected && { label: "ELEC BLACKOUT", cls: "flag-red" },
+    pilot.active_procedure_id && { label: `IFR ${pilot.active_procedure_id}`, cls: "flag-cyan" },
+    pilot.lpv_downgraded_to_lnav && { label: "LPV → LNAV DOWNGRADE", cls: "flag-amber" },
+    pilot.holding_active && {
+      label: `HOLD ${pilot.holding_fix || ""} (${pilot.holding_entry_type || "ACTIVE"})`.trim(),
+      cls: "flag-amber",
+    },
+    pilot.missed_approach_hold_active && { label: "MISSED APPROACH HOLD", cls: "flag-amber" },
+    pilot.airspace_reroute_active && { label: "3D A* BRAVO REROUTE", cls: "flag-amber" },
+    pilot.bravo_cleared && { label: "CLASS B CLEARED", cls: "flag-green" },
   ].filter(Boolean) as { label: string; cls: string }[];
 
   return (
@@ -112,6 +121,18 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
             <label>ATTITUDE SOURCE</label>
             <strong className={v.vacuum_gyro_failed ? "txt-amber" : "txt-green"}>
               {v.vacuum_gyro_failed ? "ELECTRIC TC + GPS" : "VACUUM AI/DG"}
+            </strong>
+          </div>
+          <div>
+            <label>NAV POSITION</label>
+            <strong
+              className={
+                v.nav_position_source && v.nav_position_source !== "GPS"
+                  ? "txt-amber"
+                  : "txt-green"
+              }
+            >
+              {v.nav_position_source || "GPS"}
             </strong>
           </div>
           <div>

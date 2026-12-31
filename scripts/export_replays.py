@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from leftseat.core.geo import enu_to_latlon, heading_to_unit_en
 from leftseat.core.replay import (
     FlightReplayArchive,
     ReplayHighlight,
@@ -236,6 +237,30 @@ def _extract_highlights(
         if fr.pilot.ils_gs_captured:
             _add_once("ils_gs", t, "ILS Glideslope Captured", "milestone")
 
+        if "ATC_BRAVO_DENIED_REROUTING_AROUND_SHELF" in evs or fr.pilot.airspace_reroute_active:
+            _add_once("bravo_reroute", t, "Class B Denied → 3D A* Reroute", "warning")
+
+        if "LPV_DOWNGRADED_TO_LNAV" in evs or fr.pilot.lpv_downgraded_to_lnav:
+            _add_once("lpv_downgrade", t, "WAAS Degraded (LPV → LNAV)", "warning")
+
+        if any(e.startswith("MISSED_APPROACH_") and not e.startswith("MISSED_APPROACH_HOLD_") for e in evs):
+            _add_once("missed_approach", t, "Missed Approach Executed", "warning")
+
+        if (
+            any(e.startswith("MISSED_APPROACH_HOLD_ESTABLISHED_") for e in evs)
+            or (
+                fr.pilot.missed_approach_hold_active
+                and (fr.pilot.holding_entry_type or "").upper() in ("DIRECT", "TEARDROP", "PARALLEL")
+            )
+        ):
+            _add_once("missed_hold_est", t, "Published Hold Established", "milestone")
+
+        if any(e.startswith("MISSED_HOLD_CIRCUIT_COMPLETE_") for e in evs):
+            _add_once("missed_hold_done", t, "Hold Circuit Complete", "success")
+
+        if any("PATTERN_RIGHT_DOWNWIND" in e for e in evs):
+            _add_once("right_traffic", t, "Right Traffic Downwind", "milestone")
+
         td_count = len(fr.checkride.touchdowns)
         if td_count > prev_td_count:
             td = fr.checkride.touchdowns[-1]
@@ -360,7 +385,12 @@ def _record_flight(
         frames.append(final_frame)
 
     highlights = _extract_highlights(frames, custom_marks=custom_marks)
-    world_dict = build_world_data(world=world, flight_plan=pilot.flight_plan, scenario_id=spec_id)
+    world_dict = build_world_data(
+        world=world,
+        flight_plan=pilot.flight_plan,
+        scenario_id=spec_id,
+        procedure=pilot.approach_procedure,
+    )
 
     fp = pilot.flight_plan
     meta = ReplayMetadata(
@@ -1748,6 +1778,353 @@ def _export_tahoe_alpine_water_ditching(sample_hz: float) -> FlightReplayArchive
     return archive
 
 
+def _dest_pt(lat_deg: float, lon_deg: float, bearing_true_deg: float, dist_m: float) -> tuple[float, float]:
+    ue, un = heading_to_unit_en(bearing_true_deg)
+    return enu_to_latlon(ue * dist_m, un * dist_m, lat_deg, lon_deg)
+
+
+def _export_echo_summit_pass_right_teardrop(sample_hz: float) -> FlightReplayArchive:
+    """3D A* Sierra Pass (KPVF -> Echo Summit -> KTVL) + Right-Traffic Overhead Teardrop onto RWY 36."""
+    world = WorldModel.norcal("KPVF", wind=WindModel.calm(), oat_c=10.0, seed=901)
+    kpvf = world.airports["KPVF"]
+    ktvl = world.airports["KTVL"]
+    lat0, lon0 = _dest_pt(kpvf.ref_lat_deg, kpvf.ref_lon_deg, 82.0, 22000.0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=901, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, 8200.0, 86.0, 80.0, throttle=0.82)
+
+    pilot = GateToGatePilot(
+        airport=kpvf,
+        runway_end_id="23",
+        destination_airport=ktvl,
+        destination_runway_id="36",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=9000.0,
+        cruise_ias_kt=88.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        use_atc=True,
+        start_airborne=True,
+        pattern_entry_mode="OVERHEAD_TEARDROP",
+        mission_timeout_s=2400.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpvf,
+        target_runway_id="23",
+        destination_airport=ktvl,
+        destination_runway_id="36",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=pilot.flight_plan.cruise_alt_msl_ft,
+        cruise_ias_kt=88.0,
+        require_gate_to_gate=False,
+        require_high_da_leaning=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    def _boost_hz(s: C172PSimulation, p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 2.5) if p.bb.phase in ("ApproachAndLanding", "RolloutAndExit") else None
+
+    archive = _record_flight(
+        spec_id="echo_summit_pass_right_teardrop",
+        title="Echo Summit 3D A* Pass & Right-Traffic Teardrop (KTVL 36)",
+        subtitle="3D Terrain-Pass A* (Echo Summit 7,366 ft) · +500 ft Midfield Teardrop · Right Traffic RWY 36",
+        description=(
+            "Vectorized 3D terrain-pass A* discovers the low-energy Echo Summit Sierra saddle purely from "
+            "real SRTM DEM data, then executes a +500 ft midfield overhead teardrop into KTVL's FAA Right "
+            "Traffic pattern onto Runway 36 keeping clear of Mt. Tallac."
+        ),
+        category="IFR & Airspace",
+        seed=901,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2200.0,
+        sample_hz=sample_hz,
+        boost_hz_fn=_boost_hz,
+        custom_marks=[ReplayHighlight(sim_time_s=0.0, label="3D A* Echo Summit Sierra Pass", kind="milestone")],
+    )
+    assert pilot.last_status == Status.SUCCESS, f"Echo Summit failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_ktvl_rnav_lpv_to_lnav_downgrade(sample_hz: float) -> FlightReplayArchive:
+    """Lake Tahoe Mountain IMC RNAV (GPS) RWY 18 LPV with Live Mid-Approach WAAS Downgrade to LNAV."""
+    world_ref = WorldModel.norcal("KTVL")
+    ktvl_ref = world_ref.airports["KTVL"]
+    proc = world_ref.procedures.get("KTVL_RNAV_18")
+    assert proc is not None
+
+    imc_cell = WeatherCell(
+        name="TahoeBasinStratus",
+        center_lat_deg=ktvl_ref.ref_lat_deg,
+        center_lon_deg=ktvl_ref.ref_lon_deg,
+        radius_nm=20.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.0,
+        cloud_base_msl_ft=ktvl_ref.elevation_ft + 850.0,
+        cloud_top_msl_ft=11500.0,
+        visibility_sm=2.0,
+    )
+    world = WorldModel.norcal("KTVL", wind=WindModel.calm(), weather_cells=[imc_cell], oat_c=8.0, seed=904)
+    ktvl = world.airports["KTVL"]
+    iaf = proc.iaf_fixes[0]
+    faf = proc.fix_by_role("FAF")
+    map_fix = proc.fix_by_role("MAP")
+    assert faf is not None and map_fix is not None
+    lat0, lon0 = _dest_pt(iaf.lat_deg, iaf.lon_deg, (proc.final_course_true_deg + 180.0) % 360.0, 2200.0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=904, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, iaf.min_alt_msl_ft, 88.0, proc.final_course_true_deg, throttle=0.72)
+
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="18",
+        destination_airport=ktvl,
+        destination_runway_id="18",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        approach_procedure_id="KTVL_RNAV_18",
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1100.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="18",
+        require_gate_to_gate=False,
+        require_high_da_leaning=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    waas_injected = {"done": False}
+
+    def _hook(s: C172PSimulation, p: GateToGatePilot, evs: list[str]) -> None:
+        if (not waas_injected["done"]) and p.bb.active_waypoint in (faf.name, map_fix.name):
+            waas_injected["done"] = True
+            s.faults = FaultConfig(waas_lpv_degraded=True)
+            evs.append("CHAOS_WAAS_LPV_DEGRADED")
+
+    archive = _record_flight(
+        spec_id="ktvl_rnav_lpv_to_lnav_downgrade",
+        title="Lake Tahoe RNAV (GPS) RWY 18 — Live LPV → LNAV Downgrade",
+        subtitle="6,268 ft Mountain IMC · WAAS Vertical Integrity Loss · Stepdown MDA & Visual Handoff",
+        description=(
+            "Full 120 Hz mountain IMC RNAV (GPS) RWY 18 approach over Lake Tahoe. Mid-approach WAAS vertical "
+            "degradation forces an automatic LPV-to-LNAV downgrade, honoring published stepdown MDA until "
+            "zero-cheat visual runway acquisition."
+        ),
+        category="IFR & Airspace",
+        seed=904,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1000.0,
+        sample_hz=sample_hz,
+        step_hook=_hook,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"KTVL RNAV failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_kccr_gps_denied_vor_dme_19r(sample_hz: float) -> FlightReplayArchive:
+    """GPS-Denied Raw VOR/DME RWY 19R IMC Approach at Concord (KCCR) via CCR (117.00)."""
+    world_ref = WorldModel.norcal("KCCR")
+    kccr_ref = world_ref.airports["KCCR"]
+    proc = world_ref.procedures.get("KCCR_VOR_DME_19R")
+    assert proc is not None
+
+    imc_cell = WeatherCell(
+        name="DiabloValleyMarine",
+        center_lat_deg=kccr_ref.ref_lat_deg,
+        center_lon_deg=kccr_ref.ref_lon_deg,
+        radius_nm=18.0,
+        oat_sl_c=14.0,
+        dewpoint_sl_c=13.2,
+        cloud_base_msl_ft=kccr_ref.elevation_ft + 850.0,
+        cloud_top_msl_ft=4800.0,
+        visibility_sm=2.0,
+    )
+    world = WorldModel.norcal("KCCR", wind=WindModel.calm(), weather_cells=[imc_cell], oat_c=14.0, seed=905)
+    kccr = world.airports["KCCR"]
+    iaf = proc.iaf_fixes[0]
+    lat0, lon0 = _dest_pt(iaf.lat_deg, iaf.lon_deg, (proc.final_course_true_deg + 180.0) % 360.0, 2000.0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(gps_failed=True),
+        seed=905,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    sim.reset_airborne(lat0, lon0, iaf.min_alt_msl_ft, 88.0, proc.final_course_true_deg, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=kccr,
+        runway_end_id="19R",
+        destination_airport=kccr,
+        destination_runway_id="19R",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        approach_procedure_id="KCCR_VOR_DME_19R",
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1000.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=kccr,
+        target_runway_id="19R",
+        require_gate_to_gate=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    archive = _record_flight(
+        spec_id="kccr_gps_denied_vor_dme_19r",
+        title="GPS-Denied Raw VOR/DME RWY 19R IMC (KCCR)",
+        subtitle="Total GPS Outage · Raw CCR (117.00 MHz) Radial + Cone of Confusion · DME Stepdowns",
+        description=(
+            "Total WAAS GPS failure in Diablo Valley IMC. LeftSeat's zero-cheat estimator fuses raw VHF "
+            "CCR (117.00) VOR radial + DME slant range, tracks outbound radial through cone of confusion "
+            "with DME stepdowns, breaks out at MDA, and lands on KCCR RWY 19R."
+        ),
+        category="IFR & Airspace",
+        seed=905,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=950.0,
+        sample_hz=sample_hz,
+        custom_marks=[ReplayHighlight(sim_time_s=0.0, label="GPS Failed — Raw VOR/DME Mode", kind="emergency")],
+    )
+    assert pilot.last_status == Status.SUCCESS, f"KCCR VOR/DME failed: {pilot.bb.phase}"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_khaf_rnav_missed_approach_hold(sample_hz: float) -> FlightReplayArchive:
+    """Below-Minimums Coastal Fog KHAF RNAV (GPS) RWY 30 -> Missed Approach -> Published Wind-Corrected Hold."""
+    world_ref = WorldModel.norcal("KHAF")
+    khaf_ref = world_ref.airports["KHAF"]
+    proc = world_ref.procedures.get("KHAF_RNAV_30")
+    assert proc is not None
+
+    fog_cell = WeatherCell(
+        name="HalfMoonBayZeroZeroFog",
+        center_lat_deg=khaf_ref.ref_lat_deg,
+        center_lon_deg=khaf_ref.ref_lon_deg,
+        radius_nm=22.0,
+        oat_sl_c=11.0,
+        dewpoint_sl_c=11.0,
+        cloud_base_msl_ft=khaf_ref.elevation_ft + 100.0,
+        cloud_top_msl_ft=2400.0,
+        visibility_sm=0.25,
+    )
+    wind = WindModel(wind_from_true_deg=240.0, speed_kt=12.0, gust_kt=2.0, seed=906)
+    world = WorldModel.norcal("KHAF", wind=wind, weather_cells=[fog_cell], oat_c=11.0, seed=906)
+    khaf = world.airports["KHAF"]
+
+    if_fix = proc.fix_by_role("IF")
+    faf = proc.fix_by_role("FAF")
+    assert if_fix is not None and faf is not None
+    lat0, lon0 = _dest_pt(faf.lat_deg, faf.lon_deg, (proc.final_course_true_deg + 180.0) % 360.0, 4500.0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=906, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, if_fix.min_alt_msl_ft, 85.0, proc.final_course_true_deg, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=khaf,
+        runway_end_id="30",
+        destination_airport=khaf,
+        destination_runway_id="30",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        approach_procedure_id="KHAF_RNAV_30",
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1300.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=khaf,
+        target_runway_id="30",
+        require_gate_to_gate=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    archive = _record_flight(
+        spec_id="khaf_rnav_missed_approach_hold",
+        title="Below-Minimums Missed Approach → Published Hold (KHAF 30)",
+        subtitle="100 ft / 0.25 SM Fog + 12 kt Wind · Zero-Cheat DA Missed Approach · AIM 5-3-8 Racetrack",
+        description=(
+            "KHAF RNAV (GPS) RWY 30 flown into 100 ft / 0.25 SM zero-zero coastal fog with 12 kt wind. "
+            "At Decision Altitude with runway not in sight, LeftSeat executes the published missed approach "
+            "to MAHAF and flies a wind-corrected FAA AIM 5-3-8 holding circuit cleanly below KSFO Class B."
+        ),
+        category="IFR & Airspace",
+        seed=906,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1200.0,
+        sample_hz=sample_hz,
+    )
+    assert pilot.last_status == Status.SUCCESS, f"KHAF missed hold failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
 CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
     "nominal_kpao_khaf_xc": CuratedReplaySpec(
         id="nominal_kpao_khaf_xc",
@@ -1902,6 +2279,42 @@ CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
         sample_hz=2.0,
         runner=_export_tahoe_alpine_water_ditching,
     ),
+    "echo_summit_pass_right_teardrop": CuratedReplaySpec(
+        id="echo_summit_pass_right_teardrop",
+        title="Echo Summit 3D A* Pass & Right-Traffic Teardrop (KTVL 36)",
+        subtitle="3D Terrain-Pass A* (Echo Summit 7,366 ft) · +500 ft Midfield Teardrop · Right Traffic RWY 36",
+        description="3D A* Sierra pass crossing into Lake Tahoe's Right-Traffic overhead teardrop pattern.",
+        category="IFR & Airspace",
+        sample_hz=1.2,
+        runner=_export_echo_summit_pass_right_teardrop,
+    ),
+    "ktvl_rnav_lpv_to_lnav_downgrade": CuratedReplaySpec(
+        id="ktvl_rnav_lpv_to_lnav_downgrade",
+        title="Lake Tahoe RNAV (GPS) RWY 18 — Live LPV → LNAV Downgrade",
+        subtitle="6,268 ft Mountain IMC · WAAS Vertical Integrity Loss · Stepdown MDA & Visual Handoff",
+        description="Lake Tahoe mountain IMC RNAV LPV approach surviving mid-approach WAAS downgrade to LNAV.",
+        category="IFR & Airspace",
+        sample_hz=2.0,
+        runner=_export_ktvl_rnav_lpv_to_lnav_downgrade,
+    ),
+    "kccr_gps_denied_vor_dme_19r": CuratedReplaySpec(
+        id="kccr_gps_denied_vor_dme_19r",
+        title="GPS-Denied Raw VOR/DME RWY 19R IMC (KCCR)",
+        subtitle="Total GPS Outage · Raw CCR (117.00 MHz) Radial + Cone of Confusion · DME Stepdowns",
+        description="Total WAAS GPS failure IMC approach flown strictly on raw CCR VOR/DME radial & stepdowns.",
+        category="IFR & Airspace",
+        sample_hz=2.0,
+        runner=_export_kccr_gps_denied_vor_dme_19r,
+    ),
+    "khaf_rnav_missed_approach_hold": CuratedReplaySpec(
+        id="khaf_rnav_missed_approach_hold",
+        title="Below-Minimums Missed Approach → Published Hold (KHAF 30)",
+        subtitle="100 ft / 0.25 SM Fog + 12 kt Wind · Zero-Cheat DA Missed Approach · AIM 5-3-8 Racetrack",
+        description="Zero-zero fog RNAV missed approach climbing to MAHAF for a wind-corrected AIM 5-3-8 hold.",
+        category="IFR & Airspace",
+        sample_hz=2.0,
+        runner=_export_khaf_rnav_missed_approach_hold,
+    ),
 }
 
 
@@ -1909,6 +2322,7 @@ def export_replays(
     output_dir: Path,
     scenario_ids: list[str] | None = None,
     sample_hz_override: float | None = None,
+    merge_manifest: bool = False,
 ) -> ReplayManifest:
     """Export selected (or all) curated replays to `.flightreplay.json.gz` + `manifest.json`."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1917,7 +2331,13 @@ def export_replays(
         if sid not in CURATED_REPLAYS:
             raise ValueError(f"Unknown replay scenario '{sid}'. Valid: {list(CURATED_REPLAYS)}")
 
-    entries: list[ReplayManifestEntry] = []
+    entries_by_id: dict[str, ReplayManifestEntry] = {}
+    manifest_path = output_dir / "manifest.json"
+    if merge_manifest and manifest_path.is_file():
+        prev = ReplayManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+        for ent in prev.replays:
+            entries_by_id[ent.id] = ent
+
     for sid in selected_ids:
         spec = CURATED_REPLAYS[sid]
         hz = sample_hz_override if sample_hz_override is not None else spec.sample_hz
@@ -1936,31 +2356,34 @@ def export_replays(
             f"highlights={len(archive.meta.highlights)}",
             flush=True,
         )
-        entries.append(
-            ReplayManifestEntry(
-                id=archive.meta.id,
-                title=archive.meta.title,
-                subtitle=archive.meta.subtitle,
-                description=archive.meta.description,
-                category=archive.meta.category,
-                file=filename,
-                size_bytes=size_bytes,
-                duration_s=archive.meta.duration_s,
-                frame_count=archive.meta.frame_count,
-                departure_icao=archive.meta.departure_icao,
-                destination_icao=archive.meta.destination_icao,
-                outcome=archive.meta.outcome,
-                checkride_passed=archive.meta.checkride_passed,
-                checkride_score=archive.meta.checkride_score,
-            )
+        entries_by_id[archive.meta.id] = ReplayManifestEntry(
+            id=archive.meta.id,
+            title=archive.meta.title,
+            subtitle=archive.meta.subtitle,
+            description=archive.meta.description,
+            category=archive.meta.category,
+            file=filename,
+            size_bytes=size_bytes,
+            duration_s=archive.meta.duration_s,
+            frame_count=archive.meta.frame_count,
+            departure_icao=archive.meta.departure_icao,
+            destination_icao=archive.meta.destination_icao,
+            outcome=archive.meta.outcome,
+            checkride_passed=archive.meta.checkride_passed,
+            checkride_score=archive.meta.checkride_score,
         )
+
+    ordered_ids = [sid for sid in CURATED_REPLAYS if sid in entries_by_id]
+    for sid in entries_by_id:
+        if sid not in ordered_ids:
+            ordered_ids.append(sid)
+    entries = [entries_by_id[sid] for sid in ordered_ids]
 
     manifest = ReplayManifest(
         format_version="1.0",
         generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         replays=entries,
     )
-    manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(
         json.dumps(manifest.model_dump(mode="json"), indent=2) + "\n",
         encoding="utf-8",
@@ -1993,11 +2416,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional telemetry sampling frequency override in Hz.",
     )
+    parser.add_argument(
+        "--merge-manifest",
+        action="store_true",
+        help="Merge newly exported scenarios into existing manifest.json instead of replacing it.",
+    )
     args = parser.parse_args(argv)
     export_replays(
         output_dir=args.output_dir,
         scenario_ids=args.scenarios,
         sample_hz_override=args.sample_hz,
+        merge_manifest=args.merge_manifest,
     )
     return 0
 

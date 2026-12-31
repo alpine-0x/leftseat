@@ -175,7 +175,11 @@ export function App() {
           <div className="cockpit-dock">
             {frame ? (
               <>
-                <SixPackPanel instruments={frame.instruments} actuators={frame.actuators} />
+                <SixPackPanel
+                  instruments={frame.instruments}
+                  actuators={frame.actuators}
+                  pilot={frame.pilot}
+                />
                 <SwitchPanel
                   actuators={frame.actuators}
                   isManual={isManual}

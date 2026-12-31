@@ -87,6 +87,25 @@ const CHAOS_BUTTONS: {
     hint: "Sets 22 kt beam crosswind exceeding C172P limit; triggers wind-diversion go-around",
     isActive: (f) => f.crosswind_gale ?? false,
   },
+  {
+    type: "fail_gps",
+    label: "Fail WAAS GPS",
+    hint: "Kills GPS satellite receiver; Estimator falls back to raw VHF VOR/DME radio navigation",
+    isActive: (f) => f.gps_failed ?? false,
+    danger: true,
+  },
+  {
+    type: "degrade_waas",
+    label: "Degrade WAAS LPV",
+    hint: "Drops WAAS vertical integrity; RNAV approach dynamically downgrades from LPV to LNAV MDA",
+    isActive: (f) => f.waas_lpv_degraded ?? false,
+  },
+  {
+    type: "deny_bravo",
+    label: "Deny Class B",
+    hint: "Forces NorCal Approach to deny KSFO Class B transition; triggers live 3D A* shelf reroute",
+    isActive: (f) => (f.deny_bravo_active ?? f.bravo_denied ?? false),
+  },
 ];
 
 export function ChaosPanel({ activeFaults, onInjectChaos }: ChaosPanelProps) {

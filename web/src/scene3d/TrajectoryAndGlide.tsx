@@ -1,6 +1,12 @@
 import { useMemo } from "react";
 import { Line } from "@react-three/drei";
-import { computeGlideRingElevFt, geoToScenePos, type GeoOrigin } from "./geo3d";
+import type { ProcedureData } from "../types/telemetry";
+import {
+  buildHoldingRacetrackPoints,
+  computeGlideRingElevFt,
+  geoToScenePos,
+  type GeoOrigin,
+} from "./geo3d";
 
 interface TrajectoryAndGlideProps {
   origin: GeoOrigin;
@@ -11,6 +17,9 @@ interface TrajectoryAndGlideProps {
   aircraftAltMslFt: number;
   aircraftAltAglFt: number;
   engineOut: boolean;
+  procedure?: ProcedureData | null;
+  holdingActive?: boolean;
+  missedHoldActive?: boolean;
 }
 
 export function TrajectoryAndGlide({
@@ -22,6 +31,9 @@ export function TrajectoryAndGlide({
   aircraftAltMslFt,
   aircraftAltAglFt,
   engineOut,
+  procedure,
+  holdingActive = false,
+  missedHoldActive = false,
 }: TrajectoryAndGlideProps) {
   const trailPoints = useMemo(() => {
     if (trail.length < 2) return null;
@@ -42,6 +54,66 @@ export function TrajectoryAndGlide({
     pts.push(pts[0]);
     return pts;
   }, [glideRingLatLon, aircraftAltMslFt, aircraftAltAglFt, localGroundElevFt, engineOut, origin]);
+
+  const procFinalPoints = useMemo(() => {
+    if (!procedure || procedure.final_legs.length < 2) return null;
+    return procedure.final_legs.map((fx) =>
+      geoToScenePos(fx.lat_deg, fx.lon_deg, fx.min_alt_msl_ft, origin)
+    );
+  }, [procedure, origin]);
+
+  const procTransitionLines = useMemo(() => {
+    if (!procedure || procedure.iaf_fixes.length === 0 || procedure.final_legs.length === 0) {
+      return [];
+    }
+    const ifFix = procedure.final_legs[0];
+    const ifPt = geoToScenePos(ifFix.lat_deg, ifFix.lon_deg, ifFix.min_alt_msl_ft, origin);
+    return procedure.iaf_fixes.map((iaf) => ({
+      name: iaf.name,
+      pts: [geoToScenePos(iaf.lat_deg, iaf.lon_deg, iaf.min_alt_msl_ft, origin), ifPt] as [
+        number,
+        number,
+        number,
+      ][],
+    }));
+  }, [procedure, origin]);
+
+  const procFixMarkers = useMemo(() => {
+    if (!procedure) return [];
+    const seen = new Set<string>();
+    const all = [...procedure.iaf_fixes, ...procedure.final_legs];
+    return all
+      .filter((fx) => {
+        if (seen.has(fx.name)) return false;
+        seen.add(fx.name);
+        return true;
+      })
+      .map((fx) => ({
+        name: fx.name,
+        role: fx.role,
+        pos: geoToScenePos(fx.lat_deg, fx.lon_deg, fx.min_alt_msl_ft, origin),
+      }));
+  }, [procedure, origin]);
+
+  const iafHoldPoints = useMemo(() => {
+    if (!procedure?.iaf_hold) return null;
+    return buildHoldingRacetrackPoints(procedure.iaf_hold, origin, 90.0);
+  }, [procedure, origin]);
+
+  const missedHoldPoints = useMemo(() => {
+    if (!procedure?.missed_hold) return null;
+    return buildHoldingRacetrackPoints(procedure.missed_hold, origin, 90.0);
+  }, [procedure, origin]);
+
+  const missedLegPoints = useMemo(() => {
+    if (!procedure?.missed_hold || procedure.final_legs.length === 0) return null;
+    const mapFix = procedure.final_legs[procedure.final_legs.length - 1];
+    const mh = procedure.missed_hold;
+    return [
+      geoToScenePos(mapFix.lat_deg, mapFix.lon_deg, mapFix.min_alt_msl_ft, origin),
+      geoToScenePos(mh.fix_lat_deg, mh.fix_lon_deg, mh.min_alt_msl_ft, origin),
+    ] as [number, number, number][];
+  }, [procedure, origin]);
 
   return (
     <group>
@@ -69,6 +141,69 @@ export function TrajectoryAndGlide({
           opacity={0.75}
         />
       )}
+
+      {/* Active IFR Approach Procedure: T-transitions, Final Approach Course & Fix Diamonds */}
+      {procTransitionLines.map((seg) => (
+        <Line
+          key={seg.name}
+          points={seg.pts}
+          color="#e879f9"
+          lineWidth={1.6}
+          dashed
+          dashSize={180}
+          gapSize={120}
+          transparent
+          opacity={0.7}
+        />
+      ))}
+      {procFinalPoints && (
+        <Line
+          points={procFinalPoints}
+          color="#f472b6"
+          lineWidth={2.6}
+          transparent
+          opacity={0.9}
+        />
+      )}
+      {missedLegPoints && (
+        <Line
+          points={missedLegPoints}
+          color={missedHoldActive ? "#f59e0b" : "#94a3b8"}
+          lineWidth={missedHoldActive ? 2.4 : 1.4}
+          dashed
+          dashSize={220}
+          gapSize={160}
+          transparent
+          opacity={missedHoldActive ? 0.95 : 0.55}
+        />
+      )}
+      {iafHoldPoints && (
+        <Line
+          points={iafHoldPoints}
+          color={holdingActive && !missedHoldActive ? "#facc15" : "#c084fc"}
+          lineWidth={holdingActive && !missedHoldActive ? 2.8 : 1.6}
+          transparent
+          opacity={holdingActive && !missedHoldActive ? 0.95 : 0.65}
+        />
+      )}
+      {missedHoldPoints && (
+        <Line
+          points={missedHoldPoints}
+          color={missedHoldActive ? "#f59e0b" : "#f472b6"}
+          lineWidth={missedHoldActive ? 3.0 : 1.6}
+          transparent
+          opacity={missedHoldActive ? 0.98 : 0.6}
+        />
+      )}
+      {procFixMarkers.map((fx) => (
+        <mesh key={fx.name} position={fx.pos}>
+          <octahedronGeometry args={[fx.role === "FAF" ? 55 : 40, 0]} />
+          <meshBasicMaterial
+            color={fx.role === "FAF" ? "#f43f5e" : fx.role === "MAP" ? "#22d3ee" : "#e879f9"}
+            wireframe
+          />
+        </mesh>
+      ))}
 
       {/* 2 Hz Reachable Glide-Footprint Ring */}
       {glidePoints && (

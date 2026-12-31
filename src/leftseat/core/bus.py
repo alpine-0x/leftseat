@@ -208,6 +208,7 @@ class AvionicsSensorBus:
     # Retrofit Avionics Suite (gated by avionics_powered)
     avionics_powered: bool = False
     gps_valid: bool = False
+    gps_waas_lpv_valid: bool = True
     gps_lat_deg: float = 0.0
     gps_lon_deg: float = 0.0
     gps_alt_msl_ft: float = 0.0
@@ -230,6 +231,7 @@ class AvionicsSensorBus:
     fisb_metar: FisbMetar | None = None
     radio_rx: tuple[RadioMessage, ...] = field(default_factory=tuple)
 
-    # Physical airframe / pneumatic pilot cues
+    # Physical airframe / pneumatic / visual pilot cues
     weight_on_wheels: bool = True
     stall_warning_horn: bool = False
+    runway_in_sight: bool = True

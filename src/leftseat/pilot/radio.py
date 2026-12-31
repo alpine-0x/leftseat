@@ -31,6 +31,15 @@ def format_default_phraseology(msg: RadioMessage) -> str:
         return f"{msg.airport_icao} Ground, {msg.sender}, at GA ramp, ready to taxi {rwy}."
     if msg.intent == RadioIntent.REQ_TAKEOFF:
         return f"{msg.airport_icao} Tower, {msg.sender}, holding short {rwy}, ready for departure."
+    if msg.intent == RadioIntent.REQ_AIRSPACE_TRANSITION:
+        return f"NorCal Approach, {msg.sender}, request {msg.airport_icao} airspace transition."
+    if msg.intent == RadioIntent.REQ_APPROACH:
+        proc_lbl = msg.procedure_id or f"approach {rwy}"
+        return f"NorCal Approach, {msg.sender}, request {proc_lbl} into {msg.airport_icao}."
+    if msg.intent == RadioIntent.REPORT_ESTABLISHED_HOLD:
+        return f"NorCal Approach, {msg.sender}, established in the hold at {msg.fix_name or 'fix'}."
+    if msg.intent == RadioIntent.REPORT_MISSED_APPROACH:
+        return f"NorCal Approach, {msg.sender}, executing missed approach {rwy}, climbing to {msg.fix_name or 'holding fix'}."
     if msg.intent == RadioIntent.REPORT_INBOUND:
         return f"{msg.airport_icao} Tower, {msg.sender}, 10 miles out, inbound full stop {rwy}."
     if msg.intent == RadioIntent.REPORT_DOWNWIND:
@@ -61,6 +70,16 @@ def parse_phraseology_intent(text: str) -> RadioIntent | None:
         return RadioIntent.CLEARED_TO_LAND
     if "cleared ils" in t:
         return RadioIntent.CLEARED_ILS
+    if "unable" in t and "bravo" in t:
+        return RadioIntent.BRAVO_TRANSITION_DENIED
+    if "cleared through" in t and "bravo" in t:
+        return RadioIntent.CLEARED_BRAVO_TRANSITION
+    if "charlie" in t and "transition" in t:
+        return RadioIntent.AIRSPACE_TRANSITION_ACK
+    if "hold as published" in t or "continue holding" in t:
+        return RadioIntent.HOLD_AT_FIX
+    if "cleared" in t and "approach" in t:
+        return RadioIntent.CLEARED_APPROACH
     if "enter left downwind" in t or "enter right downwind" in t or "enter pattern" in t:
         return RadioIntent.ENTER_PATTERN
     if "taxi to parking" in t:
@@ -249,6 +268,12 @@ class AtcClearanceState:
     go_around_directed: bool = False
     last_altimeter_inhg: float | None = None
     last_rx_intent: RadioIntent | None = None
+    bravo_cleared_icaos: set[str] = field(default_factory=set)
+    bravo_denied_icaos: set[str] = field(default_factory=set)
+    charlie_comms_icaos: set[str] = field(default_factory=set)
+    hold_active: bool = False
+    hold_fix: str = ""
+    approach_cleared_ids: set[str] = field(default_factory=set)
 
 
 class RadioClient:
@@ -303,10 +328,12 @@ class RadioClient:
         runway_id: str = "",
         phraseology: str = "",
         min_repeat_s: float = 8.0,
+        fix_name: str = "",
+        procedure_id: str = "",
     ) -> RadioMessage | None:
         """Tune COM1 and transmit a structured `RadioMessage` (rate-limited by intent)."""
         freq = self.tune_facility(actuators, airport, facility)
-        tx_key = (airport.icao, intent.value, runway_id)
+        tx_key = (airport.icao, intent.value, runway_id or procedure_id or fix_name)
         if tx_key == self._last_tx_key and (sim_time_s - self._last_tx_time_s) < min_repeat_s:
             return None
 
@@ -330,6 +357,8 @@ class RadioClient:
             runway_id=runway_id,
             phraseology=phraseology,
             msg_id=self._msg_seq,
+            fix_name=fix_name,
+            procedure_id=procedure_id,
         )
         rendered = format_default_phraseology(msg)
         msg = RadioMessage(
@@ -343,6 +372,8 @@ class RadioClient:
             runway_id=msg.runway_id,
             phraseology=rendered,
             msg_id=msg.msg_id,
+            fix_name=msg.fix_name,
+            procedure_id=msg.procedure_id,
         )
         actuators.radio_tx = msg
         entry_idx = len(self.log)
@@ -421,6 +452,23 @@ class RadioClient:
                 st.landing_cleared_keys.discard((icao, rwy))
             elif msg.intent == RadioIntent.TAXI_TO_PARKING:
                 st.taxi_to_parking_airports.add(icao)
+            elif msg.intent == RadioIntent.CLEARED_BRAVO_TRANSITION:
+                st.bravo_cleared_icaos.add(icao)
+                st.bravo_denied_icaos.discard(icao)
+            elif msg.intent == RadioIntent.BRAVO_TRANSITION_DENIED:
+                st.bravo_denied_icaos.add(icao)
+                st.bravo_cleared_icaos.discard(icao)
+            elif msg.intent == RadioIntent.AIRSPACE_TRANSITION_ACK:
+                st.charlie_comms_icaos.add(icao)
+            elif msg.intent == RadioIntent.HOLD_AT_FIX:
+                st.hold_active = True
+                if msg.fix_name:
+                    st.hold_fix = msg.fix_name
+            elif msg.intent == RadioIntent.CLEARED_APPROACH:
+                st.hold_active = False
+                if msg.procedure_id:
+                    st.approach_cleared_ids.add(msg.procedure_id.upper())
+                st.pattern_entry_airports.add(icao)
 
         return received
 

@@ -105,6 +105,19 @@ class PilotBlackboard:
     wind_shear_escape_triggered: bool = False
     electrical_blackout_detected: bool = False
 
+    # Phase 9 Complex Navigation, 3D Airspace & IFR Procedure diagnostics (zero-cheat)
+    active_procedure_id: str | None = None
+    nav_cdi_source: str = "GPS"  # "ILS" | "LPV" | "LNAV" | "VOR" | "GPS"
+    nav_cdi_dots: float = 0.0
+    nav_gp_dots: float = 0.0
+    holding_active: bool = False
+    holding_fix: str = ""
+    holding_entry_type: str = ""
+    bravo_cleared: bool = False
+    airspace_reroute_active: bool = False
+    lpv_downgraded_to_lnav: bool = False
+    missed_approach_hold_active: bool = False
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

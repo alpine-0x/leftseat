@@ -49,10 +49,12 @@ class FaultConfig:
     initial_primer_fuel_g: float = 0.0 # Can pre-flood cylinders for testing
     engine_seized: bool = False
 
-    # Instrument faults
+    # Instrument & avionics faults
     pitot_blocked: bool = False        # Freezes pitot total pressure
     static_port_blocked: bool = False  # Freezes static pressure
     vacuum_pump_failed: bool = False   # Zeroes vacuum suction -> gyro tumble
+    gps_failed: bool = False           # Disables WAAS GPS receiver (VHF VOR/DME & ILS stay live)
+    waas_lpv_degraded: bool = False    # Degrades WAAS LPV vertical guidance -> LNAV-only minima
 
     # Airframe / flight-control faults
     flaps_inoperable: bool = False     # Freezes electric flap actuator & zeroes motor load

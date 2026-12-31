@@ -1,8 +1,9 @@
-import type { ActuatorsSnapshot, InstrumentsSnapshot } from "../types/telemetry";
+import type { ActuatorsSnapshot, InstrumentsSnapshot, PilotMindSnapshot } from "../types/telemetry";
 
 interface SixPackPanelProps {
   instruments: InstrumentsSnapshot;
   actuators: ActuatorsSnapshot;
+  pilot?: PilotMindSnapshot;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -331,9 +332,35 @@ function VsiGauge({ vsiFpm }: { vsiFpm: number }) {
   );
 }
 
-export function SixPackPanel({ instruments, actuators }: SixPackPanelProps) {
-  const locPx = clamp(instruments.ils_loc_dots, -2.5, 2.5) * 12;
-  const gsPx = clamp(-instruments.ils_gs_dots, -2.5, 2.5) * 12;
+export function SixPackPanel({ instruments, actuators, pilot }: SixPackPanelProps) {
+  const cdiSrc = (pilot?.nav_cdi_source || "").toUpperCase();
+  const isRnav = cdiSrc === "LPV" || cdiSrc === "LNAV";
+  const isVor = cdiSrc === "VOR" || (!instruments.ils_valid && !isRnav && instruments.vor_valid);
+  const lateralDots = isRnav
+    ? (pilot?.nav_cdi_dots ?? 0)
+    : instruments.ils_valid
+      ? instruments.ils_loc_dots
+      : isVor
+        ? instruments.vor_cdi_dots
+        : 0;
+  const verticalDots =
+    cdiSrc === "LPV"
+      ? (pilot?.nav_gp_dots ?? 0)
+      : instruments.ils_gs_valid
+        ? instruments.ils_gs_dots
+        : 0;
+  const hasLateral = isRnav || instruments.ils_valid || isVor;
+  const hasVertical = cdiSrc === "LPV" || instruments.ils_gs_valid;
+  const locPx = clamp(lateralDots, -2.5, 2.5) * 12;
+  const gsPx = clamp(-verticalDots, -2.5, 2.5) * 12;
+  const cdiLabel = isRnav
+    ? cdiSrc
+    : instruments.ils_valid
+      ? `ILS ${instruments.ils_ident}`
+      : isVor
+        ? `VOR ${instruments.vor_ident || ""} ${instruments.dme_nm > 0.05 ? `${instruments.dme_nm.toFixed(1)}D` : ""}`.trim()
+        : "CDI";
+  const cdiStroke = isRnav ? "#e879f9" : instruments.ils_valid ? "#22d3ee" : isVor ? "#34d399" : "#475569";
 
   return (
     <div className="panel-card">
@@ -344,9 +371,21 @@ export function SixPackPanel({ instruments, actuators }: SixPackPanelProps) {
           {instruments.vacuum_inhg < 3.5 && instruments.tach_rpm > 500 && (
             <span className="annun annun-amber">VAC FAIL</span>
           )}
+          {instruments.avionics_powered && !instruments.gps_valid && (
+            <span className="annun annun-red">GPS FAIL</span>
+          )}
+          {instruments.gps_valid && instruments.gps_waas_lpv_valid === false && (
+            <span className="annun annun-amber">WAAS LNAV</span>
+          )}
           {instruments.stall_warning_horn && <span className="annun annun-red">STALL</span>}
-          {instruments.ils_valid && (
+          {isRnav && <span className="annun annun-cyan">RNAV {cdiSrc}</span>}
+          {!isRnav && instruments.ils_valid && (
             <span className="annun annun-cyan">ILS {instruments.ils_ident || "LOC"}</span>
+          )}
+          {!isRnav && !instruments.ils_valid && isVor && (
+            <span className="annun annun-cyan">
+              VOR {instruments.vor_ident} {instruments.vor_to_from}
+            </span>
           )}
         </span>
       </div>
@@ -406,9 +445,9 @@ export function SixPackPanel({ instruments, actuators }: SixPackPanelProps) {
             {instruments.radar_alt_valid ? `${Math.round(instruments.radar_alt_agl_ft)}ft` : "—"}
           </strong>
         </div>
-        {/* Mini ILS/VOR CDI crosshair */}
+        {/* Mini ILS/RNAV/VOR CDI crosshair */}
         <div className="metric-box cdi-box">
-          <label>{instruments.ils_valid ? `ILS ${instruments.ils_ident}` : "CDI"}</label>
+          <label>{cdiLabel}</label>
           <svg viewBox="0 0 80 42" className="cdi-svg">
             <rect x="2" y="2" width="76" height="38" rx="4" fill="#0b1120" stroke="#334155" />
             <circle cx="40" cy="21" r="3" fill="none" stroke="#64748b" />
@@ -417,7 +456,7 @@ export function SixPackPanel({ instruments, actuators }: SixPackPanelProps) {
               y1="4"
               x2={40 + locPx}
               y2="38"
-              stroke={instruments.ils_valid ? "#22d3ee" : "#475569"}
+              stroke={hasLateral ? cdiStroke : "#475569"}
               strokeWidth="2"
             />
             <line
@@ -425,7 +464,7 @@ export function SixPackPanel({ instruments, actuators }: SixPackPanelProps) {
               y1={21 + gsPx}
               x2="74"
               y2={21 + gsPx}
-              stroke={instruments.ils_gs_valid ? "#f59e0b" : "#334155"}
+              stroke={hasVertical ? "#f59e0b" : "#334155"}
               strokeWidth="2"
             />
           </svg>
