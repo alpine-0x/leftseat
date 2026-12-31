@@ -35,8 +35,9 @@ class ChaosRequest(BaseModel):
     chaos_type: str = Field(
         ...,
         description=(
-            "carb_ice | block_pitot | fail_vacuum | fail_alternator | "
-            "kill_engine | coastal_fog | runway_incursion | clear_faults"
+            "carb_ice | block_pitot | block_static | fail_vacuum | fail_alternator | "
+            "fail_oil_pump | jam_flaps | kill_engine | coastal_fog | microburst | "
+            "crosswind_gale | runway_incursion | clear_faults"
         ),
     )
 

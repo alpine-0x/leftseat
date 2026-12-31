@@ -95,6 +95,7 @@ class C172PSimulation:
         self.actuators = CockpitActuatorBus.cold_and_dark()
         self.truth = SimTruthState(env=self.env)
         self.sensors = AvionicsSensorBus()
+        self._latched_stuck_trim: float | None = None
 
         init_lat = 37.4611 if lat_deg is None else lat_deg
         init_lon = -122.1150 if lon_deg is None else lon_deg
@@ -181,6 +182,16 @@ class C172PSimulation:
             }
         return all_adsb, radio_rx, nav_kwargs
 
+    def _effective_trim_override(self) -> float | None:
+        if not self.faults.elevator_trim_stuck:
+            self._latched_stuck_trim = None
+            return None
+        if self.faults.stuck_elevator_trim_value is not None:
+            return float(self.faults.stuck_elevator_trim_value)
+        if self._latched_stuck_trim is None:
+            self._latched_stuck_trim = float(self.actuators.elevator_trim)
+        return self._latched_stuck_trim
+
     def reset(
         self,
         env: EnvironmentState | None = None,
@@ -199,8 +210,10 @@ class C172PSimulation:
             self.env = self.world.sample_env(0.0, 0.0, lat_deg=lat_deg, lon_deg=lon_deg)
         self._metar_cached = None
         self._metar_cache_t = -10.0
+        self._latched_stuck_trim = None
         if faults is not None:
             self.faults = faults
+        self._latched_stuck_trim = None
 
         self.actuators = CockpitActuatorBus.cold_and_dark()
         self.electrical.reset(initial_soc=self.faults.battery_initial_soc, initial_flaps_deg=0.0)
@@ -268,6 +281,7 @@ class C172PSimulation:
             )
         self._metar_cached = None
         self._metar_cache_t = -10.0
+        self._latched_stuck_trim = None
 
         self.actuators = CockpitActuatorBus(
             parking_brake=False,
@@ -431,6 +445,7 @@ class C172PSimulation:
             engine=eng_out,
             env=self.env,
             read_full_truth=read_full_truth,
+            trim_override=self._effective_trim_override(),
         )
         if new_truth is not None:
             self.truth = new_truth
@@ -489,6 +504,7 @@ class C172PSimulation:
             slip_ball_norm=self.instruments.physical_slip_ball_norm,
         )
 
+        trim_override = self._effective_trim_override()
         last_idx = self.SUBSTEPS_PER_PILOT_TICK - 1
         for substep in range(self.SUBSTEPS_PER_PILOT_TICK):
             is_last = substep == last_idx
@@ -498,6 +514,7 @@ class C172PSimulation:
                 engine=eng_out,
                 env=self.env,
                 read_full_truth=is_last,
+                trim_override=trim_override,
             )
             if new_truth is not None:
                 self.truth = new_truth

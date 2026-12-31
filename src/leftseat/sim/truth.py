@@ -54,6 +54,11 @@ class FaultConfig:
     static_port_blocked: bool = False  # Freezes static pressure
     vacuum_pump_failed: bool = False   # Zeroes vacuum suction -> gyro tumble
 
+    # Airframe / flight-control faults
+    flaps_inoperable: bool = False     # Freezes electric flap actuator & zeroes motor load
+    elevator_trim_stuck: bool = False  # Latches elevator trim position
+    stuck_elevator_trim_value: float | None = None  # Explicit trim override when stuck (-1..+1)
+
 
 @dataclass(slots=True)
 class SimTruthState:

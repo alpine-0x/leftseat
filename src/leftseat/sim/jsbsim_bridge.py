@@ -307,6 +307,7 @@ class JSBSimBridge:
         engine: EngineOutput,
         env: EnvironmentState,
         read_full_truth: bool = True,
+        trim_override: float | None = None,
     ) -> SimTruthState | None:
         """Advance JSBSim 6-DOF aerodynamics & gear by one `self.dt` tick."""
         self._apply_environment(env)
@@ -316,7 +317,12 @@ class JSBSimBridge:
         # while fcs/steer-cmd-norm +1 turns nosewheel RIGHT.
         self._n_ail.set_double_value(actuators.aileron)
         self._n_ele.set_double_value(-actuators.elevator)
-        self._n_trim.set_double_value(-actuators.elevator_trim)
+        eff_trim = (
+            actuators.elevator_trim
+            if trim_override is None
+            else max(-1.0, min(1.0, float(trim_override)))
+        )
+        self._n_trim.set_double_value(-eff_trim)
         self._n_rud.set_double_value(-actuators.rudder)
         self._n_steer.set_double_value(actuators.rudder)
 

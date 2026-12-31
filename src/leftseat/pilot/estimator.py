@@ -180,8 +180,11 @@ class EstimatedState:
     # Fault-isolation voter flags (inferred strictly from AvionicsSensorBus)
     pitot_blocked: bool = False
     pitot_heat_recommended: bool = False
+    static_port_blocked: bool = False
+    raw_baro_alt_msl_ft: float = 0.0
     vacuum_gyro_failed: bool = False
     partial_panel_active: bool = False
+    flaps_inoperable: bool = False
 
     # Wind estimate (from FIS-B METAR + in-flight wind triangle)
     wind_from_true_deg: float = 0.0
@@ -219,9 +222,15 @@ class StateEstimator:
         self._gps_trk_rate_dps = 0.0
         self._gps_last_update_t = 0.0
 
-        # Alpha-beta filter states for altitude & radar altitude
+        # Alpha-beta filter states for altitude, 10 Hz WAAS GPS altitude, & radar altitude
         self._baro_alt_ft = airport.elevation_ft
         self._baro_vs_fps = 0.0
+        self._gps_alt_ft = airport.elevation_ft
+        self._gps_vs_fps = 0.0
+        self._gps_alt_initialized = False
+        self._last_gps_alt_meas = airport.elevation_ft
+        self._gps_alt_last_t = 0.0
+        self._baro_gps_bias_ft = 0.0
         self._rad_alt_ft = 0.0
         self._rad_vs_fps = 0.0
         self._rad_initialized = False
@@ -243,6 +252,13 @@ class StateEstimator:
         self._compass_initialized = False
 
         # Fault-isolating voter states
+        self._static_port_blocked = False
+        self._static_disagree_s = 0.0
+        self._static_vsi_frozen_s = 0.0
+        self._static_recover_s = 0.0
+        self._static_blocked_baro_ft = 0.0
+        self._static_rec_start_baro_ft = 0.0
+        self._static_rec_start_gps_ft = 0.0
         self._pitot_blocked = False
         self._pitot_disagree_s = 0.0
         self._pitot_extreme_s = 0.0
@@ -298,6 +314,12 @@ class StateEstimator:
         self._wind_initialized = False
         self._baro_alt_ft = self.airport.elevation_ft
         self._baro_vs_fps = 0.0
+        self._gps_alt_ft = self.airport.elevation_ft
+        self._gps_vs_fps = 0.0
+        self._gps_alt_initialized = False
+        self._last_gps_alt_meas = self.airport.elevation_ft
+        self._gps_alt_last_t = 0.0
+        self._baro_gps_bias_ft = 0.0
         self._rad_vs_fps = 0.0
         self._ias_filt_kt = 0.0
         self._prev_ias_mps = 0.0
@@ -311,6 +333,13 @@ class StateEstimator:
         self._compass_sin_ema = 0.0
         self._compass_cos_ema = 1.0
         self._compass_initialized = False
+        self._static_port_blocked = False
+        self._static_disagree_s = 0.0
+        self._static_vsi_frozen_s = 0.0
+        self._static_recover_s = 0.0
+        self._static_blocked_baro_ft = 0.0
+        self._static_rec_start_baro_ft = 0.0
+        self._static_rec_start_gps_ft = 0.0
         self._pitot_blocked = False
         self._pitot_disagree_s = 0.0
         self._pitot_extreme_s = 0.0
@@ -360,6 +389,7 @@ class StateEstimator:
         st.stall_warning = sensors.stall_warning_horn
         st.slip_ball_norm = sensors.slip_ball_norm
         st.raw_pitot_ias_kt = sensors.ias_kt
+        st.raw_baro_alt_msl_ft = sensors.altimeter_ft
         st.vacuum_inhg = sensors.vacuum_inhg
         st.bus_voltage_v = sensors.bus_voltage_v
         st.ammeter_a = sensors.ammeter_a
@@ -377,7 +407,7 @@ class StateEstimator:
         else:
             self._airborne_s = 0.0
 
-        # 1. Responsive altitude & vertical speed (baro alpha-beta + radar altimeter fusion)
+        # 1. Responsive altitude & vertical speed (baro alpha-beta + 10 Hz WAAS GPS + radar alt)
         #    Computed early so partial-panel pitch and aerodynamic V_aero have fresh VSI!
         if not self._initialized:
             self._baro_alt_ft = sensors.altimeter_ft
@@ -390,11 +420,130 @@ class StateEstimator:
             self._baro_alt_ft = pred_alt + alpha_b * resid_baro
             self._baro_vs_fps = self._baro_vs_fps + (beta_b / dt) * resid_baro
 
-        st.alt_msl_ft = self._baro_alt_ft
-        st.vsi_fpm = self._baro_vs_fps * 60.0
-        st.vs_mps = self._baro_vs_fps * M_PER_FT
+        # Parallel 10 Hz WAAS GPS altitude alpha-beta filter & slow baro-GPS bias tracker
+        baro_tracking_gps = (
+            abs(self._baro_vs_fps) > 1.8
+            and abs(self._gps_vs_fps) > 1.8
+            and (self._baro_vs_fps * self._gps_vs_fps) > 0.0
+            and 0.45 <= (self._baro_vs_fps / self._gps_vs_fps) <= 2.2
+        )
 
-        # Radar altimeter calibration & crisp flare sink-rate filter
+        if sensors.gps_valid:
+            if not self._gps_alt_initialized:
+                self._gps_alt_initialized = True
+                self._gps_alt_ft = sensors.gps_alt_msl_ft
+                self._gps_vs_fps = 0.0 if self._static_port_blocked else self._baro_vs_fps
+                self._last_gps_alt_meas = sensors.gps_alt_msl_ft
+                self._gps_alt_last_t = sensors.sim_time_s
+                if (not self._static_port_blocked) and abs(sensors.altimeter_ft - sensors.gps_alt_msl_ft) < 300.0:
+                    self._baro_gps_bias_ft = sensors.altimeter_ft - sensors.gps_alt_msl_ft
+            else:
+                self._gps_alt_ft += self._gps_vs_fps * dt
+                dt_g = sensors.sim_time_s - self._gps_alt_last_t
+                if dt_g >= 0.095:
+                    dt_meas = max(0.08, dt_g)
+                    resid_g = sensors.gps_alt_msl_ft - self._gps_alt_ft
+                    self._gps_alt_ft += 0.12 * resid_g
+                    self._gps_vs_fps = max(
+                        -250.0, min(250.0, self._gps_vs_fps + (0.0072 / dt_meas) * resid_g)
+                    )
+                    self._last_gps_alt_meas = sensors.gps_alt_msl_ft
+                    self._gps_alt_last_t = sensors.sim_time_s
+
+            if not self._static_port_blocked:
+                bias_meas = sensors.altimeter_ft - self._gps_alt_ft
+                resid_bias = (sensors.altimeter_ft - self._baro_gps_bias_ft) - self._gps_alt_ft
+                if sensors.weight_on_wheels and sensors.gps_groundspeed_kt < 15.0:
+                    self._baro_gps_bias_ft += (dt / (2.0 + dt)) * (bias_meas - self._baro_gps_bias_ft)
+                elif baro_tracking_gps:
+                    # Proven unblocked vertical motion: track non-ISA hot/cold altimetry scale offset cleanly
+                    self._baro_gps_bias_ft += (dt / (8.0 + dt)) * (bias_meas - self._baro_gps_bias_ft)
+                elif (
+                    abs(resid_bias) < 8.0
+                    and abs(self._baro_vs_fps - self._gps_vs_fps) < 0.8
+                    and not (abs(self._baro_vs_fps) < 0.35 and abs(self._gps_vs_fps) > 0.45)
+                ):
+                    self._baro_gps_bias_ft += (dt / (15.0 + dt)) * (bias_meas - self._baro_gps_bias_ft)
+        else:
+            self._gps_alt_initialized = False
+
+        # Static Port Blockage Voter (evaluated BEFORE Pitot Voter)
+        if (not sensors.weight_on_wheels) and self._airborne_s >= 3.0 and sensors.gps_valid:
+            baro_corr_ft = sensors.altimeter_ft - self._baro_gps_bias_ft
+            alt_disagree_ft = abs(baro_corr_ft - self._gps_alt_ft)
+            raw_alt_disagree_ft = abs(baro_corr_ft - sensors.gps_alt_msl_ft)
+            vsi_frozen = (
+                abs(sensors.vsi_fpm) < 40.0
+                and abs(self._baro_vs_fps * 60.0) < 45.0
+                and abs(self._gps_vs_fps * 60.0) > 220.0
+            )
+            if not self._static_port_blocked:
+                if alt_disagree_ft > 65.0 and raw_alt_disagree_ft > 60.0 and (not baro_tracking_gps):
+                    self._static_disagree_s += dt
+                else:
+                    self._static_disagree_s = max(0.0, self._static_disagree_s - 2.0 * dt)
+
+                if vsi_frozen:
+                    self._static_vsi_frozen_s += dt
+                else:
+                    self._static_vsi_frozen_s = max(0.0, self._static_vsi_frozen_s - 2.0 * dt)
+
+                if self._static_disagree_s >= 1.0 or self._static_vsi_frozen_s >= 1.2:
+                    self._static_port_blocked = True
+                    self._static_recover_s = 0.0
+                    self._static_blocked_baro_ft = sensors.altimeter_ft
+            else:
+                vsi_agree = (
+                    abs(sensors.vsi_fpm - self._gps_vs_fps * 60.0) <= 120.0
+                    and abs(self._baro_vs_fps - self._gps_vs_fps) * 60.0 <= 90.0
+                )
+                baro_unfrozen = (
+                    abs(sensors.altimeter_ft - self._static_blocked_baro_ft) > 15.0
+                    or (
+                        abs(self._baro_vs_fps) > 1.8
+                        and abs(self._gps_vs_fps) > 1.8
+                        and (self._baro_vs_fps * self._gps_vs_fps) > 0.0
+                    )
+                )
+                if alt_disagree_ft <= 22.0 and raw_alt_disagree_ft <= 22.0 and vsi_agree and baro_unfrozen:
+                    if self._static_recover_s == 0.0:
+                        self._static_rec_start_baro_ft = sensors.altimeter_ft
+                        self._static_rec_start_gps_ft = sensors.gps_alt_msl_ft
+                    rel_alt_drift_ft = abs(
+                        (sensors.altimeter_ft - self._static_rec_start_baro_ft)
+                        - (sensors.gps_alt_msl_ft - self._static_rec_start_gps_ft)
+                    )
+                    if rel_alt_drift_ft > 12.0:
+                        self._static_recover_s = 0.0
+                    else:
+                        self._static_recover_s += dt
+                        if self._static_recover_s >= 3.0:
+                            self._static_port_blocked = False
+                            self._static_disagree_s = 0.0
+                            self._static_vsi_frozen_s = 0.0
+                            self._static_recover_s = 0.0
+                else:
+                    self._static_recover_s = 0.0
+        elif sensors.weight_on_wheels and (
+            sensors.gps_groundspeed_kt < 15.0 if sensors.gps_valid else st.groundspeed_kt < 15.0
+        ):
+            self._static_port_blocked = False
+            self._static_disagree_s = 0.0
+            self._static_vsi_frozen_s = 0.0
+            self._static_recover_s = 0.0
+
+        st.static_port_blocked = self._static_port_blocked
+        if self._static_port_blocked and sensors.gps_valid:
+            st.alt_msl_ft = self._gps_alt_ft
+            st.vsi_fpm = self._gps_vs_fps * 60.0
+            st.vs_mps = self._gps_vs_fps * M_PER_FT
+        else:
+            non_isa_bias_ft = self._baro_gps_bias_ft if abs(self._baro_gps_bias_ft) > 260.0 else 0.0
+            st.alt_msl_ft = self._baro_alt_ft - non_isa_bias_ft
+            st.vsi_fpm = self._baro_vs_fps * 60.0
+            st.vs_mps = self._baro_vs_fps * M_PER_FT
+
+        # Radar altimeter calibration & crisp flare sink-rate filter (with smooth baro blackout fallback)
         st.radar_alt_valid = sensors.radar_alt_valid
         if sensors.radar_alt_valid:
             if sensors.weight_on_wheels and sensors.gps_groundspeed_kt < 2.0:
@@ -415,8 +564,13 @@ class StateEstimator:
             st.flare_vs_fpm = self._rad_vs_fps * 60.0
         else:
             self._rad_initialized = False
-            st.wheel_agl_ft = max(0.0, st.alt_msl_ft - self.airport.elevation_ft - self.resting_rad_alt_ft)
-            st.flare_vs_fpm = st.vsi_fpm
+            if self._static_port_blocked and sensors.gps_valid:
+                st.wheel_agl_ft = max(0.0, self._gps_alt_ft - self.airport.elevation_ft - self.resting_rad_alt_ft)
+                st.flare_vs_fpm = self._gps_vs_fps * 60.0
+            else:
+                non_isa_bias_ft = self._baro_gps_bias_ft if abs(self._baro_gps_bias_ft) > 260.0 else 0.0
+                st.wheel_agl_ft = max(0.0, (self._baro_alt_ft - non_isa_bias_ft) - self.airport.elevation_ft - self.resting_rad_alt_ft)
+                st.flare_vs_fpm = self._baro_vs_fps * 60.0
 
         # 2. Horizontal position & velocity: 60 Hz dead-reckoning + 10 Hz WAAS GPS fusion
         #    (Also updates GPS track rate for partial-panel backup & GPS-wind airspeed!)
@@ -516,14 +670,28 @@ class StateEstimator:
             st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
             st.valid_position = True
         else:
-            # Dead-reckon position cleanly if avionics/master switched off during final forced-landing flare
+            # Dead-reckon position cleanly if avionics/master switched off (electrical blackout or forced-landing flare)
             if self._pos_initialized:
+                sigma_dr = self._air_density_ratio(st.alt_msl_ft, st.oat_c)
                 ue, un = heading_to_unit_en(st.heading_true_deg)
-                v_dr = max(0.0, st.ias_mps) if not sensors.weight_on_wheels else max(0.0, st.groundspeed_mps * (1.0 - 0.5 * dt))
+                if not sensors.weight_on_wheels:
+                    v_dr = max(0.0, st.ias_mps / math.sqrt(max(0.45, sigma_dr)))
+                else:
+                    # On ground without GPS, preserve rolling speed using mechanical pitot ASI (>15 kt)
+                    v_decay = max(0.0, st.groundspeed_mps * (1.0 - 0.25 * dt))
+                    if (not self._pitot_blocked) and (not self._static_port_blocked) and sensors.ias_kt > 15.0:
+                        v_pitot = max(0.0, (sensors.ias_kt - 0.35 * st.wind_speed_kt) * KT_TO_MPS)
+                        v_dr = max(v_decay, v_pitot)
+                    else:
+                        v_dr = v_decay
                 st.vel_east_mps = v_dr * ue + self._wind_east_mps * (0.0 if sensors.weight_on_wheels else 1.0)
                 st.vel_north_mps = v_dr * un + self._wind_north_mps * (0.0 if sensors.weight_on_wheels else 1.0)
                 st.groundspeed_mps = math.hypot(st.vel_east_mps, st.vel_north_mps)
                 st.groundspeed_kt = st.groundspeed_mps * MPS_TO_KT
+                if (not sensors.weight_on_wheels) and st.groundspeed_kt > 4.0:
+                    st.track_true_deg = wrap_360(math.degrees(math.atan2(st.vel_east_mps, st.vel_north_mps)))
+                else:
+                    st.track_true_deg = st.heading_true_deg
                 st.east_m += st.vel_east_mps * dt
                 st.north_m += st.vel_north_mps * dt
                 st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
@@ -736,10 +904,10 @@ class StateEstimator:
         comp_deg = wrap_360(sensors.mag_compass_deg)
         comp_rad = math.radians(comp_deg)
         level_unaccel = (sensors.weight_on_wheels and st.groundspeed_kt < 1.5) or (
-            abs(st.roll_deg) < 3.5
-            and abs(st.ias_dot_mps2) < 0.35
-            and abs(st.yaw_rate_dps) < 1.8
-            and abs(st.vsi_fpm) < 250.0
+            abs(st.roll_deg) < 2.5
+            and abs(st.ias_dot_mps2) < 0.25
+            and abs(st.yaw_rate_dps) < 1.5
+            and abs(st.vsi_fpm) < 750.0
         )
         cur_avg_deg = wrap_360(math.degrees(math.atan2(self._compass_sin_ema, self._compass_cos_ema)))
         if (not self._compass_initialized) or (not level_unaccel) or abs(heading_diff_deg(comp_deg, cur_avg_deg)) > 12.0:
@@ -780,7 +948,7 @@ class StateEstimator:
         if has_gps_wind:
             air_e = st.vel_east_mps - self._wind_east_mps
             air_n = st.vel_north_mps - self._wind_north_mps
-            gps_tas_mps = math.hypot(air_e, air_n)
+            gps_tas_mps = math.sqrt(air_e * air_e + air_n * air_n + st.vs_mps * st.vs_mps)
             gps_wind_ias_kt = max(0.0, gps_tas_mps * math.sqrt(sigma) * MPS_TO_KT)
         st.gps_wind_ias_kt = gps_wind_ias_kt
 
@@ -819,16 +987,24 @@ class StateEstimator:
                 or (sensors.ias_kt > 138.0 and synth_ias_kt < 115.0)
             )
             if not self._pitot_blocked:
-                if extreme_bad:
+                # Gate off new pitot-disagree transitions when static port is blocked/suspect
+                # (since trapped static pressure corrupts raw IAS inversely with altitude)
+                static_suspect = self._static_port_blocked or (
+                    sensors.gps_valid
+                    and (not baro_tracking_gps)
+                    and abs((sensors.altimeter_ft - self._baro_gps_bias_ft) - self._gps_alt_ft) > 35.0
+                    and abs((sensors.altimeter_ft - self._baro_gps_bias_ft) - sensors.gps_alt_msl_ft) > 35.0
+                )
+                if extreme_bad and (not static_suspect):
                     self._pitot_extreme_s += dt
                 else:
                     self._pitot_extreme_s = max(0.0, self._pitot_extreme_s - 2.0 * dt)
 
                 # Require GPS-wind + V_aero corroboration (avoids false positives during brief
                 # avionics-off starter cranking deceleration), unless reading is extreme/impossible.
-                if has_gps_wind and pitot_err_kt > self.PITOT_DISAGREE_KT and aero_err_kt > 7.5:
+                if (not static_suspect) and has_gps_wind and pitot_err_kt > self.PITOT_DISAGREE_KT and aero_err_kt > 7.5:
                     self._pitot_disagree_s += dt
-                elif (not has_gps_wind) and abs(self._ias_dot_mps2) < 0.35 and aero_err_kt > 14.0:
+                elif (not static_suspect) and (not has_gps_wind) and abs(self._ias_dot_mps2) < 0.35 and aero_err_kt > 14.0:
                     self._pitot_disagree_s += dt
                 else:
                     self._pitot_disagree_s = max(0.0, self._pitot_disagree_s - 2.0 * dt)
@@ -877,9 +1053,10 @@ class StateEstimator:
         st.pitot_blocked = self._pitot_blocked
         st.pitot_heat_recommended = self._pitot_blocked
 
-        # Filtered IAS & acceleration (uses synthetic IAS seamlessly when PITOT_BLOCKED!)
-        ias_source_kt = synth_ias_kt if self._pitot_blocked else sensors.ias_kt
-        tau_ias = 0.18 if self._pitot_blocked else 0.12
+        # Filtered IAS & acceleration (uses synthetic IAS seamlessly when PITOT_BLOCKED or STATIC_PORT_BLOCKED!)
+        use_synth_ias = self._pitot_blocked or self._static_port_blocked
+        ias_source_kt = synth_ias_kt if use_synth_ias else sensors.ias_kt
+        tau_ias = 0.18 if use_synth_ias else 0.12
         a_ias = dt / (tau_ias + dt)
         self._ias_filt_kt += a_ias * (ias_source_kt - self._ias_filt_kt)
         ias_mps = self._ias_filt_kt * KT_TO_MPS
@@ -911,8 +1088,10 @@ class StateEstimator:
             not sensors.weight_on_wheels
             and sensors.gps_valid
             and not self._pitot_blocked
+            and not self._static_port_blocked
             and not self._vacuum_gyro_failed
             and self._pitot_disagree_s < 0.10
+            and self._static_disagree_s < 0.10
             and (not self._wind_initialized or aero_err_kt < 7.5)
             and sensors.vacuum_inhg >= 4.0
             and st.ias_kt > 45.0

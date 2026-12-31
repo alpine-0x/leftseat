@@ -9,10 +9,12 @@ from leftseat.core.airport import Airport
 from leftseat.core.bus import AdsbTarget, CockpitActuatorBus
 from leftseat.core.geo import (
     FT_PER_M,
+    G_MPS2,
     MPS_TO_KT,
     heading_diff_deg,
     heading_to_unit_en,
     project_onto_segment_m,
+    wrap_360,
 )
 from leftseat.pilot.control.lateral import L1LateralController
 from leftseat.pilot.control.tecs import TECSController
@@ -84,6 +86,11 @@ class ApproachAndLandingController:
         self._rollout_rud_int = 0.0
         self._wow_confirmed_s = 0.0
         self._go_around_init = False
+        self._windshear_s = 0.0
+        self._xwind_limit_s = 0.0
+        self._flare_balloon_s = 0.0
+        self._no_flap_landing = False
+        self._pp_cross_int = 0.0
 
     @property
     def subphase(self) -> str:
@@ -92,6 +99,7 @@ class ApproachAndLandingController:
 
     def reset(self) -> None:
         self._subphase = "FINAL"
+        self._pp_cross_int = 0.0
         self._gate_checked = False
         self._gate_passed = None
         self._go_around_reason = None
@@ -105,6 +113,10 @@ class ApproachAndLandingController:
         self._rollout_rud_int = 0.0
         self._wow_confirmed_s = 0.0
         self._go_around_init = False
+        self._windshear_s = 0.0
+        self._xwind_limit_s = 0.0
+        self._flare_balloon_s = 0.0
+        self._no_flap_landing = False
 
     def _runway_occupied(self, adsb_targets: tuple[AdsbTarget, ...]) -> bool:
         """Check ADS-B targets for any traffic on or immediately short of the active runway."""
@@ -132,11 +144,18 @@ class ApproachAndLandingController:
         """Evaluate the 200 ft AGL Stabilized Approach Gate."""
         if self._runway_occupied(adsb_targets):
             return False, "RUNWAY_OCCUPIED_ADSB"
+        w_cross_kt = abs(est.wind_east_mps * self._re + est.wind_north_mps * self._rn) * MPS_TO_KT
+        if w_cross_kt > 17.5:
+            return False, "EXCESSIVE_CROSSWIND_LIMIT"
         if abs(cross_m) > 22.0:
             return False, f"OFF_CENTERLINE_{cross_m:+.1f}M"
         if abs(gs_err_ft) > 65.0:
             return False, f"OFF_GLIDESLOPE_{gs_err_ft:+.0f}FT"
-        if est.ias_kt < 54.0 or est.ias_kt > 82.0:
+        no_flap_mode = (
+            est.flaps_inoperable or (est.bus_voltage_v < 16.0 and not est.avionics_powered)
+        ) and est.flaps_deg < 5.0
+        max_gate_ias = 86.0 if no_flap_mode else 82.0
+        if est.ias_kt < 54.0 or est.ias_kt > max_gate_ias:
             return False, f"UNSTABLE_AIRSPEED_{est.ias_kt:.0f}KT"
         if est.vsi_fpm < -950.0:
             return False, f"EXCESSIVE_SINK_{est.vsi_fpm:.0f}FPM"
@@ -167,7 +186,7 @@ class ApproachAndLandingController:
 
         # 3.0 deg glideslope MSL altitude at current along-track position (tailwind-compensated aimpoint)
         w_along_kt = (est.wind_east_mps * self._ue + est.wind_north_mps * self._un) * MPS_TO_KT
-        aimpoint_m = max(22.0, min(82.0, 74.0 - 3.6 * max(0.0, w_along_kt)))
+        aimpoint_m = max(22.0, min(78.0, 74.0 - 3.6 * max(0.0, w_along_kt)))
         dist_to_aim_m = max(0.0, aimpoint_m - along_m)
         gs_wheel_agl_ft = dist_to_aim_m * math.tan(math.radians(self.GLIDESLOPE_DEG)) * FT_PER_M
         gs_alt_msl_ft = self.thr.elevation_ft + 4.4 + gs_wheel_agl_ft
@@ -214,11 +233,80 @@ class ApproachAndLandingController:
             self.trigger_go_around(reason)
             return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
 
+        # Microburst / Severe Wind-Shear Escape Guard (FINAL / FLARE, > 25 ft AGL, engine running)
+        if (
+            self._subphase in ("FINAL", "FLARE")
+            and not est.weight_on_wheels
+            and est.wheel_agl_ft > 25.0
+            and est.engine_audible_firing
+            and est.rpm > 900.0
+        ):
+            if est.stall_warning or est.ias_kt < 53.0 or est.vsi_fpm < -1150.0:
+                self._windshear_s += dt
+                if self._windshear_s >= 0.55:
+                    self._gate_checked = True
+                    self._gate_passed = False
+                    self.trigger_go_around("WIND_SHEAR_ESCAPE")
+                    return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
+            else:
+                self._windshear_s = max(0.0, self._windshear_s - 2.0 * dt)
+        else:
+            self._windshear_s = 0.0
+
+        # Balked-Landing / Gust-Aborted Final Guards (allow_go_around=True)
+        w_cross_kt = abs(est.wind_east_mps * self._re + est.wind_north_mps * self._rn) * MPS_TO_KT
+        if allow_go_around and self._subphase in ("FINAL", "FLARE") and not est.weight_on_wheels:
+            if est.wheel_agl_ft < 35.0 and along_m > 0.36 * self.runway.length_m:
+                self._gate_checked = True
+                self._gate_passed = False
+                self.trigger_go_around("LONG_FLOAT_BALKED_LANDING")
+                return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
+
+            if 25.0 <= est.wheel_agl_ft <= 200.0:
+                if w_cross_kt > 17.5:
+                    self._xwind_limit_s += dt
+                    if self._xwind_limit_s >= 0.40:
+                        self._gate_checked = True
+                        self._gate_passed = False
+                        self.trigger_go_around("EXCESSIVE_CROSSWIND_LIMIT")
+                        return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
+                else:
+                    self._xwind_limit_s = max(0.0, self._xwind_limit_s - 2.0 * dt)
+
+                if (est.wheel_agl_ft < 150.0 and abs(cross_m) > 18.0) or abs(est.roll_deg) > 18.0:
+                    self._gate_checked = True
+                    self._gate_passed = False
+                    self.trigger_go_around("BALKED_LANDING_GUST")
+                    return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
+
+                if self._subphase == "FLARE" and est.wheel_agl_ft < 40.0 and est.vsi_fpm > 320.0:
+                    self._flare_balloon_s += dt
+                    if self._flare_balloon_s >= 0.35:
+                        self._gate_checked = True
+                        self._gate_passed = False
+                        self.trigger_go_around("BALKED_LANDING_GUST")
+                        return self._step_go_around(est, actuators, dt, along_m, cross_m, gs_err_ft, crab_deg)
+                else:
+                    self._flare_balloon_s = max(0.0, self._flare_balloon_s - 2.0 * dt)
+
         # Stabilized Approach Gate at 200 ft AGL
         if allow_go_around and self._subphase == "FINAL":
             if (not self._gate_checked) and est.wheel_agl_ft <= self.STABILIZED_GATE_AGL_FT:
                 self._gate_checked = True
                 ok, reason = self.check_stabilized_gate(est, cross_m, gs_err_ft, adsb_targets)
+                if (
+                    not ok
+                    and reason is not None
+                    and reason.startswith("OFF_GLIDESLOPE_")
+                    and gs_err_ft < -40.0
+                    and (
+                        min(est.vsi_fpm, est.flare_vs_fpm) < -780.0
+                        or est.ias_kt < 58.0
+                        or est.stall_warning
+                        or self._windshear_s >= 0.15
+                    )
+                ):
+                    reason = "WIND_SHEAR_ESCAPE"
                 self._gate_passed = ok
                 if not ok and reason is not None:
                     self.trigger_go_around(reason)
@@ -229,7 +317,7 @@ class ApproachAndLandingController:
             self._subphase = "FLARE"
             self._flare_pitch_cmd = max(-1.0, min(2.5, est.pitch_deg))
             self._flare_vs_int = 0.0
-            self._flare_ele_int = max(-0.15, min(0.35, actuators.elevator))
+            self._flare_ele_int = max(-0.48, min(0.58, actuators.elevator))
             self._flare_thr_start = actuators.throttle
 
         # Staged flaps strictly respecting Vfe, plus POH crosswind rule:
@@ -237,8 +325,11 @@ class ApproachAndLandingController:
         # to maximize rudder authority and prevent float in gusts.
         # Flap extension on FINAL is monotonic (never dump lift on short final or during FLARE),
         # except for Vfe safety protection if a gust pushes IAS near 85 KIAS.
-        w_cross_kt = abs(est.wind_east_mps * self._re + est.wind_north_mps * self._rn) * MPS_TO_KT
-        if self._subphase == "FINAL":
+        can_command_flaps = (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered)
+        no_flap_mode = (not can_command_flaps) and est.flaps_deg < 5.0
+        if no_flap_mode:
+            self._no_flap_landing = True
+        if self._subphase == "FINAL" and can_command_flaps:
             if w_cross_kt > 10.0:
                 max_landing_flaps = 10
             elif w_cross_kt > 7.0:
@@ -261,9 +352,31 @@ class ApproachAndLandingController:
         actuators.left_brake = 0.0
         actuators.right_brake = 0.0
 
-        # --- LATERAL CONTROL: L1 on Final, smoothly transitioning to De-Crab + Wing-Low < 45 ft ---
-        if est.wheel_agl_ft <= self.DECRAB_START_AGL_FT and along_m > -350.0:
+        # --- LATERAL CONTROL: L1 on Final, smoothly transitioning to De-Crab + Wing-Low ---
+        pp_xwind_mode = est.partial_panel_active and w_cross_kt > 5.5
+        eff_decrab_ft = 9.2 if pp_xwind_mode else self.DECRAB_START_AGL_FT
+        if est.wheel_agl_ft <= eff_decrab_ft and along_m > -350.0:
             self._step_decrab_lateral(est, actuators, dt, cross_m, rwy_hdg)
+        elif pp_xwind_mode:
+            # Mirrors ils.py's exact localizer angular gain (~0.13 deg/m) under Turn-Coordinator lag
+            cross_vel_mps = est.vel_east_mps * self._re + est.vel_north_mps * self._rn
+            self._pp_cross_int = max(
+                -6.0,
+                min(6.0, self._pp_cross_int - 0.085 * cross_m * dt),
+            )
+            delta_trk = max(
+                -18.0,
+                min(18.0, -0.17 * cross_m - 0.80 * cross_vel_mps + self._pp_cross_int),
+            )
+            target_trk = wrap_360(rwy_hdg + delta_trk)
+            self.lateral.track_heading(
+                est=est,
+                actuators=actuators,
+                dt=dt,
+                target_heading_true_deg=target_trk,
+                use_track=True,
+                max_bank_deg=13.5,
+            )
         else:
             self.lateral.track_line(
                 est=est,
@@ -281,16 +394,22 @@ class ApproachAndLandingController:
 
         # --- LONGITUDINAL CONTROL: TECS on Final vs Radar-Altimeter Exponential Flare ---
         if self._subphase == "FINAL":
-            # POH crosswind/gust approach speed additive (+0..9.0 kt) preserves rudder authority in flare
-            target_ias = self.APPROACH_IAS_KT + min(9.0, 0.72 * max(0.0, w_cross_kt - 4.0))
+            # POH crosswind/gust approach speed additive (+0..13.5 kt in Flaps 10) + no-flap +7.0 kt
+            target_ias = (
+                self.APPROACH_IAS_KT
+                + (7.0 if no_flap_mode else 0.0)
+                + min(13.5, 0.92 * max(0.0, w_cross_kt - 4.0))
+            )
+            if est.flaps_deg > 12.0:
+                target_ias = min(target_ias, 75.0)
 
             # Compute target vertical speed to track 3.0 deg glideslope cleanly
             vg_fpm = max(2500.0, est.groundspeed_mps * FT_PER_M * 60.0)
             nominal_gs_vs = -vg_fpm * math.tan(math.radians(self.GLIDESLOPE_DEG))
             # Proportional altitude capture onto glideslope
-            vs_cmd = nominal_gs_vs - 4.2 * gs_err_ft
+            vs_cmd = nominal_gs_vs - 4.4 * gs_err_ft
             # Clamp sink rate cleanly so we never dive steeply or balloon
-            vs_cmd = max(-720.0, min(150.0, vs_cmd))
+            vs_cmd = max(-760.0, min(150.0, vs_cmd))
 
             self.tecs.step(
                 est=est,
@@ -298,9 +417,9 @@ class ApproachAndLandingController:
                 dt=dt,
                 target_ias_kt=target_ias,
                 target_vs_fpm=vs_cmd,
-                min_vs_fpm=-720.0,
+                min_vs_fpm=-760.0,
                 max_vs_fpm=200.0,
-                min_pitch_deg=-6.5,
+                min_pitch_deg=-7.2,
                 max_pitch_deg=8.0,
                 min_throttle=0.0,
                 max_throttle=0.95,
@@ -331,42 +450,40 @@ class ApproachAndLandingController:
         rwy_hdg: float,
     ) -> None:
         """Crosswind de-crab rudder alignment + upwind wing-low sideslip centerline hold."""
-        # Crisp transition from crab to wing-low sideslip over 35 -> 18 ft wheel AGL (~3.0 s)
+        w_cross_mps = est.wind_east_mps * self._re + est.wind_north_mps * self._rn
+        w_cross_kt = abs(w_cross_mps) * MPS_TO_KT
+        pp_xwind_mode = est.partial_panel_active and w_cross_kt > 5.5
+        decrab_start_ft = 9.2 if pp_xwind_mode else self.DECRAB_START_AGL_FT
+        decrab_end_ft = 5.0 if pp_xwind_mode else 20.0
+        # Crisp transition from crab to wing-low sideslip before wheel contact
         blend = max(
             0.0,
-            min(1.0, (self.DECRAB_START_AGL_FT - est.wheel_agl_ft) / (self.DECRAB_START_AGL_FT - 18.0)),
+            min(1.0, (decrab_start_ft - est.wheel_agl_ft) / max(1.0, decrab_start_ft - decrab_end_ft)),
         )
 
-        # 1. Wing-low bank command calibrated to C172P steady sideslip trim (~4-5 deg)
+        # 1. Wing-low bank command scaled with crosswind (up to 6.8 deg so full rudder retains authority)
         cross_vel_mps = est.vel_east_mps * self._re + est.vel_north_mps * self._rn
-        w_cross_mps = est.wind_east_mps * self._re + est.wind_north_mps * self._rn
+        max_ss_bank = min(6.6, max(5.6, 4.0 + 0.16 * w_cross_kt))
         # Wind vel along +cross < 0 => wind FROM right => drop RIGHT wing (+bank)
-        ff_bank_deg = max(-5.5, min(5.5, -0.68 * w_cross_mps))
+        ff_bank_deg = max(-max_ss_bank, min(max_ss_bank, -0.68 * w_cross_mps))
 
-        v_cross_cmd = max(-3.0, min(3.0, -0.38 * cross_m))
+        v_cross_cmd = max(-3.5, min(3.5, -0.44 * cross_m))
         v_cross_err = v_cross_cmd - cross_vel_mps
         self._decrab_bank_int = max(
-            -3.5,
-            min(3.5, self._decrab_bank_int + 0.40 * v_cross_err * dt * max(0.35, blend)),
+            -4.2,
+            min(4.2, self._decrab_bank_int + 0.42 * v_cross_err * dt * max(0.35, blend)),
         )
         bank_cmd_deg = ff_bank_deg + 2.0 * v_cross_err + self._decrab_bank_int
-        bank_cmd_deg = max(-6.0, min(6.0, bank_cmd_deg))
+        bank_cmd_deg = max(-max_ss_bank, min(max_ss_bank, bank_cmd_deg))
 
         # 2. Rudder focuses 100% on aligning fuselage nose with runway heading (crab -> 0 deg)
         crab_err_deg = heading_diff_deg(rwy_hdg, est.heading_true_deg)
         self._decrab_rud_int = max(
             -0.95,
-            min(0.95, self._decrab_rud_int + 0.24 * crab_err_deg * dt * max(0.35, blend)),
+            min(0.95, self._decrab_rud_int + 0.38 * crab_err_deg * dt * max(0.35, blend)),
         )
-        rud_decrab = 0.28 * crab_err_deg - 0.036 * est.yaw_rate_dps + self._decrab_rud_int
+        rud_decrab = 0.48 * crab_err_deg - 0.036 * est.yaw_rate_dps + self._decrab_rud_int
         rud_decrab = max(-1.0, min(1.0, rud_decrab))
-
-        # If rudder nears full stop in a severe crosswind gust near touchdown (< 15 ft),
-        # gently ease wing-low bank by up to 4.5 deg to relieve bank-induced yaw coupling
-        # so the nose aligns < 2.0 deg without sacrificing centerline.
-        if est.wheel_agl_ft < 15.0 and abs(rud_decrab) > 0.75 and abs(crab_err_deg) > 0.6:
-            relief = max(-4.5, min(4.5, 1.25 * crab_err_deg))
-            bank_cmd_deg = max(-6.0, min(6.0, bank_cmd_deg + relief))
 
         if blend < 0.99:
             l1_out = self.lateral.track_line(
@@ -388,9 +505,18 @@ class ApproachAndLandingController:
             target_bank = bank_cmd_deg
             target_rud = rud_decrab
 
-        if est.partial_panel_active:
-            # Under failed vacuum gyros, keep flare wings-level via smooth Turn-Coordinator
-            # loop with gentle crosswind-free rudder alignment (avoids dihedral roll coupling!).
+        if pp_xwind_mode:
+            # Below 9.2 ft AGL (~1.5s before touchdown), align nose with runway while
+            # holding upwind wing-low + cross-track damping via direct aileron.
+            pp_ail = max(
+                -0.22,
+                min(0.22, 0.032 * ff_bank_deg - 0.020 * est.roll_rate_dps - 0.024 * cross_m - 0.055 * cross_vel_mps),
+            )
+            pp_rud = max(-0.42, min(0.42, 0.30 * crab_err_deg - 0.045 * est.yaw_rate_dps))
+            actuators.aileron = pp_ail
+            actuators.rudder = pp_rud
+            return
+        elif est.partial_panel_active:
             pp_bank = max(-3.0, min(3.0, ff_bank_deg - 0.18 * cross_m - 0.45 * cross_vel_mps))
             pp_rud = max(-0.35, min(0.35, 0.06 * crab_err_deg - 0.065 * est.yaw_rate_dps))
             self.lateral.apply_bank_and_yaw(
@@ -434,8 +560,13 @@ class ApproachAndLandingController:
         w_along_kt = (est.wind_east_mps * self._ue + est.wind_north_mps * self._un) * MPS_TO_KT
         if w_cross_kt > 8.0:
             thr_frac = max(0.0, min(1.0, (h_ft - 2.0) / 14.0))
-            min_propwash_thr = 0.05 if w_along_kt > 4.0 else 0.08
-            actuators.throttle = max(min_propwash_thr, min(self._flare_thr_start, 0.18) * thr_frac)
+            if w_along_kt > 4.0:
+                min_propwash_thr = 0.05
+            elif w_cross_kt > 10.0:
+                min_propwash_thr = 0.25 if h_ft > 0.2 else 0.10
+            else:
+                min_propwash_thr = 0.10 if h_ft > 0.8 else 0.05
+            actuators.throttle = max(min_propwash_thr, min(self._flare_thr_start, 0.26) * thr_frac)
         elif w_along_kt > 4.0:
             thr_frac = max(0.0, min(1.0, (h_ft - 14.0) / 6.0))
             actuators.throttle = min(self._flare_thr_start, 0.14) * thr_frac
@@ -443,10 +574,14 @@ class ApproachAndLandingController:
             thr_frac = max(0.0, min(1.0, (h_ft - 5.0) / 15.0))
             actuators.throttle = min(self._flare_thr_start, 0.22) * thr_frac
 
-        # Smooth exponential sink-rate target: -350 fpm at 20 ft -> -110..-155 fpm at wheel contact
-        # (slightly firmer no-float touchdown in strong crosswinds prevents low-speed rudder weathervaning)
+        # Smooth exponential sink-rate target: -350 fpm at 20 ft -> -110..-195 fpm at wheel contact
+        # (firmer touchdown without floating at 3 ft AGL in strong crosswinds prevents weathervaning)
         xw_excess_kt = max(0.0, w_cross_kt - 8.0)
-        td_vs_fpm = 110.0 + min(45.0, 7.5 * xw_excess_kt)
+        td_vs_fpm = (
+            (125.0 if est.partial_panel_active else (190.0 + min(25.0, 4.0 * xw_excess_kt)))
+            if w_cross_kt > 9.0
+            else 110.0
+        )
         vs_target_fpm = -(td_vs_fpm + (350.0 - td_vs_fpm) * (h_ft / self.FLARE_START_AGL_FT))
         vs_meas_fpm = est.flare_vs_fpm if est.radar_alt_valid else est.vsi_fpm
         vs_err_fpm = vs_target_fpm - vs_meas_fpm
@@ -455,7 +590,16 @@ class ApproachAndLandingController:
         # at 20 ft to nominal C172P touchdown attitude at wheel contact (immune to entry pitch gusts).
         progress = max(0.0, min(1.0, 1.0 - h_ft / self.FLARE_START_AGL_FT))
         alpha_ff = progress**1.25
-        td_pitch_ff = (3.8 if est.flaps_deg > 22.0 else 4.2) - min(0.9, 0.16 * xw_excess_kt)
+        no_flap_mode = (
+            est.flaps_inoperable or (est.bus_voltage_v < 16.0 and not est.avionics_powered)
+        ) and est.flaps_deg < 5.0
+        if no_flap_mode:
+            self._no_flap_landing = True
+        td_pitch_ff = (
+            2.8
+            if no_flap_mode
+            else ((1.8 if w_cross_kt > 9.5 else (3.8 if est.flaps_deg > 22.0 else 4.2)) - min(0.6, 0.10 * xw_excess_kt))
+        )
         pitch_ff = (1.0 - alpha_ff) * self._flare_pitch_cmd + alpha_ff * td_pitch_ff
 
         # Critically-damped outer sink-rate trim (bounded negative to prevent gust nose-down windup)
@@ -463,7 +607,7 @@ class ApproachAndLandingController:
         kp_term = max(-1.6, min(3.2, 0.010 * vs_err_fpm))
 
         min_flare_pitch = max(-1.0, (2.2 - min(0.8, 0.14 * xw_excess_kt)) - 0.16 * h_ft)
-        max_flare_pitch = 8.4 if not est.stall_warning else 4.5
+        max_flare_pitch = (6.8 if no_flap_mode else (4.2 if w_cross_kt > 9.5 else 8.4)) if not est.stall_warning else 4.5
         pitch_cmd = max(min_flare_pitch, min(max_flare_pitch, pitch_ff + self._flare_vs_int + kp_term))
 
         # Inner pitch PI+D loop eliminates steady-state droop as airspeed bleeds at idle power
@@ -471,15 +615,24 @@ class ApproachAndLandingController:
         if est.partial_panel_active:
             # Smooth, PIO-proof partial-panel flare: gentle monotonic back-pressure driven by
             # radar-altimeter height & sink rate (never push nose-down elevator during flare!).
-            self._flare_ele_int = max(0.0, min(0.30, self._flare_ele_int + 0.00018 * vs_err_fpm * dt))
-            ele_ff = 0.03 + 0.21 * alpha_ff
-            ele_cmd = ele_ff + 0.00024 * vs_err_fpm + self._flare_ele_int
+            if w_cross_kt > 9.0:
+                self._flare_ele_int = max(0.0, min(0.36, self._flare_ele_int + 0.00024 * vs_err_fpm * dt))
+                ele_ff = 0.04 + 0.25 * alpha_ff
+                ele_cmd = ele_ff + 0.00032 * vs_err_fpm + self._flare_ele_int
+                ele_max = 0.44
+                stall_cap = 0.14
+            else:
+                self._flare_ele_int = max(0.0, min(0.30, self._flare_ele_int + 0.00018 * vs_err_fpm * dt))
+                ele_ff = 0.03 + 0.21 * alpha_ff
+                ele_cmd = ele_ff + 0.00024 * vs_err_fpm + self._flare_ele_int
+                ele_max = 0.38
+                stall_cap = 0.12
             if est.stall_warning:
-                ele_cmd = min(ele_cmd, 0.12)
-            actuators.elevator = max(-0.02, min(0.38, ele_cmd))
+                ele_cmd = min(ele_cmd, stall_cap)
+            actuators.elevator = max(-0.02, min(ele_max, ele_cmd))
             return
         else:
-            self._flare_ele_int = max(-0.20, min(0.50, self._flare_ele_int + 0.075 * pitch_err * dt))
+            self._flare_ele_int = max(-0.50, min(0.65, self._flare_ele_int + 0.075 * pitch_err * dt))
             ele_cmd = 0.085 * pitch_err - 0.022 * est.pitch_rate_dps + self._flare_ele_int
         actuators.elevator = max(-0.45, min(0.85, ele_cmd))
 
@@ -508,29 +661,36 @@ class ApproachAndLandingController:
         actuators.left_brake = 0.0
         actuators.right_brake = 0.0
 
-        # Incremental flap retraction per C172P POH (30 -> 20 immediately, 20 -> 10 >= 60 kt, 10 -> 0 >= 66 kt)
-        if actuators.flaps_detent_deg >= 30:
-            actuators.flaps_detent_deg = 20
-        elif actuators.flaps_detent_deg >= 20 and est.ias_kt >= 60.0 and est.vsi_fpm > 50.0:
-            actuators.flaps_detent_deg = 10
-        elif actuators.flaps_detent_deg >= 10 and est.ias_kt >= 66.0 and est.wheel_agl_ft >= 120.0:
-            actuators.flaps_detent_deg = 0
+        # Incremental flap retraction per C172P POH (30 -> 20 immediately, 20 -> 10 >= 58/60 kt, 10 -> 0 >= 66 kt)
+        if (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered):
+            if actuators.flaps_detent_deg >= 30:
+                actuators.flaps_detent_deg = 20
+            elif actuators.flaps_detent_deg >= 20 and est.ias_kt >= 58.0 and (
+                self._go_around_reason == "WIND_SHEAR_ESCAPE" or est.vsi_fpm > 50.0
+            ):
+                actuators.flaps_detent_deg = 10
+            elif actuators.flaps_detent_deg >= 10 and est.ias_kt >= 66.0 and est.wheel_agl_ft >= 120.0:
+                actuators.flaps_detent_deg = 0
 
         target_ias = 62.0 if est.wheel_agl_ft < 100.0 else 76.0
+        if est.flaps_deg > 12.0:
+            target_ias = min(target_ias, 74.0)
+        ws_low = self._go_around_reason == "WIND_SHEAR_ESCAPE" and (est.stall_warning or est.ias_kt < 58.0)
         self.tecs.step(
             est=est,
             actuators=actuators,
             dt=dt,
             target_ias_kt=target_ias,
             target_alt_ft=self.airport.elevation_ft + self.airport.pattern_altitude_agl_ft,
-            min_vs_fpm=200.0,
+            min_vs_fpm=100.0 if ws_low else 200.0,
             max_vs_fpm=850.0,
-            min_pitch_deg=2.0,
-            max_pitch_deg=12.0,
+            min_pitch_deg=0.0 if ws_low else 2.0,
+            max_pitch_deg=11.0 if self._go_around_reason == "WIND_SHEAR_ESCAPE" else 12.0,
             min_throttle=1.0,
             max_throttle=1.0,
             speed_priority=True,
         )
+        ga_max_bank = 8.0 if (self._go_around_reason == "WIND_SHEAR_ESCAPE" and est.wheel_agl_ft < 250.0) else 15.0
         self.lateral.track_line(
             est=est,
             actuators=actuators,
@@ -541,14 +701,13 @@ class ApproachAndLandingController:
             n2=self._n2,
             l1_period_s=12.0,
             min_l1_m=75.0,
-            max_bank_deg=15.0,
+            max_bank_deg=ga_max_bank,
         )
 
         done = (
             est.wheel_agl_ft >= 450.0
-            and actuators.flaps_detent_deg == 0
-            and est.flaps_deg < 2.0
             and est.vsi_fpm > 100.0
+            and ((actuators.flaps_detent_deg == 0 and est.flaps_deg < 2.0) or est.flaps_inoperable)
         )
         return ApproachStatus(
             subphase="GO_AROUND",
@@ -578,11 +737,17 @@ class ApproachAndLandingController:
         """Post-touchdown rollout centerline tracking and smooth braking to taxi exit speed."""
         actuators.throttle = 0.0
         actuators.carb_heat = False
-        actuators.flaps_detent_deg = 0
+        if (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered):
+            actuators.flaps_detent_deg = 0
         actuators.elevator_trim = 0.0
 
-        # Gentle back-pressure for aerodynamic braking above 25 kt, then neutral
-        actuators.elevator = 0.14 if est.groundspeed_kt > 25.0 else 0.0
+        # Hold nosewheel gently planted without re-lifting off runway (essential for +trim & fast no-flap rollouts)
+        if self._flare_ele_int < -0.15:
+            actuators.elevator = max(-0.35, min(-0.04, self._flare_ele_int))
+        elif self._no_flap_landing:
+            actuators.elevator = -0.04 if (not est.weight_on_wheels and est.pitch_deg > 1.5) else -0.02
+        else:
+            actuators.elevator = 0.08 if est.groundspeed_kt > 25.0 else 0.0
 
         # Keep wings level / slight aileron into crosswind on rollout
         w_cross_mps = est.wind_east_mps * self._re + est.wind_north_mps * self._rn
@@ -590,16 +755,25 @@ class ApproachAndLandingController:
 
         # Directional centerline tracking on runway
         v_mps = max(3.0, est.groundspeed_mps)
-        ct_corr = max(-18.0, min(18.0, math.degrees(math.atan2(0.95 * cross_m, v_mps + 4.0))))
+        ct_corr = max(-22.0, min(22.0, math.degrees(math.atan2(1.30 * cross_m, v_mps + 3.5))))
         steer_err = heading_diff_deg(rwy_hdg, est.heading_true_deg) - ct_corr
-        self._rollout_rud_int = max(-0.35, min(0.35, self._rollout_rud_int + 0.015 * steer_err * dt))
+        self._rollout_rud_int = max(-0.50, min(0.50, self._rollout_rud_int + 0.025 * steer_err * dt))
         rud_scale = 1.0 / (1.0 + 0.012 * max(0.0, est.groundspeed_kt))
-        rud_cmd = (0.090 * steer_err - 0.024 * est.yaw_rate_dps) * rud_scale + self._rollout_rud_int
+        rud_cmd = (0.120 * steer_err - 0.024 * est.yaw_rate_dps) * rud_scale + self._rollout_rud_int
         actuators.rudder = max(-1.0, min(1.0, rud_cmd))
 
-        # Progressive smooth braking once below 55 kt (target exit speed <= 18 kt, or <= 9 kt near exit)
-        if est.groundspeed_kt > self.ROLLOUT_EXIT_SPEED_KT:
-            brk = min(0.75, 0.20 + 0.020 * (est.groundspeed_kt - self.ROLLOUT_EXIT_SPEED_KT))
+        # Progressive smooth braking once below 55 kt (firmer braking for no-flap landings)
+        stopped_for_exit = est.groundspeed_kt <= self.ROLLOUT_EXIT_SPEED_KT and (
+            est.valid_position or est.pitot_blocked or est.raw_pitot_ias_kt <= 12.0
+        )
+        if not stopped_for_exit:
+            if self._no_flap_landing:
+                brk = min(
+                    0.88,
+                    max(0.68, 0.78 * (0.72 + 0.015 * (est.groundspeed_kt - self.ROLLOUT_EXIT_SPEED_KT))),
+                )
+            else:
+                brk = min(0.85, 0.38 + 0.024 * (est.groundspeed_kt - self.ROLLOUT_EXIT_SPEED_KT))
         else:
             brk = 0.0
             self._subphase = "EXIT_READY"

@@ -235,6 +235,10 @@ class EngineOutEmergencyNode(BTNode):
             self._committed_target = sol.best_candidate
             bb.emergency_landing_site_id = sol.best_candidate.site_id
             bb.glide_footprint_ring = sol.footprint_ring_latlon
+            if sol.best_candidate.site_type == "WATER_DITCHING":
+                bb.water_ditching_active = True
+                bb.phase = "WaterDitching"
+                bb.active_checklist = "WaterDitchingEmergency"
             if self._efato_mode and not sol.turnback_viable:
                 bb.efato_turnback_rejected = True
                 bb.log_event(f"EFATO_TURNBACK_REJECTED_MARGIN_{sol.turnback_margin_ft:+.0f}FT")
@@ -248,6 +252,12 @@ class EngineOutEmergencyNode(BTNode):
                 self._mayday_sent = True
                 ref_ap = self.estimator.airport
                 fac = "TOWER" if ref_ap.frequencies.towered else "CTAF"
+                mayday_msg = (
+                    f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure over ocean, "
+                    f"executing emergency water ditching into wind."
+                    if sol.best_candidate.site_type == "WATER_DITCHING"
+                    else f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure, gliding to {sol.best_candidate.name}."
+                )
                 self.radio.transmit(
                     act,
                     est.sim_time_s,
@@ -255,10 +265,7 @@ class EngineOutEmergencyNode(BTNode):
                     fac,
                     RadioIntent.CTAF_ADVISORY,
                     runway_id=sol.best_candidate.runway_end_id or "",
-                    phraseology=(
-                        f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure, "
-                        f"gliding to {sol.best_candidate.name}."
-                    ),
+                    phraseology=mayday_msg,
                     min_repeat_s=30.0,
                 )
 
@@ -298,18 +305,32 @@ class EngineOutEmergencyNode(BTNode):
                     self._committed_target = cand
                     cur_still_ok = cand.reachable and cand.height_margin_ft >= 20.0
                     break
-            # Also keep a committed RUNWAY while on approach or over the runway itself
-            if (not cur_still_ok) and self._committed_target.site_type == "RUNWAY":
+            # Also keep a committed RUNWAY or EMERGENCY_FIELD while on approach or over the field itself
+            if (not cur_still_ok) and self._committed_target.site_type in ("RUNWAY", "EMERGENCY_FIELD"):
                 d_cur_m = distance_m(est.lat_deg, est.lon_deg, self._committed_target.lat_deg, self._committed_target.lon_deg)
                 rwy_len_m = self._committed_target.length_ft * 0.3048
                 if d_cur_m < max(4000.0, rwy_len_m + 1200.0) and h_above_tgt_ft > 150.0:
                     cur_still_ok = True
-            if (not cur_still_ok) or (
-                self._committed_target.site_type != "RUNWAY"
-                and sol.best_candidate.score > self._committed_target.score + 260.0
-            ):
+            should_switch = not cur_still_ok
+            if cur_still_ok and self._committed_target.site_type == "EMERGENCY_FIELD":
+                # Lock EMERGENCY_FIELD just like RUNWAY; only switch if a reachable RUNWAY opens up clearly higher
+                should_switch = (
+                    sol.best_candidate.site_type == "RUNWAY"
+                    and sol.best_candidate.reachable
+                    and sol.best_candidate.score > self._committed_target.score + 120.0
+                )
+            elif cur_still_ok and self._committed_target.site_type != "RUNWAY":
+                should_switch = sol.best_candidate.score > self._committed_target.score + 260.0
+            if should_switch:
                 self._committed_target = sol.best_candidate
                 bb.emergency_landing_site_id = sol.best_candidate.site_id
+                if sol.best_candidate.site_type == "WATER_DITCHING":
+                    bb.water_ditching_active = True
+                    bb.phase = "WaterDitching"
+                    bb.active_checklist = "WaterDitchingEmergency"
+                else:
+                    bb.water_ditching_active = False
+                    bb.phase = "EFATOForcedLanding" if self._efato_mode else "EngineOutGlide"
                 if sol.best_candidate.airport_icao and sol.best_candidate.airport_icao in self.airports:
                     self.estimator.set_reference_airport(self.airports[sol.best_candidate.airport_icao])
                 bb.log_event(f"GLIDE_TARGET_UPDATED_{sol.best_candidate.site_id}")
@@ -323,7 +344,7 @@ class EngineOutEmergencyNode(BTNode):
             actuators=act,
             dt=bb.dt,
             target=target,
-            allow_flaps=not self._securing_master_done,
+            allow_flaps=(not self._securing_master_done) and (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0),
         )
         bb.forward_slip_used = bb.forward_slip_used or self._glide_ctrl.forward_slip_used
 
@@ -349,7 +370,13 @@ class EngineOutEmergencyNode(BTNode):
         # 3. POH Forced-Landing Securing Checklist (Mixture ICO, Fuel OFF, Mags OFF, Flaps 30, Master OFF)
         is_off_field = target.site_type != "RUNWAY"
         if is_off_field:
-            if (not self._securing_flaps_done) and h_above_tgt_ft <= 165.0 and est.ias_kt < 82.0:
+            if (
+                (not self._securing_flaps_done)
+                and h_above_tgt_ft <= 165.0
+                and est.ias_kt < 82.0
+                and (not est.flaps_inoperable)
+                and est.bus_voltage_v >= 16.0
+            ):
                 self._securing_flaps_done = True
                 act.flaps_detent_deg = 30
                 bb.log_event("FORCED_LANDING_FLAPS_30")
@@ -363,8 +390,10 @@ class EngineOutEmergencyNode(BTNode):
                 bb.log_event("FORCED_LANDING_FUEL_MAGS_SECURED")
 
             # Cut Master BAT/ALT just before touchdown once flaps reached >= 25 deg (or on touchdown)
+            flaps_ready_or_inop = (est.flaps_deg >= 25.0) or est.flaps_inoperable or (est.bus_voltage_v < 16.0)
+            master_off_agl_ft = 4.0 if target.site_type == "WATER_DITCHING" else 3.5
             if (not self._securing_master_done) and (
-                (h_above_tgt_ft <= 3.5 and est.flaps_deg >= 25.0)
+                (h_above_tgt_ft <= master_off_agl_ft and flaps_ready_or_inop)
                 or g_st.touchdown_detected
             ):
                 self._securing_master_done = True
@@ -398,9 +427,14 @@ class EngineOutEmergencyNode(BTNode):
                 bb.log_event("DEAD_STICK_RUNWAY_SECURED")
 
         if g_st.stopped:
-            bb.outcome = "EFATO_LANDING_SAFE" if self._efato_mode else "DEAD_STICK_LANDING_SAFE"
-            bb.flight_completed = True
-            bb.log_event(f"EMERGENCY_STOPPED_SAFE_{target.site_id}")
+            if target.site_type == "WATER_DITCHING":
+                bb.outcome = "WATER_DITCHING_SAFE"
+                bb.flight_completed = True
+                bb.log_event("WATER_DITCHING_TOUCHDOWN_SAFE")
+            else:
+                bb.outcome = "EFATO_LANDING_SAFE" if self._efato_mode else "DEAD_STICK_LANDING_SAFE"
+                bb.flight_completed = True
+                bb.log_event(f"EMERGENCY_STOPPED_SAFE_{target.site_id}")
             self.reset()
             self._recovered_via_restart = False
             self.last_status = Status.SUCCESS
@@ -541,12 +575,16 @@ class WeatherDiversionAndIlsNode(BTNode):
             self._ils_ctrl.iaf_alt_msl_ft = self.diversion.iaf_alt_msl_ft
 
         prev_sub = self._ils_ctrl.subphase
+        atc_go_around = bool(
+            self.use_atc and self.radio is not None and self.radio.consume_go_around_directive()
+        )
         st = self._ils_ctrl.step(
             est=est,
             actuators=act,
             dt=bb.dt,
             adsb_targets=bb.sensors.adsb_targets,
             allow_go_around=False,
+            atc_go_around=atc_go_around,
         )
         bb.ils_loc_captured = bb.ils_loc_captured or st.loc_captured
         bb.ils_gs_captured = bb.ils_gs_captured or st.gs_captured
@@ -557,6 +595,8 @@ class WeatherDiversionAndIlsNode(BTNode):
                 bb.go_around_count += 1
                 if st.approach_status is not None and st.approach_status.go_around_reason:
                     bb.last_go_around_reason = st.approach_status.go_around_reason
+                    if st.approach_status.go_around_reason == "WIND_SHEAR_ESCAPE":
+                        bb.wind_shear_escape_triggered = True
             if st.subphase == "ILS_TRACK" and not self._final_called and self.use_atc and self.radio is not None:
                 self._final_called = True
                 if ap.frequencies.towered:

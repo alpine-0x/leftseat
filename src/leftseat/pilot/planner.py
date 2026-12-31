@@ -21,6 +21,7 @@ from leftseat.core.geo import (
     G_MPS2,
     KT_TO_MPS,
     M_PER_FT,
+    MPS_TO_KT,
     bearing_deg,
     distance_m,
     enu_to_latlon,
@@ -252,7 +253,7 @@ class GlideCandidate:
 
     site_id: str
     name: str
-    site_type: str  # "RUNWAY", "EMERGENCY_FIELD", "FORWARD_CORRIDOR"
+    site_type: str  # "RUNWAY", "EMERGENCY_FIELD", "FORWARD_CORRIDOR", "WATER_DITCHING"
     airport_icao: str | None
     runway_end_id: str | None
     lat_deg: float
@@ -600,7 +601,7 @@ class GlideFootprintSolver:
                         width_ft=ef.width_ft,
                     )
 
-        # 3. Always include a guaranteed-safe Forward Emergency Corridor fallback,
+        # 3. Always include a guaranteed-safe Forward Emergency Corridor (or Water Ditching) fallback,
         #    sampling 0 deg / -25 deg / +25 deg to avoid rising ridges straight ahead (e.g. KTVL).
         best_fwd_cand: GlideCandidate | None = None
         for offset_deg in (0.0, -25.0, 25.0):
@@ -620,7 +621,7 @@ class GlideFootprintSolver:
             raw_margin_ft = (alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld
             fwd_margin_ft = max(0.0, raw_margin_ft)
             # Small preference for straight ahead when terrain is flat, overridden by lower terrain
-            fwd_score = 50.0 + min(200.0, raw_margin_ft) - 0.6 * abs(offset_deg)
+            fwd_score = 50.0 + min(180.0, raw_margin_ft) - 0.6 * abs(offset_deg)
             cand = GlideCandidate(
                 site_id="FORWARD_SECTOR",
                 name="Straight-Ahead Forced Landing Sector",
@@ -646,6 +647,57 @@ class GlideFootprintSolver:
             if best_fwd_cand is None or cand.score > best_fwd_cand.score:
                 best_fwd_cand = cand
         assert best_fwd_cand is not None
+
+        # Water ditching fallback when over open water (and no land runway/field is reachable)
+        if self.terrain is not None and self.terrain.is_water(best_fwd_cand.lat_deg, best_fwd_cand.lon_deg):
+            wind_spd_mps = math.hypot(wind_east_mps, wind_north_mps)
+            wind_spd_kt = wind_spd_mps * MPS_TO_KT
+            wind_from_true_deg = (
+                wrap_360(math.degrees(math.atan2(wind_east_mps, wind_north_mps)) + 180.0)
+                if wind_spd_mps > 0.2
+                else heading_true_deg
+            )
+            ditch_hdg = wind_from_true_deg if wind_spd_kt >= 6.0 else best_fwd_cand.heading_true_deg
+            ditch_ld = compute_effective_glide_ratio(
+                ditch_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
+            )
+            ditch_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * ditch_ld * 0.72))
+            ue_d, un_d = heading_to_unit_en(ditch_hdg)
+            ditch_lat, ditch_lon = enu_to_latlon(ditch_dist_m * ue_d, ditch_dist_m * un_d, lat_deg, lon_deg)
+            if not self.terrain.is_water(ditch_lat, ditch_lon):
+                ditch_hdg = best_fwd_cand.heading_true_deg
+                ditch_ld = best_fwd_cand.eff_ld
+                ditch_dist_m = best_fwd_cand.distance_m
+                ditch_lat = best_fwd_cand.lat_deg
+                ditch_lon = best_fwd_cand.lon_deg
+            ditch_turn_deg = abs(heading_diff_deg(ditch_hdg, heading_true_deg))
+            t_loss_d = compute_turn_altitude_loss_ft(
+                ditch_turn_deg, alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=25.0, base_clean_ld=self.base_clean_ld
+            )
+            raw_margin_d = alt_msl_ft - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld
+            best_fwd_cand = GlideCandidate(
+                site_id="WATER_DITCHING",
+                name="Emergency Water Ditching (Into Wind)",
+                site_type="WATER_DITCHING",
+                airport_icao=None,
+                runway_end_id=None,
+                lat_deg=ditch_lat,
+                lon_deg=ditch_lon,
+                elevation_ft=0.0,
+                heading_true_deg=ditch_hdg,
+                length_ft=1800.0,
+                width_ft=150.0,
+                distance_m=ditch_dist_m,
+                bearing_true_deg=ditch_hdg,
+                turn_angle_deg=ditch_turn_deg,
+                turn_alt_loss_ft=t_loss_d,
+                eff_ld=ditch_ld,
+                height_margin_ft=max(0.0, raw_margin_d),
+                reachable=True,
+                is_turnback=False,
+                score=50.0 + min(180.0, raw_margin_d),
+            )
+
         evaluated.append(best_fwd_cand)
 
         evaluated.sort(key=lambda c: c.score, reverse=True)
@@ -778,6 +830,91 @@ def select_weather_diversion_alternate(
     iaf_lat, iaf_lon = alt_ap.enu_to_latlon(iaf_e, iaf_n)
 
     # Intercept altitude slightly below 3.0 deg glideslope at 5.7 nm (~1,800 ft AGL), terrain-cleared
+    gs_deg = ils.glideslope_deg if ils is not None else 3.0
+    gs_alt_at_iaf = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
+    iaf_alt = max(thr.elevation_ft + 1600.0, min(thr.elevation_ft + 2200.0, gs_alt_at_iaf - 80.0))
+    if terrain is not None:
+        iaf_terr = terrain.elevation_ft(iaf_lat, iaf_lon)
+        iaf_alt = max(iaf_alt, iaf_terr + 800.0)
+
+    return DiversionPlan(
+        reason=reason,
+        alternate_airport=alt_ap,
+        runway_end_id=rwy_id,
+        ils=ils,
+        iaf_lat_deg=iaf_lat,
+        iaf_lon_deg=iaf_lon,
+        iaf_alt_msl_ft=iaf_alt,
+        course_true_deg=thr.heading_true_deg,
+        distance_m=distance_m(lat_deg, lon_deg, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg),
+    )
+
+
+def select_wind_diversion_alternate(
+    lat_deg: float,
+    lon_deg: float,
+    airports: dict[str, Airport],
+    wind_from_true_deg: float,
+    wind_speed_kt: float,
+    exclude_icaos: set[str] | None = None,
+    terrain: TerrainGrid | None = None,
+    reason: str = "EXCESSIVE_CROSSWIND",
+    max_crosswind_kt: float = 17.5,
+) -> DiversionPlan:
+    """Select optimal wind-aligned diversion alternate scored primarily by minimum crosswind."""
+    excluded = {c.upper() for c in (exclude_icaos or set())}
+    best_tuple: tuple[float, Airport, str, IlsApproach | None] | None = None
+
+    for ap in airports.values():
+        if ap.icao.upper() in excluded:
+            continue
+        d_m = distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
+        for rwy in ap.runways.values():
+            for thr in (rwy.end_a, rwy.end_b):
+                dpsi_rad = math.radians(heading_diff_deg(wind_from_true_deg, thr.heading_true_deg))
+                xwind_kt = abs(math.sin(dpsi_rad)) * wind_speed_kt
+                hw_kt = math.cos(dpsi_rad) * wind_speed_kt
+
+                limit_penalty = (
+                    -500000.0 - 10000.0 * (xwind_kt - max_crosswind_kt)
+                    if xwind_kt > max_crosswind_kt
+                    else 0.0
+                )
+                xwind_score = -2500.0 * xwind_kt
+                hw_score = 1200.0 * hw_kt
+                len_bonus = min(3000.0, rwy.length_ft * 0.40)
+                dist_penalty = -0.25 * d_m
+                score = limit_penalty + xwind_score + hw_score + len_bonus + dist_penalty
+                if best_tuple is None or score > best_tuple[0]:
+                    best_tuple = (score, ap, thr.id, thr.ils)
+
+    if best_tuple is None:
+        if excluded:
+            return select_wind_diversion_alternate(
+                lat_deg=lat_deg,
+                lon_deg=lon_deg,
+                airports=airports,
+                wind_from_true_deg=wind_from_true_deg,
+                wind_speed_kt=wind_speed_kt,
+                exclude_icaos=None,
+                terrain=terrain,
+                reason=reason,
+                max_crosswind_kt=max_crosswind_kt,
+            )
+        ap = next(iter(airports.values()))
+        rwy_id = choose_best_runway_for_wind(ap, wind_from_true_deg)
+        _, thr, _ = ap.get_runway_by_end(rwy_id)
+        best_tuple = (0.0, ap, rwy_id, thr.ils)
+
+    _, alt_ap, rwy_id, ils = best_tuple
+    rwy_obj, thr, _ = alt_ap.get_runway_by_end(rwy_id)
+
+    iaf_dist_m = 10500.0 if ils is not None else 4500.0
+    iaf_e, iaf_n = rwy_obj.enu_from_local(
+        rwy_id, -iaf_dist_m, 0.0, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg
+    )
+    iaf_lat, iaf_lon = alt_ap.enu_to_latlon(iaf_e, iaf_n)
+
     gs_deg = ils.glideslope_deg if ils is not None else 3.0
     gs_alt_at_iaf = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
     iaf_alt = max(thr.elevation_ft + 1600.0, min(thr.elevation_ft + 2200.0, gs_alt_at_iaf - 80.0))

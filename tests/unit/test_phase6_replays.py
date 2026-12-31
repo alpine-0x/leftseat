@@ -22,6 +22,26 @@ REPLAYS_DIR = REPLAYS_DIR_DEFAULT = REPO_ROOT / "web" / "public" / "replays"
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_replays.py"
 
 EXPECTED_REPLAY_IDS = {
+    # Existing 4
+    "nominal_kpao_khaf_xc",
+    "efato_kpao_save",
+    "imc_vacuum_out_ksjc_ils",
+    "carb_ice_fouled_mag_runbook",
+    # New 11
+    "dead_stick_ksjc_runway",
+    "pacific_water_ditching",
+    "triple_fault_kmry_ils",
+    "double_diversion_fog_klvk",
+    "static_port_blocked_recovery",
+    "inoperable_flaps_kpao",
+    "microburst_windshear_escape",
+    "gust_go_around_wind_diversion",
+    "deep_stall_and_inverted_recovery",
+    "extreme_crosswind_15kt_kpao",
+    "oil_loss_to_dead_stick_save",
+}
+
+LEGACY_4_REPLAY_IDS = {
     "nominal_kpao_khaf_xc",
     "efato_kpao_save",
     "imc_vacuum_out_ksjc_ils",
@@ -59,7 +79,8 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
 
         assert arc.meta.id == entry.id
         assert arc.meta.frame_count == len(arc.frames) == entry.frame_count
-        assert len(arc.frames) >= 100
+        min_frames = 100 if entry.id in LEGACY_4_REPLAY_IDS else 30
+        assert len(arc.frames) >= min_frames
         assert arc.meta.checkride_passed is True
         assert entry.checkride_passed is True
         assert len(arc.frames[-1].checkride.violations) == 0
@@ -77,7 +98,8 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
         # Highlights must be sorted and within replay duration
         hl_times = [h.sim_time_s for h in arc.meta.highlights]
         assert hl_times == sorted(hl_times)
-        assert len(arc.meta.highlights) >= 3
+        min_highlights = 3 if entry.id in LEGACY_4_REPLAY_IDS else 2
+        assert len(arc.meta.highlights) >= min_highlights
         assert all(0.0 <= t <= arc.meta.duration_s + 0.5 for t in hl_times)
 
     # Scenario-specific verification against real recorded telemetry
@@ -121,6 +143,69 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     runbook_labels = {h.label for h in runbook.meta.highlights}
     assert "Engine Start" in runbook_labels
     assert "Liftoff" in runbook_labels
+
+    # New 11 Phase 7 showcase replays
+    ds = archives["dead_stick_ksjc_runway"]
+    assert ds.meta.outcome == "DEAD_STICK_LANDING_SAFE"
+    assert any(f.pilot.engine_failure_detected for f in ds.frames)
+    assert ds.frames[-1].checkride.landed_on_runway is True
+    assert len(ds.frames[-1].checkride.touchdowns) >= 1
+
+    ditch = archives["pacific_water_ditching"]
+    assert ditch.meta.outcome == "WATER_DITCHING_SAFE"
+    assert any(f.pilot.water_ditching_active for f in ditch.frames)
+    assert ditch.frames[-1].checkride.touchdowns[0].runway_end_id == "WATER_DITCHING"
+    assert ditch.frames[-1].actuators.fuel_selector == "OFF"
+    assert ditch.frames[-1].actuators.magneto_switch == "OFF"
+
+    kmry = archives["triple_fault_kmry_ils"]
+    assert kmry.meta.destination_icao == "KMRY"
+    assert any(f.pilot.vacuum_fault_detected for f in kmry.frames)
+    assert any(f.pilot.pitot_fault_detected for f in kmry.frames)
+    assert any(f.pilot.alternator_failed_detected for f in kmry.frames)
+    assert any(f.pilot.ils_loc_captured for f in kmry.frames)
+    assert kmry.frames[-1].checkride.touchdowns[0].runway_end_id == "10R"
+
+    ddiv = archives["double_diversion_fog_klvk"]
+    assert any(f.pilot.weather_diversion_active for f in ddiv.frames)
+    assert any(f.pilot.diversion_airport_icao == "KLVK" for f in ddiv.frames)
+    assert ddiv.frames[-1].checkride.landed_on_runway is True
+
+    stat = archives["static_port_blocked_recovery"]
+    assert any(f.pilot.static_port_fault_detected for f in stat.frames)
+    assert any(f.pilot.voter.static_port_blocked for f in stat.frames)
+    assert stat.frames[-1].checkride.landed_on_runway is True
+
+    flaps_inop = archives["inoperable_flaps_kpao"]
+    assert any(f.pilot.flaps_inoperable_detected for f in flaps_inop.frames)
+    assert flaps_inop.frames[-1].checkride.landed_on_runway is True
+
+    mb = archives["microburst_windshear_escape"]
+    assert any(f.pilot.go_around_count >= 1 for f in mb.frames)
+    assert any(f.active_faults.microburst_active for f in mb.frames) or any(
+        "WIND_SHEAR" in ev for f in mb.frames for ev in f.events
+    )
+    assert mb.frames[-1].checkride.landed_on_runway is True
+
+    wind_div = archives["gust_go_around_wind_diversion"]
+    assert any(f.pilot.go_around_count >= 1 for f in wind_div.frames)
+    assert any(f.pilot.diversion_airport_icao is not None for f in wind_div.frames)
+    assert wind_div.frames[-1].checkride.landed_on_runway is True
+
+    stall = archives["deep_stall_and_inverted_recovery"]
+    assert any(f.pilot.unusual_attitude_recovery_active for f in stall.frames)
+    assert any("UNUSUAL_ATTITUDE_RECOVERED" in f.events for f in stall.frames)
+
+    xw15 = archives["extreme_crosswind_15kt_kpao"]
+    assert xw15.meta.departure_icao == "KPAO" and xw15.meta.destination_icao == "KPAO"
+    assert xw15.meta.outcome == "FLIGHT_COMPLETE"
+    assert xw15.frames[-1].checkride.landed_on_runway is True
+    assert xw15.frames[-1].checkride.shutdown_secured is True
+
+    oil = archives["oil_loss_to_dead_stick_save"]
+    assert any(f.pilot.low_oil_pressure_inflight_detected for f in oil.frames)
+    assert any(f.pilot.engine_failure_detected for f in oil.frames)
+    assert oil.meta.outcome in ("DEAD_STICK_LANDING_SAFE", "EFATO_LANDING_SAFE")
 
 
 def test_write_and_read_replay_gz_deterministic_and_plain_json_fallback(tmp_path: Path) -> None:

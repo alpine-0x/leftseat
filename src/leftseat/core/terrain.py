@@ -110,6 +110,10 @@ class TerrainGrid:
             + z11 * fu * fv
         )
 
+    def is_water(self, lat_deg: float, lon_deg: float) -> bool:
+        """Return True if the terrain elevation at `(lat_deg, lon_deg)` is open water (<= 0.5 ft MSL)."""
+        return self.elevation_ft(lat_deg, lon_deg) <= 0.5
+
     def max_elevation_along_segment_ft(
         self,
         lat1_deg: float,

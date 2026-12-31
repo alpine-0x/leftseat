@@ -106,6 +106,7 @@ class SensorVoterSnapshot(BaseModel):
     estimated_vsi_fpm: float = 0.0
     wind_from_true_deg: float = 0.0
     wind_speed_kt: float = 0.0
+    static_port_blocked: bool = False
 
 
 class PilotMindSnapshot(BaseModel):
@@ -143,6 +144,11 @@ class PilotMindSnapshot(BaseModel):
     ils_loc_captured: bool = False
     ils_gs_captured: bool = False
     cruise_mixture_leaned: bool = False
+    static_port_fault_detected: bool = False
+    low_oil_pressure_inflight_detected: bool = False
+    flaps_inoperable_detected: bool = False
+    water_ditching_active: bool = False
+    electrical_blackout_detected: bool = False
     voter: SensorVoterSnapshot = Field(default_factory=SensorVoterSnapshot)
 
 
@@ -247,6 +253,11 @@ class ActiveFaultsSnapshot(BaseModel):
     engine_seized: bool = False
     coastal_fog: bool = False
     runway_incursion: bool = False
+    static_port_blocked: bool = False
+    oil_pump_failed: bool = False
+    flaps_inoperable: bool = False
+    microburst_active: bool = False
+    crosswind_gale: bool = False
 
 
 class FlightTelemetryFrame(BaseModel):

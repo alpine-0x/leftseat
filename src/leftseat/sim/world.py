@@ -194,6 +194,7 @@ class WeatherCell:
     cloud_top_msl_ft: float = 15000.0
     visibility_sm: float = 10.0
     precipitation: bool = False
+    downdraft_fpm: float = 0.0
 
     def weight_at(self, lat_deg: float, lon_deg: float) -> float:
         """Smooth radial influence weight in [0, 1] at `(lat_deg, lon_deg)`."""
@@ -221,6 +222,9 @@ class WeatherCell:
             vn_a, ve_a = wind_from_to_ne_fps(self.wind_aloft_from_deg, self.wind_aloft_speed_kt)
             vn = (1.0 - aloft_frac) * vn + aloft_frac * vn_a
             ve = (1.0 - aloft_frac) * ve + aloft_frac * ve_a
+        if abs(self.downdraft_fpm) > 1e-6:
+            dd_scale = max(0.0, min(1.0, (alt_agl_ft - 35.0) / 65.0))
+            vd += (self.downdraft_fpm / 60.0) * dd_scale
         return vn, ve, vd
 
 
