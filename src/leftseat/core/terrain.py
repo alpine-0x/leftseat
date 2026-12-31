@@ -356,6 +356,44 @@ class TerrainGrid:
             return bool(self.water_mask[i, j] != 0)
         return self.elevation_ft(lat_deg, lon_deg) <= 0.5
 
+    def gradient_en(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        span_m: float = 1000.0,
+    ) -> tuple[float, float]:
+        """Mesoscale terrain slope `(dz_de, dz_dn)` (dimensionless m/m) via central differences."""
+        span = max(50.0, float(span_m))
+        m_per_deg_lat = 110992.0
+        cos_lat = max(0.2, math.cos(math.radians(lat_deg)))
+        m_per_deg_lon = 111320.0 * cos_lat
+        dlat = span / m_per_deg_lat
+        dlon = span / m_per_deg_lon
+        z_e = self.elevation_ft(lat_deg, lon_deg + dlon)
+        z_w = self.elevation_ft(lat_deg, lon_deg - dlon)
+        z_n = self.elevation_ft(lat_deg + dlat, lon_deg)
+        z_s = self.elevation_ft(lat_deg - dlat, lon_deg)
+        inv_2span = M_PER_FT / (2.0 * span)
+        return (z_e - z_w) * inv_2span, (z_n - z_s) * inv_2span
+
+    def gradient_en_vec(
+        self,
+        lats: np.ndarray,
+        lons: np.ndarray,
+        span_m: float = 1000.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized mesoscale terrain slope `(dz_de, dz_dn)` (dimensionless m/m)."""
+        span = max(50.0, float(span_m))
+        dlat = span / 110992.0
+        cos_lat = np.maximum(0.2, np.cos(np.radians(lats)))
+        dlon = span / (111320.0 * cos_lat)
+        z_e = self._elevation_ft_vec(lats, lons + dlon)
+        z_w = self._elevation_ft_vec(lats, lons - dlon)
+        z_n = self._elevation_ft_vec(lats + dlat, lons)
+        z_s = self._elevation_ft_vec(lats - dlat, lons)
+        inv_2span = M_PER_FT / (2.0 * span)
+        return (z_e - z_w) * inv_2span, (z_n - z_s) * inv_2span
+
     def slope_deg(self, lat_deg: float, lon_deg: float) -> float:
         """Local terrain slope magnitude (degrees) via central finite differences."""
         step_lat = self._dlat
@@ -694,8 +732,6 @@ class TerrainGrid:
                 stacked = np.stack((lo, hi), axis=-1)
                 d2 = np.ascontiguousarray(stacked).view(np.int16).reshape(lo.shape).astype(np.int32)
                 raw_grid = np.cumsum(np.cumsum(d2, axis=0), axis=1)
-            elif "elev_delta_i16" in data:
-                raw_grid = np.cumsum(data["elev_delta_i16"].astype(np.int32), axis=1)
             else:
                 raw_grid = data["elev_ft_grid"]
             grid = raw_grid.astype(np.float32) * np.float32(scale)
@@ -703,8 +739,6 @@ class TerrainGrid:
                 wm_shape = tuple(int(v) for v in data["water_mask_shape"])
                 n_total = wm_shape[0] * wm_shape[1]
                 water_mask = np.unpackbits(data["water_mask_bits"])[:n_total].reshape(wm_shape).astype(np.uint8)
-            elif "water_mask" in data:
-                water_mask = np.asarray(data["water_mask"], dtype=np.uint8)
             else:
                 water_mask = None
 
@@ -858,6 +892,7 @@ def build_norcal_terrain_grid(
         (37.3626, -121.9290, 62.0),    # KSJC
         (37.3329, -121.8198, 135.0),   # KRHV
         (36.9357, -121.7896, 163.0),   # KWVI
+        (36.9530, -121.4622, 153.0),   # 1C9
         (37.7213, -122.2207, 9.0),     # KOAK
         (37.6592, -122.1217, 52.0),    # KHWD
         (37.9897, -122.0569, 26.0),    # KCCR
@@ -868,6 +903,7 @@ def build_norcal_terrain_grid(
         (38.5125, -121.4935, 24.0),    # KSAC
         (37.8942, -121.2383, 33.0),    # KSCK
         (37.6258, -120.9544, 99.0),    # KMOD
+        (38.0304, -120.4146, 2121.0),  # O22
         (38.7242, -120.7533, 2585.0),  # KPVF
         (39.2240, -121.0031, 3152.0),  # KGOO
         (38.8939, -119.9953, 6268.0),  # KTVL

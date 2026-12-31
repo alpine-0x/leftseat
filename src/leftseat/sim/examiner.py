@@ -22,6 +22,11 @@ from leftseat.core.geo import (
 )
 from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 from leftseat.core.terrain import TerrainGrid
+from leftseat.core.weight_balance import (
+    AFT_CG_LIMIT_NORMAL_IN,
+    MAX_GROSS_NORMAL_LBS,
+    forward_cg_limit_in,
+)
 from leftseat.sim.atc_traffic import AtcEngine
 from leftseat.sim.truth import SimTruthState
 
@@ -81,6 +86,10 @@ class CheckrideMetrics:
     min_obstacle_clearance_ft: float = 99999.0
     airspace_bust_count: int = 0
     min_restricted_clearance_m: float = 999999.0
+    max_airframe_ice_fraction: float = 0.0
+    max_gross_weight_lbs: float = 1920.0
+    final_fuel_imbalance_gal: float = 0.0
+    wb_within_envelope: bool = True
 
     # Ground taxi metrics
     taxi_max_straight_kt: float = 0.0
@@ -184,6 +193,7 @@ class CheckrideExaminer:
         airspace: AirspaceCatalog | None = None,
         atc: AtcEngine | None = None,
         enforce_airspace: bool = False,
+        allow_fuel_imbalance: bool = False,
     ) -> None:
         self.airport = airport
         self.dest_airport = destination_airport or airport
@@ -212,6 +222,8 @@ class CheckrideExaminer:
         self.airspace = airspace
         self.atc = atc
         self.enforce_airspace = bool(enforce_airspace)
+        self.allow_fuel_imbalance = bool(allow_fuel_imbalance)
+        self._severe_ice_s = 0.0
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -386,24 +398,61 @@ class CheckrideExaminer:
                     )
             if truth.alt_agl_ft > 15.0:
                 m.max_alpha_airborne_deg = max(m.max_alpha_airborne_deg, truth.alpha_deg)
+                eff_stall_alpha = self.STALL_ALPHA_DEG - 3.5 * max(0.0, min(1.0, truth.airframe_ice_fraction))
                 if t < self.ignore_initial_stall_s:
                     self._stall_sustained_s = 0.0
-                elif truth.alpha_deg >= self.STALL_ALPHA_DEG:
+                elif truth.alpha_deg >= eff_stall_alpha:
                     self._stall_sustained_s += dt
                     if self._stall_sustained_s >= 0.35:
                         self._add_violation(
                             "AERODYNAMIC_STALL",
                             "FAIL",
                             t,
-                            f"Aerodynamic stall break in flight (alpha={truth.alpha_deg:.1f} deg, IAS={ias:.1f} kt)",
+                            f"Aerodynamic stall break in flight (alpha={truth.alpha_deg:.1f} deg >= {eff_stall_alpha:.1f} deg, IAS={ias:.1f} kt)",
                             truth.alpha_deg,
-                            self.STALL_ALPHA_DEG,
+                            eff_stall_alpha,
                         )
                 else:
                     self._stall_sustained_s = 0.0
         else:
             self._airborne_time_s = 0.0
             self._stall_sustained_s = 0.0
+
+        # 2b. Phase 10: Structural airframe icing & POH Section 6 Weight & Balance audit
+        m.max_airframe_ice_fraction = max(m.max_airframe_ice_fraction, truth.airframe_ice_fraction)
+        m.max_gross_weight_lbs = max(m.max_gross_weight_lbs, truth.gross_weight_lbs)
+        m.final_fuel_imbalance_gal = abs(truth.fuel_left_gal - truth.fuel_right_gal)
+        if truth.airframe_ice_fraction >= 0.85:
+            self._severe_ice_s += dt
+            if self._severe_ice_s >= 1.0:
+                self._add_violation(
+                    "SEVERE_AIRFRAME_ICING_UNMITIGATED",
+                    "FAIL",
+                    t,
+                    f"Severe structural airframe icing reached {truth.airframe_ice_fraction * 100.0:.0f}% without warm-air escape",
+                    truth.airframe_ice_fraction,
+                    0.85,
+                )
+        else:
+            self._severe_ice_s = 0.0
+
+        clean_gross_lbs = truth.gross_weight_lbs - 65.0 * max(0.0, min(1.0, truth.airframe_ice_fraction))
+        fwd_lim = forward_cg_limit_in(clean_gross_lbs)
+        wb_ok = (
+            clean_gross_lbs <= MAX_GROSS_NORMAL_LBS + 5.0
+            and (fwd_lim - 0.15) <= truth.cg_x_in <= (AFT_CG_LIMIT_NORMAL_IN + 0.15)
+        )
+        if not wb_ok:
+            m.wb_within_envelope = False
+            if (not truth.weight_on_wheels) or truth.groundspeed_kt > 15.0:
+                self._add_violation(
+                    "WEIGHT_BALANCE_ENVELOPE_EXCEEDED",
+                    "FAIL",
+                    t,
+                    f"Operated outside POH Section 6 W&B envelope (W={clean_gross_lbs:.0f} lbs, CG={truth.cg_x_in:.2f} in, limits=[{fwd_lim:.2f}, {AFT_CG_LIMIT_NORMAL_IN:.1f}])",
+                    clean_gross_lbs,
+                    MAX_GROSS_NORMAL_LBS,
+                )
 
         # 3. Systems & Checklist Audit
         m.avionics_on_during_crank_events = max(
@@ -747,6 +796,20 @@ class CheckrideExaminer:
                     f"Touchdown sink rate {sink_fpm:.1f} fpm >= {sink_limit:.0f} fpm",
                     sink_fpm,
                     sink_limit,
+                )
+            if (
+                (not self.allow_fuel_imbalance)
+                and (not self.emergency_mode)
+                and abs(truth.fuel_left_gal - truth.fuel_right_gal) > 7.0
+            ):
+                imb = abs(truth.fuel_left_gal - truth.fuel_right_gal)
+                self._add_violation(
+                    "FUEL_IMBALANCE_EXCESSIVE",
+                    "WARNING",
+                    t,
+                    f"Excessive wing tank fuel imbalance at touchdown ({imb:.1f} gal > 7.0 gal)",
+                    imb,
+                    7.0,
                 )
 
         # Rollout runway containment & exit tracking (covers high-speed rollout before phase switch too)

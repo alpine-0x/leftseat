@@ -75,6 +75,7 @@ class StanleyTaxiController:
         straight_speed_kt: float = STRAIGHT_SPEED_KT,
         turn_speed_kt: float = TURN_SPEED_KT,
         stop_at_end: bool = True,
+        soft_surface: bool = False,
     ) -> None:
         if len(route) < 2:
             raise ValueError("Taxi route must contain at least 2 nodes")
@@ -83,6 +84,7 @@ class StanleyTaxiController:
         self.straight_speed_kt = min(10.0, straight_speed_kt)
         self.turn_speed_kt = min(4.0, turn_speed_kt)
         self.stop_at_end = stop_at_end
+        self.soft_surface = bool(soft_surface)
 
         if stop_before_m is not None:
             self.stop_before_m = max(0.0, stop_before_m)
@@ -191,12 +193,14 @@ class StanleyTaxiController:
         rem_m = self._remaining_path_distance_m(self._seg_idx, along_m)
         hdg_err_deg = heading_diff_deg(seg_hdg, est.heading_true_deg)
 
-        # POH crosswind taxi aileron & elevator positioning
+        # POH crosswind taxi aileron & elevator positioning (+ full aft elevator on soft turf/gravel)
+        cur_surf = self.airport.surface_at(est.lat_deg, est.lon_deg) if est.valid_position else "ASPHALT"
+        on_soft_surface = self.soft_surface or (cur_surf in ("TURF", "GRASS", "GRAVEL", "DIRT"))
         ail_xw, ele_xw = compute_poh_crosswind_taxi_controls(
             est.heading_true_deg, est.wind_from_true_deg, est.wind_speed_kt
         )
         actuators.aileron = ail_xw
-        actuators.elevator = ele_xw
+        actuators.elevator = max(0.65, ele_xw) if on_soft_surface else ele_xw
         actuators.elevator_trim = 0.0
         actuators.parking_brake = False
 
@@ -310,12 +314,14 @@ class StanleyTaxiController:
             actuators.throttle = 0.0
             sym_brake = max(0.30, min(0.65, (est.groundspeed_kt - 2.6) * 0.36))
         elif spd_err_kt >= -0.25:
-            thr = 0.16 + 0.065 * spd_err_kt + self._speed_int
+            soft_ff = 0.18 if on_soft_surface else 0.0
+            thr = 0.16 + soft_ff + 0.065 * spd_err_kt + self._speed_int
             if est.groundspeed_kt < 0.8 and target_kt > 1.5:
-                thr = max(thr, 0.36 + max(0.0, self._speed_int * 0.7))
-                actuators.throttle = max(0.0, min(0.58, thr))
+                breakaway_min = 0.52 if on_soft_surface else 0.36
+                thr = max(thr, breakaway_min + max(0.0, self._speed_int * 0.7))
+                actuators.throttle = max(0.0, min(0.72 if on_soft_surface else 0.58, thr))
             else:
-                actuators.throttle = max(0.0, min(0.52, thr))
+                actuators.throttle = max(0.0, min(0.66 if on_soft_surface else 0.52, thr))
             sym_brake = 0.0
         else:
             actuators.throttle = 0.0

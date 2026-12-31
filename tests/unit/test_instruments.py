@@ -216,7 +216,10 @@ def test_flight_telemetry_frame_json_roundtrip() -> None:
     payload = frame.model_dump_json()
     restored = FlightTelemetryFrame.model_validate_json(payload)
     assert restored == frame
-    assert restored.pilot_phase == "ColdAndDark"
+    assert restored.pilot.phase == "ColdAndDark"
+    assert restored.pilot.active_checklist == "ColdAndDarkStartup"
+    assert restored.pilot.active_node == "WaitBusSettle"
+    assert not hasattr(restored, "pilot_phase")
     assert restored.events == ["BEFORE_START_CHECKLIST_SET"]
 
 

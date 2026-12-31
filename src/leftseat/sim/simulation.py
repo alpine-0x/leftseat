@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,7 +16,8 @@ from leftseat.core.bus import (
     MagnetoPosition,
 )
 from leftseat.core.radio import RadioMessage
-from leftseat.core.telemetry import FlightTelemetryFrame
+from leftseat.core.telemetry import FlightTelemetryFrame, PilotMindSnapshot
+from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.sim.atc_traffic import AtcEngine, TrafficManager
 from leftseat.sim.electrical import ElectricalSystem
 from leftseat.sim.engine_o320 import LycomingO320Engine
@@ -65,12 +67,15 @@ class C172PSimulation:
         heading_true_deg: float | None = None,
         atc: AtcEngine | None = None,
         traffic: TrafficManager | None = None,
+        weight_balance: WeightAndBalanceConfig | None = None,
     ) -> None:
         self.physics_dt = 1.0 / self.PHYSICS_HZ
         self.pilot_dt = 1.0 / self.PILOT_HZ
         self.world = world
         self.atc = atc
         self.traffic = atc.traffic if (atc is not None) else traffic
+        self.weight_balance = weight_balance if weight_balance is not None else WeightAndBalanceConfig()
+        self.airframe_ice_fraction = 0.0
         self.adsb_targets: tuple[AdsbTarget, ...] = ()
         self._last_radio_rx: tuple[RadioMessage, ...] = ()
         self._metar_cache_t: float = -10.0
@@ -203,6 +208,36 @@ class C172PSimulation:
             self._latched_stuck_trim = float(self.actuators.elevator_trim)
         return self._latched_stuck_trim
 
+    def _step_airframe_icing(self, dt: float) -> None:
+        """Integrate structural leading-edge wing/tail airframe icing ODE (ground truth only).
+
+        Supercooled liquid water (SLW) accretes between -18 C and +0.5 C when airborne in
+        visible moisture. Neither electric pitot_heat nor engine carb_heat melts wing ice;
+        only warmer ambient air (> +1.0 C) thermally sheds structural airframe ice.
+        """
+        env = self.env
+        accretion = 0.0
+        if (
+            (not self.truth.weight_on_wheels)
+            and env.visible_moisture
+            and (-18.0 <= env.oat_c <= 0.5)
+        ):
+            f_slw = math.exp(-0.5 * ((env.oat_c + 6.0) / 5.5) ** 2)
+            # FAA AC 91-74B LWC scaling: precipitating supercooled clouds accrete ~3.5x faster than thin dry stratus
+            lwc_rate = 0.0043 if env.precipitation else 0.0012
+            accretion += lwc_rate * f_slw
+        if self.faults.force_airframe_icing_rate > 0.0 and (not self.truth.weight_on_wheels):
+            accretion += self.faults.force_airframe_icing_rate
+
+        melt = 0.0
+        if env.oat_c > 1.0 and self.airframe_ice_fraction > 0.0:
+            melt = 0.0038 * (env.oat_c - 1.0)
+
+        self.airframe_ice_fraction = max(
+            0.0,
+            min(1.0, self.airframe_ice_fraction + (accretion - melt) * dt),
+        )
+
     def reset(
         self,
         env: EnvironmentState | None = None,
@@ -214,7 +249,10 @@ class C172PSimulation:
         lat_deg: float = 37.4611,
         lon_deg: float = -122.1150,
         heading_true_deg: float = 310.0,
+        weight_balance: WeightAndBalanceConfig | None = None,
     ) -> AvionicsSensorBus:
+        if weight_balance is not None:
+            self.weight_balance = weight_balance
         if env is not None:
             self.env = env
         elif self.world is not None:
@@ -224,7 +262,9 @@ class C172PSimulation:
         self._latched_stuck_trim = None
         if faults is not None:
             self.faults = faults
-        self._latched_stuck_trim = None
+        if self.faults.force_wet_runway:
+            self.env.surface_wet = True
+        self.airframe_ice_fraction = max(0.0, min(1.0, self.faults.initial_airframe_ice))
 
         self.actuators = CockpitActuatorBus.cold_and_dark()
         self.electrical.reset(initial_soc=self.faults.battery_initial_soc, initial_flaps_deg=0.0)
@@ -247,6 +287,8 @@ class C172PSimulation:
             fuel_left_gal=fuel_left_gal,
             fuel_right_gal=fuel_right_gal,
             settle_seconds=1.5 if has_wind else 0.5,
+            weight_balance=self.weight_balance,
+            airframe_ice_fraction=self.airframe_ice_fraction,
         )
         mag_hdg = (self.truth.heading_true_deg - self.env.mag_variation_deg) % 360.0
         self.instruments.reset(seed=seed, initial_heading_mag_deg=mag_hdg)
@@ -278,8 +320,13 @@ class C172PSimulation:
         flaps_deg: float = 0.0,
         throttle: float = 0.65,
         seed: int | None = None,
+        fuel_left_gal: float = 18.0,
+        fuel_right_gal: float = 18.0,
+        weight_balance: WeightAndBalanceConfig | None = None,
     ) -> AvionicsSensorBus:
         """Reset simulation in-flight with warmed engine, powered avionics, and spun-up gyros."""
+        if weight_balance is not None:
+            self.weight_balance = weight_balance
         if self.world is not None:
             terr_ft = self.world.terrain_elevation_ft(lat_deg, lon_deg)
             self.env = self.world.sample_env(
@@ -290,6 +337,9 @@ class C172PSimulation:
                 alt_msl_ft=alt_msl_ft,
                 tas_kt=ias_kt,
             )
+        if self.faults.force_wet_runway:
+            self.env.surface_wet = True
+        self.airframe_ice_fraction = max(0.0, min(1.0, self.faults.initial_airframe_ice))
         self._metar_cached = None
         self._metar_cache_t = -10.0
         self._latched_stuck_trim = None
@@ -315,8 +365,8 @@ class C172PSimulation:
             initial_flaps_deg=flaps_deg,
         )
         self.engine.reset(
-            initial_fuel_left_gal=18.0,
-            initial_fuel_right_gal=18.0,
+            initial_fuel_left_gal=fuel_left_gal,
+            initial_fuel_right_gal=fuel_right_gal,
             ambient_c=self.env.oat_c,
             faults=self.faults,
             warm_start=True,
@@ -341,6 +391,10 @@ class C172PSimulation:
             throttle=throttle,
             field_elevation_ft=self.env.field_elevation_ft,
             env=self.env,
+            fuel_left_gal=fuel_left_gal,
+            fuel_right_gal=fuel_right_gal,
+            weight_balance=self.weight_balance,
+            airframe_ice_fraction=self.airframe_ice_fraction,
         )
         mag_hdg = (self.truth.heading_true_deg - self.env.mag_variation_deg) % 360.0
         self.instruments.reset(seed=seed, initial_heading_mag_deg=mag_hdg)
@@ -408,6 +462,9 @@ class C172PSimulation:
         t.cht_f = g.cht_f
         t.egt_f = g.egt_f
         t.roughness = g.roughness
+        t.prop_windmilling = g.prop_windmilling
+        t.prop_drag_lbs = g.prop_drag_lbs
+        t.airframe_ice_fraction = self.airframe_ice_fraction
 
     def step_physics(
         self,
@@ -433,6 +490,9 @@ class C172PSimulation:
                 alt_msl_ft=self.truth.alt_msl_ft,
                 tas_kt=self.truth.tas_kt,
             )
+        if self.faults.force_wet_runway:
+            self.env.surface_wet = True
+        self._step_airframe_icing(self.physics_dt)
 
         elec_out = self.electrical.step(
             dt=self.physics_dt,
@@ -457,6 +517,7 @@ class C172PSimulation:
             env=self.env,
             read_full_truth=read_full_truth,
             trim_override=self._effective_trim_override(),
+            airframe_ice_fraction=self.airframe_ice_fraction,
         )
         if new_truth is not None:
             self.truth = new_truth
@@ -497,6 +558,9 @@ class C172PSimulation:
                 alt_msl_ft=self.truth.alt_msl_ft,
                 tas_kt=self.truth.tas_kt,
             )
+        if self.faults.force_wet_runway:
+            self.env.surface_wet = True
+        self._step_airframe_icing(self.pilot_dt)
 
         elec_out = self.electrical.step(
             dt=self.pilot_dt,
@@ -526,6 +590,7 @@ class C172PSimulation:
                 env=self.env,
                 read_full_truth=is_last,
                 trim_override=trim_override,
+                airframe_ice_fraction=self.airframe_ice_fraction,
             )
             if new_truth is not None:
                 self.truth = new_truth
@@ -621,8 +686,17 @@ class C172PSimulation:
             ammeter_a=t.battery_current_a,
             fuel_left_gal=t.fuel_left_gal,
             fuel_right_gal=t.fuel_right_gal,
-            pilot_phase=pilot_phase,
-            active_checklist=active_checklist,
-            active_node=active_node,
+            gross_weight_lbs=t.gross_weight_lbs,
+            cg_x_in=t.cg_x_in,
+            airframe_ice_fraction=t.airframe_ice_fraction,
+            orographic_vertical_fpm=t.env.orographic_vertical_fpm,
+            runway_surface=t.env.surface_type,
+            surface_wet=t.env.surface_wet,
+            prop_windmilling=t.prop_windmilling,
+            pilot=PilotMindSnapshot(
+                phase=pilot_phase or "ColdAndDark",
+                active_checklist=active_checklist,
+                active_node=active_node,
+            ),
             events=list(events) if events else [],
         )

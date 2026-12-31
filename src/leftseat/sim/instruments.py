@@ -388,8 +388,9 @@ class InstrumentSuite:
             out_dme_nm = 0.0
             out_radio_rx = ()
 
-        # Pneumatic stall warning reed horn (activates ~5-7 kt before stall, alpha > ~12.5 deg in flight)
-        stall_horn = (not truth.weight_on_wheels) and (truth.alpha_deg >= 12.5)
+        # Pneumatic stall warning reed horn (activates ~5-7 kt before stall; leading-edge ice shifts alpha down)
+        stall_horn_alpha_deg = 12.5 - 3.0 * max(0.0, min(1.0, truth.airframe_ice_fraction))
+        stall_horn = (not truth.weight_on_wheels) and (truth.alpha_deg >= stall_horn_alpha_deg)
 
         # Sync instrument truth back for telemetry/examiner auditing
         truth.pitot_ice_fraction = self.pitot_ice_fraction

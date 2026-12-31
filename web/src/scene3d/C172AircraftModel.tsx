@@ -12,6 +12,7 @@ interface C172AircraftModelProps {
   rpm: number;
   flapsDeg: number;
   actuators: ActuatorsSnapshot;
+  airframeIceFraction?: number;
 }
 
 /**
@@ -26,6 +27,7 @@ export function C172AircraftModel({
   rpm,
   flapsDeg,
   actuators,
+  airframeIceFraction = 0,
 }: C172AircraftModelProps) {
   const propRef = useRef<THREE.Group>(null);
   const beaconRef = useRef<THREE.MeshBasicMaterial>(null);
@@ -54,6 +56,9 @@ export function C172AircraftModel({
   const elevatorAngle = degToRad(-actuators.elevator * 20);
   const rudderAngle = degToRad(actuators.rudder * 22);
   const propOpacity = Math.min(0.45, Math.max(0.0, (rpm - 300) / 2200));
+  const iceLevel = Math.max(0, Math.min(1, airframeIceFraction));
+  const hasVisibleIce = iceLevel > 0.08;
+  const strutColor = hasVisibleIce ? "#bae6fd" : "#cbd5e1";
 
   return (
     <group position={position} rotation={[rx, ry, rz, "YXZ"] as unknown as THREE.Euler}>
@@ -109,13 +114,41 @@ export function C172AircraftModel({
 
       {/* Wing Struts (lower cabin wall outward to high wing underside) */}
       <mesh position={[-1.57, 0.275, -0.35]} rotation={[0, 0, 1.05]}>
-        <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
+        <cylinderGeometry args={[0.04 + 0.02 * iceLevel, 0.04 + 0.02 * iceLevel, 2.38, 8]} />
+        <meshStandardMaterial color={strutColor} metalness={hasVisibleIce ? 0.15 : 0.4} roughness={hasVisibleIce ? 0.25 : 0.4} />
       </mesh>
       <mesh position={[1.57, 0.275, -0.35]} rotation={[0, 0, -1.05]}>
-        <cylinderGeometry args={[0.04, 0.04, 2.38, 8]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.4} />
+        <cylinderGeometry args={[0.04 + 0.02 * iceLevel, 0.04 + 0.02 * iceLevel, 2.38, 8]} />
+        <meshStandardMaterial color={strutColor} metalness={hasVisibleIce ? 0.15 : 0.4} roughness={hasVisibleIce ? 0.25 : 0.4} />
       </mesh>
+
+      {/* Leading-edge structural rime/mixed airframe ice accretion overlay */}
+      {hasVisibleIce && (
+        <group>
+          <mesh position={[0, 0.92, -1.10]}>
+            <boxGeometry args={[10.8, 0.19 + 0.06 * iceLevel, 0.14 + 0.12 * iceLevel]} />
+            <meshStandardMaterial
+              color="#e0f2fe"
+              emissive="#38bdf8"
+              emissiveIntensity={0.22}
+              roughness={0.22}
+              transparent
+              opacity={Math.min(0.95, 0.35 + 0.6 * iceLevel)}
+            />
+          </mesh>
+          <mesh position={[0, 0.45, 3.68]}>
+            <boxGeometry args={[3.4, 0.13 + 0.04 * iceLevel, 0.1 + 0.08 * iceLevel]} />
+            <meshStandardMaterial
+              color="#e0f2fe"
+              emissive="#38bdf8"
+              emissiveIntensity={0.22}
+              roughness={0.22}
+              transparent
+              opacity={Math.min(0.95, 0.35 + 0.6 * iceLevel)}
+            />
+          </mesh>
+        </group>
+      )}
 
       {/* Flaps (animated 0..30 deg downward deflection) */}
       <group position={[-1.85, 0.85, 0.42]} rotation={[flapAngle, 0, 0]}>

@@ -404,7 +404,7 @@ def test_procedure_database_rnav_and_vor_dme_terrain_clearance(norcal_env) -> No
 
     rnav_procs = [p for p in procedures.procedures if p.approach_type == ApproachType.RNAV_LPV]
     vor_procs = [p for p in procedures.procedures if p.approach_type == ApproachType.VOR_DME]
-    assert len(rnav_procs) == len(NORCAL_AIRPORT_ICAOS) == 23
+    assert len(rnav_procs) == len(NORCAL_AIRPORT_ICAOS) == 25
     assert len(vor_procs) == 8
 
     for proc in procedures.procedures:

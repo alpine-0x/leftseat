@@ -14,7 +14,9 @@ from pathlib import Path
 
 import jsbsim
 
+from leftseat.core.airport import resolve_surface_friction
 from leftseat.core.bus import CockpitActuatorBus
+from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.sim.electrical import ElectricalOutput
 from leftseat.sim.engine_o320 import EngineOutput
 from leftseat.sim.truth import EnvironmentState, SimTruthState
@@ -40,14 +42,45 @@ _CMALPHA_TABLE = """<table>
                     </table>"""
 
 
-def _get_patched_c172p_aircraft_dir() -> tuple[Path, Path]:
-    """Return `(jsbsim_default_root, patched_aircraft_dir)` fixing c172p ground-wind singularities.
+_ICE_POINTMASS_XML = """        <pointmass name="AirframeIce">
+            <weight unit="LBS"> 0 </weight>
+            <location unit="IN">
+                <x> 42 </x>
+                <y>  0 </y>
+                <z> 48 </z>
+            </location>
+        </pointmass>
+    </mass_balance>"""
 
-    Upstream JSBSim `c172p.xml` multiplies `CLadot` and `Cmadot` by total `aero/qbar-psf`
-    instead of `aero/qbarUW-psf`, which causes `qbar * alphadot` to diverge whenever `u_aero -> 0`
-    in a strong crosswind during taxi, and applies untabled linear `Cmalpha * alpha-rad` out to
-    `±pi` in reverse-flow tailwinds. Patching those three terms leaves all airborne aerodynamics
-    within `|alpha| <= 28.6 deg` bit-for-bit identical while keeping ground ops physically stable.
+_ICE_AERO_PROPERTIES_XML = """<aerodynamics>
+        <property value="1.0">aero/ice-cl-factor</property>
+        <property value="0.0">aero/ice-cd-delta</property>
+        <property value="0.0">aero/extra-axial-drag-lbs</property>"""
+
+_ICE_AND_PROP_DRAG_XML = """            <function name="aero/coefficient/CDice">
+                <description>Structural_airframe_ice_parasite_drag</description>
+                <product>
+                    <property>aero/qbar-psf</property>
+                    <property>metrics/Sw-sqft</property>
+                    <property>aero/ice-cd-delta</property>
+                </product>
+            </function>
+            <function name="aero/coefficient/Dprop_extra">
+                <description>Windmilling_propeller_extra_drag_lbs</description>
+                <property>aero/extra-axial-drag-lbs</property>
+            </function>
+        </axis>"""
+
+
+def _get_patched_c172p_aircraft_dir() -> tuple[Path, Path]:
+    """Return `(jsbsim_default_root, patched_aircraft_dir)` with Phase 10 aero/ice/mass patches.
+
+    Patches upstream JSBSim `c172p.xml`:
+    1. Replaces `qbar-psf` with `qbarUW-psf` in `CLadot`/`Cmadot`/`Cmalpha` + tabled `Cmalpha`
+       to eliminate ground-wind singularities while preserving airborne aerodynamics.
+    2. Adds `AirframeIce` distributed pointmass (`pointmass[5]`), `aero/ice-cl-factor` on
+       `CLwbh`/`CLDf`, `aero/ice-cd-delta` in `CDice`, and `aero/extra-axial-drag-lbs` in
+       `Dprop_extra` (defaults `1.0, 0.0, 0.0` -> bit-for-bit clean flight when un-iced).
     """
     global _PATCHED_AIRCRAFT_DIR
     default_root = Path(jsbsim.get_default_root_dir())
@@ -69,6 +102,36 @@ def _get_patched_c172p_aircraft_dir() -> tuple[Path, Path]:
         if fn_name == "aero/coefficient/Cmalpha":
             block = block.replace("<property>aero/alpha-rad</property>", _CMALPHA_TABLE, 1)
         patched = patched[:idx] + block + patched[end_idx:]
+
+    # Phase 10: Add AirframeIce pointmass[5]
+    patched = patched.replace("</mass_balance>", _ICE_POINTMASS_XML, 1)
+
+    # Phase 10: Declare aero/ice-cl-factor, aero/ice-cd-delta, aero/extra-axial-drag-lbs
+    patched = patched.replace("<aerodynamics>", _ICE_AERO_PROPERTIES_XML, 1)
+
+    # Phase 10: Multiply CLwbh and CLDf by aero/ice-cl-factor
+    for fn_name in ("aero/coefficient/CLwbh", "aero/coefficient/CLDf"):
+        marker = f'<function name="{fn_name}">'
+        idx = patched.find(marker)
+        if idx == -1:
+            continue
+        end_idx = patched.find("</function>", idx)
+        if end_idx == -1:
+            continue
+        block = patched[idx:end_idx]
+        block = block.replace(
+            "<product>",
+            "<product>\n                    <property>aero/ice-cl-factor</property>",
+            1,
+        )
+        patched = patched[:idx] + block + patched[end_idx:]
+
+    # Phase 10: Add CDice and Dprop_extra inside <axis name="DRAG">
+    drag_idx = patched.find('<axis name="DRAG">')
+    if drag_idx != -1:
+        drag_end = patched.find("</axis>", drag_idx)
+        if drag_end != -1:
+            patched = patched[:drag_end] + _ICE_AND_PROP_DRAG_XML + patched[drag_end + len("</axis>") :]
 
     digest = hashlib.sha256(patched.encode("utf-8")).hexdigest()[:12]
     out_root = Path(tempfile.gettempdir()) / f"leftseat_jsbsim_{digest}"
@@ -101,6 +164,9 @@ class JSBSimBridge:
         self._jsb_engine_running = False
         self.sim_time_s = 0.0
         self._last_env_sig: tuple[float, float, float, float, float, float] | None = None
+        self._last_surface_sig: tuple[str, bool] | None = None
+        self._cur_rolling_friction = 0.020
+        self._cur_static_friction = 0.80
 
         # Cache direct FGPropertyNode handles to avoid per-step string tree lookups
         pm = self.fdm.get_property_manager()
@@ -153,6 +219,59 @@ class JSBSimBridge:
         self._n_qbar = pm.get_node("aero/qbar-psf")
         self._n_rho = pm.get_node("atmosphere/rho-slugs_ft3")
 
+        # Phase 10: Structural icing, windmilling prop drag, W&B mass-balance & surface gear friction
+        self._n_ice_cl = pm.get_node("aero/ice-cl-factor")
+        self._n_ice_cd = pm.get_node("aero/ice-cd-delta")
+        self._n_extra_drag = pm.get_node("aero/extra-axial-drag-lbs")
+        self._n_fbx_prop = pm.get_node("forces/fbx-prop-lbs")
+        self._n_pm_wts = (
+            pm.get_node("inertia/pointmass-weight-lbs"),
+            pm.get_node("inertia/pointmass-weight-lbs[1]"),
+            pm.get_node("inertia/pointmass-weight-lbs[2]"),
+            pm.get_node("inertia/pointmass-weight-lbs[3]"),
+            pm.get_node("inertia/pointmass-weight-lbs[4]"),
+            pm.get_node("inertia/pointmass-weight-lbs[5]"),
+        )
+        self._n_weight_lbs = pm.get_node("inertia/weight-lbs")
+        self._n_cg_x = pm.get_node("inertia/cg-x-in")
+        self._n_cg_y = pm.get_node("inertia/cg-y-in")
+        self._gear_nodes = tuple(
+            (
+                pm.get_node(f"{pfx}/rolling_friction_coeff"),
+                pm.get_node(f"{pfx}/static_friction_coeff"),
+                pm.get_node(f"{pfx}/dynamic_friction_coeff"),
+                pm.get_node(f"{pfx}/bumpiness"),
+            )
+            for pfx in ("gear/unit", "gear/unit[1]", "gear/unit[2]")
+        )
+
+    def apply_weight_balance(
+        self,
+        weight_balance: WeightAndBalanceConfig | None,
+        airframe_ice_fraction: float = 0.0,
+    ) -> None:
+        """Sync cabin/baggage pointmasses [0..4] and distributed airframe ice mass [5] to JSBSim."""
+        wb = weight_balance if weight_balance is not None else WeightAndBalanceConfig()
+        wts = wb.pointmass_weights_lbs()
+        for i in range(5):
+            self._n_pm_wts[i].set_double_value(wts[i])
+        ice_lbs = 65.0 * max(0.0, min(1.0, airframe_ice_fraction))
+        self._n_pm_wts[5].set_double_value(ice_lbs)
+
+    def _apply_surface_friction(self, surface_type: str, surface_wet: bool) -> None:
+        sig = (surface_type, surface_wet)
+        if sig == self._last_surface_sig:
+            return
+        self._last_surface_sig = sig
+        prof = resolve_surface_friction(surface_type, wet=surface_wet)
+        self._cur_rolling_friction = prof.rolling_friction
+        self._cur_static_friction = prof.static_friction
+        for n_roll, n_stat, n_dyn, n_bump in self._gear_nodes:
+            n_roll.set_double_value(prof.rolling_friction)
+            n_stat.set_double_value(prof.static_friction)
+            n_dyn.set_double_value(prof.dynamic_friction)
+            n_bump.set_double_value(prof.bumpiness)
+
     def reset_parked(
         self,
         lat_deg: float = 37.4611,
@@ -163,11 +282,14 @@ class JSBSimBridge:
         fuel_left_gal: float = 20.0,
         fuel_right_gal: float = 20.0,
         settle_seconds: float = 1.0,
+        weight_balance: WeightAndBalanceConfig | None = None,
+        airframe_ice_fraction: float = 0.0,
     ) -> SimTruthState:
         """Initialize the C172P parked cold-and-dark on the ramp and settle gear struts."""
         self.sim_time_s = 0.0
         self._jsb_engine_running = False
         self._last_env_sig = None
+        self._last_surface_sig = None
 
         self.fdm.reset_to_initial_conditions(0)
         self.fdm.set_dt(self.dt)
@@ -188,6 +310,16 @@ class JSBSimBridge:
         self.fdm["propulsion/fuel_freeze"] = 1
         self._n_tank0.set_double_value(fuel_left_gal * LBS_PER_GAL_AVGAS)
         self._n_tank1.set_double_value(fuel_right_gal * LBS_PER_GAL_AVGAS)
+        self.apply_weight_balance(weight_balance, airframe_ice_fraction=airframe_ice_fraction)
+        ice_cl = 1.0 - 0.28 * max(0.0, min(1.0, airframe_ice_fraction))
+        ice_cd = 0.023 * max(0.0, min(1.0, airframe_ice_fraction))
+        self._n_ice_cl.set_double_value(ice_cl)
+        self._n_ice_cd.set_double_value(ice_cd)
+        self._n_extra_drag.set_double_value(0.0)
+        if env is not None:
+            self._apply_surface_friction(env.surface_type, env.surface_wet)
+        else:
+            self._apply_surface_friction("ASPHALT", False)
 
         # Engine off, parking brake locked
         self._n_mag.set_double_value(0.0)
@@ -240,11 +372,14 @@ class JSBSimBridge:
         env: EnvironmentState | None = None,
         fuel_left_gal: float = 20.0,
         fuel_right_gal: float = 20.0,
+        weight_balance: WeightAndBalanceConfig | None = None,
+        airframe_ice_fraction: float = 0.0,
     ) -> SimTruthState:
         """Initialize the C172P airborne at a specified pose and speed for GNC unit tests."""
         self.sim_time_s = 0.0
         self._jsb_engine_running = False
         self._last_env_sig = None
+        self._last_surface_sig = None
 
         self.fdm.reset_to_initial_conditions(0)
         self.fdm.set_dt(self.dt)
@@ -261,6 +396,15 @@ class JSBSimBridge:
         self.fdm["propulsion/fuel_freeze"] = 1
         self._n_tank0.set_double_value(fuel_left_gal * LBS_PER_GAL_AVGAS)
         self._n_tank1.set_double_value(fuel_right_gal * LBS_PER_GAL_AVGAS)
+        self.apply_weight_balance(weight_balance, airframe_ice_fraction=airframe_ice_fraction)
+        ice_f = max(0.0, min(1.0, airframe_ice_fraction))
+        self._n_ice_cl.set_double_value(1.0 - 0.28 * ice_f)
+        self._n_ice_cd.set_double_value(0.023 * ice_f)
+        self._n_extra_drag.set_double_value(0.0)
+        if env is not None:
+            self._apply_surface_friction(env.surface_type, env.surface_wet)
+        else:
+            self._apply_surface_friction("ASPHALT", False)
         self._n_lbrk.set_double_value(0.0)
         self._n_rbrk.set_double_value(0.0)
         self._n_flap.set_double_value(max(0.0, min(1.0, flaps_deg / 30.0)))
@@ -308,9 +452,26 @@ class JSBSimBridge:
         env: EnvironmentState,
         read_full_truth: bool = True,
         trim_override: float | None = None,
+        airframe_ice_fraction: float = 0.0,
     ) -> SimTruthState | None:
         """Advance JSBSim 6-DOF aerodynamics & gear by one `self.dt` tick."""
         self._apply_environment(env)
+        self._apply_surface_friction(env.surface_type, env.surface_wet)
+
+        # Phase 10: Structural airframe icing aero degradation + distributed ice mass
+        ice_f = max(0.0, min(1.0, airframe_ice_fraction))
+        self._n_ice_cl.set_double_value(1.0 - 0.28 * ice_f)
+        self._n_ice_cd.set_double_value(0.023 * ice_f)
+        self._n_pm_wts[5].set_double_value(65.0 * ice_f)
+
+        # Phase 10: Windmilling vs. seized prop drag (also cancels residual JSBSim coast-down
+        # thrust spike when our study-level O-320 is dead-stick)
+        extra_drag = engine.prop_drag_lbs
+        if not engine.running:
+            fbx_prop = self._n_fbx_prop.get_double_value()
+            if fbx_prop > 0.0:
+                extra_drag += fbx_prop
+        self._n_extra_drag.set_double_value(max(0.0, extra_drag))
 
         # Primary flight surfaces (mapping CockpitActuatorBus signs -> JSBSim c172p signs)
         # Note: in JSBSim c172p.xml, fcs/rudder-cmd-norm +1 gives LEFT yaw (Cndr < 0),
@@ -410,5 +571,10 @@ class JSBSimBridge:
             static_pressure_psf=self._n_p_psf.get_double_value(),
             dynamic_pressure_psf=qbar,
             air_density_slug_ft3=self._n_rho.get_double_value(),
+            gross_weight_lbs=self._n_weight_lbs.get_double_value(),
+            cg_x_in=self._n_cg_x.get_double_value(),
+            cg_y_in=self._n_cg_y.get_double_value(),
+            gear_rolling_friction=self._cur_rolling_friction,
+            gear_static_friction=self._cur_static_friction,
             env=env,
         )

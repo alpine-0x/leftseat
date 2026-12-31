@@ -43,7 +43,7 @@ from leftseat.sim.world import WorldModel  # noqa: E402
 
 
 def test_all_23_airports_validate_routing_dem_pads_and_ils_reception() -> None:
-    assert len(NORCAL_AIRPORT_ICAOS) == 23
+    assert len(NORCAL_AIRPORT_ICAOS) == 25
     airports = load_norcal_airports()
     terrain = load_norcal_terrain()
     assert set(airports.keys()) == set(NORCAL_AIRPORT_ICAOS)
@@ -425,7 +425,7 @@ def test_dual_lod_world_data_serialization_and_png_decoder_filters() -> None:
         obstacles=world.obstacles,
     )
     wd = build_world_data(world=world, flight_plan=fp, scenario_id="ksfo_to_ktvl_sierra_xc")
-    assert len(wd["airports"]) == 23
+    assert len(wd["airports"]) == 25
     assert len(wd["obstacles"]) == len(world.obstacles)
     patches = wd["terrain"]["patches"]
     assert patches[0]["lod"] == "regional"

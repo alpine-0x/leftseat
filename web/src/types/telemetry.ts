@@ -27,8 +27,8 @@ export interface InstrumentsSnapshot {
   oat_c: number;
   avionics_powered: boolean;
   gps_valid: boolean;
-  gps_waas_lpv_valid?: boolean;
-  runway_in_sight?: boolean;
+  gps_waas_lpv_valid: boolean;
+  runway_in_sight: boolean;
   gps_groundspeed_kt: number;
   gps_track_deg: number;
   radar_alt_valid: boolean;
@@ -95,8 +95,8 @@ export interface SensorVoterSnapshot {
   estimated_vsi_fpm: number;
   wind_from_true_deg: number;
   wind_speed_kt: number;
-  static_port_blocked?: boolean;
-  nav_position_source?: string;
+  static_port_blocked: boolean;
+  nav_position_source: string;
 }
 
 export interface PilotMindSnapshot {
@@ -132,22 +132,28 @@ export interface PilotMindSnapshot {
   ils_loc_captured: boolean;
   ils_gs_captured: boolean;
   cruise_mixture_leaned: boolean;
-  static_port_fault_detected?: boolean;
-  low_oil_pressure_inflight_detected?: boolean;
-  flaps_inoperable_detected?: boolean;
-  water_ditching_active?: boolean;
-  electrical_blackout_detected?: boolean;
-  active_procedure_id?: string | null;
-  nav_cdi_source?: string;
-  nav_cdi_dots?: number;
-  nav_gp_dots?: number;
-  holding_active?: boolean;
-  holding_fix?: string | null;
-  holding_entry_type?: string | null;
-  lpv_downgraded_to_lnav?: boolean;
-  airspace_reroute_active?: boolean;
-  bravo_cleared?: boolean;
-  missed_approach_hold_active?: boolean;
+  static_port_fault_detected: boolean;
+  low_oil_pressure_inflight_detected: boolean;
+  flaps_inoperable_detected: boolean;
+  water_ditching_active: boolean;
+  electrical_blackout_detected: boolean;
+  active_procedure_id: string | null;
+  nav_cdi_source: string;
+  nav_cdi_dots: number;
+  nav_gp_dots: number;
+  holding_active: boolean;
+  holding_fix: string;
+  holding_entry_type: string;
+  bravo_cleared: boolean;
+  airspace_reroute_active: boolean;
+  lpv_downgraded_to_lnav: boolean;
+  missed_approach_hold_active: boolean;
+  airframe_icing_detected: boolean;
+  icing_escape_active: boolean;
+  mountain_wave_escape_active: boolean;
+  fuel_balance_active: boolean;
+  field_ops_mode: string;
+  wb_within_envelope: boolean;
   voter: SensorVoterSnapshot;
 }
 
@@ -225,8 +231,7 @@ export interface CheckrideSnapshot {
   runup_carb_heat_checked: boolean;
   carb_heat_used_on_approach: boolean;
   high_da_mixture_leaned: boolean;
-  airspace_bust_count?: number;
-  min_restricted_clearance_m?: number;
+  airspace_bust_count: number;
   touchdowns: TouchdownSnapshot[];
   violations: CheckrideViolationSnapshot[];
 }
@@ -240,15 +245,17 @@ export interface ActiveFaultsSnapshot {
   engine_seized: boolean;
   coastal_fog: boolean;
   runway_incursion: boolean;
-  static_port_blocked?: boolean;
-  oil_pump_failed?: boolean;
-  flaps_inoperable?: boolean;
-  microburst_active?: boolean;
-  crosswind_gale?: boolean;
-  gps_failed?: boolean;
-  waas_lpv_degraded?: boolean;
-  deny_bravo_active?: boolean;
-  bravo_denied?: boolean;
+  static_port_blocked: boolean;
+  oil_pump_failed: boolean;
+  flaps_inoperable: boolean;
+  microburst_active: boolean;
+  crosswind_gale: boolean;
+  gps_failed: boolean;
+  waas_lpv_degraded: boolean;
+  deny_bravo_active: boolean;
+  airframe_ice_active: boolean;
+  fuel_leak_active: boolean;
+  wet_runway_active: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -280,9 +287,13 @@ export interface FlightTelemetryFrame {
   wind_speed_kt: number;
   visibility_sm: number;
   ceiling_agl_ft: number;
-  pilot_phase: string;
-  active_checklist: string;
-  active_node: string;
+  gross_weight_lbs: number;
+  cg_x_in: number;
+  airframe_ice_fraction: number;
+  orographic_vertical_fpm: number;
+  runway_surface: string;
+  surface_wet: boolean;
+  prop_windmilling: boolean;
   events: string[];
   scenario_id: string;
   time_warp: number;
@@ -342,19 +353,15 @@ export interface RunwayThresholdData {
     ident: string;
     freq_mhz: number;
     course_true_deg: number;
-    glideslope_deg?: number;
-    gs_deg?: number;
+    glideslope_deg: number;
   } | null;
 }
 
 export interface RunwayData {
   id: string;
-  name?: string;
   length_ft: number;
   width_ft: number;
-  length_m?: number;
-  width_m?: number;
-  surface?: string;
+  surface: string;
   end_a: RunwayThresholdData;
   end_b: RunwayThresholdData;
 }
@@ -411,13 +418,8 @@ export interface VerticalObstacleData {
 }
 
 export interface WorldTerrainData {
-  ref_lat_deg: number;
-  ref_lon_deg: number;
-  span_m: number;
-  grid_size: number;
-  elev_ft: number[][];
   emergency_fields: EmergencyFieldData[];
-  patches?: TerrainPatchData[];
+  patches: TerrainPatchData[];
 }
 
 export interface AirspaceShelfData {
@@ -523,4 +525,7 @@ export type ChaosType =
   | "fail_gps"
   | "degrade_waas"
   | "deny_bravo"
+  | "airframe_ice"
+  | "fuel_leak_left"
+  | "wet_runway"
   | "clear_faults";

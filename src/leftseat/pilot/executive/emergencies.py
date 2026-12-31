@@ -16,9 +16,11 @@ Implements:
 
 from __future__ import annotations
 
+import math
+
 from leftseat.core.airport import Airport
 from leftseat.core.bus import CockpitActuatorBus, FuelSelector, MagnetoPosition
-from leftseat.core.geo import distance_m, heading_diff_deg
+from leftseat.core.geo import bearing_deg, distance_m, heading_diff_deg, wrap_360
 from leftseat.core.radio import RadioIntent
 from leftseat.core.terrain import TerrainGrid
 from leftseat.pilot.control.glide import DeadStickGlideController
@@ -212,6 +214,7 @@ class EngineOutEmergencyNode(BTNode):
                 tecs=self.tecs,
                 lateral=self.lateral,
                 initial_agl_ft=init_agl,
+                wet_runway=bb.wet_runway_active,
             )
             bb.engine_failure_detected = True
             bb.efato_triggered = self._efato_mode
@@ -231,6 +234,9 @@ class EngineOutEmergencyNode(BTNode):
                 oat_c=est.oat_c,
                 flaps_deg=est.flaps_deg,
                 force=True,
+                prop_windmilling=est.prop_windmilling,
+                weight_scale_factor=est.weight_scale_factor,
+                airframe_icing_suspected=est.airframe_icing_suspected,
             )
             self._committed_target = sol.best_candidate
             bb.emergency_landing_site_id = sol.best_candidate.site_id
@@ -296,6 +302,9 @@ class EngineOutEmergencyNode(BTNode):
                 oat_c=est.oat_c,
                 flaps_deg=est.flaps_deg,
                 force=False,
+                prop_windmilling=est.prop_windmilling,
+                weight_scale_factor=est.weight_scale_factor,
+                airframe_icing_suspected=est.airframe_icing_suspected,
             )
             bb.glide_footprint_ring = sol.footprint_ring_latlon
             # Keep committed paved runway/field while clearly within reach; only switch if
@@ -855,3 +864,403 @@ class AirborneCarbIceSupervisor:
             self._suspect_s = 0.0
 
         return False
+
+
+class FuelBalanceSupervisor:
+    """Zero-cheat POH wing-tank fuel management (active LEFT/RIGHT balancing & leak isolation).
+
+    Reads ONLY cockpit fuel quantity gauges (`est.fuel_left_gal`, `est.fuel_right_gal`):
+    - Balances heavy tank when `|L - R| >= 2.5 gal`, restoring `BOTH` at `<= 0.8 gal`.
+    - Always restores `BOTH` before takeoff / approach / landing (`< 600 ft AGL`), UNLESS
+      one tank is critically low (`< 1.5 gal`) while the opposite tank has `>= 2.5 gal`
+      (in which case isolates the healthy tank to prevent fuel-port unporting / starvation).
+    """
+
+    START_IMBALANCE_GAL = 2.5
+    STOP_IMBALANCE_GAL = 0.8
+    CRITICAL_LOW_GAL = 1.5
+
+    def __init__(self) -> None:
+        self._active_side: FuelSelector = FuelSelector.BOTH
+        self._isolated_leak: bool = False
+
+    def reset(self) -> None:
+        self._active_side = FuelSelector.BOTH
+        self._isolated_leak = False
+
+    @property
+    def active(self) -> bool:
+        return self._active_side != FuelSelector.BOTH
+
+    def update(self, est: EstimatedState, bb: PilotBlackboard) -> bool:
+        act = bb.actuators
+        if (
+            est.weight_on_wheels
+            or (not est.engine_audible_firing)
+            or (not est.avionics_powered)
+            or bb.engine_failure_detected
+            or act.fuel_selector == FuelSelector.OFF
+        ):
+            bb.fuel_balance_active = False
+            return False
+
+        fl = est.fuel_left_gal
+        fr = est.fuel_right_gal
+        diff = fl - fr  # >0 => LEFT heavier, <0 => RIGHT heavier
+
+        # Do not override a manually mis-selected tank or switch off BOTH after an engine restart
+        # or when one tank is dry (C172P gravity-fed BOTH safely feeds from the remaining tank).
+        if act.fuel_selector != self._active_side or bb.engine_restarted or min(fl, fr) < self.CRITICAL_LOW_GAL:
+            if self._active_side != FuelSelector.BOTH and min(fl, fr) < self.CRITICAL_LOW_GAL:
+                self._active_side = FuelSelector.BOTH
+                act.fuel_selector = FuelSelector.BOTH
+            bb.fuel_balance_active = False
+            return False
+
+        self._isolated_leak = False
+
+        # POH Takeoff / Approach / Landing safety: return selector to BOTH below 600 ft AGL or in pattern/approach
+        critical_phase = bb.phase in (
+            "TakeoffRoll",
+            "ApproachAndLanding",
+            "PatternAndLanding",
+            "GoAround",
+            "IlsApproach",
+            "InstrumentApproach",
+        ) or (est.radar_alt_valid and est.wheel_agl_ft < 600.0)
+        if critical_phase:
+            if self._active_side != FuelSelector.BOTH:
+                self._active_side = FuelSelector.BOTH
+                bb.log_event("FUEL_BALANCE_RESTORED_BOTH_FOR_APPROACH")
+            act.fuel_selector = FuelSelector.BOTH
+            bb.fuel_balance_active = False
+            return False
+
+        # Active cruise/climb tank balancing with hysteresis
+        if self._active_side == FuelSelector.BOTH:
+            if diff >= self.START_IMBALANCE_GAL:
+                self._active_side = FuelSelector.LEFT
+                bb.log_event("FUEL_BALANCE_SELECTED_LEFT")
+            elif diff <= -self.START_IMBALANCE_GAL:
+                self._active_side = FuelSelector.RIGHT
+                bb.log_event("FUEL_BALANCE_SELECTED_RIGHT")
+        else:
+            if abs(diff) <= self.STOP_IMBALANCE_GAL:
+                self._active_side = FuelSelector.BOTH
+                bb.log_event("FUEL_BALANCE_RESTORED_BOTH")
+            elif self._active_side == FuelSelector.LEFT and diff <= -self.START_IMBALANCE_GAL:
+                self._active_side = FuelSelector.RIGHT
+                bb.log_event("FUEL_BALANCE_SELECTED_RIGHT")
+            elif self._active_side == FuelSelector.RIGHT and diff >= self.START_IMBALANCE_GAL:
+                self._active_side = FuelSelector.LEFT
+                bb.log_event("FUEL_BALANCE_SELECTED_LEFT")
+
+        act.fuel_selector = self._active_side
+        bb.fuel_balance_active = self._active_side != FuelSelector.BOTH
+        return bb.fuel_balance_active
+
+
+class AirframeIcingSupervisor:
+    """Zero-cheat structural airframe icing escape supervisor (no hidden ice sensor).
+
+    Responds strictly to `est.airframe_icing_suspected` inferred from cockpit performance
+    deficit in `oat_c <= +2.5 C`:
+    - Enables `pitot_heat`, restricts flaps `<= 10 deg`, and raises speed margins (`+8..12 kt`).
+    - Commands a terrain-safe warm-air descent below the estimated freezing level, or steers
+      toward the nearest warm lower-elevation valley airport when mountains block descent.
+    """
+
+    def __init__(
+        self,
+        tecs: TECSController,
+        lateral: L1LateralController,
+        airports: dict[str, Airport],
+        terrain: TerrainGrid | None = None,
+    ) -> None:
+        self.tecs = tecs
+        self.lateral = lateral
+        self.airports = airports
+        self.terrain = terrain
+        self._active = False
+        self._warm_target_airport: Airport | None = None
+        self._escape_hdg_true_deg: float | None = None
+
+    def reset(self) -> None:
+        self._active = False
+        self._warm_target_airport = None
+        self._escape_hdg_true_deg = None
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def warm_target_airport(self) -> Airport | None:
+        return self._warm_target_airport
+
+    def _select_warm_valley_airport(self, est: EstimatedState, destination: Airport) -> Airport:
+        """Select lowest-elevation reachable warm valley airport (prefers destination if already low)."""
+        if destination.elevation_ft <= 1200.0:
+            return destination
+        best_ap = destination
+        best_score = -1e12
+        for ap in self.airports.values():
+            d_m = distance_m(est.lat_deg, est.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
+            if d_m > 140000.0:
+                continue
+            # Prefer lower elevation (< 1500 ft MSL warm valley) and closer distance
+            score = -ap.elevation_ft * 12.0 - d_m * 0.15
+            if score > best_score:
+                best_score = score
+                best_ap = ap
+        return best_ap
+
+    def update(
+        self,
+        est: EstimatedState,
+        bb: PilotBlackboard,
+        destination: Airport,
+    ) -> bool:
+        """Evaluate icing state; returns True while actively overriding flight path for warm-air escape."""
+        act = bb.actuators
+        if est.weight_on_wheels or bb.engine_failure_detected:
+            self._active = False
+            bb.icing_escape_active = False
+            return False
+
+        # Always enforce POH structural icing flap limit (<= 10 deg) and pitot heat whenever suspected
+        if est.airframe_icing_suspected:
+            bb.airframe_icing_detected = True
+            act.pitot_heat = True
+            if act.flaps_detent_deg > 10 and (not est.flaps_inoperable):
+                act.flaps_detent_deg = 10
+
+        if not self._active:
+            if est.airframe_icing_suspected and bb.phase not in (
+                "TakeoffRoll",
+                "InstrumentApproach",
+                "HoldingPattern",
+                "MissedApproach",
+                "ApproachAndLanding",
+                "PatternAndLanding",
+                "RolloutAndExit",
+                "TaxiToParking",
+                "ShutdownAndSecure",
+            ):
+                self._active = True
+                bb.icing_escape_active = True
+                self._warm_target_airport = self._select_warm_valley_airport(est, destination)
+                bb.log_event("STRUCTURAL_AIRFRAME_ICING_DETECTED")
+                bb.log_event(f"AIRFRAME_ICING_WARM_ESCAPE_{self._warm_target_airport.icao}")
+            else:
+                bb.icing_escape_active = False
+                return False
+
+        # Exit active escape override once thawed in warm air (+2.5 C) or near warm destination pattern
+        if (not est.airframe_icing_suspected) and est.oat_c >= 2.5:
+            self._active = False
+            bb.icing_escape_active = False
+            tgt_ap_done = self._warm_target_airport or destination
+            safe_warm_cap = max(tgt_ap_done.elevation_ft + 1500.0, est.alt_msl_ft + 150.0)
+            bb.icing_ceiling_msl_ft = (
+                min(bb.icing_ceiling_msl_ft, safe_warm_cap)
+                if bb.icing_ceiling_msl_ft is not None
+                else safe_warm_cap
+            )
+            bb.phase = "CruiseNavigation"
+            bb.log_event("AIRFRAME_ICING_ESCAPED_WARM_AIR")
+            return False
+
+        tgt_ap = self._warm_target_airport or destination
+        d_ap_m = distance_m(est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg)
+        if d_ap_m <= 8500.0 and est.oat_c >= 2.0:
+            # Close to warm valley destination -> hand cleanly back to pattern/approach
+            self._active = False
+            bb.icing_escape_active = False
+            bb.icing_ceiling_msl_ft = min(
+                bb.icing_ceiling_msl_ft or 1e9,
+                max(tgt_ap.elevation_ft + 1200.0, est.alt_msl_ft + 150.0),
+            )
+            bb.phase = "CruiseNavigation"
+            return False
+
+        # Compute terrain-safe warm-air descent altitude (~ +4 C ambient air) and record ceiling cap
+        freezing_alt_ft = est.alt_msl_ft + (est.oat_c / 0.0019812)
+        warm_target_alt_ft = freezing_alt_ft - 2100.0
+        warm_ceiling_ft = max(tgt_ap.elevation_ft + 1200.0, freezing_alt_ft - 1200.0)
+        bb.icing_ceiling_msl_ft = (
+            min(bb.icing_ceiling_msl_ft, warm_ceiling_ft)
+            if bb.icing_ceiling_msl_ft is not None
+            else warm_ceiling_ft
+        )
+        local_terr_ft = (
+            self.terrain.elevation_ft(est.lat_deg, est.lon_deg)
+            if self.terrain is not None
+            else tgt_ap.elevation_ft
+        )
+        brg_warm = bearing_deg(est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg)
+        ahead_terr_ft = local_terr_ft
+        if self.terrain is not None:
+            ahead_terr_ft = max(
+                local_terr_ft,
+                self.terrain.max_elevation_along_segment_ft(
+                    est.lat_deg,
+                    est.lon_deg,
+                    tgt_ap.ref_lat_deg,
+                    tgt_ap.ref_lon_deg,
+                    samples=16,
+                    corridor_half_width_deg=0.015,
+                ),
+            )
+            # If terrain directly ahead prevents reaching warm air, descend toward local terrain-gradient valley
+            if local_terr_ft + 1100.0 > freezing_alt_ft and self.terrain is not None:
+                dz_de, dz_dn = self.terrain.gradient_en(est.lat_deg, est.lon_deg, span_m=1500.0)
+                if math.hypot(dz_de, dz_dn) > 0.02:
+                    valley_hdg = wrap_360(math.degrees(math.atan2(-dz_de, -dz_dn)))
+                    brg_warm = valley_hdg
+
+        safe_floor_ft = max(tgt_ap.elevation_ft + 1000.0, local_terr_ft + 1000.0)
+        if d_ap_m > 12000.0:
+            safe_floor_ft = max(safe_floor_ft, min(ahead_terr_ft + 900.0, est.alt_msl_ft))
+        cmd_alt_ft = max(safe_floor_ft, min(est.alt_msl_ft - 150.0, warm_target_alt_ft))
+
+        # High speed margin (+10 kt) + expeditious zero-stall warm-air escape descent
+        act.pitot_heat = True
+        if act.flaps_detent_deg > 10 and (not est.flaps_inoperable):
+            act.flaps_detent_deg = 10
+        act.mixture = max(0.85, act.mixture)
+        target_ias = max(86.0, 78.0 * max(1.0, est.weight_scale_factor) + 10.0)
+        self.tecs.step(
+            est=est,
+            actuators=act,
+            dt=bb.dt,
+            target_ias_kt=target_ias,
+            target_alt_ft=cmd_alt_ft,
+            min_vs_fpm=-1050.0,
+            max_vs_fpm=500.0,
+            min_pitch_deg=-8.5,
+            max_pitch_deg=8.0,
+            min_throttle=0.15,
+            max_throttle=1.0,
+            speed_priority=(est.ias_kt < 75.0 or est.stall_warning),
+        )
+        self.lateral.track_heading(
+            est=est,
+            actuators=act,
+            dt=bb.dt,
+            target_heading_true_deg=brg_warm,
+            use_track=True,
+            max_bank_deg=18.0,
+        )
+        bb.phase = "AirframeIcingEscape"
+        bb.active_checklist = "AirframeIcingEscape"
+        bb.icing_escape_active = True
+        return True
+
+
+class MountainDowndraftSupervisor:
+    """Zero-cheat severe mountain lee-wave downdraft escape supervisor.
+
+    Uses ONLY cockpit instruments (`est.mountain_downdraft_active`) and published DEM chart
+    topography (`terrain.gradient_en`) to hold zero-stall penetration speed and turn toward
+    descending valley terrain until safely clear of severe lee sink.
+    """
+
+    def __init__(
+        self,
+        tecs: TECSController,
+        lateral: L1LateralController,
+        terrain: TerrainGrid | None = None,
+    ) -> None:
+        self.tecs = tecs
+        self.lateral = lateral
+        self.terrain = terrain
+        self._active = False
+        self._escape_hdg_deg: float | None = None
+
+    def reset(self) -> None:
+        self._active = False
+        self._escape_hdg_deg = None
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def update(self, est: EstimatedState, bb: PilotBlackboard) -> bool:
+        act = bb.actuators
+        if (
+            est.weight_on_wheels
+            or bb.engine_failure_detected
+            or bb.phase in (
+                "TakeoffRoll",
+                "InstrumentApproach",
+                "HoldingPattern",
+                "MissedApproach",
+                "ApproachAndLanding",
+                "PatternAndLanding",
+                "RolloutAndExit",
+                "TaxiToParking",
+                "ShutdownAndSecure",
+            )
+        ):
+            self._active = False
+            bb.mountain_wave_escape_active = False
+            return False
+
+        if not self._active:
+            if est.mountain_downdraft_active:
+                self._active = True
+                bb.mountain_wave_escape_active = True
+                # Compute descending valley escape heading from published DEM gradient
+                if self.terrain is not None:
+                    dz_de, dz_dn = self.terrain.gradient_en(est.lat_deg, est.lon_deg, span_m=1500.0)
+                    if math.hypot(dz_de, dz_dn) > 0.02:
+                        valley_hdg = wrap_360(math.degrees(math.atan2(-dz_de, -dz_dn)))
+                        # Bias escape turn gently (~45-70 deg off current heading toward lower terrain)
+                        diff = heading_diff_deg(valley_hdg, est.heading_true_deg)
+                        self._escape_hdg_deg = wrap_360(est.heading_true_deg + max(-75.0, min(75.0, diff)))
+                    else:
+                        self._escape_hdg_deg = wrap_360(est.heading_true_deg + 45.0)
+                else:
+                    self._escape_hdg_deg = wrap_360(est.heading_true_deg + 45.0)
+                bb.log_event("MOUNTAIN_LEE_DOWNDRAFT_ESCAPE")
+            else:
+                bb.mountain_wave_escape_active = False
+                return False
+
+        if not est.mountain_downdraft_active:
+            self._active = False
+            self._escape_hdg_deg = None
+            bb.mountain_wave_escape_active = False
+            bb.log_event("MOUNTAIN_LEE_DOWNDRAFT_CLEARED")
+            return False
+
+        # Full-power zero-stall penetration speed + DEM-valley escape turn
+        act.carb_heat = False
+        if act.flaps_detent_deg > 0 and (not est.flaps_inoperable):
+            act.flaps_detent_deg = 0
+        pen_ias = max(72.0, 72.0 * max(1.0, est.weight_scale_factor))
+        self.tecs.step(
+            est=est,
+            actuators=act,
+            dt=bb.dt,
+            target_ias_kt=pen_ias,
+            target_alt_ft=est.alt_msl_ft + 1200.0,
+            min_vs_fpm=50.0,
+            max_vs_fpm=800.0,
+            min_pitch_deg=-3.5,
+            max_pitch_deg=9.5,
+            min_throttle=1.0,
+            max_throttle=1.0,
+            speed_priority=True,
+        )
+        self.lateral.track_heading(
+            est=est,
+            actuators=act,
+            dt=bb.dt,
+            target_heading_true_deg=self._escape_hdg_deg if self._escape_hdg_deg is not None else est.heading_true_deg,
+            use_track=True,
+            max_bank_deg=18.0,
+        )
+        bb.mountain_wave_escape_active = True
+        return True

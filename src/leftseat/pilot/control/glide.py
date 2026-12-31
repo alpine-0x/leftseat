@@ -59,11 +59,13 @@ class DeadStickGlideController:
         tecs: TECSController,
         lateral: L1LateralController,
         initial_agl_ft: float = 1000.0,
+        wet_runway: bool = False,
     ) -> None:
         self.tecs = tecs
         self.lateral = lateral
         self.initial_agl_ft = initial_agl_ft
         self.is_efato = initial_agl_ft < 700.0
+        self.wet_runway = bool(wet_runway)
 
         self._subphase = "GLIDE_ENROUTE"
         self._orbiting = False
@@ -163,8 +165,13 @@ class DeadStickGlideController:
         else:
             h_agl_ft = max(0.0, baro_h_ft - self._rad_baro_bias_ft)
 
-        # Effective clean glide ratio along bearing to aimpoint
+        # Effective clean glide ratio along bearing to aimpoint (windmilling vs seized & ice-aware)
         brg_aim = bearing_deg(ac_lat, ac_lon, target.lat_deg, target.lon_deg) if dist_aim_m > 10.0 else target.heading_true_deg
+        base_ld = 7.7 if est.prop_windmilling else 8.8
+        if est.airframe_icing_suspected:
+            base_ld *= 0.78
+        w_scale = max(1.0, min(1.15, est.weight_scale_factor))
+        eff_best_glide_kt = self.BEST_GLIDE_KIAS * w_scale + (6.0 if est.airframe_icing_suspected else 0.0)
         eff_ld = compute_effective_glide_ratio(
             bearing_true_deg=brg_aim,
             wind_east_mps=est.wind_east_mps,
@@ -172,7 +179,8 @@ class DeadStickGlideController:
             alt_msl_ft=est.alt_msl_ft,
             oat_c=est.oat_c,
             flaps_deg=0.0,
-            base_clean_ld=8.8,
+            base_clean_ld=base_ld,
+            best_glide_ias_kt=eff_best_glide_kt,
         )
         h_req_ft = (dist_aim_m * FT_PER_M) / eff_ld
         h_excess_ft = h_agl_ft - h_req_ft
@@ -267,7 +275,9 @@ class DeadStickGlideController:
             else:
                 # Keep clean (0 deg) while gliding enroute or orbiting for maximum L/D
                 desired_flaps = 0
-            # Vfe safety guard
+            # Vfe & airframe-icing safety guard (never exceed 10 deg flaps with wing/tail icing)
+            if est.airframe_icing_suspected and desired_flaps > 10:
+                desired_flaps = 10
             if est.ias_kt > 82.0 and desired_flaps > 10:
                 desired_flaps = 10
             actuators.flaps_detent_deg = desired_flaps
@@ -277,22 +287,23 @@ class DeadStickGlideController:
             self._subphase == "FINAL_GLIDE"
             and actuators.flaps_detent_deg >= 20
             and h_excess_ft >= 85.0
-            and h_agl_ft >= 140.0
+            and h_agl_ft >= 200.0
             and dist_aim_m <= 2400.0
             and abs(cross_m) <= 130.0
             and hdg_align_err <= 22.0
         )
         if self._slip_active:
-            if h_agl_ft <= 125.0 or h_excess_ft <= 35.0 or abs(cross_m) > 150.0:
+            if h_agl_ft <= 180.0 or h_excess_ft <= 35.0 or abs(cross_m) > 150.0:
                 self._slip_active = False
         elif slip_ok:
             self._slip_active = True
             self.forward_slip_used = True
 
         # --- LONGITUDINAL BEST-GLIDE CONTROL (100% airspeed priority -> ZERO STALL!) ---
-        target_ias = self.FINAL_FLAP_GLIDE_KIAS if actuators.flaps_detent_deg >= 20 else self.BEST_GLIDE_KIAS
+        base_ias = self.FINAL_FLAP_GLIDE_KIAS if actuators.flaps_detent_deg >= 20 else self.BEST_GLIDE_KIAS
+        target_ias = base_ias * w_scale + (6.0 if est.airframe_icing_suspected else 0.0)
         if self._slip_active:
-            target_ias = 63.0
+            target_ias = 63.0 * w_scale
         if est.flaps_deg > 12.0:
             target_ias = min(target_ias, 74.0)
         self.tecs.step(
@@ -460,14 +471,15 @@ class DeadStickGlideController:
 
         ele_cap = (0.16 + da_ele_boost) + (0.14 + 0.5 * da_ele_boost) * progress
         if vs_pred_fpm > 10.0:
-            ele_cap = min(ele_cap, -0.05 if da_scale > 1.08 else 0.08)
+            ele_cap = min(ele_cap, -0.08 if da_scale > 1.08 else 0.08)
         elif vs_pred_fpm > -180.0:
             ele_cap = min(ele_cap, 0.22 if da_scale > 1.08 else 0.20)
         if est.stall_warning:
             ele_cap = min(ele_cap, 0.22)
         if self._wow_s > 0.0:
             ele_cap = min(ele_cap, 0.0)
-        ele_target = max(0.0, min(ele_cap, ele_cmd))
+        ele_floor = -0.12 if (da_scale > 1.08 and vs_pred_fpm > 140.0 and h_agl_ft > 7.5) else 0.0
+        ele_target = max(ele_floor, min(ele_cap, ele_cmd))
         ele_up_rate = 0.65 if da_scale > 1.08 else 0.38
         ele_down_rate = 0.90 if self._wow_s > 0.0 else 0.55
         ele_limited = max(
@@ -556,8 +568,15 @@ class DeadStickGlideController:
             self._subphase = "STOPPED"
         else:
             actuators.parking_brake = False
-            actuators.left_brake = 0.75
-            actuators.right_brake = 0.75
+            if self.wet_runway:
+                # Slip-guarded progressive braking + aerodynamic back-pressure on wet slick runway (mu=0.42)
+                if est.weight_on_wheels and est.groundspeed_kt > 12.0:
+                    actuators.elevator = max(actuators.elevator, 0.42)
+                brk = 0.45 if est.groundspeed_kt > 28.0 else 0.62
+            else:
+                brk = 0.75
+            actuators.left_brake = brk
+            actuators.right_brake = brk
 
         return DeadStickStatus(
             subphase=self._subphase,

@@ -33,6 +33,7 @@ from leftseat.core.geo import (
     wrap_360,
 )
 from leftseat.core.nav import M_PER_NM, NORCAL_VORS
+from leftseat.core.weight_balance import WeightAndBalanceConfig
 
 _NORCAL_VOR_BY_IDENT = {v.ident.upper(): v for v in NORCAL_VORS}
 
@@ -55,6 +56,31 @@ def c172p_trim_alpha_deg(ias_kt: float, flaps_deg: float, roll_deg: float = 0.0)
     return max(-3.5, min(14.5, alpha))
 
 
+def c172p_power_polar_ias_kt(
+    rpm: float,
+    flaps_deg: float,
+    vs_mps: float,
+    sigma: float,
+    weight_scale_factor: float = 1.0,
+) -> float:
+    """Clean C172P power-glide energy polar V_power(RPM, flaps, hdot, sigma, weight) in KIAS."""
+    f = max(0.0, min(30.0, flaps_deg))
+    vs_fpm = vs_mps * (60.0 / M_PER_FT)
+    sig = max(0.45, min(1.20, sigma))
+    s_w = max(1.0, min(1.20, weight_scale_factor))
+
+    if rpm < 950.0:
+        nominal_sink = (-720.0 - 8.2 * f) * s_w
+        extra_sink = max(-300.0, min(900.0, nominal_sink - vs_fpm))
+        v_power = 65.0 * s_w + 0.032 * extra_sink - 0.12 * f
+    else:
+        rpm_eff = rpm * (sig ** 0.22)
+        weight_drag_kt = 28.0 * max(0.0, s_w - 1.0)
+        v_level = 65.0 + 0.088 * max(0.0, rpm_eff - 1780.0) - 0.42 * f - weight_drag_kt
+        v_power = v_level - 0.035 * vs_fpm
+    return max(45.0, min(145.0, v_power))
+
+
 def c172p_aero_model_ias_kt(
     rpm: float,
     pitch_deg: float,
@@ -64,6 +90,7 @@ def c172p_aero_model_ias_kt(
     sigma: float,
     attitude_valid: bool = True,
     ref_v_mps: float = 38.0,
+    weight_scale_factor: float = 1.0,
 ) -> float:
     """Aerodynamic model airspeed estimate V_aero(RPM, theta, flaps, hdot) in KIAS.
 
@@ -72,26 +99,10 @@ def c172p_aero_model_ias_kt(
     2. Lift-trim AoA inversion from pitch minus flight-path angle (when attitude gyro valid).
     """
     f = max(0.0, min(30.0, flaps_deg))
-    vs_fpm = vs_mps * (60.0 / M_PER_FT)
     sig = max(0.45, min(1.20, sigma))
+    s_w = max(1.0, min(1.20, weight_scale_factor))
 
-    # 1. Steady power-glide polar estimate (RPM + climb/sink rate + flaps)
-    # Calibrated on JSBSim c172p:
-    # - Idle/stopped engine clean glide (-720 fpm) -> ~65 kt; steeper sink -> faster IAS
-    # - Level cruise clean: 1930 RPM -> 75 kt, 2065 RPM -> 90 kt, 2200 RPM -> 102 kt
-    if rpm < 950.0:
-        # Engine-out / idle glide polar: steeper descent than nominal -720 fpm means faster IAS
-        nominal_sink = -720.0 - 8.2 * f
-        extra_sink = max(-300.0, min(900.0, nominal_sink - vs_fpm))
-        v_power = 65.0 + 0.032 * extra_sink - 0.12 * f
-    else:
-        # Powered climb / cruise / descent polar
-        # Effective sea-level-normalized RPM for thrust/drag equilibrium
-        rpm_eff = rpm * (sig ** 0.22)
-        v_level = 65.0 + 0.088 * max(0.0, rpm_eff - 1780.0) - 0.42 * f
-        # Trading excess climb/descent rate for airspeed (~1 kt per 28 fpm)
-        v_power = v_level - 0.035 * vs_fpm
-    v_power = max(45.0, min(145.0, v_power))
+    v_power = c172p_power_polar_ias_kt(rpm, f, vs_mps, sig, weight_scale_factor=s_w)
 
     if not attitude_valid:
         return v_power
@@ -103,9 +114,8 @@ def c172p_aero_model_ias_kt(
     cos_phi = max(0.60, math.cos(math.radians(max(-50.0, min(50.0, roll_deg)))))
     denom = (alpha_obs - _flap_alpha_shift_deg(f) + 3.26) * cos_phi
     if denom >= 2.2:
-        v_lift = 65.0 * math.sqrt(8.77 / denom)
+        v_lift = 65.0 * s_w * math.sqrt(8.77 / denom)
         v_lift = max(45.0, min(145.0, v_lift))
-        # Blend lift-AoA and power polar (lift is crisp at low/medium speed; power stabilizes high speed)
         w_lift = 0.65 if denom >= 3.2 else 0.40
         return w_lift * v_lift + (1.0 - w_lift) * v_power
     return v_power
@@ -162,10 +172,13 @@ class EstimatedState:
     rpm: float = 0.0
     oil_pressure_psi: float = 0.0
     egt_f: float = 59.0
+    fuel_left_gal: float = 20.0
+    fuel_right_gal: float = 20.0
     fuel_flow_gph: float = 0.0
     oat_c: float = 15.0
     engine_roughness_g: float = 0.0
     engine_audible_firing: bool = False
+    prop_windmilling: bool = False
     stall_warning: bool = False
     vacuum_inhg: float = 0.0
     bus_voltage_v: float = 0.0
@@ -199,6 +212,10 @@ class EstimatedState:
     vacuum_gyro_failed: bool = False
     partial_panel_active: bool = False
     flaps_inoperable: bool = False
+    airframe_icing_suspected: bool = False
+    estimated_drag_penalty_kt: float = 0.0
+    mountain_downdraft_active: bool = False
+    weight_scale_factor: float = 1.0
 
     # Wind estimate (from FIS-B METAR + in-flight wind triangle)
     wind_from_true_deg: float = 0.0
@@ -220,8 +237,13 @@ class StateEstimator:
     VACUUM_RECOVER_INHG = 4.2
     VACUUM_RECOVER_S = 10.0
 
-    def __init__(self, airport: Airport) -> None:
+    def __init__(
+        self,
+        airport: Airport,
+        weight_balance: WeightAndBalanceConfig | None = None,
+    ) -> None:
         self.airport = airport
+        self.weight_balance = weight_balance if weight_balance is not None else WeightAndBalanceConfig()
         self.state = EstimatedState()
         self.resting_rad_alt_ft = self.DEFAULT_RESTING_RAD_ALT_FT
 
@@ -301,6 +323,15 @@ class StateEstimator:
         self._wind_north_mps = 0.0
         self._wind_initialized = False
 
+        # Phase 10: Zero-cheat structural airframe icing & mountain downdraft voter states
+        self._airframe_icing_suspected = False
+        self._airframe_ice_detect_s = 0.0
+        self._airframe_ice_clear_s = 0.0
+        self._drag_deficit_ema_kt = 0.0
+        self._mountain_downdraft_active = False
+        self._downdraft_detect_s = 0.0
+        self._downdraft_clear_s = 0.0
+
     def set_reference_airport(self, airport: Airport) -> None:
         """Seamlessly switch local ENU frame to `airport` (for cross-country arrival handoff)."""
         if airport.icao == self.airport.icao:
@@ -377,6 +408,13 @@ class StateEstimator:
         self._pp_initialized = False
         self._wind_east_mps = 0.0
         self._wind_north_mps = 0.0
+        self._airframe_icing_suspected = False
+        self._airframe_ice_detect_s = 0.0
+        self._airframe_ice_clear_s = 0.0
+        self._drag_deficit_ema_kt = 0.0
+        self._mountain_downdraft_active = False
+        self._downdraft_detect_s = 0.0
+        self._downdraft_clear_s = 0.0
 
     @staticmethod
     def _air_density_ratio(alt_msl_ft: float, oat_c: float) -> float:
@@ -396,10 +434,23 @@ class StateEstimator:
         st.rpm = sensors.tach_rpm
         st.oil_pressure_psi = sensors.oil_pressure_psi
         st.egt_f = sensors.egt_f
+        st.fuel_left_gal = sensors.fuel_left_gal
+        st.fuel_right_gal = sensors.fuel_right_gal
         st.fuel_flow_gph = sensors.fuel_flow_gph
         st.oat_c = sensors.oat_c
         st.engine_roughness_g = sensors.engine_roughness_g
         st.engine_audible_firing = sensors.engine_audible_firing
+        st.prop_windmilling = (
+            (not sensors.weight_on_wheels)
+            and (not sensors.engine_audible_firing)
+            and (sensors.tach_rpm >= 350.0)
+        )
+        if sensors.bus_voltage_v >= 12.0 and (sensors.fuel_left_gal > 0.05 or sensors.fuel_right_gal > 0.05):
+            wb_rep = self.weight_balance.evaluate(sensors.fuel_left_gal, sensors.fuel_right_gal)
+            st.weight_scale_factor = max(0.92, min(1.15, wb_rep.speed_scale_factor))
+        else:
+            wb_rep = self.weight_balance.evaluate(18.0, 18.0)
+            st.weight_scale_factor = max(0.92, min(1.15, wb_rep.speed_scale_factor))
         st.stall_warning = sensors.stall_warning_horn
         st.slip_ball_norm = sensors.slip_ball_norm
         st.raw_pitot_ias_kt = sensors.ias_kt
@@ -1002,6 +1053,7 @@ class StateEstimator:
             sigma=sigma,
             attitude_valid=(not self._vacuum_gyro_failed) and (not sensors.weight_on_wheels),
             ref_v_mps=max(22.0, self._ias_filt_kt * KT_TO_MPS),
+            weight_scale_factor=st.weight_scale_factor,
         )
         if sensors.weight_on_wheels:
             self._aero_ias_ema_kt = sensors.ias_kt
@@ -1187,5 +1239,101 @@ class StateEstimator:
             st.wind_from_true_deg = wrap_360(to_deg + 180.0)
         else:
             st.wind_from_true_deg = 0.0
+
+        # 7. Phase 10 Zero-Cheat Structural Airframe Icing Performance-Deficit Voter
+        if (not sensors.weight_on_wheels) and self._airborne_s >= 4.0:
+            # Clamp negative VSI in powered flight so mountain lee-wave downdrafts never mimic a dive
+            vs_for_ice_polar = max(-0.4, st.vs_mps)
+            v_clean_power_kt = c172p_power_polar_ias_kt(
+                rpm=st.rpm,
+                flaps_deg=st.flaps_deg,
+                vs_mps=vs_for_ice_polar,
+                sigma=sigma,
+                weight_scale_factor=st.weight_scale_factor,
+            )
+            pitot_agrees_gps = (not has_gps_wind) or (abs(sensors.ias_kt - gps_wind_ias_kt) < 7.0)
+            healthy_power = sensors.engine_audible_firing and (st.rpm >= 2050.0) and (st.flaps_deg < 2.0)
+            above_pattern_agl = (not sensors.radar_alt_valid) or (st.wheel_agl_ft > 1200.0)
+            steady_wings = abs(st.roll_deg) < 25.0
+            not_in_downdraft = (not self._mountain_downdraft_active) and (-280.0 <= st.vsi_fpm <= 220.0)
+            if (
+                (not self._pitot_blocked)
+                and pitot_agrees_gps
+                and healthy_power
+                and above_pattern_agl
+                and steady_wings
+                and not_in_downdraft
+            ):
+                raw_deficit_kt = max(0.0, v_clean_power_kt - self._ias_filt_kt)
+                self._drag_deficit_ema_kt += (dt / (1.5 + dt)) * (raw_deficit_kt - self._drag_deficit_ema_kt)
+            else:
+                self._drag_deficit_ema_kt *= math.exp(-dt / 3.0)
+
+            if not self._airframe_icing_suspected:
+                if (
+                    (not self._pitot_blocked)
+                    and pitot_agrees_gps
+                    and healthy_power
+                    and above_pattern_agl
+                    and steady_wings
+                    and not_in_downdraft
+                    and (sensors.oat_c <= 2.5)
+                    and (self._drag_deficit_ema_kt >= 6.5)
+                ):
+                    self._airframe_ice_detect_s += dt
+                    if self._airframe_ice_detect_s >= 3.5:
+                        self._airframe_icing_suspected = True
+                        self._airframe_ice_clear_s = 0.0
+                else:
+                    self._airframe_ice_detect_s = max(0.0, self._airframe_ice_detect_s - 1.5 * dt)
+            else:
+                if sensors.oat_c >= 2.5 and self._drag_deficit_ema_kt < 3.5:
+                    self._airframe_ice_clear_s += dt
+                    if self._airframe_ice_clear_s >= 5.0:
+                        self._airframe_icing_suspected = False
+                        self._airframe_ice_detect_s = 0.0
+                        self._airframe_ice_clear_s = 0.0
+                else:
+                    self._airframe_ice_clear_s = max(0.0, self._airframe_ice_clear_s - dt)
+        else:
+            self._drag_deficit_ema_kt *= math.exp(-dt / 1.5)
+            self._airframe_ice_detect_s = 0.0
+            if sensors.oat_c >= 2.5:
+                self._airframe_ice_clear_s += dt
+                if self._airframe_ice_clear_s >= 3.0:
+                    self._airframe_icing_suspected = False
+
+        st.airframe_icing_suspected = self._airframe_icing_suspected
+        st.estimated_drag_penalty_kt = self._drag_deficit_ema_kt
+
+        # 8. Phase 10 Zero-Cheat Severe Mountain Lee-Wave Downdraft Voter
+        if (not sensors.weight_on_wheels) and self._airborne_s >= 4.0:
+            high_power = sensors.engine_audible_firing and st.rpm >= 2200.0
+            severe_sink = (
+                (high_power and st.vsi_fpm < -380.0 and st.pitch_deg >= 2.5 and st.wind_speed_kt >= 14.0)
+                or (high_power and st.rpm >= 2320.0 and st.vsi_fpm < -520.0 and st.pitch_deg >= 2.0)
+            )
+            if not self._mountain_downdraft_active:
+                if severe_sink:
+                    self._downdraft_detect_s += dt
+                    if self._downdraft_detect_s >= 1.8:
+                        self._mountain_downdraft_active = True
+                        self._downdraft_clear_s = 0.0
+                else:
+                    self._downdraft_detect_s = max(0.0, self._downdraft_detect_s - 2.0 * dt)
+            else:
+                if st.vsi_fpm >= -120.0:
+                    self._downdraft_clear_s += dt
+                    if self._downdraft_clear_s >= 3.5:
+                        self._mountain_downdraft_active = False
+                        self._downdraft_detect_s = 0.0
+                        self._downdraft_clear_s = 0.0
+                else:
+                    self._downdraft_clear_s = 0.0
+        else:
+            self._mountain_downdraft_active = False
+            self._downdraft_detect_s = 0.0
+            self._downdraft_clear_s = 0.0
+        st.mountain_downdraft_active = self._mountain_downdraft_active
 
         return st

@@ -82,8 +82,10 @@ class TECSController:
                 initial_trim=actuators.elevator_trim,
             )
 
-        # 1. Hard low-speed / stall envelope protection (V_min = 1.25 * Vs)
-        v_min_kt = 1.25 * stall_speed_kias(est.flaps_deg)
+        # 1. Hard low-speed / stall envelope protection (V_min = 1.25 * Vs * sqrt(W/W0) + ice margin)
+        w_scale = max(1.0, est.weight_scale_factor)
+        ice_margin_kt = 8.0 if est.airframe_icing_suspected else 0.0
+        v_min_kt = 1.25 * stall_speed_kias(est.flaps_deg) * w_scale + ice_margin_kt
         v_cmd_kt = max(v_min_kt, target_ias_kt)
 
         # Flap placard safety ceiling (never command above Vfe - 4 kt)

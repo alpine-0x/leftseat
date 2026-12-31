@@ -142,41 +142,9 @@ function buildGeoreferencedPatchGeometry(
   return geo;
 }
 
-function buildLegacyTerrainGeometry(terrain: WorldTerrainData): THREE.BufferGeometry {
-  const n = terrain.grid_size;
-  const size = terrain.span_m * 2;
-  const geo = new THREE.PlaneGeometry(size, size, n - 1, n - 1);
-  geo.rotateX(-Math.PI / 2);
-
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  const colors = new Float32Array(pos.count * 3);
-
-  for (let row = 0; row < n; row++) {
-    const northIdx = n - 1 - row;
-    const elevRow = terrain.elev_ft[northIdx];
-    for (let col = 0; col < n; col++) {
-      const idx = row * n + col;
-      const elevFt = elevRow ? elevRow[col] ?? 0 : 0;
-      const yM = elevFt * M_PER_FT - 1.2;
-      pos.setY(idx, yM);
-
-      const [r, g, b] = terrainVertexColor(elevFt, elevFt <= 2.0, 0);
-      colors[idx * 3] = r;
-      colors[idx * 3 + 1] = g;
-      colors[idx * 3 + 2] = b;
-    }
-  }
-
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
-  return geo;
-}
-
 export function TerrainMesh({ terrain, origin }: TerrainMeshProps) {
-  const hasPatches = Boolean(terrain?.patches && terrain.patches.length > 0);
-
   const patchGeometries = useMemo(() => {
-    if (!terrain?.patches || terrain.patches.length === 0) return [];
+    if (!terrain || terrain.patches.length === 0) return [];
     const regionalPatch = terrain.patches.find((p) => p.lod === "regional") ?? null;
     const localPatches = terrain.patches.filter((p) => p.lod === "local");
     let localCounter = 0;
@@ -190,19 +158,13 @@ export function TerrainMesh({ terrain, origin }: TerrainMeshProps) {
     });
   }, [terrain, origin]);
 
-  const legacyGeometry = useMemo(() => {
-    if (!terrain || hasPatches) return null;
-    return buildLegacyTerrainGeometry(terrain);
-  }, [terrain, hasPatches]);
-
   useEffect(() => {
     return () => {
       for (const item of patchGeometries) {
         item.geometry.dispose();
       }
-      legacyGeometry?.dispose();
     };
-  }, [patchGeometries, legacyGeometry]);
+  }, [patchGeometries]);
 
   return (
     <group>
@@ -222,23 +184,9 @@ export function TerrainMesh({ terrain, origin }: TerrainMeshProps) {
         </mesh>
       ))}
 
-      {legacyGeometry && (
-        <mesh geometry={legacyGeometry} receiveShadow>
-          <meshStandardMaterial
-            vertexColors
-            roughness={0.92}
-            metalness={0.04}
-            flatShading={false}
-          />
-        </mesh>
-      )}
-
-      {/* Sea-level ocean horizon plane (kept slightly below regional ocean mesh when Dual-LOD active) */}
-      <mesh
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[0, hasPatches ? -9.0 : -0.6, 0]}
-      >
-        <planeGeometry args={[hasPatches ? 650000 : 240000, hasPatches ? 650000 : 240000]} />
+      {/* Sea-level ocean horizon plane beneath regional DEM water mesh */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -9.0, 0]}>
+        <planeGeometry args={[650000, 650000]} />
         <meshStandardMaterial
           color="#0d2f4b"
           roughness={0.35}

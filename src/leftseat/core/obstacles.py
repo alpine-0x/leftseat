@@ -363,7 +363,7 @@ class ObstacleCatalog:
 
 
 _TREE_RUNWAY_AIRPORTS: frozenset[str] = frozenset(
-    {"KPAO", "KTVL", "KTRK", "KPVF", "KGOO", "KDVO", "KWVI"}
+    {"KPAO", "KTVL", "KTRK", "KPVF", "KGOO", "KDVO", "KWVI", "O22", "1C9"}
 )
 
 

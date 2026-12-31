@@ -118,6 +118,18 @@ class PilotBlackboard:
     lpv_downgraded_to_lnav: bool = False
     missed_approach_hold_active: bool = False
 
+    # Phase 10 Study Physics, Mountain Winds, Airframe Icing, W&B & Runway Surface diagnostics (zero-cheat)
+    airframe_icing_detected: bool = False
+    icing_escape_active: bool = False
+    icing_ceiling_msl_ft: float | None = None
+    mountain_wave_escape_active: bool = False
+    fuel_balance_active: bool = False
+    field_ops_mode: str = "NORMAL"  # "NORMAL" | "SHORT_FIELD" | "SOFT_FIELD"
+    wet_runway_active: bool = False
+    wb_within_envelope: bool = True
+    gross_weight_lbs: float = 1920.0
+    cg_x_in: float = 42.41
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

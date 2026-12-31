@@ -258,6 +258,8 @@ def plan_xc_route_3d(
     max_ceiling_ft: float = 11500.0,
     cell_size_m: float = 2500.0,
     lateral_pad_m: float = 650.0,
+    wind_east_mps: float = 0.0,
+    wind_north_mps: float = 0.0,
 ) -> tuple[RouteWaypoint, ...]:
     """3D terrain-pass & airspace-aware A* cross-country route planner.
 
@@ -306,7 +308,19 @@ def plan_xc_route_3d(
         if terrain is not None
         else 0.0
     )
-    mountain_barrier = direct_max_terr_ft > 6500.0 or (direct_max_terr_ft + min_terrain_clearance_ft > pref_alt)
+    wind_kt = math.hypot(wind_east_mps, wind_north_mps) * MPS_TO_KT
+    strong_mtn_wind = (terrain is not None) and (wind_kt >= 14.0) and (direct_max_terr_ft > 4500.0)
+    eff_min_clr_ft = min_terrain_clearance_ft
+    if strong_mtn_wind:
+        eff_min_clr_ft = max(
+            min_terrain_clearance_ft,
+            min(2000.0, 1000.0 + 50.0 * (wind_kt - 12.0)),
+        )
+    mountain_barrier = (
+        direct_max_terr_ft > 6500.0
+        or strong_mtn_wind
+        or (direct_max_terr_ft + eff_min_clr_ft > pref_alt)
+    )
     if not direct_airspace_hits and not mountain_barrier:
         return ()
 
@@ -351,9 +365,17 @@ def plan_xc_route_3d(
     if terrain is not None:
         terr_grid = terrain._elevation_ft_vec(lat_grid, lon_grid)
         terr_dilated = _dilate_3x3_max(terr_grid)
+        if wind_kt >= 14.0:
+            dz_de_grid, dz_dn_grid = terrain.gradient_en_vec(lat_grid, lon_grid, span_m=1000.0)
+            w0_mps_grid = wind_east_mps * dz_de_grid + wind_north_mps * dz_dn_grid
+            # Positive severity strictly on leeward downslopes (V_h . grad h < -0.35 m/s)
+            lee_sink_grid = np.maximum(0.0, -w0_mps_grid - 0.35)
+        else:
+            lee_sink_grid = None
     else:
         terr_grid = np.zeros((nu, nv), dtype=np.float64)
         terr_dilated = terr_grid
+        lee_sink_grid = None
 
     # Build candidate altitude shelves (4..6 layers)
     alt_candidates: set[float] = {round(pref_alt, -1)}
@@ -392,8 +414,8 @@ def plan_xc_route_3d(
                 lateral_pad_m=lateral_pad_m,
                 vertical_pad_ft=150.0,
             )
-        # Hard terrain clearance floor (relax slightly above 8,500 ft for narrow mountain saddles)
-        eff_clr = min_terrain_clearance_ft if alt_k <= 8000.0 else min(min_terrain_clearance_ft, 800.0)
+        # Hard terrain clearance floor (raised in strong cross-mountain winds, relaxed slightly > 8500 ft if needed)
+        eff_clr = eff_min_clr_ft if alt_k <= 8000.0 else min(eff_min_clr_ft, max(800.0, eff_min_clr_ft - 350.0))
         forb[k] |= (terr_grid + eff_clr) > alt_k
 
     # Locate start & goal grid indices
@@ -477,9 +499,14 @@ def plan_xc_route_3d(
                         + max(0.0, z_dil - 8100.0) * 1.5
                     )
                 clr_margin = nxt_alt - z_cell
-                if clr_margin < min_terrain_clearance_ft + 400.0:
-                    ridge_pen += (min_terrain_clearance_ft + 400.0 - clr_margin) * 2.0
-                ceil_pen = max(0.0, nxt_alt - pref_alt) * 4.0
+                if clr_margin < eff_min_clr_ft + 400.0:
+                    ridge_pen += (eff_min_clr_ft + 400.0 - clr_margin) * 2.0
+                if lee_sink_grid is not None:
+                    lee_mps = float(lee_sink_grid[ni, nj])
+                    if lee_mps > 0.0:
+                        agl_decay = math.exp(-max(0.0, clr_margin) / 2600.0)
+                        ridge_pen += lee_mps * 4200.0 * agl_decay
+                ceil_pen = max(0.0, nxt_alt - pref_alt) * (1.2 if strong_mtn_wind else 4.0)
                 alt_chg_pen = dh_ft * 1.8
                 step_cost = step_m + alt_chg_pen + ceil_pen + ridge_pen
 
@@ -552,9 +579,21 @@ def plan_xc_route_3d(
                 obstacle_catalog=obs_cat,
             )
             min_seg_alt = min(a[2], b[2])
-            eff_clr = min_terrain_clearance_ft if min_seg_alt <= 8000.0 else min(min_terrain_clearance_ft, 800.0)
+            eff_clr = eff_min_clr_ft if min_seg_alt <= 8000.0 else min(eff_min_clr_ft, max(800.0, eff_min_clr_ft - 350.0))
             if seg_max_z + eff_clr > min_seg_alt:
                 return False
+            # Do not cut across a severe lee-downdraft bowl during string-pulling
+            if lee_sink_grid is not None and wind_kt >= 14.0:
+                t_s = np.linspace(0.0, 1.0, max(10, n_samp))
+                s_lats = a[0] + t_s * (b[0] - a[0])
+                s_lons = a[1] + t_s * (b[1] - a[1])
+                s_alts = a[2] + t_s * (b[2] - a[2])
+                s_terr = terrain._elevation_ft_vec(s_lats, s_lons)
+                s_de, s_dn = terrain.gradient_en_vec(s_lats, s_lons, span_m=1000.0)
+                s_w0 = wind_east_mps * s_de + wind_north_mps * s_dn
+                s_agl = np.maximum(0.0, s_alts - s_terr)
+                if bool(np.any((s_w0 < -1.8) & (s_agl < 2200.0))):
+                    return False
             # Do not cut across a higher ridge when threading a Sierra pass
             if mountain_barrier:
                 if seg_max_z > max(raw_peak_terr_ft + 200.0, 7700.0):
@@ -630,6 +669,8 @@ def build_flight_plan(
     avoid_class_c: bool = False,
     cleared_icaos: set[str] | frozenset[str] | tuple[str, ...] = (),
     pattern_entry_mode: str = "AUTO",
+    wind_east_mps: float = 0.0,
+    wind_north_mps: float = 0.0,
 ) -> FlightPlan:
     """Build a terrain-, obstacle-, and 3D-airspace-cleared cross-country or local-pattern `FlightPlan`."""
     dest = destination or departure
@@ -731,14 +772,20 @@ def build_flight_plan(
     ue, un = heading_to_unit_en(dep_thr.heading_true_deg)
     dep_wp_lat, dep_wp_lon = enu_to_latlon(2000.0 * ue, 2000.0 * un, dep_thr.lat_deg, dep_thr.lon_deg)
 
-    # Determine preferred cruise altitude
+    # Determine preferred cruise altitude (FAA AIM 7-5-6 mountain-wind clearance scaling up to 2,000 ft)
+    wind_spd_kt = math.hypot(wind_east_mps, wind_north_mps) * MPS_TO_KT
+    wind_clr_bonus_ft = (
+        min(1000.0, max(0.0, (wind_spd_kt - 14.0) * 65.0)) if max_terr > 3000.0 else 0.0
+    )
+    eff_min_clearance_ft = min_terrain_clearance_ft + wind_clr_bonus_ft
+
     if cruise_alt_msl_ft is not None:
         pref_alt = float(cruise_alt_msl_ft)
     else:
         min_safe_alt = max(
             departure.elevation_ft + 1500.0,
             dest_pat_alt + 1000.0,
-            max_terr + min_terrain_clearance_ft,
+            max_terr + eff_min_clearance_ft,
         )
         crs_true = bearing_deg(departure.ref_lat_deg, departure.ref_lon_deg, dest.ref_lat_deg, dest.ref_lon_deg)
         crs_mag = wrap_360(crs_true - departure.mag_variation_deg)
@@ -750,9 +797,9 @@ def build_flight_plan(
             base_k += 1
         pref_alt = max(3500.0, min(11500.0, base_k * 1000.0 + 500.0))
 
-    # Run 3D terrain-pass & airspace-aware A* planner when airspace or mountain barriers exist
+    # Run 3D terrain-pass & airspace-aware A* planner when airspace, mountain barriers, or strong mountain winds exist
     astar_wps: tuple[RouteWaypoint, ...] = ()
-    if airspace is not None or (terrain is not None and max_terr > 6500.0):
+    if airspace is not None or (terrain is not None and (max_terr > 6500.0 or (wind_spd_kt >= 14.0 and max_terr > 4500.0))):
         astar_wps = plan_xc_route_3d(
             start_lat_deg=dep_wp_lat,
             start_lon_deg=dep_wp_lon,
@@ -767,7 +814,9 @@ def build_flight_plan(
             avoid_class_b=avoid_class_b,
             avoid_class_c=avoid_class_c,
             cleared_icaos=cleared_icaos,
-            min_terrain_clearance_ft=min(min_terrain_clearance_ft, 1000.0),
+            min_terrain_clearance_ft=min(eff_min_clearance_ft, 2000.0) if wind_clr_bonus_ft > 0.0 else min(min_terrain_clearance_ft, 1000.0),
+            wind_east_mps=wind_east_mps,
+            wind_north_mps=wind_north_mps,
         )
 
     # Recompute route max terrain along the actual planned legs (may be much lower through a Sierra pass!)
@@ -1020,6 +1069,9 @@ class GlideFootprintSolver:
         oat_c: float = 15.0,
         flaps_deg: float = 0.0,
         force: bool = False,
+        prop_windmilling: bool = False,
+        weight_scale_factor: float = 1.0,
+        airframe_icing_suspected: bool = False,
     ) -> GlideSolution:
         """Run at 2 Hz (or immediately when `force=True`) and cache latest `GlideSolution`."""
         if (
@@ -1039,6 +1091,9 @@ class GlideFootprintSolver:
             wind_north_mps=wind_north_mps,
             oat_c=oat_c,
             flaps_deg=flaps_deg,
+            prop_windmilling=prop_windmilling,
+            weight_scale_factor=weight_scale_factor,
+            airframe_icing_suspected=airframe_icing_suspected,
         )
         self.last_solution = sol
         return sol
@@ -1054,8 +1109,15 @@ class GlideFootprintSolver:
         wind_north_mps: float = 0.0,
         oat_c: float = 15.0,
         flaps_deg: float = 0.0,
+        prop_windmilling: bool = False,
+        weight_scale_factor: float = 1.0,
+        airframe_icing_suspected: bool = False,
     ) -> GlideSolution:
         """Evaluate every candidate runway & emergency field plus 360-deg glide footprint ring."""
+        eff_base_ld = 7.7 if prop_windmilling else self.base_clean_ld
+        if airframe_icing_suspected:
+            eff_base_ld *= 0.78
+        glide_ias_kt = 65.0 * max(1.0, min(1.15, weight_scale_factor)) + (6.0 if airframe_icing_suspected else 0.0)
         local_terr_ft = (
             self.terrain.elevation_ft(lat_deg, lon_deg)
             if self.terrain is not None
@@ -1109,7 +1171,8 @@ class GlideFootprintSolver:
                 alt_msl_ft=alt_msl_ft,
                 oat_c=oat_c,
                 bank_deg=30.0,
-                base_clean_ld=self.base_clean_ld,
+                base_clean_ld=eff_base_ld,
+                best_glide_ias_kt=glide_ias_kt,
             )
             eff_ld = compute_effective_glide_ratio(
                 bearing_true_deg=brg,
@@ -1118,7 +1181,8 @@ class GlideFootprintSolver:
                 alt_msl_ft=alt_msl_ft,
                 oat_c=oat_c,
                 flaps_deg=0.0,  # Clean glide during cruise/enroute glide
-                base_clean_ld=self.base_clean_ld,
+                base_clean_ld=eff_base_ld,
+                best_glide_ias_kt=glide_ias_kt,
             )
             glide_req_ft = (d_m * FT_PER_M) / eff_ld
             h_avail_ft = alt_msl_ft - elev_ft
@@ -1241,7 +1305,7 @@ class GlideFootprintSolver:
         for offset_deg in (0.0, -25.0, 25.0):
             fwd_hdg = wrap_360(heading_true_deg + offset_deg)
             fwd_ld = compute_effective_glide_ratio(
-                fwd_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
+                fwd_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, best_glide_ias_kt=glide_ias_kt
             )
             fwd_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72))
             ue_f, un_f = heading_to_unit_en(fwd_hdg)
@@ -1250,7 +1314,7 @@ class GlideFootprintSolver:
                 self.terrain.elevation_ft(fwd_lat, fwd_lon) if self.terrain is not None else local_terr_ft
             )
             t_loss_f = compute_turn_altitude_loss_ft(
-                abs(offset_deg), alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=20.0, base_clean_ld=self.base_clean_ld
+                abs(offset_deg), alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=20.0, base_clean_ld=eff_base_ld, best_glide_ias_kt=glide_ias_kt
             )
             fwd_is_water = bool(self.terrain is not None and self.terrain.is_water(fwd_lat, fwd_lon))
             raw_margin_ft = (alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld
@@ -1295,7 +1359,7 @@ class GlideFootprintSolver:
             )
             ditch_hdg = wind_from_true_deg if wind_spd_kt >= 6.0 else best_fwd_cand.heading_true_deg
             ditch_ld = compute_effective_glide_ratio(
-                ditch_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, self.base_clean_ld
+                ditch_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, best_glide_ias_kt=glide_ias_kt
             )
             ditch_dist_m = max(120.0, min(1800.0, (max(40.0, agl_ft) * M_PER_FT) * ditch_ld * 0.72))
             ue_d, un_d = heading_to_unit_en(ditch_hdg)
@@ -1309,7 +1373,7 @@ class GlideFootprintSolver:
             ditch_elev_ft = self.terrain.elevation_ft(ditch_lat, ditch_lon)
             ditch_turn_deg = abs(heading_diff_deg(ditch_hdg, heading_true_deg))
             t_loss_d = compute_turn_altitude_loss_ft(
-                ditch_turn_deg, alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=25.0, base_clean_ld=self.base_clean_ld
+                ditch_turn_deg, alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=25.0, base_clean_ld=eff_base_ld, best_glide_ias_kt=glide_ias_kt
             )
             raw_margin_d = (alt_msl_ft - ditch_elev_ft) - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld
             best_fwd_cand = GlideCandidate(
@@ -1351,11 +1415,11 @@ class GlideFootprintSolver:
             for idx, az in enumerate(_RING_AZ_DEG):
                 dpsi = abs(heading_diff_deg(az, heading_true_deg))
                 t_loss = compute_turn_altitude_loss_ft(
-                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
+                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=eff_base_ld, best_glide_ias_kt=glide_ias_kt
                 )
                 start_alts[idx] = alt_msl_ft - t_loss
                 eff_lds[idx] = compute_effective_glide_ratio(
-                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
+                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, eff_base_ld, best_glide_ias_kt=glide_ias_kt
                 )
             r_arr = self.terrain.raycast_glide_ring_m(
                 lat_deg,
@@ -1380,10 +1444,10 @@ class GlideFootprintSolver:
             for idx, az in enumerate(_RING_AZ_DEG):
                 dpsi = abs(heading_diff_deg(az, heading_true_deg))
                 t_loss = compute_turn_altitude_loss_ft(
-                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
+                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=eff_base_ld, best_glide_ias_kt=glide_ias_kt
                 )
                 ld_az = compute_effective_glide_ratio(
-                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
+                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, eff_base_ld, best_glide_ias_kt=glide_ias_kt
                 )
                 h_rem_ft = max(0.0, agl_ft - t_loss)
                 r_m = (h_rem_ft * M_PER_FT) * ld_az

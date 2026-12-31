@@ -188,6 +188,7 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
             rpm={frame.rpm}
             flapsDeg={frame.instruments.flaps_position_deg}
             actuators={frame.actuators}
+            airframeIceFraction={frame.airframe_ice_fraction}
           />
         )}
 
@@ -249,6 +250,21 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           <span>
             WND <strong>{Math.round(frame.wind_from_deg).toString().padStart(3, "0")}°/{Math.round(frame.wind_speed_kt)}kt</strong>
           </span>
+          {Math.abs(frame.orographic_vertical_fpm) >= 80 && (
+            <span>
+              ORO{" "}
+              <strong>
+                {frame.orographic_vertical_fpm >= 0 ? "+" : ""}
+                {Math.round(frame.orographic_vertical_fpm)}
+              </strong>{" "}
+              fpm
+            </span>
+          )}
+          {(frame.pilot.airframe_icing_detected || frame.airframe_ice_fraction > 0.15) && (
+            <span className="hud-alert">
+              WING ICE {(frame.airframe_ice_fraction * 100).toFixed(0)}%
+            </span>
+          )}
           {world?.airspace && world.airspace.length > 0 && (
             <button
               type="button"

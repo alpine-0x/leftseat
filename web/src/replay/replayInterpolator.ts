@@ -119,6 +119,14 @@ export function interpolateTelemetryFrame(
     fuel_right_gal: lerp(frameA.fuel_right_gal, frameB.fuel_right_gal, alpha),
     wind_from_deg: lerpAngleDeg(frameA.wind_from_deg, frameB.wind_from_deg, alpha),
     wind_speed_kt: lerp(frameA.wind_speed_kt, frameB.wind_speed_kt, alpha),
+    gross_weight_lbs: lerp(frameA.gross_weight_lbs, frameB.gross_weight_lbs, alpha),
+    cg_x_in: lerp(frameA.cg_x_in, frameB.cg_x_in, alpha),
+    airframe_ice_fraction: lerp(frameA.airframe_ice_fraction, frameB.airframe_ice_fraction, alpha),
+    orographic_vertical_fpm: lerp(
+      frameA.orographic_vertical_fpm,
+      frameB.orographic_vertical_fpm,
+      alpha
+    ),
     instruments: {
       ...frameA.instruments,
       ias_kt: lerp(frameA.instruments.ias_kt, frameB.instruments.ias_kt, alpha),
@@ -208,14 +216,8 @@ export function interpolateTelemetryFrame(
     },
     pilot: {
       ...frameA.pilot,
-      nav_cdi_dots:
-        frameA.pilot.nav_cdi_dots !== undefined && frameB.pilot.nav_cdi_dots !== undefined
-          ? lerp(frameA.pilot.nav_cdi_dots, frameB.pilot.nav_cdi_dots, alpha)
-          : frameA.pilot.nav_cdi_dots,
-      nav_gp_dots:
-        frameA.pilot.nav_gp_dots !== undefined && frameB.pilot.nav_gp_dots !== undefined
-          ? lerp(frameA.pilot.nav_gp_dots, frameB.pilot.nav_gp_dots, alpha)
-          : frameA.pilot.nav_gp_dots,
+      nav_cdi_dots: lerp(frameA.pilot.nav_cdi_dots, frameB.pilot.nav_cdi_dots, alpha),
+      nav_gp_dots: lerp(frameA.pilot.nav_gp_dots, frameB.pilot.nav_gp_dots, alpha),
       voter: {
         ...frameA.pilot.voter,
         raw_pitot_ias_kt: lerp(

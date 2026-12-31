@@ -837,6 +837,7 @@ _PRIMARY_RNAV_RUNWAYS: dict[str, str] = {
     "KSJC": "30L",
     "KRHV": "31R",
     "KWVI": "20",
+    "1C9": "23",
     "KOAK": "30",
     "KHWD": "28L",
     "KCCR": "19R",
@@ -847,6 +848,7 @@ _PRIMARY_RNAV_RUNWAYS: dict[str, str] = {
     "KSAC": "20",
     "KSCK": "29R",
     "KMOD": "28R",
+    "O22": "17",
     "KPVF": "23",
     "KGOO": "25",
     "KTVL": "18",
@@ -872,11 +874,11 @@ def build_norcal_procedures(
     terrain: TerrainGrid | None = None,
     obstacles: ObstacleCatalog | None = None,
 ) -> ProcedureCatalog:
-    """Build all 23 RNAV (GPS) LPV/LNAV approaches and 8 VOR/DME approaches for NorCal–Sierra."""
+    """Build all 25 RNAV (GPS) LPV/LNAV approaches and 8 VOR/DME approaches for NorCal–Sierra."""
     procs: list[InstrumentApproachProcedure] = []
     vor_map = {v.ident.upper(): v for v in vors}
 
-    # 1. 23 RNAV (GPS) T-architecture LPV/LNAV approaches (one per airport)
+    # 1. 25 RNAV (GPS) T-architecture LPV/LNAV approaches (one per airport)
     for icao, ap in airports.items():
         rwy_id = _PRIMARY_RNAV_RUNWAYS.get(icao.upper())
         if rwy_id is None:

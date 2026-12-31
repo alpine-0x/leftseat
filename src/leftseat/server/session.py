@@ -8,6 +8,7 @@ Unusual-Attitude Recovery.
 from __future__ import annotations
 
 import copy
+import math
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -19,7 +20,8 @@ from leftseat.core.bus import (
     FuelSelector,
     MagnetoPosition,
 )
-from leftseat.core.geo import distance_m, enu_to_latlon, wind_ne_fps_to_from_kt
+from leftseat.core.geo import distance_m, wind_ne_fps_to_from_kt
+from leftseat.core.weight_balance import WeightAndBalanceConfig
 from leftseat.core.telemetry import (
     ActiveFaultsSnapshot,
     ActuatorsSnapshot,
@@ -74,6 +76,14 @@ class ScenarioSpec:
     pattern_entry_mode: str = "AUTO"
     hold_at_iaf_circuits: int = 0
     enforce_airspace: bool = False
+    weight_balance: dict[str, float] | None = None
+    initial_fuel_left_gal: float | None = None
+    initial_fuel_right_gal: float | None = None
+    field_ops_mode: str = "AUTO"
+    wet_runway: bool = False
+    wind_from_true_deg: float | None = None
+    wind_speed_kt: float = 0.0
+    allow_fuel_imbalance: bool = False
 
 
 SCENARIOS: dict[str, ScenarioSpec] = {
@@ -729,6 +739,131 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             "ias_kt": 85.0,
         },
     ),
+    # Phase 10: Study Physics, Mountain Winds, Airframe Icing, Weight & Balance & Runway Surfaces
+    "sierra_mountain_wave_escape_xc": ScenarioSpec(
+        id="sierra_mountain_wave_escape_xc",
+        name="Sierra Lee-Wave & Ridge Lift Escape (KTVL → KTRK 29)",
+        description="26 kt westerly cross-crest Sierra flow generating continuous DEM-gradient ridge lift, lee-wave downdrafts & rotor turbulence across Tahoe/Donner Pass into wind-aligned Truckee RWY 29.",
+        departure_icao="KTVL",
+        destination_icao="KTRK",
+        departure_runway="36",
+        destination_runway="29",
+        start_airborne=True,
+        cruise_alt_msl_ft=9500.0,
+        wind_from_true_deg=270.0,
+        wind_speed_kt=26.0,
+        gust_kt=4.0,
+        oat_c=8.0,
+        spawn_pattern_traffic=False,
+        seed=1001,
+        category="Phase 10 / Study Physics",
+        airborne_preset={
+            "lat_deg": 39.00,
+            "lon_deg": -120.06,
+            "alt_msl_ft": 9500.0,
+            "ias_kt": 88.0,
+            "heading_true_deg": 345.0,
+        },
+    ),
+    "freezing_imc_structural_icing_escape": ScenarioSpec(
+        id="freezing_imc_structural_icing_escape",
+        name="Supercooled IMC Structural Icing → Warm-Valley Escape (KPVF → KSAC)",
+        description="Foothills cruise in -5°C supercooled clouds accreting structural wing ice (immune to pitot/carb heat); zero-cheat performance-deficit detector caps flaps <= 10° and escapes to warm Sacramento Valley air.",
+        departure_icao="KPVF",
+        destination_icao="KSAC",
+        departure_runway="23",
+        destination_runway="20",
+        start_airborne=True,
+        cruise_alt_msl_ft=7500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=9.5,
+        spawn_pattern_traffic=False,
+        seed=1002,
+        category="Phase 10 / Study Physics",
+        weather_profile="sierra_freezing_imc_icing",
+        emergency_mode=True,
+        airborne_preset={
+            "lat_deg": 38.72,
+            "lon_deg": -120.78,
+            "alt_msl_ft": 7500.0,
+            "ias_kt": 88.0,
+            "heading_true_deg": 255.0,
+        },
+    ),
+    "o22_columbia_soft_field_turf_gate_to_gate": ScenarioSpec(
+        id="o22_columbia_soft_field_turf_gate_to_gate",
+        name="Columbia (O22) Grass Runway 17G Soft-Field Gate-to-Gate",
+        description="Full ramp-to-ramp POH Soft-Field operations on Columbia Airport's real turf runway 17G (2,600x100 ft): aft-stick turf taxi, early nosewheel lift, ground-effect acceleration, and power-cushioned turf touchdown.",
+        departure_icao="O22",
+        destination_icao="O22",
+        departure_runway="17G",
+        destination_runway="17G",
+        start_airborne=False,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=16.0,
+        spawn_pattern_traffic=False,
+        seed=1003,
+        category="Phase 10 / Study Physics",
+        field_ops_mode="SOFT_FIELD",
+    ),
+    "heavy_gross_weight_short_field_fuel_balance": ScenarioSpec(
+        id="heavy_gross_weight_short_field_fuel_balance",
+        name="Max-Gross Short-Field & Active Fuel Balancing (KPAO → KLVK)",
+        description="2,378 lb 4-occupant + baggage load with 17 L / 11 R gal asymmetric fuel; executes POH Short-Field static-power brake-release takeoff, weight-scaled speeds, and active LEFT/RIGHT tank balancing.",
+        departure_icao="KPAO",
+        destination_icao="KLVK",
+        departure_runway="31",
+        destination_runway="25R",
+        start_airborne=False,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=17.0,
+        spawn_pattern_traffic=False,
+        seed=1004,
+        category="Phase 10 / Study Physics",
+        weight_balance={
+            "pilot_lbs": 185.0,
+            "copilot_lbs": 175.0,
+            "rear_left_pax_lbs": 165.0,
+            "rear_right_pax_lbs": 160.0,
+            "baggage_lbs": 25.0,
+        },
+        initial_fuel_left_gal=17.0,
+        initial_fuel_right_gal=11.0,
+        field_ops_mode="SHORT_FIELD",
+    ),
+    "windmilling_vs_seized_wet_runway_landing": ScenarioSpec(
+        id="windmilling_vs_seized_wet_runway_landing",
+        name="Windmilling Prop Glide & Wet Slick Runway Rollout (KPAO)",
+        description="Fuel exhaustion produces a windmilling propeller (~880 RPM, +23.5 lb drag, L/D ~ 7.7) forcing a steeper glide to wet KPAO RWY 31 (μ=0.42) with progressive slip-guarded wet braking.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=2900.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=13.0,
+        spawn_pattern_traffic=False,
+        seed=1005,
+        category="Phase 10 / Study Physics",
+        initial_fuel_left_gal=0.01,
+        initial_fuel_right_gal=0.01,
+        wet_runway=True,
+        emergency_mode=True,
+        airborne_preset={
+            "airport": "KPAO",
+            "runway": "31",
+            "along_m": -4200.0,
+            "cross_m": -120.0,
+            "alt_msl_ft": 2900.0,
+            "ias_kt": 84.0,
+        },
+    ),
 }
 
 
@@ -766,6 +901,9 @@ def _build_active_faults_snapshot(
         gps_failed=bool(getattr(f, "gps_failed", False)),
         waas_lpv_degraded=bool(getattr(f, "waas_lpv_degraded", False)),
         deny_bravo_active=bool(atc is not None and getattr(atc, "deny_bravo_transition", False)),
+        airframe_ice_active=bool(f.force_airframe_icing_rate > 0.0 or sim.airframe_ice_fraction > 0.08),
+        fuel_leak_active=bool(f.fuel_leak_side is not None and f.fuel_leak_rate_gph > 0.0),
+        wet_runway_active=bool(f.force_wet_runway or (world is not None and world.surface_wet)),
     )
 
 
@@ -947,6 +1085,12 @@ def build_telemetry_frame(
         airspace_reroute_active=bool(getattr(bb, "airspace_reroute_active", False)),
         lpv_downgraded_to_lnav=bool(getattr(bb, "lpv_downgraded_to_lnav", False)),
         missed_approach_hold_active=bool(getattr(bb, "missed_approach_hold_active", False)),
+        airframe_icing_detected=bool(getattr(bb, "airframe_icing_detected", False)),
+        icing_escape_active=bool(getattr(bb, "icing_escape_active", False)),
+        mountain_wave_escape_active=bool(getattr(bb, "mountain_wave_escape_active", False)),
+        fuel_balance_active=bool(getattr(bb, "fuel_balance_active", False)),
+        field_ops_mode=str(getattr(bb, "field_ops_mode", "NORMAL")),
+        wb_within_envelope=bool(getattr(bb, "wb_within_envelope", True)),
         voter=voter,
     )
 
@@ -1079,9 +1223,13 @@ def build_telemetry_frame(
         wind_speed_kt=round(w_spd, 1),
         visibility_sm=round(t.env.visibility_sm, 2),
         ceiling_agl_ft=round(t.env.ceiling_agl_ft, 0),
-        pilot_phase=pilot_snap.phase,
-        active_checklist=pilot_snap.active_checklist,
-        active_node=pilot_snap.active_node,
+        gross_weight_lbs=round(t.gross_weight_lbs, 1),
+        cg_x_in=round(t.cg_x_in, 2),
+        airframe_ice_fraction=round(t.airframe_ice_fraction, 3),
+        orographic_vertical_fpm=round(t.env.orographic_vertical_fpm, 1),
+        runway_surface=str(t.env.surface_type),
+        surface_wet=bool(t.env.surface_wet),
+        prop_windmilling=bool(t.prop_windmilling),
         events=merged_events[-30:],
         scenario_id=scenario_id,
         time_warp=round(time_warp, 2),
@@ -1159,7 +1307,7 @@ def build_world_data(
     scenario_id: str,
     procedure: Any | None = None,
 ) -> dict[str, Any]:
-    """Serialize Dual-LOD real DEM terrain patches, 23 airports, 3D obstacles & flight plan."""
+    """Serialize Dual-LOD real DEM terrain patches, 25 airports, 3D obstacles & flight plan."""
     ref_ap = world.airport
     ref_lat = ref_ap.ref_lat_deg
     ref_lon = ref_ap.ref_lon_deg
@@ -1167,18 +1315,6 @@ def build_world_data(
     terrain_payload: dict[str, Any] | None = None
     if world.terrain is not None:
         tg = world.terrain
-        span_m = 65000.0
-        n_grid = 72
-        e_vals = np.linspace(-span_m, span_m, n_grid)
-        n_vals = np.linspace(-span_m, span_m, n_grid)
-        elev_rows: list[list[float]] = []
-        for north_m in n_vals:
-            row: list[float] = []
-            for east_m in e_vals:
-                lat, lon = enu_to_latlon(float(east_m), float(north_m), ref_lat, ref_lon)
-                z_ft = tg.elevation_ft(lat, lon)
-                row.append(round(float(z_ft), 1))
-            elev_rows.append(row)
 
         # Dual-LOD georeferenced terrain patches:
         # 1. Full-theater regional mesh (136 x 128) covering 36.2-39.8N, 123.3-119.5W
@@ -1242,11 +1378,6 @@ def build_world_data(
             )
 
         terrain_payload = {
-            "ref_lat_deg": ref_lat,
-            "ref_lon_deg": ref_lon,
-            "span_m": span_m,
-            "grid_size": n_grid,
-            "elev_ft": elev_rows,
             "emergency_fields": [ef.to_dict() for ef in tg.emergency_fields],
             "patches": patches,
         }
@@ -1356,7 +1487,14 @@ class SimulationSession:
             _, dep_thr, _ = dep_ap.get_runway_by_end(spec.departure_runway)
             _, dst_thr, _ = dst_ap.get_runway_by_end(spec.destination_runway)
 
-            if spec.crosswind_kt > 0.1:
+            if spec.wind_from_true_deg is not None and spec.wind_speed_kt > 0.1:
+                wind = WindModel(
+                    wind_from_true_deg=spec.wind_from_true_deg,
+                    speed_kt=spec.wind_speed_kt,
+                    gust_kt=spec.gust_kt,
+                    seed=spec.seed,
+                )
+            elif spec.crosswind_kt > 0.1:
                 wind = WindModel.crosswind_for_runway(
                     dep_thr.heading_true_deg,
                     crosswind_kt=spec.crosswind_kt,
@@ -1476,6 +1614,24 @@ class SimulationSession:
                         visibility_sm=0.25,
                     )
                 )
+            elif spec.weather_profile == "sierra_freezing_imc_icing":
+                # Supercooled stratus deck over Sierra foothills (5,200-9,500 ft MSL, OAT ~ -5C at 7,500 ft)
+                # Warm Sacramento Valley air below 4,500 ft MSL (+2 to +9.5C) melts accreted wing ice.
+                weather_cells.append(
+                    WeatherCell(
+                        name="SierraFreezingStratusIcing",
+                        center_lat_deg=dep_ap.ref_lat_deg,
+                        center_lon_deg=dep_ap.ref_lon_deg,
+                        radius_nm=24.0,
+                        wind=wind,
+                        oat_sl_c=spec.oat_c,
+                        dewpoint_sl_c=spec.oat_c - 0.4,
+                        cloud_base_msl_ft=5200.0,
+                        cloud_top_msl_ft=9600.0,
+                        visibility_sm=1.4,
+                        precipitation=True,
+                    )
+                )
             elif spec.force_ils_approach or spec.weather_profile == "san_jose_imc":
                 weather_cells.append(
                     WeatherCell(
@@ -1499,6 +1655,7 @@ class SimulationSession:
                 oat_c=spec.oat_c,
                 dewpoint_c=min(spec.oat_c - 3.0, 9.0),
                 turbulence_intensity=spec.turbulence_intensity,
+                surface_wet=spec.wet_runway,
                 seed=spec.seed,
             )
 
@@ -1528,6 +1685,27 @@ class SimulationSession:
                     )
 
             init_faults = FaultConfig(**spec.initial_faults) if spec.initial_faults else FaultConfig()
+            wb_cfg = (
+                WeightAndBalanceConfig(**spec.weight_balance)
+                if spec.weight_balance
+                else WeightAndBalanceConfig()
+            )
+            wind_to_rad = math.radians((wind.wind_from_true_deg + 180.0) % 360.0)
+            wind_spd_mps = wind.speed_kt * 0.514444
+            wind_east_mps = wind_spd_mps * math.sin(wind_to_rad)
+            wind_north_mps = wind_spd_mps * math.cos(wind_to_rad)
+
+            init_fuel_l = (
+                spec.initial_fuel_left_gal
+                if spec.initial_fuel_left_gal is not None
+                else (18.0 if spec.start_airborne else 20.0)
+            )
+            init_fuel_r = (
+                spec.initial_fuel_right_gal
+                if spec.initial_fuel_right_gal is not None
+                else (18.0 if spec.start_airborne else 20.0)
+            )
+
             self.atc = AtcEngine(
                 world=self.world,
                 traffic=traffic,
@@ -1541,6 +1719,9 @@ class SimulationSession:
                 faults=init_faults,
                 seed=spec.seed,
                 noise_scale=1.0,
+                fuel_left_gal=init_fuel_l,
+                fuel_right_gal=init_fuel_r,
+                weight_balance=wb_cfg,
                 atc=self.atc,
             )
             self.pilot = GateToGatePilot(
@@ -1566,6 +1747,13 @@ class SimulationSession:
                 start_airborne=spec.start_airborne,
                 force_ils_approach=spec.force_ils_approach,
                 stop_after_diversion_landing=True,
+                weight_balance=wb_cfg,
+                initial_fuel_left_gal=init_fuel_l,
+                initial_fuel_right_gal=init_fuel_r,
+                field_ops_mode=spec.field_ops_mode,
+                wet_runway=spec.wet_runway,
+                wind_east_mps=wind_east_mps,
+                wind_north_mps=wind_north_mps,
             )
 
             if spec.start_airborne:
@@ -1646,6 +1834,9 @@ class SimulationSession:
                     flaps_deg=init_flaps,
                     throttle=init_throttle,
                     seed=spec.seed,
+                    fuel_left_gal=init_fuel_l,
+                    fuel_right_gal=init_fuel_r,
+                    weight_balance=wb_cfg,
                 )
                 # Prime estimator + glide ring for immediate crisp 3D display on frame 0
                 self.pilot.step_manual_shadow(self.sim.sensors, _copy_actuators(self.sim.actuators), self.sim.pilot_dt)
@@ -1674,6 +1865,7 @@ class SimulationSession:
                 airspace=self.world.airspace,
                 atc=self.atc,
                 enforce_airspace=spec.enforce_airspace,
+                allow_fuel_imbalance=spec.allow_fuel_imbalance,
             )
             self.examiner.update(self.sim.truth, self.sim.actuators, 0.0, pilot_phase=self.pilot.bb.phase)
             self._world_cache = None
@@ -1949,6 +2141,42 @@ class SimulationSession:
                 self.pilot.radio.state.bravo_denied_icaos.add("KSFO")
                 self.pilot.radio.state.bravo_cleared_icaos.discard("KSFO")
                 self.server_events.append("CHAOS_INJECTED_DENY_BRAVO_TRANSITION")
+            elif key == "airframe_ice":
+                f.force_airframe_icing_rate = 0.015
+                self.sim.airframe_ice_fraction = max(self.sim.airframe_ice_fraction, 0.22)
+                alt_k = self.sim.truth.alt_msl_ft / 1000.0
+                # Ensure freezing cloud cell at aircraft altitude while warmer air exists lower
+                sl_oat = max(2.0, alt_k * 1.98 - 5.0)
+                self.world.weather_cells = [
+                    c for c in self.world.weather_cells if c.name != "ChaosFreezingCloud"
+                ]
+                self.world.weather_cells.append(
+                    WeatherCell(
+                        name="ChaosFreezingCloud",
+                        center_lat_deg=self.sim.truth.lat_deg,
+                        center_lon_deg=self.sim.truth.lon_deg,
+                        radius_nm=18.0,
+                        wind=self.world.wind,
+                        oat_sl_c=sl_oat,
+                        dewpoint_sl_c=sl_oat - 0.3,
+                        cloud_base_msl_ft=max(800.0, self.sim.truth.alt_msl_ft - 1200.0),
+                        cloud_top_msl_ft=self.sim.truth.alt_msl_ft + 3000.0,
+                        visibility_sm=1.5,
+                        precipitation=True,
+                    )
+                )
+                self.examiner.emergency_mode = True
+                self.server_events.append("CHAOS_INJECTED_AIRFRAME_ICE")
+            elif key == "fuel_leak_left":
+                f.fuel_leak_side = "LEFT"
+                f.fuel_leak_rate_gph = 18.0
+                self.examiner.allow_fuel_imbalance = True
+                self.server_events.append("CHAOS_INJECTED_FUEL_LEAK_LEFT")
+            elif key == "wet_runway":
+                f.force_wet_runway = True
+                self.world.surface_wet = True
+                self.pilot.bb.wet_runway_active = True
+                self.server_events.append("CHAOS_INJECTED_WET_RUNWAY")
             elif key == "clear_faults":
                 f.pitot_blocked = False
                 f.static_port_blocked = False
@@ -1963,13 +2191,21 @@ class SimulationSession:
                 f.gps_failed = False
                 f.waas_lpv_degraded = False
                 f.force_carb_icing_rate = 0.0
+                f.force_airframe_icing_rate = 0.0
+                f.initial_airframe_ice = 0.0
+                f.fuel_leak_side = None
+                f.fuel_leak_rate_gph = 0.0
+                f.force_wet_runway = False
+                self.world.surface_wet = False
+                self.pilot.bb.wet_runway_active = False
+                self.sim.airframe_ice_fraction = 0.0
                 self.atc.deny_bravo_transition = False
                 self.pilot.radio.state.bravo_denied_icaos.clear()
                 self.sim.engine.carb_ice_fraction = 0.0
                 self.world.weather_cells = [
                     c
                     for c in self.world.weather_cells
-                    if c.name not in ("ChaosCoastalFog", "ChaosMicroburst")
+                    if c.name not in ("ChaosCoastalFog", "ChaosMicroburst", "ChaosFreezingCloud")
                 ]
                 self.world.wind = self._base_wind
                 self.sim._metar_cached = None
@@ -2081,7 +2317,7 @@ class SimulationSession:
             )
 
     def world_data(self) -> dict[str, Any]:
-        """Serialize static NorCal terrain mesh, 7 airports, emergency fields, and active flight plan."""
+        """Serialize static NorCal terrain patches, 25 airports, emergency fields, and active flight plan."""
         with self._lock:
             if self._world_cache is not None:
                 return self._world_cache

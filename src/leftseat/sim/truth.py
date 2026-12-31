@@ -21,10 +21,14 @@ class EnvironmentState:
     wind_north_fps: float = 0.0
     wind_east_fps: float = 0.0
     wind_down_fps: float = 0.0
-    visible_moisture: bool = False  # Clouds / precipitation for pitot icing
+    visible_moisture: bool = False  # Clouds / precipitation for pitot & airframe icing
+    precipitation: bool = False     # High-LWC supercooled precipitation / convective icing cloud
     isa_delta_t_c: float | None = None  # Optional explicit sea-level ISA delta-T (prevents double lapse over terrain)
     visibility_sm: float = 10.0
     ceiling_agl_ft: float = 12000.0
+    orographic_vertical_fpm: float = 0.0  # + updraft, - lee downdraft (ground truth only)
+    surface_type: str = "ASPHALT"
+    surface_wet: bool = False
 
 
 @dataclass(slots=True)
@@ -60,6 +64,13 @@ class FaultConfig:
     flaps_inoperable: bool = False     # Freezes electric flap actuator & zeroes motor load
     elevator_trim_stuck: bool = False  # Latches elevator trim position
     stuck_elevator_trim_value: float | None = None  # Explicit trim override when stuck (-1..+1)
+
+    # Phase 10: Structural icing, asymmetric fuel leak & slick runway faults
+    initial_airframe_ice: float = 0.0        # 0.0 .. 1.0 leading-edge wing/tail structural ice
+    force_airframe_icing_rate: float = 0.0   # Optional accelerated structural icing rate (s^-1)
+    fuel_leak_side: str | None = None        # "LEFT" or "RIGHT"
+    fuel_leak_rate_gph: float = 0.0          # Asymmetric wing tank leak rate (gal/hr)
+    force_wet_runway: bool = False           # Forces slick wet runway friction (mu=0.42 asphalt / 0.34 turf)
 
 
 @dataclass(slots=True)
@@ -134,6 +145,16 @@ class SimTruthState:
     vacuum_inhg: float = 0.0
     gyro_spin_fraction: float = 0.0
     dg_precession_deg: float = 0.0
+
+    # Phase 10 ground-truth study physics (STRICTLY invisible to pilot/)
+    airframe_ice_fraction: float = 0.0
+    prop_windmilling: bool = False
+    prop_drag_lbs: float = 0.0
+    gross_weight_lbs: float = 1920.0
+    cg_x_in: float = 42.41
+    cg_y_in: float = -1.31
+    gear_rolling_friction: float = 0.020
+    gear_static_friction: float = 0.80
 
     # Environment snapshot
     env: EnvironmentState = field(default_factory=EnvironmentState)

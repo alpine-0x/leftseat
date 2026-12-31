@@ -45,7 +45,7 @@ class ReplayMetadata(BaseModel):
 class FlightReplayArchive(BaseModel):
     """Self-contained static replay payload consumed by the GitHub Pages 3D Replay Player."""
 
-    format_version: str = "1.0"
+    format_version: str = "2.0"
     meta: ReplayMetadata
     world: dict[str, Any]
     frames: list[FlightTelemetryFrame] = Field(default_factory=list)
@@ -73,7 +73,7 @@ class ReplayManifestEntry(BaseModel):
 class ReplayManifest(BaseModel):
     """Static catalog listing all exported `.flightreplay.json.gz` recordings."""
 
-    format_version: str = "1.0"
+    format_version: str = "2.0"
     generated_at_utc: str
     replays: list[ReplayManifestEntry] = Field(default_factory=list)
 
