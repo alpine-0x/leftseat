@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 
-from leftseat.core.airport import load_norcal_airports
 from leftseat.pilot.executive.bt import Status
 from leftseat.core.bus import FuelSelector
 from leftseat.core.weight_balance import WeightAndBalanceConfig

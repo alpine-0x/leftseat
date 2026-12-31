@@ -483,7 +483,7 @@ class WorldModel:
         orographic_vertical_fpm = 0.0
         if self.terrain is not None:
             v_h_fps = math.hypot(base_ve, base_vn)
-            if v_h_fps > 2.0 and h_agl > 25.0:
+            if v_h_fps > 14.0 * KT_TO_FPS and h_agl > 25.0:
                 dz_de, dz_dn = self.terrain.gradient_en(lat, lon, span_m=1000.0)
                 grad_mag = math.hypot(dz_de, dz_dn)
                 if grad_mag >= 0.02:

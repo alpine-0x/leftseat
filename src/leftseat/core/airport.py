@@ -19,7 +19,6 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_to_unit_en,
     latlon_to_enu_m,
-    project_onto_segment_m,
     wgs84_deg_to_m_scales,
     wrap_360,
 )

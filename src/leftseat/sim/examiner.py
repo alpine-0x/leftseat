@@ -24,6 +24,7 @@ from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 from leftseat.core.terrain import TerrainGrid
 from leftseat.core.weight_balance import (
     AFT_CG_LIMIT_NORMAL_IN,
+    MAX_BAGGAGE_LBS,
     MAX_GROSS_NORMAL_LBS,
     forward_cg_limit_in,
 )
@@ -438,8 +439,10 @@ class CheckrideExaminer:
 
         clean_gross_lbs = truth.gross_weight_lbs - 65.0 * max(0.0, min(1.0, truth.airframe_ice_fraction))
         fwd_lim = forward_cg_limit_in(clean_gross_lbs)
+        baggage_exceeded = truth.baggage_lbs > MAX_BAGGAGE_LBS + 0.5
         wb_ok = (
             clean_gross_lbs <= MAX_GROSS_NORMAL_LBS + 0.5
+            and not baggage_exceeded
             and (fwd_lim - 0.15) <= truth.cg_x_in <= (AFT_CG_LIMIT_NORMAL_IN + 0.15)
         )
         if not wb_ok:
@@ -449,9 +452,9 @@ class CheckrideExaminer:
                     "WEIGHT_BALANCE_ENVELOPE_EXCEEDED",
                     "FAIL",
                     t,
-                    f"Operated outside POH Section 6 W&B envelope (W={clean_gross_lbs:.0f} lbs, CG={truth.cg_x_in:.2f} in, limits=[{fwd_lim:.2f}, {AFT_CG_LIMIT_NORMAL_IN:.1f}])",
-                    clean_gross_lbs,
-                    MAX_GROSS_NORMAL_LBS,
+                    f"Operated outside POH Section 6 W&B envelope (W={clean_gross_lbs:.0f} lbs, bag={truth.baggage_lbs:.0f} lbs, CG={truth.cg_x_in:.2f} in, limits=[{fwd_lim:.2f}, {AFT_CG_LIMIT_NORMAL_IN:.1f}])",
+                    truth.baggage_lbs if baggage_exceeded else clean_gross_lbs,
+                    MAX_BAGGAGE_LBS if baggage_exceeded else MAX_GROSS_NORMAL_LBS,
                 )
 
         # 3. Systems & Checklist Audit

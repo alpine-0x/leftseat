@@ -13,12 +13,11 @@ from leftseat.core.airport import (
     load_norcal_airports,
     resolve_surface_friction,
 )
-from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus, FuelSelector, MagnetoPosition
-from leftseat.core.geo import heading_to_unit_en
+from leftseat.core.bus import AvionicsSensorBus, FuelSelector, MagnetoPosition
 from leftseat.core.telemetry import FlightTelemetryFrame
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
 from leftseat.core.weight_balance import (
-    AFT_CG_LIMIT_NORMAL_IN,
+    MAX_BAGGAGE_LBS,
     MAX_GROSS_NORMAL_LBS,
     WeightAndBalanceConfig,
     forward_cg_limit_in,
@@ -27,17 +26,15 @@ from leftseat.pilot.control.lateral import L1LateralController
 from leftseat.pilot.estimator import (
     StateEstimator,
     c172p_clean_icing_polar_ias_kt,
-    c172p_power_polar_ias_kt,
 )
 from leftseat.pilot.executive.blackboard import PilotBlackboard
 from leftseat.pilot.executive.emergencies import FuelBalanceSupervisor
 from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.pilot.planner import GlideFootprintSolver, build_flight_plan, plan_xc_route_3d
 from leftseat.server.session import SimulationSession, build_world_data
-from leftseat.sim.engine_o320 import LycomingO320Engine
 from leftseat.sim.examiner import CheckrideExaminer
 from leftseat.sim.simulation import C172PSimulation
-from leftseat.sim.truth import EnvironmentState, FaultConfig
+from leftseat.sim.truth import FaultConfig
 from leftseat.sim.world import WeatherCell, WindModel, WorldModel
 
 
@@ -103,6 +100,26 @@ def test_orographic_ridge_lift_lee_wave_amplification_rotor_and_ground_taper() -
     env_gnd_e = world.sample_env(1.0, 0.0, lat_deg=38.5, lon_deg=-120.42, alt_msl_ft=z_east)
     assert env_gnd_w.orographic_vertical_fpm == pytest.approx(0.0, abs=1e-3)
     assert env_gnd_e.orographic_vertical_fpm == pytest.approx(0.0, abs=1e-3)
+
+    # Light-wind gate (<= 14 kt): must skip terrain.gradient_en() DEM lookups completely
+    calls = {"n": 0}
+    orig_grad = ridge.gradient_en
+
+    def _counting_grad(lat_deg: float, lon_deg: float, span_m: float = 1000.0) -> tuple[float, float]:
+        calls["n"] += 1
+        return orig_grad(lat_deg, lon_deg, span_m=span_m)
+
+    ridge.gradient_en = _counting_grad  # type: ignore[method-assign]
+    light_world = WorldModel(
+        airport=kpao,
+        terrain=ridge,
+        wind=WindModel(wind_from_true_deg=270.0, speed_kt=12.0, gust_kt=0.0, seed=10),
+        turbulence_intensity=0.0,
+        seed=10,
+    )
+    env_light = light_world.sample_env(1.0, 800.0, lat_deg=38.5, lon_deg=-120.58, alt_msl_ft=z_west + 800.0)
+    assert env_light.orographic_vertical_fpm == pytest.approx(0.0, abs=1e-6)
+    assert calls["n"] == 0
 
 
 def test_wind_aware_astar_raises_mountain_clearance_in_strong_sierra_wind() -> None:
@@ -459,6 +476,46 @@ def test_weight_and_balance_envelope_matches_jsbsim_and_preflight_gate() -> None
     assert pilot.bb.outcome == "PREFLIGHT_WB_REJECTED"
     assert pilot.bb.wb_within_envelope is False
     assert act.magneto_switch == MagnetoPosition.OFF
+
+    # CheckrideExaminer catches POH baggage limit violation (>120 lb) even when gross weight & CG are in-envelope
+    baggage_over_wb = WeightAndBalanceConfig(
+        pilot_lbs=200.0,
+        copilot_lbs=200.0,
+        baggage_lbs=145.0,
+    )
+    bag_rep = baggage_over_wb.evaluate(15.0, 15.0)
+    assert bag_rep.gross_weight_lbs < MAX_GROSS_NORMAL_LBS
+    assert bag_rep.forward_limit_in <= bag_rep.cg_x_in <= bag_rep.aft_limit_in
+    assert bag_rep.within_normal_envelope is False
+    assert bag_rep.violation_reason is not None and "BAGGAGE_EXCEEDED" in bag_rep.violation_reason
+
+    sim_bag = C172PSimulation(
+        world=WorldModel(airport=kpao, wind=WindModel.calm()),
+        fuel_left_gal=15.0,
+        fuel_right_gal=15.0,
+        weight_balance=baggage_over_wb,
+        seed=42,
+        noise_scale=0.0,
+    )
+    sim_bag.reset_airborne(
+        kpao.ref_lat_deg,
+        kpao.ref_lon_deg,
+        2500.0,
+        90.0,
+        310.0,
+        fuel_left_gal=15.0,
+        fuel_right_gal=15.0,
+        weight_balance=baggage_over_wb,
+    )
+    assert sim_bag.truth.baggage_lbs == pytest.approx(145.0)
+    examiner_bag = CheckrideExaminer(airport=kpao, require_gate_to_gate=False)
+    examiner_bag.update(sim_bag.truth, sim_bag.actuators, 1.0 / 60.0)
+    bag_checkride = examiner_bag.finalize()
+    assert bag_checkride.metrics.wb_within_envelope is False
+    bag_viols = [v for v in bag_checkride.violations if v.code == "WEIGHT_BALANCE_ENVELOPE_EXCEEDED"]
+    assert len(bag_viols) == 1
+    assert bag_viols[0].measured == pytest.approx(145.0)
+    assert bag_viols[0].limit == pytest.approx(MAX_BAGGAGE_LBS)
 
 
 def test_25_airports_o22_dual_runways_1c9_turf_and_surface_friction() -> None:

@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -21,11 +20,7 @@ from leftseat.core.airport import (  # noqa: E402
 from leftseat.core.bus import CockpitActuatorBus  # noqa: E402
 from leftseat.core.geo import FT_PER_M, distance_m, enu_to_latlon, heading_to_unit_en  # noqa: E402
 from leftseat.core.nav import NORCAL_VORS, compute_ils_reading  # noqa: E402
-from leftseat.core.obstacles import (  # noqa: E402
-    ObstacleCatalog,
-    VerticalObstacle,
-    build_norcal_obstacles,
-)
+from leftseat.core.obstacles import build_norcal_obstacles  # noqa: E402
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain  # noqa: E402
 from leftseat.pilot.control.lateral import L1LateralController  # noqa: E402
 from leftseat.pilot.control.takeoff import TakeoffController  # noqa: E402

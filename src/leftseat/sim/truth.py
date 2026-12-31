@@ -151,6 +151,7 @@ class SimTruthState:
     prop_windmilling: bool = False
     prop_drag_lbs: float = 0.0
     gross_weight_lbs: float = 1920.0
+    baggage_lbs: float = 0.0
     cg_x_in: float = 42.41
     cg_y_in: float = -1.31
     gear_rolling_friction: float = 0.020

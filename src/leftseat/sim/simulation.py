@@ -469,6 +469,7 @@ class C172PSimulation:
         t.prop_windmilling = g.prop_windmilling
         t.prop_drag_lbs = g.prop_drag_lbs
         t.airframe_ice_fraction = self.airframe_ice_fraction
+        t.baggage_lbs = max(0.0, float(self.weight_balance.baggage_lbs))
 
     def step_physics(
         self,

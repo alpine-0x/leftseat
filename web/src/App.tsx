@@ -222,6 +222,7 @@ export function App() {
                 glideRingPoints={frame.glide_footprint_ring.length}
                 grossWeightLbs={frame.gross_weight_lbs}
                 cgXIn={frame.cg_x_in}
+                propWindmilling={frame.prop_windmilling}
               />
               {isReplay && replay.archive ? (
                 <ReplayInfoPanel

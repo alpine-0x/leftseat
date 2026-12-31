@@ -9,7 +9,6 @@ from leftseat.core.airport import Airport
 from leftseat.core.bus import AdsbTarget, CockpitActuatorBus
 from leftseat.core.geo import (
     FT_PER_M,
-    G_MPS2,
     MPS_TO_KT,
     heading_diff_deg,
     heading_to_unit_en,

@@ -6,6 +6,7 @@ interface MindViewPanelProps {
   glideRingPoints: number;
   grossWeightLbs: number;
   cgXIn: number;
+  propWindmilling?: boolean;
 }
 
 export function MindViewPanel({
@@ -14,6 +15,7 @@ export function MindViewPanel({
   glideRingPoints,
   grossWeightLbs,
   cgXIn,
+  propWindmilling = false,
 }: MindViewPanelProps) {
   const v = pilot.voter;
   const activeFlags = [
@@ -23,6 +25,7 @@ export function MindViewPanel({
     pilot.electrical_load_shed_active && { label: "ELEC LOAD SHED", cls: "flag-amber" },
     pilot.inflight_carb_ice_detected && { label: "CARB ICE CLEARING", cls: "flag-amber" },
     pilot.engine_failure_detected && { label: "ENGINE OUT GLIDE", cls: "flag-red" },
+    propWindmilling && { label: "WINDMILLING GLIDE", cls: "flag-amber" },
     pilot.efato_turnback_rejected && { label: "EFATO TURNBACK REJECTED", cls: "flag-cyan" },
     pilot.weather_diversion_active && {
       label: `DIVERTING → ${pilot.diversion_airport_icao ?? "ALT"}`,
