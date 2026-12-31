@@ -1,6 +1,6 @@
 {
   "format_version": "1.0",
-  "generated_at_utc": "2026-12-31T00:02:31Z",
+  "generated_at_utc": "2026-12-31T04:09:00Z",
   "replays": [
     {
       "id": "nominal_kpao_khaf_xc",
@@ -9,14 +9,14 @@
       "description": "Complete autonomous ramp-to-ramp flight from Palo Alto (KPAO RWY 31) across the Santa Cruz Mountains at 4,500 ft MSL to non-towered Half Moon Bay (KHAF RWY 30) with Peak-EGT cruise leaning, Tower/CTAF radio coordination, active ADS-B traffic, stabilized landing, taxi to parking, and shutdown.",
       "category": "Nominal",
       "file": "nominal_kpao_khaf_xc.flightreplay.json.gz",
-      "size_bytes": 1003661,
-      "duration_s": 1799.92,
+      "size_bytes": 1199221,
+      "duration_s": 1800.77,
       "frame_count": 2709,
       "departure_icao": "KPAO",
       "destination_icao": "KHAF",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.7
+      "checkride_score": 99.9
     },
     {
       "id": "efato_kpao_save",
@@ -25,14 +25,14 @@
       "description": "Total Lycoming O-320 engine seizure injected at 350 ft AGL climbing out of Palo Alto RWY 31 in an 8 kt gusting crosswind. LeftSeat's 2 Hz glide-footprint solver rejects the fatal 180\u00b0 impossible turnback, holds 65 KIAS best glide, attempts the POH restart checklist, secures Mixture ICO / Fuel OFF / Mags OFF / Flaps 30\u00b0 / Master OFF, and touches down safely in the forward sector with zero stall.",
       "category": "Emergency",
       "file": "efato_kpao_save.flightreplay.json.gz",
-      "size_bytes": 242944,
-      "duration_s": 384.28,
-      "frame_count": 905,
+      "size_bytes": 306516,
+      "duration_s": 383.45,
+      "frame_count": 904,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "EFATO_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 97.0
+      "checkride_score": 96.0
     },
     {
       "id": "imc_vacuum_out_ksjc_ils",
@@ -41,14 +41,14 @@
       "description": "Approaching San Jose International (KSJC ILS 30L) in 400 ft IMC overcast with a failed engine dry vacuum pump causing the Attitude Indicator and Directional Gyro to tumble. LeftSeat's zero-cheat fault voter isolates the gyro failure, switches to 28V electric Turn Coordinator partial-panel estimation, captures the localizer and 3.0\u00b0 glideslope, and executes a precision centerline touchdown.",
       "category": "IMC / Partial-Panel",
       "file": "imc_vacuum_out_ksjc_ils.flightreplay.json.gz",
-      "size_bytes": 351439,
-      "duration_s": 381.67,
-      "frame_count": 957,
+      "size_bytes": 458770,
+      "duration_s": 381.95,
+      "frame_count": 958,
       "departure_icao": "KSJC",
       "destination_icao": "KSJC",
       "outcome": "DIVERSION_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 98.0
+      "checkride_score": 98.3
     },
     {
       "id": "carb_ice_fouled_mag_runbook",
@@ -57,14 +57,14 @@
       "description": "Cold-and-dark departure at Palo Alto (KPAO) with simultaneous carburetor venturi icing (70%) and lead-fouled right-magneto spark plugs (80%). At the KPAO run-up pad, LeftSeat detects RPM sag on carb heat, holds heat until melted, detects excessive right-magneto drop (>125 RPM), performs the POH 2100 RPM leaned peak-EGT burnoff, passes the magneto re-test, and completes the full traffic pattern to shutdown.",
       "category": "Ground Runbook",
       "file": "carb_ice_fouled_mag_runbook.flightreplay.json.gz",
-      "size_bytes": 482899,
-      "duration_s": 848.98,
-      "frame_count": 1706,
+      "size_bytes": 572189,
+      "duration_s": 845.02,
+      "frame_count": 1698,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.8
+      "checkride_score": 99.9
     },
     {
       "id": "dead_stick_ksjc_runway",
@@ -73,14 +73,14 @@
       "description": "Complete O-320 engine seizure at 3,200 ft MSL approaching San Jose International (KSJC RWY 30L). LeftSeat executes the POH restart checklist, computes the 2 Hz wind-adjusted glide footprint, performs high-key S-turns and a steep forward slip with Flaps 30\u00b0 to dissipate excess altitude, and lands dead-stick on centerline.",
       "category": "Emergency",
       "file": "dead_stick_ksjc_runway.flightreplay.json.gz",
-      "size_bytes": 241005,
+      "size_bytes": 325793,
       "duration_s": 258.85,
       "frame_count": 769,
       "departure_icao": "KSJC",
       "destination_icao": "KSJC",
       "outcome": "DEAD_STICK_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 97.9
+      "checkride_score": 97.5
     },
     {
       "id": "pacific_water_ditching",
@@ -89,7 +89,7 @@
       "description": "Engine failure offshore west of Half Moon Bay beyond land glide range. LeftSeat's terrain-aware glide solver confirms water beneath the forward sector, aligns into the surface wind, transmits Mayday, executes the C172P POH ditching sequence (Flaps 30\u00b0, Mixture ICO, Fuel/Mags OFF, Master OFF), and completes a low-sink tail-low splashdown.",
       "category": "Emergency",
       "file": "pacific_water_ditching.flightreplay.json.gz",
-      "size_bytes": 136334,
+      "size_bytes": 210830,
       "duration_s": 143.73,
       "frame_count": 383,
       "departure_icao": "KHAF",
@@ -105,14 +105,14 @@
       "description": "Precision ILS RWY 10R approach into Monterey (KMRY) in 350 ft IMC marine layer with simultaneous dry vacuum pump failure, blocked pitot tube, and failed alternator. LeftSeat isolates all three faults across the zero-cheat sensor bus, sheds non-essential electrical loads, and flies partial-panel synthetic-IAS ILS to touchdown.",
       "category": "IMC / Compound",
       "file": "triple_fault_kmry_ils.flightreplay.json.gz",
-      "size_bytes": 388625,
+      "size_bytes": 508815,
       "duration_s": 414.7,
-      "frame_count": 1040,
+      "frame_count": 1039,
       "departure_icao": "KMRY",
       "destination_icao": "KMRY",
       "outcome": "DIVERSION_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 99.0
+      "checkride_score": 99.3
     },
     {
       "id": "double_diversion_fog_klvk",
@@ -121,14 +121,14 @@
       "description": "Cross-country toward Half Moon Bay encounters 200 ft / 0.5 SM coastal fog, forcing an initial VFR-into-IMC diversion to San Jose (KSJC). When San Jose FIS-B METAR drops below Cat I ILS minimums (100 ft / 0.25 SM), LeftSeat executes a secondary diversion across the East Bay hills to Livermore (KLVK ILS RWY 25R).",
       "category": "IMC / Diversion",
       "file": "double_diversion_fog_klvk.flightreplay.json.gz",
-      "size_bytes": 1285429,
-      "duration_s": 2177.32,
-      "frame_count": 3271,
+      "size_bytes": 1602267,
+      "duration_s": 2185.75,
+      "frame_count": 3284,
       "departure_icao": "KPAO",
       "destination_icao": "KHAF",
       "outcome": "DIVERSION_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 100.0
+      "checkride_score": 99.8
     },
     {
       "id": "static_port_blocked_recovery",
@@ -137,9 +137,9 @@
       "description": "Pattern descent and approach at Palo Alto (KPAO RWY 31) with a frozen static port causing trapped barometric altitude and false pitot airspeed. LeftSeat's Static Port Voter isolates the divergence against 10 Hz WAAS GPS altitude, switches to GPS alt/VSI plus synthetic IAS, cleanly handles port clearing, and lands on centerline.",
       "category": "Sensor Fault",
       "file": "static_port_blocked_recovery.flightreplay.json.gz",
-      "size_bytes": 374225,
-      "duration_s": 563.25,
-      "frame_count": 1132,
+      "size_bytes": 473393,
+      "duration_s": 560.22,
+      "frame_count": 1126,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "FLIGHT_COMPLETE",
@@ -153,7 +153,7 @@
       "description": "Flap actuator failure leaves wing flaps jammed retracted at 0\u00b0 on downwind at Palo Alto (KPAO RWY 31) in an 8 kt gusting crosswind. LeftSeat detects the command/position mismatch, adds +7 KIAS to final approach speed, executes a flatter no-flap flare with firmer rollout braking, and taxis cleanly to ramp shutdown.",
       "category": "Mechanical Fault",
       "file": "inoperable_flaps_kpao.flightreplay.json.gz",
-      "size_bytes": 244922,
+      "size_bytes": 323904,
       "duration_s": 360.78,
       "frame_count": 726,
       "departure_icao": "KPAO",
@@ -169,14 +169,14 @@
       "description": "Severe 1,150 fpm microburst downdraft and tailwind shear on short final to Palo Alto (KPAO RWY 31). LeftSeat detects severe sink/airspeed loss, triggers WIND_SHEAR_ESCAPE go-around with staged flap retraction, re-sequences around the pattern after cell dissipation, and completes a precision landing and shutdown.",
       "category": "Wind Shear",
       "file": "microburst_windshear_escape.flightreplay.json.gz",
-      "size_bytes": 456109,
-      "duration_s": 611.72,
-      "frame_count": 1269,
+      "size_bytes": 561100,
+      "duration_s": 616.0,
+      "frame_count": 1283,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.3
+      "checkride_score": 98.9
     },
     {
       "id": "gust_go_around_wind_diversion",
@@ -185,14 +185,14 @@
       "description": "A 24 kt gale from 082\u00b0 places an 18+ kt crosswind component across Palo Alto RWY 31, exceeding C172P limits at the 200 ft stabilized gate. LeftSeat aborts the approach, runs `select_wind_diversion_alternate` to pick wind-aligned Livermore RWY 07L (088\u00b0), and executes a precision headwind landing.",
       "category": "Wind Shear",
       "file": "gust_go_around_wind_diversion.flightreplay.json.gz",
-      "size_bytes": 799424,
-      "duration_s": 1266.3,
-      "frame_count": 1904,
+      "size_bytes": 985336,
+      "duration_s": 1264.98,
+      "frame_count": 1901,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "DIVERSION_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 99.8
+      "checkride_score": 99.9
     },
     {
       "id": "deep_stall_and_inverted_recovery",
@@ -201,9 +201,9 @@
       "description": "Initialized in a deep 44 KIAS nose-high banked stall over SF Bay, LeftSeat unloads the wing, levels roll, and restores airspeed. Once stabilized, a manual 160\u00b0 inverted roll upset is induced and handed back to LeftSeat, which rolls upright, pulls out within the C172P +3.8G envelope, and continues across the ridge to land at Half Moon Bay.",
       "category": "Upset Recovery",
       "file": "deep_stall_and_inverted_recovery.flightreplay.json.gz",
-      "size_bytes": 837801,
-      "duration_s": 1500.55,
-      "frame_count": 2364,
+      "size_bytes": 1039616,
+      "duration_s": 1504.6,
+      "frame_count": 2369,
       "departure_icao": "KPAO",
       "destination_icao": "KHAF",
       "outcome": "FLIGHT_COMPLETE",
@@ -217,14 +217,14 @@
       "description": "Full cold-and-dark gate-to-gate flight at Palo Alto (KPAO RWY 31) at the Cessna 172P 15 kt POH maximum demonstrated crosswind limit with Dryden turbulence: POH crosswind taxi aileron correction, crabbed pattern & final, wing-low rudder de-crab flare, and ramp shutdown.",
       "category": "Crosswind",
       "file": "extreme_crosswind_15kt_kpao.flightreplay.json.gz",
-      "size_bytes": 391921,
-      "duration_s": 809.67,
-      "frame_count": 1223,
+      "size_bytes": 479501,
+      "duration_s": 819.1,
+      "frame_count": 1236,
       "departure_icao": "KPAO",
       "destination_icao": "KPAO",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 98.6
+      "checkride_score": 98.8
     },
     {
       "id": "oil_loss_to_dead_stick_save",
@@ -233,14 +233,46 @@
       "description": "Oil pump failure drops oil pressure below 25 psi in flight, prompting LeftSeat to initiate a precautionary diversion toward San Jose (KSJC RWY 30L). When oil starvation seizes the engine 19 seconds later, EngineOutEmergencyNode cleanly preempts the diversion and lands dead-stick on KSJC RWY 30L.",
       "category": "Emergency",
       "file": "oil_loss_to_dead_stick_save.flightreplay.json.gz",
-      "size_bytes": 266275,
-      "duration_s": 287.25,
-      "frame_count": 856,
+      "size_bytes": 363797,
+      "duration_s": 284.42,
+      "frame_count": 847,
       "departure_icao": "KSJC",
       "destination_icao": "KHAF",
       "outcome": "DEAD_STICK_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 94.7
+      "checkride_score": 90.3
+    },
+    {
+      "id": "sierra_crossing_kpvf_to_ktvl",
+      "title": "Sierra Crest Cross-Country (KPVF \u2192 KTVL)",
+      "subtitle": "Real SRTM Sierra DEM \u00b7 Vx Obstacle Departure \u00b7 10,500 ft Peak-EGT \u00b7 Alpine Lake Tahoe",
+      "description": "Complete ramp-to-ramp Sierra Nevada crossing departing Placerville foothill mesa (KPVF 2,585 ft) with Vx=60 KIAS departure-tree obstacle clearance, climbing to 10,500 ft MSL across the real SRTM Desolation Crest with Peak-EGT mixture leaning, TAWS terrain-cleared descent into Lake Tahoe (KTVL 6,268 ft RWY 18), taxi to parking, and shutdown with zero CFIT or obstacle violations.",
+      "category": "Sierra / Theater",
+      "file": "sierra_crossing_kpvf_to_ktvl.flightreplay.json.gz",
+      "size_bytes": 1083438,
+      "duration_s": 2415.95,
+      "frame_count": 2425,
+      "departure_icao": "KPVF",
+      "destination_icao": "KTVL",
+      "outcome": "FLIGHT_COMPLETE",
+      "checkride_passed": true,
+      "checkride_score": 99.9
+    },
+    {
+      "id": "tahoe_alpine_water_ditching",
+      "title": "Lake Tahoe (6,225 ft) Alpine Water Ditching",
+      "subtitle": "Real DEM Alpine Water Mask \u00b7 36-Azimuth Ridge-Occluded Glide Ring \u00b7 Into-Wind Ditch",
+      "description": "Engine seizure offshore over Lake Tahoe at 7,600 ft MSL beyond shore glide range. LeftSeat's 36-azimuth ray-marched glide-footprint solver deforms realistically against the Carson Range and Sierra slopes, recognizes Lake Tahoe's 6,225 ft MSL alpine water mask, turns into wind, executes the POH securing checklist, and ditches safely.",
+      "category": "Emergency",
+      "file": "tahoe_alpine_water_ditching.flightreplay.json.gz",
+      "size_bytes": 172885,
+      "duration_s": 105.58,
+      "frame_count": 251,
+      "departure_icao": "KTVL",
+      "destination_icao": "KTVL",
+      "outcome": "WATER_DITCHING_SAFE",
+      "checkride_passed": true,
+      "checkride_score": 98.1
     }
   ]
 }

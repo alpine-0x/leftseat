@@ -2,13 +2,25 @@ import { useMemo, useRef } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, Sky } from "@react-three/drei";
 import * as THREE from "three";
-import type { CameraMode, FlightTelemetryFrame, WorldData } from "../types/telemetry";
+import type {
+  AirportData,
+  CameraMode,
+  FlightTelemetryFrame,
+  VerticalObstacleData,
+  WorldData,
+} from "../types/telemetry";
 import { AirportsLayer } from "./AirportsLayer";
+import { BuildingsAndObstaclesLayer } from "./BuildingsAndObstaclesLayer";
 import { C172AircraftModel } from "./C172AircraftModel";
 import { TerrainMesh } from "./TerrainMesh";
 import { TrajectoryAndGlide } from "./TrajectoryAndGlide";
 import { WeatherAndTraffic } from "./WeatherAndTraffic";
-import { M_PER_FT, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
+import {
+  degToRad,
+  geoToScenePos,
+  selectNearestTowerEyePos,
+  type GeoOrigin,
+} from "./geo3d";
 
 interface WorldSceneProps {
   frame: FlightTelemetryFrame | null;
@@ -24,6 +36,9 @@ function CameraRig({
   rollDeg,
   cameraMode,
   originElevationFt,
+  airports,
+  obstacles,
+  origin,
 }: {
   aircraftPos: [number, number, number];
   headingTrueDeg: number;
@@ -31,6 +46,9 @@ function CameraRig({
   rollDeg: number;
   cameraMode: CameraMode;
   originElevationFt: number;
+  airports: AirportData[];
+  obstacles: VerticalObstacleData[];
+  origin: GeoOrigin;
 }) {
   const { camera } = useThree();
   const targetVec = useRef(new THREE.Vector3());
@@ -77,16 +95,22 @@ function CameraRig({
       camera.up.copy(cockpitUp);
       camera.lookAt(ax + lookAhead.x, ay + lookAhead.y, az + lookAhead.z);
     } else if (cameraMode === "tower") {
-      // Fixed tower view above active airport elevation looking toward aircraft
+      // Dynamic tower view from the nearest airport's 3D Control Tower cab (or CTAF pattern view)
       camera.up.set(0, 1, 0);
-      const towerY = originElevationFt * M_PER_FT + 35.0;
-      camera.position.set(160, towerY, -90);
+      const [tx, ty, tz] = selectNearestTowerEyePos(
+        aircraftPos,
+        airports,
+        obstacles,
+        origin,
+        originElevationFt
+      );
+      camera.position.set(tx, ty, tz);
       camera.lookAt(targetVec.current);
     }
   });
 
   return cameraMode === "orbit" ? (
-    <OrbitControls target={aircraftPos} maxDistance={65000} minDistance={8} enableDamping />
+    <OrbitControls target={aircraftPos} maxDistance={160000} minDistance={8} enableDamping />
   ) : null;
 }
 
@@ -107,7 +131,8 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
 
   const visMeters = useMemo(() => {
     const sm = frame?.visibility_sm ?? 10.0;
-    return Math.max(450, Math.min(85000, sm * 1609.34 * 2.2));
+    if (sm >= 9.0) return 240000;
+    return Math.max(450, Math.min(180000, sm * 1609.34 * 2.5));
   }, [frame?.visibility_sm]);
 
   const foggy = (frame?.visibility_sm ?? 10) < 3.0;
@@ -117,11 +142,11 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
       <Canvas
         shadows
-        camera={{ fov: 55, near: 0.4, far: 180000, position: [-18, 12, 18] }}
+        camera={{ fov: 55, near: 0.4, far: 320000, position: [-18, 12, 18] }}
         gl={{ antialias: true, logarithmicDepthBuffer: true }}
       >
         <color attach="background" args={[fogColor]} />
-        <fog attach="fog" args={[fogColor, Math.min(180, visMeters * 0.12), visMeters]} />
+        <fog attach="fog" args={[fogColor, Math.min(240, visMeters * 0.12), visMeters]} />
 
         {!foggy && <Sky sunPosition={[100, 42, -60]} turbidity={4.5} rayleigh={1.2} />}
 
@@ -129,16 +154,23 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
         <directionalLight position={[1200, 2400, -900]} intensity={1.15} castShadow />
         <hemisphereLight args={["#bae6fd", "#1e293b", 0.5]} />
 
-        <TerrainMesh terrain={world?.terrain ?? null} />
+        <TerrainMesh terrain={world?.terrain ?? null} origin={origin} />
 
         {world && (
           <AirportsLayer
             airports={world.airports}
             emergencyFields={world.terrain?.emergency_fields ?? []}
             origin={origin}
+            aircraftPos={aircraftPos}
+            departureIcao={world.flight_plan.departure_icao}
             activeDestinationIcao={frame?.pilot.destination_icao ?? world.flight_plan.destination_icao}
             diversionIcao={frame?.pilot.diversion_airport_icao ?? null}
+            cameraMode={cameraMode}
           />
+        )}
+
+        {world?.obstacles && world.obstacles.length > 0 && (
+          <BuildingsAndObstaclesLayer obstacles={world.obstacles} origin={origin} />
         )}
 
         {frame && (
@@ -155,16 +187,20 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
 
         <TrajectoryAndGlide
           origin={origin}
-          originElevationFt={world?.origin.elevation_ft ?? 0}
+          localGroundElevFt={
+            frame ? Math.max(0, frame.alt_msl_ft - frame.alt_agl_ft) : (world?.origin.elevation_ft ?? 0)
+          }
           trail={trail}
           waypoints={world?.flight_plan.waypoints ?? []}
           glideRingLatLon={frame?.glide_footprint_ring ?? []}
           aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
+          aircraftAltAglFt={frame?.alt_agl_ft ?? 0}
           engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
         />
 
         <WeatherAndTraffic
           origin={origin}
+          aircraftPos={aircraftPos}
           clouds={frame?.weather_clouds ?? []}
           adsbTargets={frame?.adsb_targets ?? []}
         />
@@ -176,6 +212,9 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           rollDeg={frame?.roll_deg ?? 0}
           cameraMode={cameraMode}
           originElevationFt={world?.origin.elevation_ft ?? 0}
+          airports={world?.airports ?? []}
+          obstacles={world?.obstacles ?? []}
+          origin={origin}
         />
       </Canvas>
 

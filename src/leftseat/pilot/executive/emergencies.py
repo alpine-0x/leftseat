@@ -252,8 +252,9 @@ class EngineOutEmergencyNode(BTNode):
                 self._mayday_sent = True
                 ref_ap = self.estimator.airport
                 fac = "TOWER" if ref_ap.frequencies.towered else "CTAF"
+                water_body = "lake" if sol.best_candidate.elevation_ft > 100.0 else "ocean"
                 mayday_msg = (
-                    f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure over ocean, "
+                    f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure over {water_body}, "
                     f"executing emergency water ditching into wind."
                     if sol.best_candidate.site_type == "WATER_DITCHING"
                     else f"Mayday, Mayday, Mayday, {self.radio.callsign} engine failure, gliding to {sol.best_candidate.name}."

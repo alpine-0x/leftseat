@@ -1,24 +1,26 @@
 import { useMemo } from "react";
 import { Line } from "@react-three/drei";
-import { geoToScenePos, type GeoOrigin } from "./geo3d";
+import { computeGlideRingElevFt, geoToScenePos, type GeoOrigin } from "./geo3d";
 
 interface TrajectoryAndGlideProps {
   origin: GeoOrigin;
-  originElevationFt: number;
+  localGroundElevFt: number;
   trail: [number, number, number][];
   waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
   glideRingLatLon: [number, number][];
   aircraftAltMslFt: number;
+  aircraftAltAglFt: number;
   engineOut: boolean;
 }
 
 export function TrajectoryAndGlide({
   origin,
-  originElevationFt,
+  localGroundElevFt,
   trail,
   waypoints,
   glideRingLatLon,
   aircraftAltMslFt,
+  aircraftAltAglFt,
   engineOut,
 }: TrajectoryAndGlideProps) {
   const trailPoints = useMemo(() => {
@@ -33,13 +35,13 @@ export function TrajectoryAndGlide({
 
   const glidePoints = useMemo(() => {
     if (glideRingLatLon.length < 3) return null;
-    // Project glide footprint ring above active airport/terrain elevation (works from sea-level KPAO to 6,268 ft KTVL)
-    const minRingFt = originElevationFt + 65;
-    const baseElevFt = Math.max(minRingFt, Math.min(originElevationFt + 280, aircraftAltMslFt - 120));
+    if (!engineOut && aircraftAltAglFt < 25) return null;
+    // Project glide footprint ring above local terrain beneath the aircraft (works from sea-level to 10,500 ft Sierra passes)
+    const baseElevFt = computeGlideRingElevFt(localGroundElevFt, aircraftAltMslFt);
     const pts = glideRingLatLon.map(([lat, lon]) => geoToScenePos(lat, lon, baseElevFt, origin));
     pts.push(pts[0]);
     return pts;
-  }, [glideRingLatLon, aircraftAltMslFt, originElevationFt, origin]);
+  }, [glideRingLatLon, aircraftAltMslFt, aircraftAltAglFt, localGroundElevFt, engineOut, origin]);
 
   return (
     <group>

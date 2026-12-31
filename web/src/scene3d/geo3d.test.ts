@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
-import { M_PER_FT, attitudeToEulerYXZ, geoToScenePos } from "./geo3d";
+import type { AirportData, TerrainPatchData, VerticalObstacleData } from "../types/telemetry";
+import {
+  M_PER_FT,
+  attitudeToEulerYXZ,
+  computeGlideRingElevFt,
+  geoToScenePos,
+  groupObstaclesByKind,
+  isPatchCellWater,
+  isRegionalQuadCoveredByLocalPatches,
+  samplePatchElevationFt,
+  selectNearestTowerEyePos,
+  shouldShowAirportBadge,
+  shouldShowTrafficBadge,
+  terrainVertexColor,
+} from "./geo3d";
 
 describe("geo3d coordinate and attitude transforms", () => {
   const origin = { lat_deg: 37.4611, lon_deg: -122.115 };
@@ -38,5 +52,208 @@ describe("geo3d coordinate and attitude transforms", () => {
     const [rxR, ryR, rzR] = attitudeToEulerYXZ(0, 0, 30);
     const rightWing = new THREE.Vector3(1, 0, 0).applyEuler(new THREE.Euler(rxR, ryR, rzR, "YXZ"));
     expect(rightWing.y).toBeCloseTo(-0.5, 4);
+  });
+
+  it("decodes Dual-LOD terrain water masks and shades alpine lakes, dry Delta, and Sierra cliffs", () => {
+    const patch: TerrainPatchData = {
+      id: "local_ktvl",
+      lod: "local",
+      lat_min_deg: 38.8,
+      lat_max_deg: 39.2,
+      lon_min_deg: -120.2,
+      lon_max_deg: -119.8,
+      n_lat: 2,
+      n_lon: 2,
+      elev_ft: [
+        [-15, 6225],
+        [3500, 9200],
+      ],
+      water_mask_rows: ["01", "00"],
+    };
+
+    // Sub-sea-level Delta farmland (-15 ft) with mask '0' stays DRY; Lake Tahoe (6,225 ft) with mask '1' is WATER!
+    expect(isPatchCellWater(patch, 0, 0)).toBe(false);
+    expect(isPatchCellWater(patch, 0, 1)).toBe(true);
+    expect(isPatchCellWater(patch, 1, 1)).toBe(false);
+
+    // Legacy fallback without water_mask_rows falls back to <= 0.5 ft
+    const legacyPatch: TerrainPatchData = { ...patch, water_mask_rows: undefined };
+    expect(isPatchCellWater(legacyPatch, 0, 0)).toBe(true);
+    expect(isPatchCellWater(legacyPatch, 0, 1)).toBe(false);
+
+    // Alpine lake (Lake Tahoe) is vibrant deep blue (b > r, b > g)
+    const [tr, tg, tb] = terrainVertexColor(6225, true, 0);
+    expect(tb).toBeGreaterThan(tg);
+    expect(tb).toBeGreaterThan(tr);
+
+    // Dry valley floor is green (g > r, g > b)
+    const [dr, dg, db] = terrainVertexColor(-15, false, 0);
+    expect(dg).toBeGreaterThan(dr);
+    expect(dg).toBeGreaterThan(db);
+
+    // Steep Sierra cliff blends granite rock color
+    const [fr, fg, fb] = terrainVertexColor(8500, false, 0);
+    const [sr, sg, sb] = terrainVertexColor(8500, false, 0.75);
+    expect(sr).toBeLessThan(fr);
+    expect(sg).toBeLessThan(fg);
+    expect(sb).toBeLessThan(fb);
+  });
+
+  it("tracks dynamic tower camera from nearest airport 3D Control Tower cab or CTAF fallback", () => {
+    const airports: AirportData[] = [
+      {
+        icao: "KPAO",
+        name: "Palo Alto",
+        ref_lat_deg: 37.4611,
+        ref_lon_deg: -122.115,
+        elevation_ft: 4,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+      {
+        icao: "KSFO",
+        name: "San Francisco",
+        ref_lat_deg: 37.6188,
+        ref_lon_deg: -122.3754,
+        elevation_ft: 13,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+      {
+        icao: "KTVL",
+        name: "Lake Tahoe",
+        ref_lat_deg: 38.8939,
+        ref_lon_deg: -119.9953,
+        elevation_ft: 6268,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+    ];
+    const obstacles: VerticalObstacleData[] = [
+      {
+        id: "KSFO_TOWER",
+        kind: "TOWER",
+        name: "KSFO Control Tower",
+        lat_deg: 37.6195,
+        lon_deg: -122.376,
+        base_elev_ft: 13,
+        height_agl_ft: 190,
+        width_m: 14,
+        depth_m: 14,
+        heading_true_deg: 298,
+        lit_beacon: true,
+        airport_icao: "KSFO",
+      },
+      {
+        id: "SF_SALESFORCE",
+        kind: "SKYSCRAPER",
+        name: "Salesforce Tower",
+        lat_deg: 37.7897,
+        lon_deg: -122.3969,
+        base_elev_ft: 30,
+        height_agl_ft: 1070,
+        width_m: 56,
+        depth_m: 56,
+        heading_true_deg: 0,
+        lit_beacon: true,
+      },
+    ];
+
+    // Aircraft near KSFO -> snaps above KSFO Control Tower cab & beacon (~219 ft MSL)
+    const sfoAc = geoToScenePos(37.62, -122.375, 500, origin);
+    const sfoEye = selectNearestTowerEyePos(sfoAc, airports, obstacles, origin, 4);
+    expect(sfoEye[1]).toBeCloseTo((13 + 190 + 16) * M_PER_FT, 1);
+
+    // Aircraft near non-towered KTVL -> uses elevated CTAF viewpoint above 6,268 ft MSL
+    const tvlAc = geoToScenePos(38.895, -119.995, 7000, origin);
+    const tvlEye = selectNearestTowerEyePos(tvlAc, airports, obstacles, origin, 4);
+    expect(tvlEye[1]).toBeCloseTo(6268 * M_PER_FT + 32, 1);
+
+    const grouped = groupObstaclesByKind(obstacles);
+    expect(grouped.TOWER.length).toBe(1);
+    expect(grouped.SKYSCRAPER.length).toBe(1);
+  });
+
+  it("samples Dual-LOD patch elevation bilinearly and masks covered regional quads to prevent valley burial", () => {
+    const localKtvl: TerrainPatchData = {
+      id: "local_ktvl",
+      lod: "local",
+      lat_min_deg: 38.75,
+      lat_max_deg: 39.03,
+      lon_min_deg: -120.16,
+      lon_max_deg: -119.84,
+      n_lat: 11,
+      n_lon: 11,
+      elev_ft: Array.from({ length: 11 }, (_, r) =>
+        Array.from({ length: 11 }, (_, c) => 6000 + r * 20 + c * 10)
+      ),
+    };
+
+    // Exact midpoint bilinear interpolation: r=5, c=5 -> 6000 + 100 + 50 = 6150 ft
+    expect(samplePatchElevationFt(localKtvl, 38.89, -120.0)).toBeCloseTo(6150, 3);
+
+    // Coarse regional quad strictly inside local_ktvl interior -> MUST be masked out!
+    expect(
+      isRegionalQuadCoveredByLocalPatches(38.84, 38.87, -120.02, -119.98, [localKtvl], 2)
+    ).toBe(true);
+
+    // Coarse regional quad straddling the outer border or outside -> MUST NOT be masked out!
+    expect(
+      isRegionalQuadCoveredByLocalPatches(38.74, 38.78, -120.02, -119.98, [localKtvl], 2)
+    ).toBe(false);
+    expect(
+      isRegionalQuadCoveredByLocalPatches(37.45, 37.48, -122.15, -122.10, [localKtvl], 2)
+    ).toBe(false);
+  });
+
+  it("culls far-away non-active airport badges while keeping nearby, active route, and orbit-panorama badges visible", () => {
+    const acPos: [number, number, number] = [0, 1900, 0];
+
+    // Parked / close to local airport (< 14 km): visible
+    expect(shouldShowAirportBadge([150, 780, -80], acPos, false, false)).toBe(true);
+    expect(shouldShowAirportBadge([12000, 0, 0], acPos, false, false)).toBe(true);
+
+    // Distant non-active airports (e.g. KTRK ~35 km or KRNO ~55 km from Tahoe): culled cleanly in chase
+    expect(shouldShowAirportBadge([0, 1800, -35000], acPos, false, false)).toBe(false);
+    expect(shouldShowAirportBadge([20000, 1345, -52000], acPos, false, false)).toBe(false);
+
+    // Approaching active destination, diversion, or recent departure (e.g. KSFO 22.7 km away): visible
+    expect(shouldShowAirportBadge([0, 1910, -38000], acPos, true, false)).toBe(true);
+    expect(shouldShowAirportBadge([30000, 100, -25000], acPos, false, true)).toBe(true);
+    expect(shouldShowAirportBadge([-20000, 4, 11000], acPos, false, false, true)).toBe(true);
+
+    // Cross-state departure/destination > 45 km away in chase: culled until closer to keep horizon clean
+    expect(shouldShowAirportBadge([150000, 1910, -160000], acPos, true, false)).toBe(false);
+    expect(shouldShowAirportBadge([-75000, 780, 0], acPos, false, false, true, "chase")).toBe(false);
+
+    // Orbit mode widens regional panorama range (e.g. 26 km Bay Area airport visible in orbit, > 40 km still culled)
+    expect(shouldShowAirportBadge([26000, 10, 0], acPos, false, false, false, "orbit")).toBe(true);
+    expect(shouldShowAirportBadge([40000, 10, 0], acPos, false, false, false, "orbit")).toBe(false);
+  });
+
+  it("culls distant non-intruder ADS-B traffic badges while always labeling runway intruders", () => {
+    const acPos: [number, number, number] = [0, 300, 0];
+
+    // Nearby traffic (< 25 km): visible
+    expect(shouldShowTrafficBadge([8000, 300, -4000], acPos, false)).toBe(true);
+    // Distant traffic across theater (> 25 km): culled
+    expect(shouldShowTrafficBadge([32000, 1500, -12000], acPos, false)).toBe(false);
+    // Runway intruder: always visible even at extreme distances
+    expect(shouldShowTrafficBadge([60000, 10, 0], acPos, true)).toBe(true);
+    expect(shouldShowTrafficBadge([50, 2, -20], acPos, true)).toBe(true);
+  });
+
+  it("computes 3D glide-footprint ring elevation above local terrain across sea-level and Sierra passes", () => {
+    // Sea-level Bay cruise at 3,500 ft over 4 ft terrain -> floats 280 ft above ground
+    expect(computeGlideRingElevFt(4, 3500)).toBeCloseTo(284, 3);
+    // Cross-country KSFO (13 ft origin) arriving over 7,000 ft Sierra crest at 10,500 ft -> floats at 7,280 ft, NOT buried underground!
+    expect(computeGlideRingElevFt(7000, 10500)).toBeCloseTo(7280, 3);
+    // Lake Tahoe water ditching at 7,600 ft over 6,225 ft lake -> floats at 6,505 ft
+    expect(computeGlideRingElevFt(6225, 7600)).toBeCloseTo(6505, 3);
+    // Low final at 6,350 ft over 6,268 ft KTVL -> clamped at localGround + 65 ft (6,333 ft)
+    expect(computeGlideRingElevFt(6268, 6350)).toBeCloseTo(6333, 3);
   });
 });

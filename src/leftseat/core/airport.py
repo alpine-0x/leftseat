@@ -20,6 +20,7 @@ from leftseat.core.geo import (
     heading_to_unit_en,
     latlon_to_enu_m,
     project_onto_segment_m,
+    wgs84_deg_to_m_scales,
     wrap_360,
 )
 from leftseat.core.nav import AirportFrequencies, IlsApproach
@@ -221,12 +222,18 @@ class Runway:
         """
         thr, opp = self.get_end(ident)
         rlat = thr.lat_deg if ref_lat_deg is None else ref_lat_deg
-        rlon = thr.lon_deg if ref_lon_deg is None else ref_lon_deg
-        e, n = latlon_to_enu_m(lat_deg, lon_deg, rlat, rlon)
-        e1, n1 = latlon_to_enu_m(thr.lat_deg, thr.lon_deg, rlat, rlon)
-        e2, n2 = latlon_to_enu_m(opp.lat_deg, opp.lon_deg, rlat, rlon)
-        along_m, cross_m, _, _ = project_onto_segment_m(e, n, e1, n1, e2, n2)
-        return along_m, cross_m
+        m_lat, m_lon = wgs84_deg_to_m_scales(rlat)
+        pe = (lon_deg - thr.lon_deg) * m_lon
+        pn = (lat_deg - thr.lat_deg) * m_lat
+        de = (opp.lon_deg - thr.lon_deg) * m_lon
+        dn = (opp.lat_deg - thr.lat_deg) * m_lat
+        seg_len = math.hypot(de, dn)
+        if seg_len < 1e-9:
+            return 0.0, math.hypot(pe, pn)
+        inv_len = 1.0 / seg_len
+        ue = de * inv_len
+        un = dn * inv_len
+        return pe * ue + pn * un, pe * un - pn * ue
 
     def enu_from_local(
         self,
@@ -734,13 +741,35 @@ def build_kpao_airport() -> Airport:
 
 
 NORCAL_AIRPORT_ICAOS: tuple[str, ...] = (
+    # Peninsula & Coast
     "KPAO",
     "KSQL",
     "KHAF",
-    "KSJC",
-    "KLVK",
+    "KSFO",
     "KMRY",
+    # South Bay & Monterey Bay
+    "KSJC",
+    "KRHV",
+    "KWVI",
+    # East Bay & Tri-Valley
+    "KOAK",
+    "KHWD",
+    "KCCR",
+    "KLVK",
+    # North Bay / Wine Country
+    "KDVO",
+    "KAPC",
+    "KSTS",
+    # Central Valley
+    "KSAC",
+    "KSCK",
+    "KMOD",
+    # Sierra Foothills, Tahoe & Reno
+    "KPVF",
+    "KGOO",
     "KTVL",
+    "KTRK",
+    "KRNO",
 )
 
 
@@ -770,5 +799,5 @@ def load_airport(icao: str, airports_dir: Path | None = None) -> Airport:
 
 
 def load_norcal_airports(airports_dir: Path | None = None) -> dict[str, Airport]:
-    """Load all 7 curated NorCal airports into a dict keyed by ICAO code."""
+    """Load all 23 curated NorCal–Bay–Valley–Sierra airports into a dict keyed by ICAO code."""
     return {code: load_airport(code, airports_dir=airports_dir) for code in NORCAL_AIRPORT_ICAOS}

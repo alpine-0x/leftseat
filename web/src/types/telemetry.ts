@@ -361,6 +361,34 @@ export interface EmergencyFieldData {
   surface: string;
 }
 
+export interface TerrainPatchData {
+  id: string;
+  lod: "regional" | "local" | string;
+  lat_min_deg: number;
+  lat_max_deg: number;
+  lon_min_deg: number;
+  lon_max_deg: number;
+  n_lat: number;
+  n_lon: number;
+  elev_ft: number[][];
+  water_mask_rows?: string[];
+}
+
+export interface VerticalObstacleData {
+  id: string;
+  kind: "TOWER" | "HANGAR" | "TERMINAL" | "SKYSCRAPER" | "BRIDGE" | "MAST" | "TREES" | string;
+  name: string;
+  lat_deg: number;
+  lon_deg: number;
+  base_elev_ft: number;
+  height_agl_ft: number;
+  width_m: number;
+  depth_m: number;
+  heading_true_deg: number;
+  lit_beacon: boolean;
+  airport_icao?: string | null;
+}
+
 export interface WorldTerrainData {
   ref_lat_deg: number;
   ref_lon_deg: number;
@@ -368,6 +396,7 @@ export interface WorldTerrainData {
   grid_size: number;
   elev_ft: number[][];
   emergency_fields: EmergencyFieldData[];
+  patches?: TerrainPatchData[];
 }
 
 export interface WorldData {
@@ -380,6 +409,7 @@ export interface WorldData {
   };
   airports: AirportData[];
   terrain: WorldTerrainData | null;
+  obstacles?: VerticalObstacleData[];
   flight_plan: {
     departure_icao: string;
     destination_icao: string;

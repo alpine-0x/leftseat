@@ -1,8 +1,9 @@
-"""NorCal SRTM downsampled terrain heightmap & tagged flat emergency landing fields.
+"""NorCal SRTM/USGS DEM terrain heightmap, explicit water mask & surveyed emergency fields.
 
 Lives under `leftseat.core` as published topographic & aeronautical chart data shared by
-`sim/world.py` (terrain AGL / JSBSim ground elevation) and `pilot/planner.py` (terrain
-clearance & emergency glide-footprint planning).
+`sim/world.py` (terrain AGL / JSBSim ground elevation), `sim/examiner.py` (CFIT slope
+& water auditing), and `pilot/planner.py` (terrain/obstacle clearance & ray-marched
+emergency glide-footprint planning).
 """
 
 from __future__ import annotations
@@ -15,12 +16,19 @@ from typing import Any
 
 import numpy as np
 
-from leftseat.core.geo import distance_m
+from leftseat.core.geo import (
+    FT_PER_M,
+    M_PER_FT,
+    distance_m,
+    enu_to_latlon,
+    heading_to_unit_en,
+)
+from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 
 
 @dataclass(frozen=True, slots=True)
 class EmergencyField:
-    """Tagged flat agricultural strip / highway corridor for off-airport forced landings."""
+    """Tagged flat agricultural strip / highway corridor / meadow for forced landings."""
 
     id: str
     name: str
@@ -60,8 +68,190 @@ class EmergencyField:
         )
 
 
+DEFAULT_EMERGENCY_FIELDS: tuple[EmergencyField, ...] = (
+    # Original 6 Phase 3-7 Bay Area, Valley & Tahoe forced-landing strips (exact IDs preserved)
+    EmergencyField(
+        id="EF_PAO_BAYLANDS",
+        name="Palo Alto Baylands Flat Levee",
+        lat_deg=37.4725,
+        lon_deg=-122.1265,
+        elevation_ft=6.0,
+        heading_true_deg=324.0,
+        length_ft=2200.0,
+        width_ft=120.0,
+        surface="DIRT_LEVEE",
+    ),
+    EmergencyField(
+        id="EF_HAF_HWY1",
+        name="Half Moon Bay Coastal Highway 1",
+        lat_deg=37.4820,
+        lon_deg=-122.4520,
+        elevation_ft=45.0,
+        heading_true_deg=345.0,
+        length_ft=3200.0,
+        width_ft=80.0,
+        surface="HIGHWAY",
+    ),
+    EmergencyField(
+        id="EF_COYOTE_VALLEY",
+        name="Coyote Valley Agricultural Field",
+        lat_deg=37.2120,
+        lon_deg=-121.7450,
+        elevation_ft=260.0,
+        heading_true_deg=325.0,
+        length_ft=3800.0,
+        width_ft=250.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_LVK_EAST_AG",
+        name="Livermore East Valley Ranch Strip",
+        lat_deg=37.6880,
+        lon_deg=-121.7250,
+        elevation_ft=485.0,
+        heading_true_deg=270.0,
+        length_ft=3500.0,
+        width_ft=220.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_SALINAS_AG",
+        name="Salinas River Valley Flat Field",
+        lat_deg=36.6420,
+        lon_deg=-121.6650,
+        elevation_ft=75.0,
+        heading_true_deg=315.0,
+        length_ft=4200.0,
+        width_ft=300.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_TVL_MEADOW",
+        name="Upper Truckee Flat Meadow",
+        lat_deg=38.9280,
+        lon_deg=-119.9920,
+        elevation_ft=6240.0,
+        heading_true_deg=11.0,
+        length_ft=2800.0,
+        width_ft=180.0,
+        surface="MEADOW",
+    ),
+    # 10 additional Phase 8 surveyed fields covering North Bay, Delta, Central Valley, Foothills & Reno
+    EmergencyField(
+        id="EF_MARIN_PASTURE",
+        name="Novato Baylands Flat Pasture",
+        lat_deg=38.1180,
+        lon_deg=-122.5250,
+        elevation_ft=12.0,
+        heading_true_deg=315.0,
+        length_ft=2900.0,
+        width_ft=180.0,
+        surface="PASTURE",
+    ),
+    EmergencyField(
+        id="EF_SONOMA_VALLEY",
+        name="Santa Rosa Plain Flat Pasture",
+        lat_deg=38.4150,
+        lon_deg=-122.7450,
+        elevation_ft=110.0,
+        heading_true_deg=330.0,
+        length_ft=3400.0,
+        width_ft=200.0,
+        surface="PASTURE",
+    ),
+    EmergencyField(
+        id="EF_NAPA_VINEYARD",
+        name="Napa Valley Flat Hay Field",
+        lat_deg=38.3180,
+        lon_deg=-122.3120,
+        elevation_ft=65.0,
+        heading_true_deg=345.0,
+        length_ft=3100.0,
+        width_ft=170.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_DELTA_LEVEE",
+        name="Sacramento Delta Flat Ag Strip",
+        lat_deg=38.1250,
+        lon_deg=-121.5650,
+        elevation_ft=5.0,
+        heading_true_deg=290.0,
+        length_ft=3600.0,
+        width_ft=200.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_YOLO_BYPASS",
+        name="Yolo Bypass Agricultural Strip",
+        lat_deg=38.5550,
+        lon_deg=-121.6250,
+        elevation_ft=20.0,
+        heading_true_deg=355.0,
+        length_ft=4500.0,
+        width_ft=260.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_TRACY_AG",
+        name="Tracy San Joaquin Flat Ag Field",
+        lat_deg=37.7680,
+        lon_deg=-121.4450,
+        elevation_ft=55.0,
+        heading_true_deg=285.0,
+        length_ft=4000.0,
+        width_ft=240.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_MODESTO_WEST",
+        name="Modesto West Stanislaus Ag Strip",
+        lat_deg=37.6480,
+        lon_deg=-121.1150,
+        elevation_ft=68.0,
+        heading_true_deg=300.0,
+        length_ft=3900.0,
+        width_ft=240.0,
+        surface="AG_FIELD",
+    ),
+    EmergencyField(
+        id="EF_FOOTHILL_EL_DORADO",
+        name="El Dorado Foothill Valley Pasture",
+        lat_deg=38.6850,
+        lon_deg=-120.9450,
+        elevation_ft=1290.0,
+        heading_true_deg=260.0,
+        length_ft=2700.0,
+        width_ft=160.0,
+        surface="PASTURE",
+    ),
+    EmergencyField(
+        id="EF_TRUCKEE_MARTIS",
+        name="Truckee Martis Valley Meadow",
+        lat_deg=39.2980,
+        lon_deg=-120.1120,
+        elevation_ft=5860.0,
+        heading_true_deg=295.0,
+        length_ft=3100.0,
+        width_ft=200.0,
+        surface="MEADOW",
+    ),
+    EmergencyField(
+        id="EF_WASHOE_VALLEY",
+        name="Washoe Valley Ranch Strip",
+        lat_deg=39.2850,
+        lon_deg=-119.7950,
+        elevation_ft=5045.0,
+        heading_true_deg=355.0,
+        length_ft=3800.0,
+        width_ft=220.0,
+        surface="PASTURE",
+    ),
+)
+
+
 class TerrainGrid:
-    """Fast bilinear-interpolated regional elevation grid (feet MSL)."""
+    """Fast bilinear-interpolated regional DEM (feet MSL) with explicit water mask & ray-casting."""
 
     def __init__(
         self,
@@ -71,6 +261,9 @@ class TerrainGrid:
         lon_max_deg: float,
         elev_ft_grid: np.ndarray,
         emergency_fields: tuple[EmergencyField, ...] = (),
+        water_mask: np.ndarray | None = None,
+        obstacles: tuple[VerticalObstacle, ...] = (),
+        obstacle_catalog: ObstacleCatalog | None = None,
     ) -> None:
         if elev_ft_grid.ndim != 2 or elev_ft_grid.shape[0] < 2 or elev_ft_grid.shape[1] < 2:
             raise ValueError("elev_ft_grid must be a 2D array with shape >= (2, 2)")
@@ -83,6 +276,31 @@ class TerrainGrid:
         self._dlat = (self.lat_max_deg - self.lat_min_deg) / (self.n_lat - 1)
         self._dlon = (self.lon_max_deg - self.lon_min_deg) / (self.n_lon - 1)
         self.emergency_fields = tuple(emergency_fields)
+
+        if water_mask is not None:
+            wm = np.asarray(water_mask, dtype=np.uint8)
+            if wm.shape != self.elev_ft_grid.shape:
+                raise ValueError(
+                    f"water_mask shape {wm.shape} does not match elev_ft_grid {self.elev_ft_grid.shape}"
+                )
+            self.water_mask: np.ndarray | None = wm
+        else:
+            self.water_mask = None
+
+        if obstacle_catalog is not None:
+            self.obstacle_catalog: ObstacleCatalog | None = obstacle_catalog
+            self.obstacles: tuple[VerticalObstacle, ...] = obstacle_catalog.obstacles
+        elif obstacles:
+            self.obstacles = tuple(obstacles)
+            self.obstacle_catalog = ObstacleCatalog(self.obstacles)
+        else:
+            self.obstacles = ()
+            self.obstacle_catalog = None
+
+    def set_obstacle_catalog(self, catalog: ObstacleCatalog) -> None:
+        """Attach a spatially indexed `ObstacleCatalog` to this terrain grid."""
+        self.obstacle_catalog = catalog
+        self.obstacles = catalog.obstacles
 
     def elevation_ft(self, lat_deg: float, lon_deg: float) -> float:
         """Bilinear terrain elevation in feet MSL at `(lat_deg, lon_deg)`."""
@@ -110,9 +328,260 @@ class TerrainGrid:
             + z11 * fu * fv
         )
 
+    def _elevation_ft_vec(self, lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+        """Fast vectorized bilinear DEM elevation lookup (ft MSL) for numpy arrays."""
+        u = np.clip((lats - self.lat_min_deg) / self._dlat, 0.0, float(self.n_lat - 1))
+        v = np.clip((lons - self.lon_min_deg) / self._dlon, 0.0, float(self.n_lon - 1))
+        i0 = np.floor(u).astype(np.int32)
+        j0 = np.floor(v).astype(np.int32)
+        i1 = np.minimum(self.n_lat - 1, i0 + 1)
+        j1 = np.minimum(self.n_lon - 1, j0 + 1)
+        fu = u - i0
+        fv = v - j0
+        g = self.elev_ft_grid
+        return (
+            g[i0, j0] * (1.0 - fu) * (1.0 - fv)
+            + g[i0, j1] * (1.0 - fu) * fv
+            + g[i1, j0] * fu * (1.0 - fv)
+            + g[i1, j1] * fu * fv
+        )
+
     def is_water(self, lat_deg: float, lon_deg: float) -> bool:
-        """Return True if the terrain elevation at `(lat_deg, lon_deg)` is open water (<= 0.5 ft MSL)."""
+        """Return True if `(lat_deg, lon_deg)` is open water (ocean, bay, or alpine lake)."""
+        if self.water_mask is not None:
+            u = (lat_deg - self.lat_min_deg) / self._dlat
+            v = (lon_deg - self.lon_min_deg) / self._dlon
+            i = max(0, min(self.n_lat - 1, int(round(u))))
+            j = max(0, min(self.n_lon - 1, int(round(v))))
+            return bool(self.water_mask[i, j] != 0)
         return self.elevation_ft(lat_deg, lon_deg) <= 0.5
+
+    def slope_deg(self, lat_deg: float, lon_deg: float) -> float:
+        """Local terrain slope magnitude (degrees) via central finite differences."""
+        step_lat = self._dlat
+        step_lon = self._dlon
+        z_n = self.elevation_ft(lat_deg + step_lat, lon_deg)
+        z_s = self.elevation_ft(lat_deg - step_lat, lon_deg)
+        z_e = self.elevation_ft(lat_deg, lon_deg + step_lon)
+        z_w = self.elevation_ft(lat_deg, lon_deg - step_lon)
+
+        dy_m = max(1.0, 2.0 * step_lat * 110992.0)
+        dx_m = max(1.0, 2.0 * step_lon * 111320.0 * max(0.2, math.cos(math.radians(lat_deg))))
+        dz_dn = ((z_n - z_s) * M_PER_FT) / dy_m
+        dz_de = ((z_e - z_w) * M_PER_FT) / dx_m
+        return math.degrees(math.atan(math.hypot(dz_dn, dz_de)))
+
+    def raycast_ridge_clearance_ft(
+        self,
+        lat1: float,
+        lon1: float,
+        alt1_ft: float,
+        lat2: float,
+        lon2: float,
+        alt2_ft: float,
+        step_m: float = 250.0,
+        clearance_pad_ft: float = 50.0,
+        obstacle_catalog: ObstacleCatalog | None = None,
+    ) -> tuple[float, float]:
+        """Ray-march a 3D glide/flight segment across DEM terrain and charted vertical obstacles.
+
+        Returns `(min_clearance_ft, first_impact_dist_m)`:
+        - `min_clearance_ft < 0` indicates terrain or an obstacle pierces the 3D ray.
+        - `first_impact_dist_m` is the distance from `(lat1, lon1)` to the first impact point
+          (or the full segment distance `dist_m` when completely clear).
+        """
+        dist_m = distance_m(lat1, lon1, lat2, lon2)
+        if dist_m < 1.0:
+            z = self.elevation_ft(lat1, lon1)
+            clr = alt1_ft - z
+            return clr, (0.0 if clr < 0.0 else dist_m)
+
+        n_steps = max(2, int(math.ceil(dist_m / max(25.0, step_m))))
+        # Interior sample fractions (exclude t=0 start and t=1 touchdown threshold)
+        t_vals = np.arange(1, n_steps, dtype=np.float64) * (1.0 / n_steps)
+
+        lats = lat1 + t_vals * (lat2 - lat1)
+        lons = lon1 + t_vals * (lon2 - lon1)
+        ray_alts = alt1_ft + t_vals * (alt2_ft - alt1_ft)
+        terr_alts = self._elevation_ft_vec(lats, lons)
+
+        # Smoothly taper safety pad to 0 within final 400 m of landing threshold so flat
+        # approaches to a runway at (site_elev + 35 ft) do not self-clip at the threshold.
+        rem_m = (1.0 - t_vals) * dist_m
+        pad_vec = clearance_pad_ft * np.clip(rem_m / 400.0, 0.0, 1.0)
+        clearances = ray_alts - (terr_alts + pad_vec)
+
+        min_clr = float(np.min(clearances))
+        neg_idx = np.flatnonzero(clearances < 0.0)
+        if neg_idx.size > 0:
+            first_idx = int(neg_idx[0])
+            first_impact_m = float(t_vals[first_idx] * dist_m)
+        else:
+            first_impact_m = dist_m
+
+        cat = obstacle_catalog if obstacle_catalog is not None else self.obstacle_catalog
+        if cat is not None and len(cat) > 0:
+            hits = cat.obstacles_along_segment(lat1, lon1, lat2, lon2, corridor_half_width_m=45.0)
+            for obs, along_m in hits:
+                # Ignore obstacles strictly behind start or right at/beyond touchdown end
+                if along_m <= 40.0 or along_m >= dist_m - 60.0:
+                    continue
+                t_obs = along_m / dist_m
+                ray_alt_obs = alt1_ft + t_obs * (alt2_ft - alt1_ft)
+                rem_obs_m = dist_m - along_m
+                pad_obs = clearance_pad_ft * max(0.0, min(1.0, rem_obs_m / 400.0))
+                obs_clr = ray_alt_obs - (obs.top_msl_ft + pad_obs)
+                if obs_clr < min_clr:
+                    min_clr = obs_clr
+                if obs_clr < 0.0 and along_m < first_impact_m:
+                    first_impact_m = along_m
+
+        return min_clr, first_impact_m
+
+    def raycast_glide_impact_m(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        start_alt_msl_ft: float,
+        azimuth_true_deg: float,
+        eff_ld: float,
+        max_dist_m: float = 45000.0,
+        step_m: float = 250.0,
+        obstacle_catalog: ObstacleCatalog | None = None,
+    ) -> float:
+        """Ray-march a descending glide ray along `azimuth_true_deg` until terrain/obstacle impact."""
+        ld = max(0.5, float(eff_ld))
+        if start_alt_msl_ft <= self.elevation_ft(lat_deg, lon_deg):
+            return 0.0
+
+        # Upper-bound search distance assuming glide down to sea level (-50 ft safety margin)
+        sea_level_range_m = max(120.0, ((start_alt_msl_ft + 50.0) * M_PER_FT) * ld)
+        search_m = min(max_dist_m, sea_level_range_m)
+        n_steps = max(2, int(math.ceil(search_m / max(50.0, step_m))))
+
+        ue, un = heading_to_unit_en(azimuth_true_deg)
+        dists = np.arange(1, n_steps + 1, dtype=np.float64) * (search_m / n_steps)
+        m_per_deg_lat = 110992.0
+        m_per_deg_lon = 111320.0 * max(0.2, math.cos(math.radians(lat_deg)))
+        lats = lat_deg + (dists * un) / m_per_deg_lat
+        lons = lon_deg + (dists * ue) / m_per_deg_lon
+
+        ray_alts = start_alt_msl_ft - (dists * FT_PER_M) / ld
+        terr_alts = self._elevation_ft_vec(lats, lons)
+        clr = ray_alts - terr_alts
+
+        neg_idx = np.flatnonzero(clr <= 0.0)
+        if neg_idx.size > 0:
+            idx = int(neg_idx[0])
+            if idx == 0:
+                c0 = max(0.0, start_alt_msl_ft - self.elevation_ft(lat_deg, lon_deg))
+                c1 = float(clr[0])
+                frac = c0 / max(1e-6, c0 - c1)
+                impact_m = float(dists[0] * max(0.0, min(1.0, frac)))
+            else:
+                c0 = float(clr[idx - 1])
+                c1 = float(clr[idx])
+                frac = c0 / max(1e-6, c0 - c1)
+                impact_m = float(dists[idx - 1] + frac * (dists[idx] - dists[idx - 1]))
+        else:
+            impact_m = float(search_m)
+
+        cat = obstacle_catalog if obstacle_catalog is not None else self.obstacle_catalog
+        if cat is not None and len(cat) > 0 and impact_m > 50.0:
+            end_lat, end_lon = enu_to_latlon(impact_m * ue, impact_m * un, lat_deg, lon_deg)
+            hits = cat.obstacles_along_segment(
+                lat_deg, lon_deg, end_lat, end_lon, corridor_half_width_m=45.0
+            )
+            for obs, along_m in hits:
+                if along_m <= 30.0 or along_m >= impact_m:
+                    continue
+                ray_alt = start_alt_msl_ft - (along_m * FT_PER_M) / ld
+                if ray_alt <= obs.top_msl_ft:
+                    impact_m = min(impact_m, along_m)
+
+        return max(0.0, impact_m)
+
+    def raycast_glide_ring_m(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        start_alts_msl_ft: np.ndarray,
+        ue_arr: np.ndarray,
+        un_arr: np.ndarray,
+        eff_lds: np.ndarray,
+        max_dist_m: float = 45000.0,
+        step_m: float = 250.0,
+        obstacle_catalog: ObstacleCatalog | None = None,
+    ) -> np.ndarray:
+        """Vectorized multi-azimuth glide ray-march across DEM terrain and charted obstacles."""
+        n_az = int(start_alts_msl_ft.shape[0])
+        lds = np.maximum(0.5, eff_lds)
+        start_terr = self.elevation_ft(lat_deg, lon_deg)
+        valid = start_alts_msl_ft > start_terr
+        if not np.any(valid):
+            return np.zeros(n_az, dtype=np.float64)
+
+        sea_level_range = np.maximum(120.0, ((start_alts_msl_ft + 50.0) * M_PER_FT) * lds)
+        search_m = np.minimum(max_dist_m, sea_level_range)
+        search_m = np.where(valid, search_m, 0.0)
+        max_search = float(np.max(search_m))
+        n_steps = max(2, int(math.ceil(max_search / max(50.0, step_m))))
+
+        fracs = np.arange(1, n_steps + 1, dtype=np.float64) * (1.0 / n_steps)
+        dists = search_m[:, None] * fracs[None, :]
+        inv_lat = 1.0 / 110992.0
+        inv_lon = 1.0 / (111320.0 * max(0.2, math.cos(math.radians(lat_deg))))
+        lats = lat_deg + (dists * un_arr[:, None]) * inv_lat
+        lons = lon_deg + (dists * ue_arr[:, None]) * inv_lon
+
+        ray_alts = start_alts_msl_ft[:, None] - (dists * FT_PER_M) / lds[:, None]
+        terr_alts = self._elevation_ft_vec(lats, lons)
+        clr = ray_alts - terr_alts
+
+        hit_mask = clr <= 0.0
+        has_hit = np.any(hit_mask, axis=1)
+        first_idx = np.argmax(hit_mask, axis=1)
+
+        impacts = search_m.copy()
+        impacts[~valid] = 0.0
+        hit_rows = np.flatnonzero(valid & has_hit)
+        for r in hit_rows:
+            idx = int(first_idx[r])
+            if idx == 0:
+                c0 = max(0.0, float(start_alts_msl_ft[r]) - start_terr)
+                c1 = float(clr[r, 0])
+                frac = c0 / max(1e-6, c0 - c1)
+                impacts[r] = float(dists[r, 0]) * max(0.0, min(1.0, frac))
+            else:
+                c0 = float(clr[r, idx - 1])
+                c1 = float(clr[r, idx])
+                frac = c0 / max(1e-6, c0 - c1)
+                d0 = float(dists[r, idx - 1])
+                impacts[r] = d0 + frac * (float(dists[r, idx]) - d0)
+
+        cat = obstacle_catalog if obstacle_catalog is not None else self.obstacle_catalog
+        if cat is not None and len(cat) > 0:
+            for r in range(n_az):
+                imp = float(impacts[r])
+                if imp <= 50.0:
+                    continue
+                end_lat = lat_deg + (imp * float(un_arr[r])) * inv_lat
+                end_lon = lon_deg + (imp * float(ue_arr[r])) * inv_lon
+                hits = cat.obstacles_along_segment(
+                    lat_deg, lon_deg, end_lat, end_lon, corridor_half_width_m=45.0
+                )
+                if hits:
+                    s_alt = float(start_alts_msl_ft[r])
+                    inv_ld_ft = FT_PER_M / float(lds[r])
+                    for obs, along_m in hits:
+                        if along_m <= 30.0 or along_m >= imp:
+                            continue
+                        if s_alt - along_m * inv_ld_ft <= obs.top_msl_ft:
+                            imp = along_m
+                    impacts[r] = imp
+
+        np.maximum(impacts, 0.0, out=impacts)
+        return impacts
 
     def max_elevation_along_segment_ft(
         self,
@@ -121,12 +590,12 @@ class TerrainGrid:
         lat2_deg: float,
         lon2_deg: float,
         samples: int = 40,
-        corridor_half_width_deg: float = 0.015,
+        corridor_half_width_deg: float = 0.025,
+        obstacle_catalog: ObstacleCatalog | None = None,
     ) -> float:
-        """Sample maximum terrain elevation along a route corridor between two points."""
+        """Sample maximum terrain (+ charted obstacle top) elevation along a route corridor."""
         seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg)
-        n = max(2, samples, int(math.ceil(seg_dist_m / 1500.0)))
-        max_elev = -math.inf
+        n = max(2, samples, int(math.ceil(seg_dist_m / 1200.0)))
         dlat = lat2_deg - lat1_deg
         dlon = lon2_deg - lon1_deg
         seg_len = math.hypot(dlat, dlon)
@@ -136,14 +605,25 @@ class TerrainGrid:
         else:
             plat, plon = 0.0, 0.0
 
-        for k in range(n + 1):
-            t = k / n
-            lat = lat1_deg + t * dlat
-            lon = lon1_deg + t * dlon
-            for s in (-1.0, 0.0, 1.0):
-                z = self.elevation_ft(lat + s * plat, lon + s * plon)
-                if z > max_elev:
-                    max_elev = z
+        t = np.arange(n + 1, dtype=np.float64) * (1.0 / n)
+        base_lat = lat1_deg + t * dlat
+        base_lon = lon1_deg + t * dlon
+        max_elev = -math.inf
+        for s in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            zs = self._elevation_ft_vec(base_lat + s * plat, base_lon + s * plon)
+            z_max = float(np.max(zs))
+            if z_max > max_elev:
+                max_elev = z_max
+
+        cat = obstacle_catalog if obstacle_catalog is not None else self.obstacle_catalog
+        if cat is not None and len(cat) > 0:
+            corridor_m = max(600.0, corridor_half_width_deg * 111000.0)
+            for obs, _ in cat.obstacles_along_segment(
+                lat1_deg, lon1_deg, lat2_deg, lon2_deg, corridor_half_width_m=corridor_m
+            ):
+                if obs.top_msl_ft > max_elev:
+                    max_elev = obs.top_msl_ft
+
         return 0.0 if max_elev == -math.inf else max_elev
 
     def nearby_emergency_fields(
@@ -161,20 +641,42 @@ class TerrainGrid:
         out.sort(key=lambda item: item[1])
         return out
 
-    def save(self, npz_path: Path, fields_path: Path | None = None) -> None:
+    def save(
+        self,
+        npz_path: Path,
+        fields_path: Path | None = None,
+        quantize_int16: bool = True,
+    ) -> None:
         npz_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            npz_path,
-            lat_min_deg=np.array([self.lat_min_deg], dtype=np.float64),
-            lat_max_deg=np.array([self.lat_max_deg], dtype=np.float64),
-            lon_min_deg=np.array([self.lon_min_deg], dtype=np.float64),
-            lon_max_deg=np.array([self.lon_max_deg], dtype=np.float64),
-            elev_ft_grid=self.elev_ft_grid,
-        )
+        payload: dict[str, np.ndarray] = {
+            "lat_min_deg": np.array([self.lat_min_deg], dtype=np.float64),
+            "lat_max_deg": np.array([self.lat_max_deg], dtype=np.float64),
+            "lon_min_deg": np.array([self.lon_min_deg], dtype=np.float64),
+            "lon_max_deg": np.array([self.lon_max_deg], dtype=np.float64),
+        }
+        if quantize_int16:
+            # Lossless 1-ft 2D-delta int16 encoding (row + col diff) keeps 901x951 real SRTM DEM < 750 KB
+            q = np.rint(np.clip(self.elev_ft_grid, -30000.0, 30000.0)).astype(np.int32)
+            d1 = np.diff(q, axis=1, prepend=np.zeros((q.shape[0], 1), dtype=np.int32))
+            d2 = np.diff(d1, axis=0, prepend=np.zeros((1, q.shape[1]), dtype=np.int32))
+            # Split byte planes (hi/lo) so zlib compresses near-zero high bytes down to almost nothing
+            d2_i16 = np.clip(d2, -32768, 32767).astype(np.int16)
+            raw_bytes = d2_i16.view(np.uint8).reshape(d2_i16.shape[0], d2_i16.shape[1], 2)
+            payload["elev_d2_lo"] = np.ascontiguousarray(raw_bytes[:, :, 0])
+            payload["elev_d2_hi"] = np.ascontiguousarray(raw_bytes[:, :, 1])
+            payload["elev_scale"] = np.array([1.0], dtype=np.float32)
+        else:
+            payload["elev_ft_grid"] = self.elev_ft_grid.astype(np.float32)
+
+        if self.water_mask is not None:
+            payload["water_mask_bits"] = np.packbits(self.water_mask.astype(np.uint8).ravel())
+            payload["water_mask_shape"] = np.array(self.water_mask.shape, dtype=np.int32)
+
+        np.savez_compressed(npz_path, **payload)
         if fields_path is not None:
             fields_path.parent.mkdir(parents=True, exist_ok=True)
             fields_path.write_text(
-                json.dumps([f.to_dict() for f in self.emergency_fields], indent=2),
+                json.dumps([f.to_dict() for f in self.emergency_fields], indent=2) + "\n",
                 encoding="utf-8",
             )
 
@@ -185,7 +687,26 @@ class TerrainGrid:
             lat_max = float(data["lat_max_deg"][0])
             lon_min = float(data["lon_min_deg"][0])
             lon_max = float(data["lon_max_deg"][0])
-            grid = np.asarray(data["elev_ft_grid"], dtype=np.float32)
+            scale = float(data["elev_scale"][0]) if "elev_scale" in data else 1.0
+            if "elev_d2_lo" in data and "elev_d2_hi" in data:
+                lo = data["elev_d2_lo"]
+                hi = data["elev_d2_hi"]
+                stacked = np.stack((lo, hi), axis=-1)
+                d2 = np.ascontiguousarray(stacked).view(np.int16).reshape(lo.shape).astype(np.int32)
+                raw_grid = np.cumsum(np.cumsum(d2, axis=0), axis=1)
+            elif "elev_delta_i16" in data:
+                raw_grid = np.cumsum(data["elev_delta_i16"].astype(np.int32), axis=1)
+            else:
+                raw_grid = data["elev_ft_grid"]
+            grid = raw_grid.astype(np.float32) * np.float32(scale)
+            if "water_mask_bits" in data:
+                wm_shape = tuple(int(v) for v in data["water_mask_shape"])
+                n_total = wm_shape[0] * wm_shape[1]
+                water_mask = np.unpackbits(data["water_mask_bits"])[:n_total].reshape(wm_shape).astype(np.uint8)
+            elif "water_mask" in data:
+                water_mask = np.asarray(data["water_mask"], dtype=np.uint8)
+            else:
+                water_mask = None
 
         fields: list[EmergencyField] = []
         if fields_path is not None and fields_path.exists():
@@ -198,6 +719,7 @@ class TerrainGrid:
             lon_max_deg=lon_max,
             elev_ft_grid=grid,
             emergency_fields=tuple(fields),
+            water_mask=water_mask,
         )
 
 
@@ -208,19 +730,14 @@ def _default_terrain_dir() -> Path:
 def build_norcal_terrain_grid(
     airport_flattening: list[tuple[float, float, float]] | None = None,
 ) -> TerrainGrid:
-    """Build compact SRTM-calibrated Northern California elevation grid (36.4-39.2N, 123.0-119.8W).
+    """Deterministic offline fallback elevation grid (36.2-39.8N, 123.3-119.5W) with water mask.
 
-    Captures key aviation-relevant NorCal landforms:
-    - Pacific Ocean & San Francisco / Monterey Bays (0 ft)
-    - Santa Cruz Mountains ridge between KPAO/KSJC and KHAF (~1,800-2,700 ft)
-    - Diablo Range / East Bay Hills around KLVK (~1,400-3,600 ft)
-    - Central Valley basin (~60-250 ft)
-    - Sierra Nevada crest & Lake Tahoe Basin around KTVL (6,225-9,600 ft)
-    - Exact flat pads at all 7 NorCal airports for smooth JSBSim ground contact.
+    Used automatically when `data/terrain/norcal_srtm.npz` (built from real AWS/Mapzen Terrarium
+    SRTM + USGS 3DEP tiles via `scripts/build_norcal_dem.py`) is absent.
     """
-    lat_min, lat_max = 36.4, 39.2
-    lon_min, lon_max = -123.0, -119.8
-    n_lat, n_lon = 141, 161  # 0.02 deg (~2.2 km) spacing
+    lat_min, lat_max = 36.2, 39.8
+    lon_min, lon_max = -123.3, -119.5
+    n_lat, n_lon = 181, 191  # 0.02 deg (~2.2 km) offline fallback spacing
 
     lats = np.linspace(lat_min, lat_max, n_lat)
     lons = np.linspace(lon_min, lon_max, n_lon)
@@ -237,7 +754,6 @@ def build_norcal_terrain_grid(
         width_deg: float,
         amp: float,
     ) -> np.ndarray:
-        # Distance from grid points to finite line segment (lat1,lon1)-(lat2,lon2)
         dlat = lat2 - lat1
         dlon = lon2 - lon1
         seg2 = dlat * dlat + dlon * dlon
@@ -249,170 +765,128 @@ def build_norcal_terrain_grid(
 
     elev = np.zeros_like(LAT, dtype=np.float64)
 
-    # 1. Broad Coastline land mask (Pacific Ocean west of California coast -> 0 ft)
-    # Approximate coast longitude as a piecewise smooth curve from Monterey to Marin
+    # 1. Coastline land mask (Pacific Ocean west of California coast -> 0 ft)
     coast_lon = np.interp(
         LAT,
-        [36.4, 36.60, 36.85, 37.00, 37.25, 37.51, 37.78, 38.10, 38.60, 39.20],
-        [-121.93, -121.92, -121.82, -122.05, -122.41, -122.52, -122.51, -122.98, -123.35, -123.70],
+        [36.2, 36.60, 36.85, 37.00, 37.25, 37.51, 37.78, 38.10, 38.60, 39.20, 39.80],
+        [-121.88, -121.92, -121.82, -122.05, -122.41, -122.52, -122.51, -122.98, -123.35, -123.70, -123.85],
     )
     inland = np.clip((LON - coast_lon) / 0.04, 0.0, 1.0)
-
-    # Base inland rolling terrain
     elev += inland * 120.0
 
-    # 2. Santa Cruz Mountains ridge (Peninsula spine between KPAO/KSQL/KSJC and KHAF)
-    elev += _ridge(37.58, -122.41, 37.12, -121.92, width_deg=0.055, amp=2150.0)
-    elev += _gauss_peak(37.39, -122.28, 0.05, 0.04, 420.0)  # Kings Mountain / Woodside VOR
-    elev += _gauss_peak(37.11, -121.84, 0.08, 0.07, 1450.0)  # Loma Prieta (3,786 ft)
+    # 2. Santa Cruz Mountains ridge
+    elev += _ridge(37.58, -122.41, 37.12, -121.92, width_deg=0.055, amp=2350.0)
+    elev += _gauss_peak(37.39, -122.28, 0.05, 0.04, 480.0)
+    elev += _gauss_peak(37.11, -121.84, 0.08, 0.07, 1550.0)  # Loma Prieta
 
-    # 3. East Bay Hills & Diablo Range (between SF Bay and Livermore/Central Valley)
+    # 3. East Bay Hills, Diablo Range & North Bay Coast Ranges
     elev += _ridge(37.90, -122.20, 37.30, -121.65, width_deg=0.085, amp=1650.0)
-    elev += _gauss_peak(37.88, -121.91, 0.06, 0.06, 2200.0)  # Mount Diablo (~3,849 ft)
-    elev += _gauss_peak(37.34, -121.64, 0.09, 0.09, 2650.0)  # Mount Hamilton (~4,265 ft)
-    elev += _ridge(37.58, -121.62, 36.80, -121.20, width_deg=0.14, amp=1850.0)  # Inner Diablo Range
+    elev += _gauss_peak(37.8816, -121.9142, 0.06, 0.06, 3550.0)  # Mt. Diablo (>3,500 ft)
+    elev += _gauss_peak(37.34, -121.64, 0.09, 0.09, 2650.0)  # Mt. Hamilton
+    elev += _ridge(37.58, -121.62, 36.80, -121.20, width_deg=0.14, amp=1850.0)
+    elev += _ridge(38.80, -122.65, 38.00, -122.55, width_deg=0.10, amp=1450.0)
 
-    # 4. Santa Lucia Range south of Monterey (KMRY)
-    elev += _ridge(36.50, -121.88, 36.40, -121.45, width_deg=0.09, amp=2400.0)
+    # 4. Santa Lucia Range south of Monterey
+    elev += _ridge(36.50, -121.88, 36.30, -121.45, width_deg=0.09, amp=2400.0)
 
-    # 5. Sierra Nevada Foothills & Main Crest (rises steadily east of -121.1 toward Tahoe -120.0)
+    # 5. Sierra Nevada Foothills, Main Crest & Carson Range
     sierra_ramp = np.clip((LON - (-121.15)) / 1.05, 0.0, 1.0) ** 1.45
     elev += sierra_ramp * 7800.0
-    elev += _ridge(39.20, -120.18, 38.45, -119.95, width_deg=0.11, amp=2300.0)  # Carson / Desolation crest
-    elev += _ridge(39.15, -119.86, 38.65, -119.82, width_deg=0.08, amp=2100.0)  # East Tahoe Carson Range
+    elev += _ridge(39.40, -120.22, 38.45, -119.95, width_deg=0.11, amp=2600.0)  # Desolation / Donner crest
+    elev += _ridge(39.35, -119.86, 38.65, -119.82, width_deg=0.08, amp=2200.0)  # Carson Range
 
-    # 6. Carve San Francisco Bay & South Bay water (0 ft)
-    bay_mask = _ridge(37.85, -122.37, 37.45, -122.07, width_deg=0.055, amp=1.0)
-    elev *= 1.0 - np.clip(bay_mask * 1.15, 0.0, 1.0)
+    # 6. Carve San Francisco, San Pablo & Suisun Bays (0 ft)
+    bay_mask = np.maximum(
+        _ridge(37.85, -122.37, 37.45, -122.07, width_deg=0.055, amp=1.0),
+        _ridge(38.08, -122.40, 38.06, -122.00, width_deg=0.045, amp=1.0),
+    )
+    elev *= 1.0 - np.clip(bay_mask * 1.45, 0.0, 1.0)
+    elev[bay_mask >= 0.70] = 0.0
 
-    # 7. Carve Livermore Valley floor (~400 ft) & Salinas/Santa Clara Valleys
+    # 7. Carve Valleys (Livermore, Santa Clara, Central Valley / Delta, Reno Basin)
     lv_valley = _gauss_peak(37.69, -121.82, 0.045, 0.075, 1.0)
     elev = elev * (1.0 - 0.88 * lv_valley) + 400.0 * (0.88 * lv_valley)
 
     sc_valley = _ridge(37.44, -122.04, 37.22, -121.78, width_deg=0.055, amp=0.92)
     elev = elev * (1.0 - sc_valley) + 85.0 * sc_valley
 
-    salinas_v = _ridge(36.75, -121.72, 36.45, -121.40, width_deg=0.06, amp=0.88)
-    elev = elev * (1.0 - salinas_v) + 120.0 * salinas_v
+    cv_floor = _ridge(39.10, -121.55, 37.40, -121.10, width_deg=0.22, amp=0.90)
+    elev = elev * (1.0 - cv_floor) + 35.0 * cv_floor
+
+    reno_basin = _gauss_peak(39.50, -119.77, 0.09, 0.09, 1.0)
+    elev = elev * (1.0 - 0.94 * reno_basin) + 4415.0 * (0.94 * reno_basin)
 
     # 8. Carve Lake Tahoe Basin (lake surface 6,225 ft, South Lake Tahoe valley 6,268 ft)
-    tahoe_basin = _gauss_peak(39.04, -120.03, 0.14, 0.095, 1.0)
-    elev = elev * (1.0 - 0.96 * tahoe_basin) + 6225.0 * (0.96 * tahoe_basin)
+    tahoe_basin = _gauss_peak(39.09, -120.04, 0.14, 0.095, 1.0)
+    elev = elev * (1.0 - 0.97 * tahoe_basin) + 6225.0 * (0.97 * tahoe_basin)
     ktvl_valley = _gauss_peak(38.8939, -119.9953, 0.042, 0.042, 1.0)
     elev = elev * (1.0 - 0.98 * ktvl_valley) + 6268.0 * (0.98 * ktvl_valley)
 
-    # 9. Zero out Pacific Ocean cleanly west of coast
     elev *= inland
     elev = np.maximum(0.0, elev)
 
-    # 10. Tagged flat emergency landing fields & local flattening pads (applied before airport pads
-    # so airports always preserve exact elevation while forced-landing fields match the terrain grid)
-    emergency_fields = (
-        EmergencyField(
-            id="EF_PAO_BAYLANDS",
-            name="Palo Alto Baylands Flat Levee",
-            lat_deg=37.4725,
-            lon_deg=-122.1265,
-            elevation_ft=6.0,
-            heading_true_deg=324.0,
-            length_ft=2200.0,
-            width_ft=120.0,
-            surface="DIRT_LEVEE",
-        ),
-        EmergencyField(
-            id="EF_HAF_HWY1",
-            name="Half Moon Bay Coastal Highway 1",
-            lat_deg=37.4820,
-            lon_deg=-122.4520,
-            elevation_ft=45.0,
-            heading_true_deg=345.0,
-            length_ft=3200.0,
-            width_ft=80.0,
-            surface="HIGHWAY",
-        ),
-        EmergencyField(
-            id="EF_COYOTE_VALLEY",
-            name="Coyote Valley Agricultural Field",
-            lat_deg=37.2120,
-            lon_deg=-121.7450,
-            elevation_ft=260.0,
-            heading_true_deg=325.0,
-            length_ft=3800.0,
-            width_ft=250.0,
-            surface="AG_FIELD",
-        ),
-        EmergencyField(
-            id="EF_LVK_EAST_AG",
-            name="Livermore East Valley Ranch Strip",
-            lat_deg=37.6880,
-            lon_deg=-121.7250,
-            elevation_ft=485.0,
-            heading_true_deg=270.0,
-            length_ft=3500.0,
-            width_ft=220.0,
-            surface="AG_FIELD",
-        ),
-        EmergencyField(
-            id="EF_SALINAS_AG",
-            name="Salinas River Valley Flat Field",
-            lat_deg=36.6420,
-            lon_deg=-121.6650,
-            elevation_ft=75.0,
-            heading_true_deg=315.0,
-            length_ft=4200.0,
-            width_ft=300.0,
-            surface="AG_FIELD",
-        ),
-        EmergencyField(
-            id="EF_TVL_MEADOW",
-            name="Upper Truckee Flat Meadow",
-            lat_deg=38.9280,
-            lon_deg=-119.9920,
-            elevation_ft=6240.0,
-            heading_true_deg=11.0,
-            length_ft=2800.0,
-            width_ft=180.0,
-            surface="MEADOW",
-        ),
-    )
+    # Explicit water_mask (Pacific + SF/San Pablo Bays + Lake Tahoe at 6,225 ft MSL)
+    water_mask = np.zeros(elev.shape, dtype=np.uint8)
+    water_mask[(LON < coast_lon) | ((elev <= 0.5) & (LON <= -121.88))] = 1
+    tahoe_poly = (
+        ((LAT - 39.095) / 0.135) ** 2 + ((LON - (-120.040)) / 0.078) ** 2
+    ) <= 1.0
+    water_mask[tahoe_poly] = 1
+    elev[tahoe_poly] = 6225.0
 
+    emergency_fields = DEFAULT_EMERGENCY_FIELDS
     for ef in emergency_fields:
         dist_deg = np.hypot(LAT - ef.lat_deg, (LON - ef.lon_deg) * math.cos(math.radians(ef.lat_deg)))
-        # Flat emergency strip pad within 0.022 deg (~2.4 km, covering >=1 grid cell), cosine taper to 0.044 deg
         blend = np.where(
-            dist_deg <= 0.022,
+            dist_deg <= 0.016,
             1.0,
             np.where(
-                dist_deg >= 0.044,
+                dist_deg >= 0.036,
                 0.0,
-                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.022) / (0.044 - 0.022))),
+                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.016) / (0.036 - 0.016))),
             ),
         )
         elev = elev * (1.0 - blend) + ef.elevation_ft * blend
+        water_mask[dist_deg <= 0.014] = 0
 
-    # 11. Exact airport flattening pads (~0.028 deg core, smooth blend to 0.060 deg)
     default_pads = [
-        (37.4611, -122.1150, 4.0),    # KPAO
-        (37.5119, -122.2495, 5.0),    # KSQL
-        (37.5134, -122.5012, 66.0),   # KHAF
-        (37.3626, -121.9290, 62.0),   # KSJC
-        (37.6934, -121.8204, 400.0),  # KLVK
-        (36.5870, -121.8430, 257.0),  # KMRY
-        (38.8939, -119.9953, 6268.0), # KTVL
+        (37.4611, -122.1150, 4.0),     # KPAO
+        (37.5119, -122.2495, 5.0),     # KSQL
+        (37.5134, -122.5012, 66.0),    # KHAF
+        (37.6188, -122.3754, 13.0),    # KSFO
+        (36.5870, -121.8430, 257.0),   # KMRY
+        (37.3626, -121.9290, 62.0),    # KSJC
+        (37.3329, -121.8198, 135.0),   # KRHV
+        (36.9357, -121.7896, 163.0),   # KWVI
+        (37.7213, -122.2207, 9.0),     # KOAK
+        (37.6592, -122.1217, 52.0),    # KHWD
+        (37.9897, -122.0569, 26.0),    # KCCR
+        (37.6934, -121.8204, 400.0),   # KLVK
+        (38.1436, -122.5567, 2.0),     # KDVO
+        (38.2132, -122.2807, 36.0),    # KAPC
+        (38.5090, -122.8129, 129.0),   # KSTS
+        (38.5125, -121.4935, 24.0),    # KSAC
+        (37.8942, -121.2383, 33.0),    # KSCK
+        (37.6258, -120.9544, 99.0),    # KMOD
+        (38.7242, -120.7533, 2585.0),  # KPVF
+        (39.2240, -121.0031, 3152.0),  # KGOO
+        (38.8939, -119.9953, 6268.0),  # KTVL
+        (39.3201, -120.1396, 5904.0),  # KTRK
+        (39.4991, -119.7681, 4415.0),  # KRNO
     ]
     for ap_lat, ap_lon, ap_elev in (airport_flattening or default_pads):
         dist_deg = np.hypot(LAT - ap_lat, (LON - ap_lon) * math.cos(math.radians(ap_lat)))
-        # Flat plateau within 0.028 deg (~3.1 km), smooth cosine taper out to 0.060 deg
         blend = np.where(
-            dist_deg <= 0.028,
+            dist_deg <= 0.025,
             1.0,
             np.where(
-                dist_deg >= 0.060,
+                dist_deg >= 0.048,
                 0.0,
-                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.028) / (0.060 - 0.028))),
+                0.5 * (1.0 + np.cos(math.pi * (dist_deg - 0.025) / (0.048 - 0.025))),
             ),
         )
         elev = elev * (1.0 - blend) + ap_elev * blend
+        water_mask[dist_deg <= 0.022] = 0
 
     grid = TerrainGrid(
         lat_min_deg=lat_min,
@@ -421,6 +895,7 @@ def build_norcal_terrain_grid(
         lon_max_deg=lon_max,
         elev_ft_grid=elev.astype(np.float32),
         emergency_fields=emergency_fields,
+        water_mask=water_mask,
     )
     synced_fields = tuple(
         EmergencyField(

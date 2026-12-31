@@ -173,7 +173,7 @@ def test_high_altitude_engine_failure_dead_stick_runway_and_restartable_recovery
     assert pilot.bb.outcome == "DEAD_STICK_LANDING_SAFE"
     assert pilot.bb.engine_restart_attempted
     assert pilot.bb.forward_slip_used
-    assert len(pilot.bb.glide_footprint_ring) == 24
+    assert len(pilot.bb.glide_footprint_ring) == 36
     assert report.metrics.landed_on_runway
     assert report.passed, report.summary()
     assert report.metrics.max_alpha_airborne_deg < 15.0

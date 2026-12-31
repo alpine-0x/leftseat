@@ -1,0 +1,703 @@
+{
+  "icao": "KCCR",
+  "name": "Buchanan Field Airport (Concord)",
+  "ref_lat_deg": 37.9897,
+  "ref_lon_deg": -122.0569,
+  "elevation_ft": 26.0,
+  "mag_variation_deg": 13.0,
+  "pattern_altitude_agl_ft": 1000.0,
+  "frequencies": {
+    "towered": true,
+    "airspace_class": "D",
+    "atis_mhz": 124.7,
+    "ground_mhz": 121.9,
+    "tower_mhz": 119.7,
+    "ctaf_mhz": 119.7,
+    "approach_mhz": 119.9
+  },
+  "runways": [
+    {
+      "id": "19R/01L",
+      "length_ft": 5001.0,
+      "width_ft": 150.0,
+      "surface": "ASPHALT",
+      "end_a": {
+        "id": "19R",
+        "lat_deg": 37.99592313,
+        "lon_deg": -122.05323331,
+        "elevation_ft": 26.0,
+        "heading_true_deg": 205.0,
+        "heading_mag_deg": 192.0,
+        "displaced_m": 0.0,
+        "papi": {
+          "lat_deg": 37.99481058,
+          "lon_deg": -122.05345097,
+          "glidepath_deg": 3.0,
+          "side": "LEFT",
+          "along_m": 120.0
+        },
+        "ils": null
+      },
+      "end_b": {
+        "id": "01L",
+        "lat_deg": 37.98347687,
+        "lon_deg": -122.06056669,
+        "elevation_ft": 26.0,
+        "heading_true_deg": 25.0,
+        "heading_mag_deg": 12.0,
+        "displaced_m": 0.0,
+        "papi": {
+          "lat_deg": 37.98458942,
+          "lon_deg": -122.06034903,
+          "glidepath_deg": 3.0,
+          "side": "LEFT",
+          "along_m": 120.0
+        },
+        "ils": null
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": "PARK_1",
+      "node_type": "PARKING",
+      "lat_deg": 37.99108591,
+      "lon_deg": -122.05819225,
+      "heading_deg": 115.0,
+      "name": "GA Ramp Spot 1",
+      "runway_id": null
+    },
+    {
+      "id": "RAMP_1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99095265,
+      "lon_deg": -122.05783112,
+      "heading_deg": null,
+      "name": "Ramp Connector",
+      "runway_id": null
+    },
+    {
+      "id": "RAMP_F_S",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99095324,
+      "lon_deg": -122.05761723,
+      "heading_deg": null,
+      "name": "Ramp South Fillet",
+      "runway_id": null
+    },
+    {
+      "id": "RAMP_F_N",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.9908226,
+      "lon_deg": -122.05769421,
+      "heading_deg": null,
+      "name": "Ramp North Fillet",
+      "runway_id": null
+    },
+    {
+      "id": "A_RAMP_S",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99106159,
+      "lon_deg": -122.05745289,
+      "heading_deg": null,
+      "name": "Taxiway A South of Ramp",
+      "runway_id": null
+    },
+    {
+      "id": "A_RAMP_N",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99065333,
+      "lon_deg": -122.05769346,
+      "heading_deg": null,
+      "name": "Taxiway A North of Ramp",
+      "runway_id": null
+    },
+    {
+      "id": "A_2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99359563,
+      "lon_deg": -122.05595969,
+      "heading_deg": null,
+      "name": "Taxiway A Mid-South",
+      "runway_id": null
+    },
+    {
+      "id": "A_1_N",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99612968,
+      "lon_deg": -122.0544665,
+      "heading_deg": null,
+      "name": "Taxiway A Approach Turn",
+      "runway_id": null
+    },
+    {
+      "id": "A_1_F",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99623803,
+      "lon_deg": -122.05430216,
+      "heading_deg": null,
+      "name": "Taxiway A1 Fillet",
+      "runway_id": null
+    },
+    {
+      "id": "A_1_C",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.99623862,
+      "lon_deg": -122.05408826,
+      "heading_deg": null,
+      "name": "Connector A1",
+      "runway_id": null
+    },
+    {
+      "id": "RUNUP_19R",
+      "node_type": "RUNUP_PAD",
+      "lat_deg": 37.9961777,
+      "lon_deg": -122.05392317,
+      "heading_deg": 115.0,
+      "name": "Runway 19R Run-Up Pad",
+      "runway_id": "19R"
+    },
+    {
+      "id": "HOLD_19R",
+      "node_type": "HOLD_SHORT",
+      "lat_deg": 37.99608632,
+      "lon_deg": -122.05367554,
+      "heading_deg": 115.0,
+      "name": "Hold Short RWY 19R",
+      "runway_id": "19R"
+    },
+    {
+      "id": "RWY_19R_F1",
+      "node_type": "RUNWAY_ENTRY",
+      "lat_deg": 37.99593453,
+      "lon_deg": -122.05339889,
+      "heading_deg": null,
+      "name": "RWY 19R Entry Fillet 1",
+      "runway_id": "19R"
+    },
+    {
+      "id": "RWY_19R_F2",
+      "node_type": "RUNWAY_ENTRY",
+      "lat_deg": 37.99579575,
+      "lon_deg": -122.05334606,
+      "heading_deg": null,
+      "name": "RWY 19R Entry Fillet 2",
+      "runway_id": "19R"
+    },
+    {
+      "id": "RWY_19R_LINEUP",
+      "node_type": "RUNWAY_THRESHOLD",
+      "lat_deg": 37.99562919,
+      "lon_deg": -122.05340652,
+      "heading_deg": 205.0,
+      "name": "RWY 19R Lineup",
+      "runway_id": "19R"
+    },
+    {
+      "id": "RWY_EXIT_MID",
+      "node_type": "RUNWAY_EXIT",
+      "lat_deg": 37.98895323,
+      "lon_deg": -122.05734035,
+      "heading_deg": 205.0,
+      "name": "RWY 19R Mid Exit",
+      "runway_id": "19R"
+    },
+    {
+      "id": "RWY_EXIT_MID_B",
+      "node_type": "RUNWAY_EXIT",
+      "lat_deg": 37.98846332,
+      "lon_deg": -122.05762903,
+      "heading_deg": 25.0,
+      "name": "RWY 01L Mid Exit",
+      "runway_id": "01L"
+    },
+    {
+      "id": "RWY_01L_LINEUP",
+      "node_type": "RUNWAY_THRESHOLD",
+      "lat_deg": 37.98408927,
+      "lon_deg": -122.06020646,
+      "heading_deg": 25.0,
+      "name": "RWY 01L Lineup",
+      "runway_id": "01L"
+    },
+    {
+      "id": "RWY_EXIT_END",
+      "node_type": "RUNWAY_EXIT",
+      "lat_deg": 37.98396679,
+      "lon_deg": -122.06027863,
+      "heading_deg": 205.0,
+      "name": "RWY 19R End Exit",
+      "runway_id": "19R"
+    },
+    {
+      "id": "EXIT_MID_F1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98884489,
+      "lon_deg": -122.0575047,
+      "heading_deg": null,
+      "name": "Taxiway B Fillet 1",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_F2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98885027,
+      "lon_deg": -122.05778867,
+      "heading_deg": null,
+      "name": "Taxiway B Fillet 2",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_B_F1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98863259,
+      "lon_deg": -122.05762979,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 1",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_B_F2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98880128,
+      "lon_deg": -122.05781754,
+      "heading_deg": null,
+      "name": "Taxiway B Reciprocal Fillet 2",
+      "runway_id": null
+    },
+    {
+      "id": "HOLD_EXIT_MID",
+      "node_type": "HOLD_SHORT",
+      "lat_deg": 37.98887146,
+      "lon_deg": -122.05792692,
+      "heading_deg": 295.0,
+      "name": "Hold Short B",
+      "runway_id": "19R"
+    },
+    {
+      "id": "EXIT_MID_C",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98902376,
+      "lon_deg": -122.05833964,
+      "heading_deg": null,
+      "name": "Taxiway B Connector",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_MID_A_F",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98915381,
+      "lon_deg": -122.05847656,
+      "heading_deg": null,
+      "name": "Taxiway B/A Fillet",
+      "runway_id": null
+    },
+    {
+      "id": "A_MID_N",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98932308,
+      "lon_deg": -122.05847731,
+      "heading_deg": null,
+      "name": "Taxiway A at B",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_END_F1",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98385845,
+      "lon_deg": -122.06044298,
+      "heading_deg": null,
+      "name": "Taxiway C Fillet 1",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_END_F2",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98386383,
+      "lon_deg": -122.06072695,
+      "heading_deg": null,
+      "name": "Taxiway C Fillet 2",
+      "runway_id": null
+    },
+    {
+      "id": "HOLD_01L",
+      "node_type": "HOLD_SHORT",
+      "lat_deg": 37.98388503,
+      "lon_deg": -122.0608652,
+      "heading_deg": 115.0,
+      "name": "Hold Short C / RWY 01L",
+      "runway_id": "01L"
+    },
+    {
+      "id": "RUNUP_01L",
+      "node_type": "RUNUP_PAD",
+      "lat_deg": 37.98397641,
+      "lon_deg": -122.06111283,
+      "heading_deg": 115.0,
+      "name": "Runway 01L Run-Up Pad",
+      "runway_id": "01L"
+    },
+    {
+      "id": "EXIT_END_C",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98403732,
+      "lon_deg": -122.06127792,
+      "heading_deg": null,
+      "name": "Taxiway C Connector",
+      "runway_id": null
+    },
+    {
+      "id": "EXIT_END_A_F",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98416737,
+      "lon_deg": -122.06141484,
+      "heading_deg": null,
+      "name": "Taxiway C/A Fillet",
+      "runway_id": null
+    },
+    {
+      "id": "A_END",
+      "node_type": "TAXIWAY",
+      "lat_deg": 37.98433664,
+      "lon_deg": -122.06141559,
+      "heading_deg": null,
+      "name": "Taxiway A at C",
+      "runway_id": null
+    }
+  ],
+  "edges": [
+    {
+      "u": "PARK_1",
+      "v": "RAMP_1",
+      "name": "Ramp",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RAMP_1",
+      "v": "RAMP_F_S",
+      "name": "Ramp",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RAMP_F_S",
+      "v": "A_RAMP_S",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RAMP_1",
+      "v": "RAMP_F_N",
+      "name": "Ramp",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RAMP_F_N",
+      "v": "A_RAMP_N",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_END",
+      "v": "A_MID_N",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 10.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_MID_N",
+      "v": "A_RAMP_N",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 10.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_RAMP_N",
+      "v": "A_RAMP_S",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 10.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_RAMP_S",
+      "v": "A_2",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 10.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_2",
+      "v": "A_1_N",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 10.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_1_N",
+      "v": "A_1_F",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_1_F",
+      "v": "A_1_C",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "A_1_C",
+      "v": "RUNUP_19R",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RUNUP_19R",
+      "v": "HOLD_19R",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "HOLD_19R",
+      "v": "RWY_19R_F1",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_19R_F1",
+      "v": "RWY_19R_F2",
+      "name": "A1",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_19R_F2",
+      "v": "RWY_19R_LINEUP",
+      "name": "RWY19R",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_19R_LINEUP",
+      "v": "RWY_EXIT_MID",
+      "name": "RWY19R",
+      "width_m": 45.72,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_EXIT_MID",
+      "v": "RWY_EXIT_MID_B",
+      "name": "RWY19R",
+      "width_m": 45.72,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
+      "v": "RWY_01L_LINEUP",
+      "name": "RWY19R",
+      "width_m": 45.72,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_01L_LINEUP",
+      "v": "RWY_EXIT_END",
+      "name": "RWY01L",
+      "width_m": 45.72,
+      "max_speed_kt": 65.0,
+      "bidirectional": true,
+      "is_runway": true
+    },
+    {
+      "u": "RWY_EXIT_MID",
+      "v": "EXIT_MID_F1",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_F1",
+      "v": "EXIT_MID_F2",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_F2",
+      "v": "HOLD_EXIT_MID",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_EXIT_MID_B",
+      "v": "EXIT_MID_B_F1",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F1",
+      "v": "EXIT_MID_B_F2",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_B_F2",
+      "v": "HOLD_EXIT_MID",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "HOLD_EXIT_MID",
+      "v": "EXIT_MID_C",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 8.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_C",
+      "v": "EXIT_MID_A_F",
+      "name": "B",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_MID_A_F",
+      "v": "A_MID_N",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RWY_EXIT_END",
+      "v": "EXIT_END_F1",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_END_F1",
+      "v": "EXIT_END_F2",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_END_F2",
+      "v": "HOLD_01L",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "HOLD_01L",
+      "v": "RUNUP_01L",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 6.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "RUNUP_01L",
+      "v": "EXIT_END_C",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 8.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_END_C",
+      "v": "EXIT_END_A_F",
+      "name": "C",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    },
+    {
+      "u": "EXIT_END_A_F",
+      "v": "A_END",
+      "name": "A",
+      "width_m": 12.0,
+      "max_speed_kt": 5.0,
+      "bidirectional": true,
+      "is_runway": false
+    }
+  ]
+}

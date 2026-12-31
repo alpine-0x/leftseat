@@ -44,6 +44,7 @@ class TakeoffController:
         lateral: L1LateralController,
         handoff_agl_ft: float = 400.0,
         takeoff_mixture: float = 1.0,
+        obstacle_clearance_agl_ft: float = 50.0,
     ) -> None:
         self.airport = airport
         self.runway_end_id = runway_end_id
@@ -52,6 +53,10 @@ class TakeoffController:
         self.lateral = lateral
         self.handoff_agl_ft = handoff_agl_ft
         self.takeoff_mixture = max(0.45, min(1.0, takeoff_mixture))
+        self.obstacle_clearance_agl_ft = max(
+            self.OBSTACLE_CLEAR_FT,
+            min(max(self.OBSTACLE_CLEAR_FT, handoff_agl_ft - 50.0), float(obstacle_clearance_agl_ft)),
+        )
 
         self._e1, self._n1 = airport.latlon_to_enu(self.thr.lat_deg, self.thr.lon_deg)
         self._e2, self._n2 = airport.latlon_to_enu(self.opp.lat_deg, self.opp.lon_deg)
@@ -144,7 +149,7 @@ class TakeoffController:
                     )
                     self.lateral.reset()
         elif self._subphase == "CLIMB_VX":
-            if est.wheel_agl_ft >= self.OBSTACLE_CLEAR_FT:
+            if est.wheel_agl_ft >= self.obstacle_clearance_agl_ft:
                 self._subphase = "CLIMB_VY"
         elif self._subphase == "CLIMB_VY":
             if est.wheel_agl_ft >= self.handoff_agl_ft and est.ias_kt >= 68.0:

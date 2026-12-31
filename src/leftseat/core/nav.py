@@ -200,6 +200,10 @@ class VorReading:
     dme_nm: float = 0.0
 
 
+INVALID_ILS_READING = IlsReading(valid=False)
+INVALID_VOR_READING = VorReading(valid=False)
+
+
 def compute_ils_reading(
     ils: IlsApproach,
     lat_deg: float,
@@ -218,12 +222,12 @@ def compute_ils_reading(
     dist_nm = dist_loc_m / M_PER_NM
 
     if along_loc_m >= 0.0 or dist_nm > ils.range_nm or dist_loc_m < 1.0:
-        return IlsReading(valid=False)
+        return INVALID_ILS_READING
 
     # Angular offset from localizer centerline (+ means aircraft is LEFT -> fly RIGHT)
     loc_angle_deg = math.degrees(math.atan2(-cross_loc_m, -along_loc_m))
     if abs(loc_angle_deg) > 35.0:
-        return IlsReading(valid=False)
+        return INVALID_ILS_READING
 
     # +-2.5 deg full scale = +-5.0 dots
     loc_dots = max(-5.0, min(5.0, loc_angle_deg * 2.0))
@@ -263,23 +267,28 @@ def compute_vor_reading(
     obs_deg: float = 0.0,
 ) -> VorReading:
     """Compute realistic physical VOR radial, OBS CDI deflection, TO/FROM flag, and DME."""
-    d_m = distance_m(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg)
+    e_m, n_m = latlon_to_enu_m(lat_deg, lon_deg, vor.lat_deg, vor.lon_deg)
+    d_m = math.hypot(e_m, n_m)
     d_nm = d_m / M_PER_NM
     if d_nm > vor.range_nm:
-        return VorReading(valid=False)
+        return INVALID_VOR_READING
 
     # Approximate VHF line-of-sight horizon check (generous floor for ground test near station)
-    h_above_vor_ft = max(0.0, alt_msl_ft - vor.elevation_ft)
-    radio_horizon_nm = max(8.0, 1.23 * math.sqrt(h_above_vor_ft) + 12.0)
+    h_above_vor_ft = alt_msl_ft - vor.elevation_ft
+    if h_above_vor_ft < 0.0:
+        h_above_vor_ft = 0.0
+    radio_horizon_nm = 1.23 * math.sqrt(h_above_vor_ft) + 12.0
+    if radio_horizon_nm < 8.0:
+        radio_horizon_nm = 8.0
     if d_nm > radio_horizon_nm:
-        return VorReading(valid=False)
+        return INVALID_VOR_READING
 
-    true_brg_from = bearing_deg(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg)
-    radial_mag = wrap_360(true_brg_from - vor.mag_variation_deg)
-    brg_to_mag = wrap_360(radial_mag + 180.0)
+    true_brg_from = (math.degrees(math.atan2(e_m, n_m)) % 360.0) if d_m >= 1e-9 else 0.0
+    radial_mag = (true_brg_from - vor.mag_variation_deg) % 360.0
+    brg_to_mag = (radial_mag + 180.0) % 360.0
 
     to_diff = heading_diff_deg(brg_to_mag, obs_deg)
-    if abs(to_diff) <= 90.0:
+    if -90.0 <= to_diff <= 90.0:
         to_from = "TO"
         cdi_deg = to_diff
     else:
@@ -288,7 +297,11 @@ def compute_vor_reading(
         cdi_deg = heading_diff_deg(obs_deg, radial_mag)
 
     # +-10 deg full scale = +-5.0 dots
-    cdi_dots = max(-5.0, min(5.0, cdi_deg * 0.5))
+    cdi_dots = cdi_deg * 0.5
+    if cdi_dots < -5.0:
+        cdi_dots = -5.0
+    elif cdi_dots > 5.0:
+        cdi_dots = 5.0
 
     dh_m = (alt_msl_ft - vor.elevation_ft) * M_PER_FT
     dme_nm = (math.hypot(d_m, dh_m) / M_PER_NM) if vor.has_dme else 0.0
@@ -367,6 +380,50 @@ NORCAL_VORS: tuple[VorBeacon, ...] = (
         lon_deg=-120.269611,
         elevation_ft=8850.0,
         freq_mhz=113.20,
+        mag_variation_deg=13.0,
+        has_dme=True,
+        range_nm=80.0,
+    ),
+    VorBeacon(
+        ident="PYE",
+        name="Point Reyes VORTAC",
+        lat_deg=38.079750,
+        lon_deg=-122.867833,
+        elevation_ft=1340.0,
+        freq_mhz=113.70,
+        mag_variation_deg=13.0,
+        has_dme=True,
+        range_nm=80.0,
+    ),
+    VorBeacon(
+        ident="CCR",
+        name="Concord VOR-DME",
+        lat_deg=38.044917,
+        lon_deg=-122.045194,
+        elevation_ft=10.0,
+        freq_mhz=117.00,
+        mag_variation_deg=13.0,
+        has_dme=True,
+        range_nm=60.0,
+    ),
+    VorBeacon(
+        ident="SAC",
+        name="Sacramento VORTAC",
+        lat_deg=38.443667,
+        lon_deg=-121.551611,
+        elevation_ft=10.0,
+        freq_mhz=115.20,
+        mag_variation_deg=13.0,
+        has_dme=True,
+        range_nm=80.0,
+    ),
+    VorBeacon(
+        ident="FMG",
+        name="Mustang VORTAC (Reno)",
+        lat_deg=39.531278,
+        lon_deg=-119.656083,
+        elevation_ft=5949.0,
+        freq_mhz=117.90,
         mag_variation_deg=13.0,
         has_dme=True,
         range_nm=80.0,

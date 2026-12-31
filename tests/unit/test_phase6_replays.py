@@ -27,7 +27,7 @@ EXPECTED_REPLAY_IDS = {
     "efato_kpao_save",
     "imc_vacuum_out_ksjc_ils",
     "carb_ice_fouled_mag_runbook",
-    # New 11
+    # Phase 7 (11)
     "dead_stick_ksjc_runway",
     "pacific_water_ditching",
     "triple_fault_kmry_ils",
@@ -39,6 +39,9 @@ EXPECTED_REPLAY_IDS = {
     "deep_stall_and_inverted_recovery",
     "extreme_crosswind_15kt_kpao",
     "oil_loss_to_dead_stick_save",
+    # Phase 8 (2)
+    "sierra_crossing_kpvf_to_ktvl",
+    "tahoe_alpine_water_ditching",
 }
 
 LEGACY_4_REPLAY_IDS = {
@@ -90,10 +93,12 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
         assert all(times[i] <= times[i + 1] for i in range(len(times) - 1))
         assert arc.meta.duration_s == pytest.approx(times[-1], abs=0.05)
 
-        # Embedded static world must include all 7 NorCal airports & terrain grid
-        assert len(arc.world["airports"]) == 7
+        # Embedded static world must include all 23 NorCal airports, Dual-LOD terrain patches & 3D obstacles
+        assert len(arc.world["airports"]) == 23
         assert arc.world["terrain"] is not None
         assert arc.world["terrain"]["grid_size"] == 72
+        assert len(arc.world["terrain"].get("patches", [])) >= 2
+        assert len(arc.world.get("obstacles", [])) > 100
 
         # Highlights must be sorted and within replay duration
         hl_times = [h.sim_time_s for h in arc.meta.highlights]
@@ -206,6 +211,20 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert any(f.pilot.low_oil_pressure_inflight_detected for f in oil.frames)
     assert any(f.pilot.engine_failure_detected for f in oil.frames)
     assert oil.meta.outcome in ("DEAD_STICK_LANDING_SAFE", "EFATO_LANDING_SAFE")
+
+    # Phase 8 showcase replays: Sierra crossing & Lake Tahoe alpine water ditching
+    sierra = archives["sierra_crossing_kpvf_to_ktvl"]
+    assert sierra.meta.departure_icao == "KPVF" and sierra.meta.destination_icao == "KTVL"
+    assert sierra.meta.outcome == "FLIGHT_COMPLETE"
+    assert sierra.frames[-1].checkride.touchdowns[0].runway_end_id == "18"
+    assert sierra.frames[-1].checkride.shutdown_secured is True
+
+    tahoe = archives["tahoe_alpine_water_ditching"]
+    assert tahoe.meta.departure_icao == "KTVL"
+    assert tahoe.meta.outcome == "WATER_DITCHING_SAFE"
+    assert any(f.pilot.water_ditching_active for f in tahoe.frames)
+    assert tahoe.frames[-1].checkride.touchdowns[0].runway_end_id == "WATER_DITCHING"
+    assert tahoe.frames[-1].alt_msl_ft >= 6200.0
 
 
 def test_write_and_read_replay_gz_deterministic_and_plain_json_fallback(tmp_path: Path) -> None:

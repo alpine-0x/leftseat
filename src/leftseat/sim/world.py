@@ -17,6 +17,8 @@ from leftseat.core.geo import (
     wrap_360,
 )
 from leftseat.core.nav import (
+    INVALID_ILS_READING,
+    INVALID_VOR_READING,
     M_PER_NM,
     NORCAL_VORS,
     IlsApproach,
@@ -26,6 +28,7 @@ from leftseat.core.nav import (
     compute_ils_reading,
     compute_vor_reading,
 )
+from leftseat.core.obstacles import ObstacleCatalog, build_norcal_obstacles
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
 from leftseat.sim.truth import EnvironmentState
 
@@ -244,6 +247,7 @@ class WorldModel:
         visible_moisture: bool = False,
         airports: dict[str, Airport] | None = None,
         terrain: TerrainGrid | None = None,
+        obstacles: ObstacleCatalog | None = None,
         weather_cells: list[WeatherCell] | None = None,
         vors: tuple[VorBeacon, ...] = NORCAL_VORS,
         turbulence_intensity: float = 0.0,
@@ -253,6 +257,16 @@ class WorldModel:
         self.airports: dict[str, Airport] = dict(airports) if airports is not None else {self.airport.icao: self.airport}
         self.airports.setdefault(self.airport.icao, self.airport)
         self.terrain = terrain
+        if obstacles is not None:
+            self.obstacles = obstacles
+        elif terrain is not None and terrain.obstacle_catalog is not None:
+            self.obstacles = terrain.obstacle_catalog
+        elif terrain is not None:
+            self.obstacles = build_norcal_obstacles(self.airports, terrain)
+        else:
+            self.obstacles = ObstacleCatalog()
+        if self.terrain is not None and len(self.obstacles) > 0:
+            self.terrain.set_obstacle_catalog(self.obstacles)
         self.wind = wind or WindModel.calm()
         self.weather_cells: list[WeatherCell] = list(weather_cells) if weather_cells else []
         self.vors = tuple(vors)
@@ -272,8 +286,15 @@ class WorldModel:
         self._base_oat_sl_c = 15.0 + self._base_isa_delta_t_c
         self._base_dew_sl_c = dewpoint_c + 0.0005 * self.airport.elevation_ft
 
-        # Collect all published ILS beacons across registered airports for fast nav lookups
+        # Collect all published ILS & VOR beacons in O(1) 25 kHz frequency buckets
         self._ils_list: list[IlsApproach] = []
+        self._ils_by_chan: dict[int, list[IlsApproach]] = {}
+        self._vor_by_chan: dict[int, list[VorBeacon]] = {}
+        self._airport_coords: list[tuple[Airport, float, float]] = []
+        for vor in self.vors:
+            ch = int(round(vor.freq_mhz * 40.0))
+            for dc in (-1, 0, 1):
+                self._vor_by_chan.setdefault(ch + dc, []).append(vor)
         self._rebuild_ils_index()
 
         gust_peak = (self.wind.speed_kt + self.wind.gust_kt) if self.wind.gust_kt > 0.5 else 0.0
@@ -302,12 +323,18 @@ class WorldModel:
 
     def _rebuild_ils_index(self) -> None:
         self._ils_list = []
+        self._ils_by_chan = {}
+        self._airport_coords = [
+            (ap, ap.ref_lat_deg, ap.ref_lon_deg) for ap in self.airports.values()
+        ]
         for ap in self.airports.values():
             for rwy in ap.runways.values():
-                if rwy.end_a.ils is not None:
-                    self._ils_list.append(rwy.end_a.ils)
-                if rwy.end_b.ils is not None:
-                    self._ils_list.append(rwy.end_b.ils)
+                for ils in (rwy.end_a.ils, rwy.end_b.ils):
+                    if ils is not None:
+                        self._ils_list.append(ils)
+                        ch = int(round(ils.freq_mhz * 40.0))
+                        for dc in (-1, 0, 1):
+                            self._ils_by_chan.setdefault(ch + dc, []).append(ils)
 
     def add_airport(self, airport: Airport) -> None:
         self.airports[airport.icao] = airport
@@ -324,12 +351,19 @@ class WorldModel:
 
     def nearest_airport(self, lat_deg: float, lon_deg: float) -> Airport:
         """Return the registered `Airport` closest to `(lat_deg, lon_deg)`."""
-        if len(self.airports) == 1:
-            return self.airport
-        return min(
-            self.airports.values(),
-            key=lambda ap: distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg),
-        )
+        if len(self._airport_coords) == 1:
+            return self._airport_coords[0][0]
+        cos_lat = math.cos(lat_deg * (math.pi / 180.0))
+        best_ap = self.airport
+        best_d2 = float("inf")
+        for ap, alat, alon in self._airport_coords:
+            dlat = lat_deg - alat
+            dlon = (lon_deg - alon) * cos_lat
+            d2 = dlat * dlat + dlon * dlon
+            if d2 < best_d2:
+                best_d2 = d2
+                best_ap = ap
+        return best_ap
 
     def sample_env(
         self,
@@ -561,25 +595,36 @@ class WorldModel:
         obs_deg: float = 0.0,
     ) -> tuple[IlsReading, VorReading]:
         """Compute physical ILS and VOR/DME receiver outputs for tuned `nav_freq_mhz`."""
-        best_ils = IlsReading(valid=False)
-        best_ils_dist = float("inf")
-        for ils in self._ils_list:
-            if abs(nav_freq_mhz - ils.freq_mhz) <= 0.025:
-                rd = compute_ils_reading(ils, lat_deg, lon_deg, alt_msl_ft)
-                if rd.valid and rd.distance_nm < best_ils_dist:
-                    best_ils = rd
-                    best_ils_dist = rd.distance_nm
+        ch = int(round(nav_freq_mhz * 40.0))
 
-        best_vor = VorReading(valid=False)
-        best_vor_dist_m = float("inf")
-        for vor in self.vors:
-            if abs(nav_freq_mhz - vor.freq_mhz) <= 0.025:
-                rd = compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg=obs_deg)
-                if rd.valid:
-                    d_m = distance_m(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg)
-                    if d_m < best_vor_dist_m:
-                        best_vor = rd
-                        best_vor_dist_m = d_m
+        best_ils = INVALID_ILS_READING
+        ils_cands = self._ils_by_chan.get(ch)
+        if ils_cands:
+            best_ils_dist = float("inf")
+            for ils in ils_cands:
+                if abs(nav_freq_mhz - ils.freq_mhz) <= 0.025:
+                    rd = compute_ils_reading(ils, lat_deg, lon_deg, alt_msl_ft)
+                    if rd.valid and rd.distance_nm < best_ils_dist:
+                        best_ils = rd
+                        best_ils_dist = rd.distance_nm
+
+        best_vor = INVALID_VOR_READING
+        vor_cands = self._vor_by_chan.get(ch)
+        if vor_cands:
+            if len(vor_cands) == 1:
+                vor = vor_cands[0]
+                if abs(nav_freq_mhz - vor.freq_mhz) <= 0.025:
+                    best_vor = compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg=obs_deg)
+            else:
+                best_vor_dist_m = float("inf")
+                for vor in vor_cands:
+                    if abs(nav_freq_mhz - vor.freq_mhz) <= 0.025:
+                        rd = compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg=obs_deg)
+                        if rd.valid:
+                            d_m = distance_m(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg)
+                            if d_m < best_vor_dist_m:
+                                best_vor = rd
+                                best_vor_dist_m = d_m
 
         return best_ils, best_vor
 
@@ -595,14 +640,17 @@ class WorldModel:
         turbulence_intensity: float = 0.0,
         seed: int = 42,
     ) -> WorldModel:
-        """Construct the full 7-airport NorCal world with SRTM terrain & VOR/ILS beacons."""
+        """Construct the full 23-airport NorCal world with real SRTM DEM, 3D obstacles & VOR/ILS beacons."""
         airports = load_norcal_airports()
         primary = airports[primary_icao.upper()]
         terrain = load_norcal_terrain()
+        obstacles = build_norcal_obstacles(airports, terrain)
+        terrain.set_obstacle_catalog(obstacles)
         return cls(
             airport=primary,
             airports=airports,
             terrain=terrain,
+            obstacles=obstacles,
             wind=wind or WindModel.calm(),
             weather_cells=weather_cells,
             oat_c=oat_c,

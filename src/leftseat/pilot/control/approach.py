@@ -386,8 +386,8 @@ class ApproachAndLandingController:
                 n1=self._n1,
                 e2=self._e2,
                 n2=self._n2,
-                l1_period_s=25.0 if est.partial_panel_active else 17.0,
-                l1_damping=0.95 if est.partial_panel_active else 0.90,
+                l1_period_s=24.0 if est.partial_panel_active else 17.0,
+                l1_damping=1.10 if est.partial_panel_active else 0.90,
                 min_l1_m=170.0 if est.partial_panel_active else 115.0,
                 max_bank_deg=10.0 if est.partial_panel_active else 18.0,
             )
@@ -517,7 +517,7 @@ class ApproachAndLandingController:
             actuators.rudder = pp_rud
             return
         elif est.partial_panel_active:
-            pp_bank = max(-3.0, min(3.0, ff_bank_deg - 0.18 * cross_m - 0.45 * cross_vel_mps))
+            pp_bank = max(-3.5, min(3.5, ff_bank_deg - 0.24 * cross_m - 0.70 * cross_vel_mps))
             pp_rud = max(-0.35, min(0.35, 0.06 * crab_err_deg - 0.065 * est.yaw_rate_dps))
             self.lateral.apply_bank_and_yaw(
                 est=est,
@@ -574,14 +574,25 @@ class ApproachAndLandingController:
             thr_frac = max(0.0, min(1.0, (h_ft - 5.0) / 15.0))
             actuators.throttle = min(self._flare_thr_start, 0.22) * thr_frac
 
-        # Smooth exponential sink-rate target: -350 fpm at 20 ft -> -110..-195 fpm at wheel contact
-        # (firmer touchdown without floating at 3 ft AGL in strong crosswinds prevents weathervaning)
+        # Smooth exponential sink-rate target: -350 fpm at 20 ft -> -110..-170 fpm at wheel contact
+        # (firmer touchdown without floating in strong crosswinds, while keeping generous margin
+        # below the 250 fpm hard-landing threshold under gusty wind shear and radalt filter lag)
+        no_flap_mode = (
+            est.flaps_inoperable or (est.bus_voltage_v < 16.0 and not est.avionics_powered)
+        ) and est.flaps_deg < 5.0
+        if no_flap_mode:
+            self._no_flap_landing = True
+
         xw_excess_kt = max(0.0, w_cross_kt - 8.0)
-        td_vs_fpm = (
-            (125.0 if est.partial_panel_active else (190.0 + min(25.0, 4.0 * xw_excess_kt)))
-            if w_cross_kt > 9.0
-            else 110.0
-        )
+        if w_cross_kt > 9.0:
+            if est.partial_panel_active:
+                td_vs_fpm = 125.0
+            elif no_flap_mode:
+                td_vs_fpm = 190.0 + min(25.0, 4.0 * xw_excess_kt)
+            else:
+                td_vs_fpm = 140.0 + min(15.0, 2.0 * xw_excess_kt)
+        else:
+            td_vs_fpm = 110.0
         vs_target_fpm = -(td_vs_fpm + (350.0 - td_vs_fpm) * (h_ft / self.FLARE_START_AGL_FT))
         vs_meas_fpm = est.flare_vs_fpm if est.radar_alt_valid else est.vsi_fpm
         vs_err_fpm = vs_target_fpm - vs_meas_fpm
@@ -590,24 +601,22 @@ class ApproachAndLandingController:
         # at 20 ft to nominal C172P touchdown attitude at wheel contact (immune to entry pitch gusts).
         progress = max(0.0, min(1.0, 1.0 - h_ft / self.FLARE_START_AGL_FT))
         alpha_ff = progress**1.25
-        no_flap_mode = (
-            est.flaps_inoperable or (est.bus_voltage_v < 16.0 and not est.avionics_powered)
-        ) and est.flaps_deg < 5.0
-        if no_flap_mode:
-            self._no_flap_landing = True
         td_pitch_ff = (
             2.8
             if no_flap_mode
-            else ((1.8 if w_cross_kt > 9.5 else (3.8 if est.flaps_deg > 22.0 else 4.2)) - min(0.6, 0.10 * xw_excess_kt))
+            else ((2.3 if w_cross_kt > 9.5 else (3.8 if est.flaps_deg > 22.0 else 4.2)) - min(0.35, 0.05 * xw_excess_kt))
         )
         pitch_ff = (1.0 - alpha_ff) * self._flare_pitch_cmd + alpha_ff * td_pitch_ff
 
-        # Critically-damped outer sink-rate trim (bounded negative to prevent gust nose-down windup)
-        self._flare_vs_int = max(-0.5, min(3.5, self._flare_vs_int + (0.0085 * vs_err_fpm) * dt))
-        kp_term = max(-1.6, min(3.2, 0.010 * vs_err_fpm))
+        # Critically-damped outer sink-rate trim (bounded negative to prevent gust nose-down windup;
+        # stronger positive arrest gain when sinking faster than target in gusty crosswinds)
+        ki_vs = 0.0085 if no_flap_mode else 0.0095
+        self._flare_vs_int = max(-0.5, min(3.8 if not no_flap_mode else 3.5, self._flare_vs_int + (ki_vs * vs_err_fpm) * dt))
+        kp_gain = 0.014 if (vs_err_fpm > 0.0 and w_cross_kt > 9.0 and not no_flap_mode) else 0.010
+        kp_term = max(-1.6, min(3.8 if not no_flap_mode else 3.2, kp_gain * vs_err_fpm))
 
-        min_flare_pitch = max(-1.0, (2.2 - min(0.8, 0.14 * xw_excess_kt)) - 0.16 * h_ft)
-        max_flare_pitch = (6.8 if no_flap_mode else (4.2 if w_cross_kt > 9.5 else 8.4)) if not est.stall_warning else 4.5
+        min_flare_pitch = max(-1.0, (2.2 - min(0.8 if no_flap_mode else 0.5, (0.14 if no_flap_mode else 0.08) * xw_excess_kt)) - 0.16 * h_ft)
+        max_flare_pitch = (6.8 if no_flap_mode else (5.8 if w_cross_kt > 9.5 else 8.4)) if not est.stall_warning else 4.5
         pitch_cmd = max(min_flare_pitch, min(max_flare_pitch, pitch_ff + self._flare_vs_int + kp_term))
 
         # Inner pitch PI+D loop eliminates steady-state droop as airspeed bleeds at idle power
