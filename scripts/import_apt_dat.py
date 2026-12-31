@@ -1186,6 +1186,474 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_tvl.id: rwy_tvl},
     )
 
+    # 8. KSFO — San Francisco International Airport (Class B, parallel 28L/10R & 28R/10L, ILS 28L/28R)
+    rwy_sfo_l = _build_runway_from_center(
+        37.6188, -122.3754, 13.0, 13.0, "28L", "10R", 11381.0, 200.0, 298.0,
+        surface="ASPHALT", ils_a=("ISFO", 109.55),
+    )
+    rwy_sfo_r = _build_runway_from_center(
+        37.6188, -122.3754, 13.0, 13.0, "28R", "10L", 11870.0, 200.0, 298.0,
+        surface="ASPHALT", cross_offset_m=228.0, ils_a=("IGWQ", 111.70),
+    )
+    nodes_sfo, edges_sfo = _synthesize_parallel_taxi_graph(37.6188, -122.3754, rwy_sfo_l, ramp_side=-1.0)
+    _attach_secondary_parallel_runway(nodes_sfo, edges_sfo, rwy_sfo_l, rwy_sfo_r, ramp_side=-1.0)
+    airports["KSFO"] = Airport(
+        icao="KSFO",
+        name="San Francisco International Airport",
+        ref_lat_deg=37.6188,
+        ref_lon_deg=-122.3754,
+        elevation_ft=13.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="B",
+            atis_mhz=118.85,
+            ground_mhz=121.80,
+            tower_mhz=120.50,
+            ctaf_mhz=120.50,
+            approach_mhz=135.10,
+        ),
+        nodes=nodes_sfo,
+        edges=edges_sfo,
+        runways={rwy_sfo_l.id: rwy_sfo_l, rwy_sfo_r.id: rwy_sfo_r},
+    )
+
+    # 9. KRHV — Reid-Hillview of Santa Clara County (Class D parallel 31R/13L & 31L/13R)
+    rwy_rhv_r = _build_runway_from_center(
+        37.3329, -121.8198, 135.0, 13.0, "31R", "13L", 3100.0, 75.0, 324.0,
+        surface="ASPHALT",
+    )
+    rwy_rhv_l = _build_runway_from_center(
+        37.3329, -121.8198, 135.0, 13.0, "31L", "13R", 3099.0, 75.0, 324.0,
+        surface="ASPHALT", cross_offset_m=-155.0,
+    )
+    nodes_rhv, edges_rhv = _synthesize_parallel_taxi_graph(37.3329, -121.8198, rwy_rhv_r, ramp_side=1.0)
+    _attach_secondary_parallel_runway(nodes_rhv, edges_rhv, rwy_rhv_r, rwy_rhv_l, ramp_side=1.0)
+    airports["KRHV"] = Airport(
+        icao="KRHV",
+        name="Reid-Hillview Airport of Santa Clara County",
+        ref_lat_deg=37.3329,
+        ref_lon_deg=-121.8198,
+        elevation_ft=135.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=125.20,
+            ground_mhz=121.65,
+            tower_mhz=119.80,
+            ctaf_mhz=119.80,
+            approach_mhz=120.10,
+        ),
+        nodes=nodes_rhv,
+        edges=edges_rhv,
+        runways={rwy_rhv_r.id: rwy_rhv_r, rwy_rhv_l.id: rwy_rhv_l},
+    )
+
+    # 10. KWVI — Watsonville Municipal Airport (Monterey Bay CTAF 20/02)
+    rwy_wvi = _build_runway_from_center(
+        36.9357, -121.7896, 163.0, 13.0, "20", "02", 4501.0, 149.0, 212.0,
+        surface="ASPHALT",
+    )
+    nodes_wvi, edges_wvi = _synthesize_parallel_taxi_graph(36.9357, -121.7896, rwy_wvi, ramp_side=-1.0)
+    airports["KWVI"] = Airport(
+        icao="KWVI",
+        name="Watsonville Municipal Airport",
+        ref_lat_deg=36.9357,
+        ref_lon_deg=-121.7896,
+        elevation_ft=163.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=132.275,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=122.80,
+            approach_mhz=127.15,
+        ),
+        nodes=nodes_wvi,
+        edges=edges_wvi,
+        runways={rwy_wvi.id: rwy_wvi},
+    )
+
+    # 11. KOAK — Metropolitan Oakland International (Class C Metro, 30/12 & 28R/10L, ILS 30/28R)
+    rwy_oak_30 = _build_runway_from_center(
+        37.7213, -122.2207, 9.0, 13.0, "30", "12", 10520.0, 150.0, 309.0,
+        surface="ASPHALT", ils_a=("IOAK", 109.90),
+    )
+    rwy_oak_28r = _build_runway_from_center(
+        37.7213, -122.2207, 9.0, 13.0, "28R", "10L", 6213.0, 150.0, 309.0,
+        surface="ASPHALT", cross_offset_m=260.0, ils_a=("INB", 111.90),
+    )
+    nodes_oak, edges_oak = _synthesize_parallel_taxi_graph(37.7213, -122.2207, rwy_oak_30, ramp_side=-1.0)
+    _attach_secondary_parallel_runway(nodes_oak, edges_oak, rwy_oak_30, rwy_oak_28r, ramp_side=-1.0)
+    airports["KOAK"] = Airport(
+        icao="KOAK",
+        name="Metropolitan Oakland International Airport",
+        ref_lat_deg=37.7213,
+        ref_lon_deg=-122.2207,
+        elevation_ft=9.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="C",
+            atis_mhz=133.775,
+            ground_mhz=121.90,
+            tower_mhz=127.20,
+            ctaf_mhz=127.20,
+            approach_mhz=125.35,
+        ),
+        nodes=nodes_oak,
+        edges=edges_oak,
+        runways={rwy_oak_30.id: rwy_oak_30, rwy_oak_28r.id: rwy_oak_28r},
+    )
+
+    # 12. KHWD — Hayward Executive Airport (East Bay Class D 28L/10R)
+    rwy_hwd = _build_runway_from_center(
+        37.6592, -122.1217, 52.0, 13.0, "28L", "10R", 5694.0, 150.0, 296.0,
+        surface="ASPHALT",
+    )
+    nodes_hwd, edges_hwd = _synthesize_parallel_taxi_graph(37.6592, -122.1217, rwy_hwd, ramp_side=1.0)
+    airports["KHWD"] = Airport(
+        icao="KHWD",
+        name="Hayward Executive Airport",
+        ref_lat_deg=37.6592,
+        ref_lon_deg=-122.1217,
+        elevation_ft=52.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=126.70,
+            ground_mhz=121.40,
+            tower_mhz=120.20,
+            ctaf_mhz=120.20,
+            approach_mhz=125.35,
+        ),
+        nodes=nodes_hwd,
+        edges=edges_hwd,
+        runways={rwy_hwd.id: rwy_hwd},
+    )
+
+    # 13. KCCR — Buchanan Field / Concord (East Bay Class D 19R/01L)
+    rwy_ccr = _build_runway_from_center(
+        37.9897, -122.0569, 26.0, 13.0, "19R", "01L", 5001.0, 150.0, 205.0,
+        surface="ASPHALT",
+    )
+    nodes_ccr, edges_ccr = _synthesize_parallel_taxi_graph(37.9897, -122.0569, rwy_ccr, ramp_side=1.0)
+    airports["KCCR"] = Airport(
+        icao="KCCR",
+        name="Buchanan Field Airport (Concord)",
+        ref_lat_deg=37.9897,
+        ref_lon_deg=-122.0569,
+        elevation_ft=26.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=124.70,
+            ground_mhz=121.90,
+            tower_mhz=119.70,
+            ctaf_mhz=119.70,
+            approach_mhz=119.90,
+        ),
+        nodes=nodes_ccr,
+        edges=edges_ccr,
+        runways={rwy_ccr.id: rwy_ccr},
+    )
+
+    # 14. KDVO — Gnoss Field / Marin County (North Bay CTAF 31/13)
+    rwy_dvo = _build_runway_from_center(
+        38.1436, -122.5567, 2.0, 13.0, "31", "13", 3300.0, 75.0, 325.0,
+        surface="ASPHALT",
+    )
+    nodes_dvo, edges_dvo = _synthesize_parallel_taxi_graph(38.1436, -122.5567, rwy_dvo, ramp_side=1.0)
+    airports["KDVO"] = Airport(
+        icao="KDVO",
+        name="Gnoss Field Airport (Marin County)",
+        ref_lat_deg=38.1436,
+        ref_lon_deg=-122.5567,
+        elevation_ft=2.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=119.675,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=123.075,
+            approach_mhz=127.80,
+        ),
+        nodes=nodes_dvo,
+        edges=edges_dvo,
+        runways={rwy_dvo.id: rwy_dvo},
+    )
+
+    # 15. KAPC — Napa County Airport (Wine Country Class D 19R/01L)
+    rwy_apc = _build_runway_from_center(
+        38.2132, -122.2807, 36.0, 13.0, "19R", "01L", 5930.0, 150.0, 196.0,
+        surface="CONCRETE",
+    )
+    nodes_apc, edges_apc = _synthesize_parallel_taxi_graph(38.2132, -122.2807, rwy_apc, ramp_side=-1.0)
+    airports["KAPC"] = Airport(
+        icao="KAPC",
+        name="Napa County Airport",
+        ref_lat_deg=38.2132,
+        ref_lon_deg=-122.2807,
+        elevation_ft=36.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=124.25,
+            ground_mhz=121.70,
+            tower_mhz=118.70,
+            ctaf_mhz=118.70,
+            approach_mhz=127.80,
+        ),
+        nodes=nodes_apc,
+        edges=edges_apc,
+        runways={rwy_apc.id: rwy_apc},
+    )
+
+    # 16. KSTS — Charles M. Schulz-Sonoma County / Santa Rosa (Class D, ILS 32)
+    rwy_sts = _build_runway_from_center(
+        38.5090, -122.8129, 129.0, 13.0, "32", "14", 6000.0, 150.0, 336.0,
+        surface="ASPHALT", ils_a=("ISTS", 109.30),
+    )
+    nodes_sts, edges_sts = _synthesize_parallel_taxi_graph(38.5090, -122.8129, rwy_sts, ramp_side=1.0)
+    airports["KSTS"] = Airport(
+        icao="KSTS",
+        name="Charles M. Schulz-Sonoma County Airport",
+        ref_lat_deg=38.5090,
+        ref_lon_deg=-122.8129,
+        elevation_ft=129.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=120.55,
+            ground_mhz=121.90,
+            tower_mhz=118.50,
+            ctaf_mhz=118.50,
+            approach_mhz=127.80,
+        ),
+        nodes=nodes_sts,
+        edges=edges_sts,
+        runways={rwy_sts.id: rwy_sts},
+    )
+
+    # 17. KSAC — Sacramento Executive Airport (Central Valley Class D, ILS 20)
+    rwy_sac = _build_runway_from_center(
+        38.5125, -121.4935, 24.0, 13.0, "20", "02", 5503.0, 150.0, 212.0,
+        surface="ASPHALT", ils_a=("ISAC", 110.30),
+    )
+    nodes_sac, edges_sac = _synthesize_parallel_taxi_graph(38.5125, -121.4935, rwy_sac, ramp_side=-1.0)
+    airports["KSAC"] = Airport(
+        icao="KSAC",
+        name="Sacramento Executive Airport",
+        ref_lat_deg=38.5125,
+        ref_lon_deg=-121.4935,
+        elevation_ft=24.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=125.25,
+            ground_mhz=121.70,
+            tower_mhz=119.50,
+            ctaf_mhz=119.50,
+            approach_mhz=125.40,
+        ),
+        nodes=nodes_sac,
+        edges=edges_sac,
+        runways={rwy_sac.id: rwy_sac},
+    )
+
+    # 18. KSCK — Stockton Metropolitan Airport (Central Valley Class D, ILS 29R)
+    rwy_sck = _build_runway_from_center(
+        37.8942, -121.2383, 33.0, 13.0, "29R", "11L", 10649.0, 150.0, 306.0,
+        surface="ASPHALT", ils_a=("ISCK", 109.10),
+    )
+    nodes_sck, edges_sck = _synthesize_parallel_taxi_graph(37.8942, -121.2383, rwy_sck, ramp_side=-1.0)
+    airports["KSCK"] = Airport(
+        icao="KSCK",
+        name="Stockton Metropolitan Airport",
+        ref_lat_deg=37.8942,
+        ref_lon_deg=-121.2383,
+        elevation_ft=33.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=118.25,
+            ground_mhz=121.90,
+            tower_mhz=120.30,
+            ctaf_mhz=120.30,
+            approach_mhz=125.10,
+        ),
+        nodes=nodes_sck,
+        edges=edges_sck,
+        runways={rwy_sck.id: rwy_sck},
+    )
+
+    # 19. KMOD — Modesto City-County Airport (Central Valley Class D, ILS 28R)
+    rwy_mod = _build_runway_from_center(
+        37.6258, -120.9544, 99.0, 13.0, "28R", "10L", 5911.0, 150.0, 296.0,
+        surface="ASPHALT", ils_a=("IMOD", 111.90),
+    )
+    nodes_mod, edges_mod = _synthesize_parallel_taxi_graph(37.6258, -120.9544, rwy_mod, ramp_side=1.0)
+    airports["KMOD"] = Airport(
+        icao="KMOD",
+        name="Modesto City-County Airport",
+        ref_lat_deg=37.6258,
+        ref_lon_deg=-120.9544,
+        elevation_ft=99.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=127.70,
+            ground_mhz=121.70,
+            tower_mhz=125.30,
+            ctaf_mhz=125.30,
+            approach_mhz=125.10,
+        ),
+        nodes=nodes_mod,
+        edges=edges_mod,
+        runways={rwy_mod.id: rwy_mod},
+    )
+
+    # 20. KPVF — Placerville Airport (Sierra Foothill Mesa 2,585 ft CTAF 23/05)
+    rwy_pvf = _build_runway_from_center(
+        38.7242, -120.7533, 2585.0, 13.0, "23", "05", 3910.0, 75.0, 244.0,
+        surface="ASPHALT",
+    )
+    nodes_pvf, edges_pvf = _synthesize_parallel_taxi_graph(38.7242, -120.7533, rwy_pvf, ramp_side=1.0)
+    airports["KPVF"] = Airport(
+        icao="KPVF",
+        name="Placerville Airport",
+        ref_lat_deg=38.7242,
+        ref_lon_deg=-120.7533,
+        elevation_ft=2585.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=120.025,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=122.80,
+            approach_mhz=127.40,
+        ),
+        nodes=nodes_pvf,
+        edges=edges_pvf,
+        runways={rwy_pvf.id: rwy_pvf},
+    )
+
+    # 21. KGOO — Nevada County Airport / Grass Valley (Sierra Foothills 3,152 ft CTAF 25/07)
+    rwy_goo = _build_runway_from_center(
+        39.2240, -121.0031, 3152.0, 13.0, "25", "07", 4351.0, 75.0, 264.0,
+        surface="ASPHALT",
+    )
+    nodes_goo, edges_goo = _synthesize_parallel_taxi_graph(39.2240, -121.0031, rwy_goo, ramp_side=-1.0)
+    airports["KGOO"] = Airport(
+        icao="KGOO",
+        name="Nevada County Airport (Grass Valley)",
+        ref_lat_deg=39.2240,
+        ref_lon_deg=-121.0031,
+        elevation_ft=3152.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=False,
+            airspace_class="G",
+            atis_mhz=118.575,
+            ground_mhz=None,
+            tower_mhz=None,
+            ctaf_mhz=122.70,
+            approach_mhz=125.40,
+        ),
+        nodes=nodes_goo,
+        edges=edges_goo,
+        runways={rwy_goo.id: rwy_goo},
+    )
+
+    # 22. KTRK — Truckee-Tahoe Airport (High-Sierra 5,904 ft Class D 29/11)
+    rwy_trk = _build_runway_from_center(
+        39.3201, -120.1396, 5904.0, 13.0, "29", "11", 7001.0, 100.0, 303.0,
+        surface="ASPHALT",
+    )
+    nodes_trk, edges_trk = _synthesize_parallel_taxi_graph(39.3201, -120.1396, rwy_trk, ramp_side=-1.0)
+    airports["KTRK"] = Airport(
+        icao="KTRK",
+        name="Truckee-Tahoe Airport",
+        ref_lat_deg=39.3201,
+        ref_lon_deg=-120.1396,
+        elevation_ft=5904.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="D",
+            atis_mhz=118.00,
+            ground_mhz=121.90,
+            tower_mhz=120.575,
+            ctaf_mhz=120.575,
+            approach_mhz=127.95,
+        ),
+        nodes=nodes_trk,
+        edges=edges_trk,
+        runways={rwy_trk.id: rwy_trk},
+    )
+
+    # 23. KRNO — Reno-Tahoe International Airport (High-Desert Class C 4,415 ft, parallel 17R/35L & 17L/35R, ILS 17R)
+    rwy_rno_r = _build_runway_from_center(
+        39.4991, -119.7681, 4415.0, 13.0, "17R", "35L", 11001.0, 150.0, 180.0,
+        surface="CONCRETE", ils_a=("IRNO", 110.90),
+    )
+    rwy_rno_l = _build_runway_from_center(
+        39.4991, -119.7681, 4415.0, 13.0, "17L", "35R", 9000.0, 150.0, 180.0,
+        surface="CONCRETE", cross_offset_m=-220.0,
+    )
+    nodes_rno, edges_rno = _synthesize_parallel_taxi_graph(39.4991, -119.7681, rwy_rno_r, ramp_side=1.0)
+    _attach_secondary_parallel_runway(nodes_rno, edges_rno, rwy_rno_r, rwy_rno_l, ramp_side=1.0)
+    airports["KRNO"] = Airport(
+        icao="KRNO",
+        name="Reno-Tahoe International Airport",
+        ref_lat_deg=39.4991,
+        ref_lon_deg=-119.7681,
+        elevation_ft=4415.0,
+        mag_variation_deg=13.0,
+        pattern_altitude_agl_ft=1000.0,
+        frequencies=AirportFrequencies(
+            towered=True,
+            airspace_class="C",
+            atis_mhz=135.80,
+            ground_mhz=121.90,
+            tower_mhz=118.70,
+            ctaf_mhz=118.70,
+            approach_mhz=119.20,
+        ),
+        nodes=nodes_rno,
+        edges=edges_rno,
+        runways={rwy_rno_r.id: rwy_rno_r, rwy_rno_l.id: rwy_rno_l},
+    )
+
     return airports
 
 
@@ -1193,7 +1661,7 @@ def export_norcal_dataset(
     airports_dir: Path | None = None,
     terrain_dir: Path | None = None,
 ) -> dict[str, Airport]:
-    """Generate, validate, and write all 7 NorCal airports + SRTM terrain & emergency fields."""
+    """Generate, validate, and write all 23 NorCal airports + preserve/build SRTM terrain."""
     ap_dir = airports_dir or (REPO_ROOT / "data" / "airports")
     tr_dir = terrain_dir or (REPO_ROOT / "data" / "terrain")
     ap_dir.mkdir(parents=True, exist_ok=True)
@@ -1206,15 +1674,30 @@ def export_norcal_dataset(
             raise RuntimeError(f"Validation failed for {code}:\n" + "\n".join(errs))
         (ap_dir / f"{code}.json").write_text(ap.to_json(indent=2) + "\n", encoding="utf-8")
 
-    pads = [(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft) for ap in airports.values()]
-    terrain = build_norcal_terrain_grid(airport_flattening=pads)
-    terrain.save(tr_dir / "norcal_srtm.npz", tr_dir / "emergency_fields.json")
+    npz_path = tr_dir / "norcal_srtm.npz"
+    fields_path = tr_dir / "emergency_fields.json"
+    # Preserve high-resolution real SRTM DEM built by `scripts/build_norcal_dem.py`
+    preserve_real_dem = False
+    if npz_path.exists():
+        try:
+            from leftseat.core.terrain import TerrainGrid
+
+            existing = TerrainGrid.load(npz_path, fields_path)
+            if existing.elev_ft_grid.shape == (901, 951) and existing.water_mask is not None:
+                preserve_real_dem = True
+        except Exception:
+            preserve_real_dem = False
+
+    if not preserve_real_dem:
+        pads = [(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft) for ap in airports.values()]
+        terrain = build_norcal_terrain_grid(airport_flattening=pads)
+        terrain.save(npz_path, fields_path)
     return airports
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LeftSeat FAA / X-Plane apt.dat airport importer")
-    parser.add_argument("--build-norcal", action="store_true", help="Build & validate all 7 NorCal airports + terrain")
+    parser.add_argument("--build-norcal", action="store_true", help="Build & validate all 23 NorCal airports + terrain")
     parser.add_argument("--apt-dat", type=Path, help="Path to X-Plane apt.dat file")
     parser.add_argument("--nav-dat", type=Path, help="Optional path to X-Plane earth_nav.dat file")
     parser.add_argument("--icao", type=str, help="ICAO code to import from apt.dat")
@@ -1233,8 +1716,9 @@ def main(argv: list[str] | None = None) -> int:
                 if t.ils is not None
             ]
             print(
-                f"  {code}: elev={ap.elevation_ft:.0f}ft, towered={ap.frequencies.towered}, "
-                f"rwys={list(ap.runways.keys())}, nodes={len(ap.nodes)}, ils={ils_ids or 'none'}"
+                f"  {code}: elev={ap.elevation_ft:.0f}ft, class={ap.frequencies.airspace_class}, "
+                f"towered={ap.frequencies.towered}, rwys={list(ap.runways.keys())}, "
+                f"nodes={len(ap.nodes)}, ils={ils_ids or 'none'}"
             )
         return 0
 

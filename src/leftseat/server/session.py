@@ -484,6 +484,112 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         timed_trigger={"type": "sim_time_s", "value": 3.0, "chaos": "fail_oil_pump"},
         emergency_mode=True,
     ),
+    # Phase 8: Expanded Theater, Real DEM, Alpine Lake Ditching & 3D Obstacle Scenarios
+    "ksfo_to_ktvl_sierra_xc": ScenarioSpec(
+        id="ksfo_to_ktvl_sierra_xc",
+        name="San Francisco (KSFO) → Lake Tahoe (KTVL) Sierra Crossing",
+        description="Airborne Sierra Nevada cross-country from San Francisco Class B across the Central Valley and Desolation Crest into Lake Tahoe (6,268 ft MSL).",
+        departure_icao="KSFO",
+        destination_icao="KTVL",
+        departure_runway="28R",
+        destination_runway="18",
+        start_airborne=True,
+        cruise_alt_msl_ft=10500.0,
+        crosswind_kt=6.0,
+        gust_kt=2.0,
+        oat_c=16.0,
+        spawn_pattern_traffic=True,
+        seed=801,
+        category="Sierra / Theater",
+        airborne_preset={
+            "lat_deg": 37.72,
+            "lon_deg": -122.15,
+            "alt_msl_ft": 9500.0,
+            "ias_kt": 92.0,
+            "heading_true_deg": 55.0,
+        },
+    ),
+    "ktvl_tahoe_offshore_ditch": ScenarioSpec(
+        id="ktvl_tahoe_offshore_ditch",
+        name="Lake Tahoe (6,225 ft MSL) Alpine Water Ditching",
+        description="Engine seizure offshore over Lake Tahoe at 7,600 ft MSL beyond shore glide range; executes high-altitude alpine lake water ditching using real DEM water mask.",
+        departure_icao="KTVL",
+        destination_icao="KTVL",
+        departure_runway="36",
+        destination_runway="36",
+        start_airborne=True,
+        cruise_alt_msl_ft=7600.0,
+        crosswind_kt=8.0,
+        gust_kt=2.0,
+        oat_c=12.0,
+        spawn_pattern_traffic=False,
+        seed=802,
+        category="Emergency",
+        initial_faults={"engine_seized": True},
+        airborne_preset={
+            "lat_deg": 39.09,
+            "lon_deg": -120.04,
+            "alt_msl_ft": 7600.0,
+            "ias_kt": 80.0,
+            "heading_true_deg": 10.0,
+            "throttle": 0.0,
+        },
+        emergency_mode=True,
+    ),
+    "ridge_shadow_efato_kgoo": ScenarioSpec(
+        id="ridge_shadow_efato_kgoo",
+        name="Sierra Ridge-Shadowed Glide Solver (KGOO Grass Valley)",
+        description="Engine seizure near Grass Valley (KGOO 3,152 ft) foothills demonstrating ray-marched 3D mountain ridge occlusion in the 36-azimuth glide footprint solver.",
+        departure_icao="KGOO",
+        destination_icao="KGOO",
+        departure_runway="25",
+        destination_runway="25",
+        start_airborne=True,
+        cruise_alt_msl_ft=4600.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=18.0,
+        spawn_pattern_traffic=False,
+        seed=803,
+        category="Mountain / High-DA",
+        airborne_preset={
+            "airport": "KGOO",
+            "runway": "25",
+            "along_m": -4200.0,
+            "cross_m": 250.0,
+            "alt_msl_ft": 4600.0,
+            "ias_kt": 86.0,
+        },
+        timed_trigger={"type": "sim_time_s", "value": 3.0, "chaos": "kill_engine"},
+        emergency_mode=True,
+    ),
+    "ksjc_downtown_skyline_ils": ScenarioSpec(
+        id="ksjc_downtown_skyline_ils",
+        name="San Jose ILS 30L Over Downtown Skyline & Obstacle Audit",
+        description="Stabilized ILS 30L approach over Downtown San Jose's 295 ft skyline corridor with live 3D obstacle clearance & CheckrideExaminer collision auditing.",
+        departure_icao="KSJC",
+        destination_icao="KSJC",
+        departure_runway="30L",
+        destination_runway="30L",
+        start_airborne=True,
+        force_ils_approach=True,
+        cruise_alt_msl_ft=2500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=804,
+        category="IMC / Partial-Panel",
+        weather_profile="san_jose_imc",
+        airborne_preset={
+            "airport": "KSJC",
+            "runway": "30L",
+            "along_m": -12500.0,
+            "cross_m": 200.0,
+            "alt_msl_ft": 2400.0,
+            "ias_kt": 88.0,
+        },
+    ),
 }
 
 
@@ -842,12 +948,60 @@ def build_telemetry_frame(
     )
 
 
+def _sample_terrain_patch(
+    tg: Any,
+    patch_id: str,
+    lod: str,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    n_lat: int,
+    n_lon: int,
+) -> dict[str, Any]:
+    """Sample a compact integer-foot georeferenced DEM patch + binary-string water mask."""
+    la0 = max(tg.lat_min_deg, min(tg.lat_max_deg, lat_min))
+    la1 = max(tg.lat_min_deg, min(tg.lat_max_deg, lat_max))
+    lo0 = max(tg.lon_min_deg, min(tg.lon_max_deg, lon_min))
+    lo1 = max(tg.lon_min_deg, min(tg.lon_max_deg, lon_max))
+
+    lats = np.linspace(la0, la1, n_lat)
+    lons = np.linspace(lo0, lo1, n_lon)
+    LON, LAT = np.meshgrid(lons, lats)
+    z_grid = np.rint(tg._elevation_ft_vec(LAT, LON)).astype(np.int32)
+    elev_rows: list[list[int]] = z_grid.tolist()
+
+    water_rows: list[str] = []
+    if tg.water_mask is not None:
+        u = np.clip(np.rint((lats - tg.lat_min_deg) / tg._dlat).astype(np.int32), 0, tg.n_lat - 1)
+        v = np.clip(np.rint((lons - tg.lon_min_deg) / tg._dlon).astype(np.int32), 0, tg.n_lon - 1)
+        wm = tg.water_mask[np.ix_(u, v)]
+        for row_idx in range(n_lat):
+            water_rows.append("".join("1" if wm[row_idx, col_idx] else "0" for col_idx in range(n_lon)))
+    else:
+        for row_idx in range(n_lat):
+            water_rows.append("".join("1" if z_grid[row_idx, col_idx] <= 0 else "0" for col_idx in range(n_lon)))
+
+    return {
+        "id": patch_id,
+        "lod": lod,
+        "lat_min_deg": round(float(la0), 5),
+        "lat_max_deg": round(float(la1), 5),
+        "lon_min_deg": round(float(lo0), 5),
+        "lon_max_deg": round(float(lo1), 5),
+        "n_lat": n_lat,
+        "n_lon": n_lon,
+        "elev_ft": elev_rows,
+        "water_mask_rows": water_rows,
+    }
+
+
 def build_world_data(
     world: WorldModel,
     flight_plan: Any,
     scenario_id: str,
 ) -> dict[str, Any]:
-    """Serialize static NorCal terrain mesh, 7 airports, emergency fields, and active flight plan."""
+    """Serialize Dual-LOD real DEM terrain patches, 23 airports, 3D obstacles & flight plan."""
     ref_ap = world.airport
     ref_lat = ref_ap.ref_lat_deg
     ref_lon = ref_ap.ref_lon_deg
@@ -867,6 +1021,68 @@ def build_world_data(
                 z_ft = tg.elevation_ft(lat, lon)
                 row.append(round(float(z_ft), 1))
             elev_rows.append(row)
+
+        # Dual-LOD georeferenced terrain patches:
+        # 1. Full-theater regional mesh (136 x 128) covering 36.2-39.8N, 123.3-119.5W
+        patches: list[dict[str, Any]] = [
+            _sample_terrain_patch(
+                tg,
+                patch_id="regional_norcal",
+                lod="regional",
+                lat_min=tg.lat_min_deg,
+                lat_max=tg.lat_max_deg,
+                lon_min=tg.lon_min_deg,
+                lon_max=tg.lon_max_deg,
+                n_lat=136,
+                n_lon=128,
+            )
+        ]
+
+        # 2. High-resolution (~350 m) 88 x 88 local terminal & pass patches
+        dep_ap = flight_plan.departure
+        dst_ap = flight_plan.destination
+        local_centers: list[tuple[str, float, float]] = [
+            (f"local_{dep_ap.icao.lower()}", dep_ap.ref_lat_deg, dep_ap.ref_lon_deg)
+        ]
+        route_dist_m = distance_m(
+            dep_ap.ref_lat_deg, dep_ap.ref_lon_deg, dst_ap.ref_lat_deg, dst_ap.ref_lon_deg
+        )
+        if route_dist_m > 20000.0:
+            local_centers.append(
+                (f"local_{dst_ap.icao.lower()}", dst_ap.ref_lat_deg, dst_ap.ref_lon_deg)
+            )
+        if route_dist_m > 65000.0:
+            # Place a high-relief pass patch around the highest terrain point along the route
+            mid_lat = 0.5 * (dep_ap.ref_lat_deg + dst_ap.ref_lat_deg)
+            mid_lon = 0.5 * (dep_ap.ref_lon_deg + dst_ap.ref_lon_deg)
+            best_z = -1e9
+            for k in range(2, 19):
+                frac = k / 20.0
+                la = dep_ap.ref_lat_deg + frac * (dst_ap.ref_lat_deg - dep_ap.ref_lat_deg)
+                lo = dep_ap.ref_lon_deg + frac * (dst_ap.ref_lon_deg - dep_ap.ref_lon_deg)
+                z = tg.elevation_ft(la, lo)
+                if z > best_z:
+                    best_z = z
+                    mid_lat, mid_lon = la, lo
+            local_centers.append(("local_pass", mid_lat, mid_lon))
+
+        half_dlat = 0.14
+        half_dlon = 0.16
+        for pid, clat, clon in local_centers:
+            patches.append(
+                _sample_terrain_patch(
+                    tg,
+                    patch_id=pid,
+                    lod="local",
+                    lat_min=clat - half_dlat,
+                    lat_max=clat + half_dlat,
+                    lon_min=clon - half_dlon,
+                    lon_max=clon + half_dlon,
+                    n_lat=88,
+                    n_lon=88,
+                )
+            )
+
         terrain_payload = {
             "ref_lat_deg": ref_lat,
             "ref_lon_deg": ref_lon,
@@ -874,9 +1090,11 @@ def build_world_data(
             "grid_size": n_grid,
             "elev_ft": elev_rows,
             "emergency_fields": [ef.to_dict() for ef in tg.emergency_fields],
+            "patches": patches,
         }
 
     airports_payload = [ap.to_dict() for ap in world.airports.values()]
+    obstacles_payload = [obs.to_dict() for obs in world.obstacles.obstacles]
     waypoints = [
         {
             "name": wp.name,
@@ -897,6 +1115,7 @@ def build_world_data(
         },
         "airports": airports_payload,
         "terrain": terrain_payload,
+        "obstacles": obstacles_payload,
         "flight_plan": {
             "departure_icao": flight_plan.departure.icao,
             "destination_icao": flight_plan.destination.icao,
@@ -1122,6 +1341,7 @@ class SimulationSession:
                 destination_parking_id="PARK_1",
                 cruise_alt_msl_ft=spec.cruise_alt_msl_ft,
                 terrain=self.world.terrain,
+                obstacles=self.world.obstacles,
                 use_atc=True,
                 callsign="N172LS",
                 airports_catalog=self.world.airports,
@@ -1230,6 +1450,7 @@ class SimulationSession:
                 destination_runway_id=spec.destination_runway,
                 destination_parking_id="PARK_1",
                 terrain=self.world.terrain,
+                obstacles=self.world.obstacles,
                 emergency_mode=spec.emergency_mode,
                 ignore_initial_stall_s=ignore_stall_s,
                 alternate_airports=self.world.airports,

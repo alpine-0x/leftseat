@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
-import { M_PER_FT, attitudeToEulerYXZ, geoToScenePos } from "./geo3d";
+import type { AirportData, TerrainPatchData, VerticalObstacleData } from "../types/telemetry";
+import {
+  M_PER_FT,
+  attitudeToEulerYXZ,
+  geoToScenePos,
+  groupObstaclesByKind,
+  isPatchCellWater,
+  selectNearestTowerEyePos,
+  terrainVertexColor,
+} from "./geo3d";
 
 describe("geo3d coordinate and attitude transforms", () => {
   const origin = { lat_deg: 37.4611, lon_deg: -122.115 };
@@ -38,5 +47,128 @@ describe("geo3d coordinate and attitude transforms", () => {
     const [rxR, ryR, rzR] = attitudeToEulerYXZ(0, 0, 30);
     const rightWing = new THREE.Vector3(1, 0, 0).applyEuler(new THREE.Euler(rxR, ryR, rzR, "YXZ"));
     expect(rightWing.y).toBeCloseTo(-0.5, 4);
+  });
+
+  it("decodes Dual-LOD terrain water masks and shades alpine lakes, dry Delta, and Sierra cliffs", () => {
+    const patch: TerrainPatchData = {
+      id: "local_ktvl",
+      lod: "local",
+      lat_min_deg: 38.8,
+      lat_max_deg: 39.2,
+      lon_min_deg: -120.2,
+      lon_max_deg: -119.8,
+      n_lat: 2,
+      n_lon: 2,
+      elev_ft: [
+        [-15, 6225],
+        [3500, 9200],
+      ],
+      water_mask_rows: ["01", "00"],
+    };
+
+    // Sub-sea-level Delta farmland (-15 ft) with mask '0' stays DRY; Lake Tahoe (6,225 ft) with mask '1' is WATER!
+    expect(isPatchCellWater(patch, 0, 0)).toBe(false);
+    expect(isPatchCellWater(patch, 0, 1)).toBe(true);
+    expect(isPatchCellWater(patch, 1, 1)).toBe(false);
+
+    // Legacy fallback without water_mask_rows falls back to <= 0.5 ft
+    const legacyPatch: TerrainPatchData = { ...patch, water_mask_rows: undefined };
+    expect(isPatchCellWater(legacyPatch, 0, 0)).toBe(true);
+    expect(isPatchCellWater(legacyPatch, 0, 1)).toBe(false);
+
+    // Alpine lake (Lake Tahoe) is vibrant deep blue (b > r, b > g)
+    const [tr, tg, tb] = terrainVertexColor(6225, true, 0);
+    expect(tb).toBeGreaterThan(tg);
+    expect(tb).toBeGreaterThan(tr);
+
+    // Dry valley floor is green (g > r, g > b)
+    const [dr, dg, db] = terrainVertexColor(-15, false, 0);
+    expect(dg).toBeGreaterThan(dr);
+    expect(dg).toBeGreaterThan(db);
+
+    // Steep Sierra cliff blends granite rock color
+    const [fr, fg, fb] = terrainVertexColor(8500, false, 0);
+    const [sr, sg, sb] = terrainVertexColor(8500, false, 0.75);
+    expect(sr).toBeLessThan(fr);
+    expect(sg).toBeLessThan(fg);
+    expect(sb).toBeLessThan(fb);
+  });
+
+  it("tracks dynamic tower camera from nearest airport 3D Control Tower cab or CTAF fallback", () => {
+    const airports: AirportData[] = [
+      {
+        icao: "KPAO",
+        name: "Palo Alto",
+        ref_lat_deg: 37.4611,
+        ref_lon_deg: -122.115,
+        elevation_ft: 4,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+      {
+        icao: "KSFO",
+        name: "San Francisco",
+        ref_lat_deg: 37.6188,
+        ref_lon_deg: -122.3754,
+        elevation_ft: 13,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+      {
+        icao: "KTVL",
+        name: "Lake Tahoe",
+        ref_lat_deg: 38.8939,
+        ref_lon_deg: -119.9953,
+        elevation_ft: 6268,
+        nodes: [],
+        edges: [],
+        runways: [],
+      },
+    ];
+    const obstacles: VerticalObstacleData[] = [
+      {
+        id: "KSFO_TOWER",
+        kind: "TOWER",
+        name: "KSFO Control Tower",
+        lat_deg: 37.6195,
+        lon_deg: -122.376,
+        base_elev_ft: 13,
+        height_agl_ft: 190,
+        width_m: 14,
+        depth_m: 14,
+        heading_true_deg: 298,
+        lit_beacon: true,
+        airport_icao: "KSFO",
+      },
+      {
+        id: "SF_SALESFORCE",
+        kind: "SKYSCRAPER",
+        name: "Salesforce Tower",
+        lat_deg: 37.7897,
+        lon_deg: -122.3969,
+        base_elev_ft: 30,
+        height_agl_ft: 1070,
+        width_m: 56,
+        depth_m: 56,
+        heading_true_deg: 0,
+        lit_beacon: true,
+      },
+    ];
+
+    // Aircraft near KSFO -> snaps to KSFO Control Tower cab (~209 ft MSL)
+    const sfoAc = geoToScenePos(37.62, -122.375, 500, origin);
+    const sfoEye = selectNearestTowerEyePos(sfoAc, airports, obstacles, origin, 4);
+    expect(sfoEye[1]).toBeCloseTo((13 + 190 + 6) * M_PER_FT, 1);
+
+    // Aircraft near non-towered KTVL -> uses elevated CTAF viewpoint above 6,268 ft MSL
+    const tvlAc = geoToScenePos(38.895, -119.995, 7000, origin);
+    const tvlEye = selectNearestTowerEyePos(tvlAc, airports, obstacles, origin, 4);
+    expect(tvlEye[1]).toBeCloseTo(6268 * M_PER_FT + 32, 1);
+
+    const grouped = groupObstaclesByKind(obstacles);
+    expect(grouped.TOWER.length).toBe(1);
+    expect(grouped.SKYSCRAPER.length).toBe(1);
   });
 });

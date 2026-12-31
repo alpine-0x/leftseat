@@ -1,67 +1,188 @@
 import { useEffect, useMemo } from "react";
 import * as THREE from "three";
-import type { WorldTerrainData } from "../types/telemetry";
-import { M_PER_FT } from "./geo3d";
+import type { TerrainPatchData, WorldTerrainData } from "../types/telemetry";
+import {
+  M_PER_FT,
+  geoToScenePos,
+  isPatchCellWater,
+  terrainVertexColor,
+  type GeoOrigin,
+} from "./geo3d";
 
 interface TerrainMeshProps {
   terrain: WorldTerrainData | null;
+  origin: GeoOrigin;
 }
 
-function elevationColor(elevFt: number): [number, number, number] {
-  if (elevFt <= 2.0) return [0.09, 0.24, 0.36]; // Bay / ocean shoreline
-  if (elevFt <= 120.0) return [0.22, 0.36, 0.24]; // Flat bayshore / valley floor
-  if (elevFt <= 900.0) return [0.30, 0.42, 0.25]; // Rolling foothills
-  if (elevFt <= 2600.0) return [0.38, 0.40, 0.26]; // Santa Cruz ridges
-  if (elevFt <= 5500.0) return [0.43, 0.39, 0.31]; // High chaparral / timber
-  return [0.64, 0.66, 0.70]; // High Sierra peaks
-}
+function buildGeoreferencedPatchGeometry(
+  patch: TerrainPatchData,
+  origin: GeoOrigin
+): THREE.BufferGeometry {
+  const nLat = patch.n_lat;
+  const nLon = patch.n_lon;
+  const isLocal = patch.lod === "local";
+  const baseDepressM = isLocal ? 1.2 : 4.0;
+  const edgeDepressM = 4.5;
 
-export function TerrainMesh({ terrain }: TerrainMeshProps) {
-  const geometry = useMemo(() => {
-    if (!terrain) return null;
-    const n = terrain.grid_size;
-    const size = terrain.span_m * 2;
-    const geo = new THREE.PlaneGeometry(size, size, n - 1, n - 1);
-    // Rotate plane into XZ (Y-up): default PlaneGeometry lies in XY with +Y up.
-    // After rotateX(-PI/2), vertex row 0 (was +Y) becomes -Z (North), row n-1 becomes +Z (South).
-    geo.rotateX(-Math.PI / 2);
+  const vertCount = nLat * nLon;
+  const positions = new Float32Array(vertCount * 3);
+  const colors = new Float32Array(vertCount * 3);
 
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const colors = new Float32Array(pos.count * 3);
+  const dLat = (patch.lat_max_deg - patch.lat_min_deg) / Math.max(1, nLat - 1);
+  const dLon = (patch.lon_max_deg - patch.lon_min_deg) / Math.max(1, nLon - 1);
 
-    for (let row = 0; row < n; row++) {
-      // terrain.elev_ft[0] is South (-span_m), terrain.elev_ft[n-1] is North (+span_m)
-      const northIdx = n - 1 - row;
-      const elevRow = terrain.elev_ft[northIdx];
-      for (let col = 0; col < n; col++) {
-        const idx = row * n + col;
-        const elevFt = elevRow ? elevRow[col] ?? 0 : 0;
-        // Slightly depress terrain by 1.2m below runways so runway asphalt sits crisp without z-fighting
-        const yM = elevFt * M_PER_FT - 1.2;
-        pos.setY(idx, yM);
+  // Approximate meters per cell for slope-aware rock/snow shading
+  const midLat = 0.5 * (patch.lat_min_deg + patch.lat_max_deg);
+  const dyM = Math.max(1.0, dLat * 110992.0);
+  const dxM = Math.max(1.0, dLon * 111320.0 * Math.max(0.2, Math.cos((midLat * Math.PI) / 180.0)));
 
-        const [r, g, b] = elevationColor(elevFt);
-        colors[idx * 3] = r;
-        colors[idx * 3 + 1] = g;
-        colors[idx * 3 + 2] = b;
+  for (let row = 0; row < nLat; row++) {
+    const lat = patch.lat_min_deg + row * dLat;
+    const elevRow = patch.elev_ft[row];
+    const prevRow = patch.elev_ft[Math.max(0, row - 1)];
+    const nextRow = patch.elev_ft[Math.min(nLat - 1, row + 1)];
+
+    for (let col = 0; col < nLon; col++) {
+      const lon = patch.lon_min_deg + col * dLon;
+      const elevFt = elevRow?.[col] ?? 0;
+      const water = isPatchCellWater(patch, row, col);
+
+      // Smoothly taper outer 3 border rings of local high-res patches below the regional
+      // mesh so there is zero seam gap and zero Z-fighting where patches overlap.
+      let depressM = baseDepressM;
+      if (isLocal) {
+        const edgeDist = Math.min(row, col, nLat - 1 - row, nLon - 1 - col);
+        if (edgeDist < 3) {
+          const blend = 1.0 - edgeDist / 3.0;
+          depressM = baseDepressM + blend * (edgeDepressM - baseDepressM);
+        }
       }
-    }
 
-    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    geo.computeVertexNormals();
-    return geo;
-  }, [terrain]);
+      const [x, yBase, z] = geoToScenePos(lat, lon, elevFt, origin);
+      const idx = row * nLon + col;
+      positions[idx * 3] = x;
+      positions[idx * 3 + 1] = yBase - depressM;
+      positions[idx * 3 + 2] = z;
+
+      const zN = nextRow?.[col] ?? elevFt;
+      const zS = prevRow?.[col] ?? elevFt;
+      const zE = elevRow?.[Math.min(nLon - 1, col + 1)] ?? elevFt;
+      const zW = elevRow?.[Math.max(0, col - 1)] ?? elevFt;
+      const dzDn = ((zN - zS) * M_PER_FT) / (2.0 * dyM);
+      const dzDe = ((zE - zW) * M_PER_FT) / (2.0 * dxM);
+      const slopeRad = Math.atan(Math.hypot(dzDn, dzDe));
+
+      const [r, g, b] = terrainVertexColor(elevFt, water, slopeRad);
+      colors[idx * 3] = r;
+      colors[idx * 3 + 1] = g;
+      colors[idx * 3 + 2] = b;
+    }
+  }
+
+  // Build triangle index buffer with +Y upward normals (row increases North = -Z, col increases East = +X)
+  const cellCount = (nLat - 1) * (nLon - 1);
+  const indices = new Uint32Array(cellCount * 6);
+  let ptr = 0;
+  for (let row = 0; row < nLat - 1; row++) {
+    for (let col = 0; col < nLon - 1; col++) {
+      const a = row * nLon + col;         // SW
+      const b = row * nLon + (col + 1);   // SE
+      const c = (row + 1) * nLon + col;   // NW
+      const d = (row + 1) * nLon + (col + 1); // NE
+      // CCW looking down from +Y: (a, b, d) and (a, d, c)
+      indices[ptr++] = a;
+      indices[ptr++] = b;
+      indices[ptr++] = d;
+      indices[ptr++] = a;
+      indices[ptr++] = d;
+      indices[ptr++] = c;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildLegacyTerrainGeometry(terrain: WorldTerrainData): THREE.BufferGeometry {
+  const n = terrain.grid_size;
+  const size = terrain.span_m * 2;
+  const geo = new THREE.PlaneGeometry(size, size, n - 1, n - 1);
+  geo.rotateX(-Math.PI / 2);
+
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(pos.count * 3);
+
+  for (let row = 0; row < n; row++) {
+    const northIdx = n - 1 - row;
+    const elevRow = terrain.elev_ft[northIdx];
+    for (let col = 0; col < n; col++) {
+      const idx = row * n + col;
+      const elevFt = elevRow ? elevRow[col] ?? 0 : 0;
+      const yM = elevFt * M_PER_FT - 1.2;
+      pos.setY(idx, yM);
+
+      const [r, g, b] = terrainVertexColor(elevFt, elevFt <= 2.0, 0);
+      colors[idx * 3] = r;
+      colors[idx * 3 + 1] = g;
+      colors[idx * 3 + 2] = b;
+    }
+  }
+
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+export function TerrainMesh({ terrain, origin }: TerrainMeshProps) {
+  const hasPatches = Boolean(terrain?.patches && terrain.patches.length > 0);
+
+  const patchGeometries = useMemo(() => {
+    if (!terrain?.patches || terrain.patches.length === 0) return [];
+    return terrain.patches.map((patch) => ({
+      id: patch.id,
+      lod: patch.lod,
+      geometry: buildGeoreferencedPatchGeometry(patch, origin),
+    }));
+  }, [terrain, origin]);
+
+  const legacyGeometry = useMemo(() => {
+    if (!terrain || hasPatches) return null;
+    return buildLegacyTerrainGeometry(terrain);
+  }, [terrain, hasPatches]);
 
   useEffect(() => {
     return () => {
-      geometry?.dispose();
+      for (const item of patchGeometries) {
+        item.geometry.dispose();
+      }
+      legacyGeometry?.dispose();
     };
-  }, [geometry]);
+  }, [patchGeometries, legacyGeometry]);
 
   return (
     <group>
-      {geometry && (
-        <mesh geometry={geometry} receiveShadow>
+      {patchGeometries.map((item) => (
+        <mesh
+          key={item.id}
+          geometry={item.geometry}
+          receiveShadow
+          renderOrder={item.lod === "local" ? 2 : 1}
+        >
+          <meshStandardMaterial
+            vertexColors
+            roughness={0.88}
+            metalness={0.05}
+            flatShading={false}
+          />
+        </mesh>
+      ))}
+
+      {legacyGeometry && (
+        <mesh geometry={legacyGeometry} receiveShadow>
           <meshStandardMaterial
             vertexColors
             roughness={0.92}
@@ -70,15 +191,19 @@ export function TerrainMesh({ terrain }: TerrainMeshProps) {
           />
         </mesh>
       )}
-      {/* San Francisco Bay & Pacific Ocean sea-level water plane */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.6, 0]}>
-        <planeGeometry args={[240000, 240000]} />
+
+      {/* Sea-level ocean horizon plane (kept slightly below regional ocean mesh when Dual-LOD active) */}
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, hasPatches ? -9.0 : -0.6, 0]}
+      >
+        <planeGeometry args={[hasPatches ? 650000 : 240000, hasPatches ? 650000 : 240000]} />
         <meshStandardMaterial
-          color="#0e314d"
+          color="#0d2f4b"
           roughness={0.35}
-          metalness={0.25}
+          metalness={0.22}
           transparent
-          opacity={0.9}
+          opacity={0.92}
         />
       </mesh>
     </group>

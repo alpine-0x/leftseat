@@ -1,7 +1,13 @@
 /**
- * Geodetic <-> Three.js local ENU coordinate transforms.
+ * Geodetic <-> Three.js local ENU coordinate transforms and Phase 8 terrain/obstacle helpers.
  * Three.js frame: X = East (m), Y = Up (m), Z = -North (m).
  */
+
+import type {
+  AirportData,
+  TerrainPatchData,
+  VerticalObstacleData,
+} from "../types/telemetry";
 
 export const M_PER_FT = 0.3048;
 export const M_PER_NM = 1852.0;
@@ -43,4 +49,150 @@ export function attitudeToEulerYXZ(
   rollDeg: number
 ): [number, number, number] {
   return [degToRad(pitchDeg), -degToRad(headingTrueDeg), -degToRad(rollDeg)];
+}
+
+/** Decode water occupancy for `(row, col)` of a `TerrainPatchData`. */
+export function isPatchCellWater(
+  patch: TerrainPatchData,
+  row: number,
+  col: number
+): boolean {
+  const maskRow = patch.water_mask_rows?.[row];
+  if (maskRow && col < maskRow.length) {
+    return maskRow.charCodeAt(col) === 49; // '1'
+  }
+  const elev = patch.elev_ft[row]?.[col] ?? 0;
+  return elev <= 0.5;
+}
+
+/**
+ * Water-mask and slope-aware biome RGB color in [0..1] for Phase 8 real DEM rendering.
+ * Renders alpine lakes (Lake Tahoe at 6,225 ft MSL) in deep sapphire blue, Pacific/Bay in
+ * marine blue, dry Delta/valley floors in fertile green, and steep Sierra cliffs in granite/snow.
+ */
+export function terrainVertexColor(
+  elevFt: number,
+  isWater: boolean,
+  slopeRad: number = 0
+): [number, number, number] {
+  if (isWater) {
+    // High-altitude alpine lake (Lake Tahoe ~6,225 ft) vs coastal ocean/bay
+    if (elevFt > 1000.0) {
+      return [0.06, 0.28, 0.52];
+    }
+    if (elevFt > 100.0) {
+      return [0.08, 0.30, 0.48];
+    }
+    return [0.07, 0.22, 0.36];
+  }
+
+  let r: number;
+  let g: number;
+  let b: number;
+  if (elevFt <= 120.0) {
+    // Bayshore, Delta agricultural islands, Central Valley floor
+    r = 0.23;
+    g = 0.38;
+    b = 0.22;
+  } else if (elevFt <= 900.0) {
+    // Coastal & Sierra lower foothills
+    r = 0.31;
+    g = 0.43;
+    b = 0.25;
+  } else if (elevFt <= 2600.0) {
+    // Santa Cruz ridges, Diablo Range, chaparral
+    r = 0.36;
+    g = 0.40;
+    b = 0.25;
+  } else if (elevFt <= 5600.0) {
+    // Sierra timber & pine belt
+    r = 0.28;
+    g = 0.36;
+    b = 0.26;
+  } else if (elevFt <= 7800.0) {
+    // Sub-alpine granite & timberline (Tahoe rim)
+    r = 0.46;
+    g = 0.46;
+    b = 0.44;
+  } else {
+    // High Sierra crest & snowfields (> 7,800 ft)
+    r = 0.72;
+    g = 0.75;
+    b = 0.80;
+  }
+
+  // Blend exposed granite rock on steep slopes (> 16 deg)
+  const steepBlend = Math.max(0, Math.min(1, (slopeRad - 0.28) / 0.38));
+  if (steepBlend > 0) {
+    const rockR = elevFt > 6500 ? 0.56 : 0.45;
+    const rockG = elevFt > 6500 ? 0.55 : 0.43;
+    const rockB = elevFt > 6500 ? 0.54 : 0.39;
+    r = r * (1 - steepBlend) + rockR * steepBlend;
+    g = g * (1 - steepBlend) + rockG * steepBlend;
+    b = b * (1 - steepBlend) + rockB * steepBlend;
+  }
+
+  return [r, g, b];
+}
+
+/**
+ * Compute dynamic 3D Tower Camera eye-point from the nearest airport's Control Tower cab
+ * (or CTAF pattern viewpoint at non-towered fields).
+ */
+export function selectNearestTowerEyePos(
+  aircraftPos: [number, number, number],
+  airports: AirportData[],
+  obstacles: VerticalObstacleData[],
+  origin: GeoOrigin,
+  fallbackElevFt: number = 0
+): [number, number, number] {
+  const [ax, , az] = aircraftPos;
+  let nearestAp: AirportData | null = null;
+  let bestDist2 = Infinity;
+
+  for (const ap of airports) {
+    const [px, , pz] = geoToScenePos(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft, origin);
+    const dx = px - ax;
+    const dz = pz - az;
+    const d2 = dx * dx + dz * dz;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      nearestAp = ap;
+    }
+  }
+
+  if (nearestAp) {
+    const tower = obstacles.find(
+      (o) =>
+        o.kind === "TOWER" &&
+        o.airport_icao?.toUpperCase() === nearestAp!.icao.toUpperCase()
+    );
+    if (tower) {
+      const cabAltFt = tower.base_elev_ft + tower.height_agl_ft + 6.0;
+      return geoToScenePos(tower.lat_deg, tower.lon_deg, cabAltFt, origin);
+    }
+    // Non-towered CTAF airport: elevated viewpoint abeam midfield ramp
+    const [rx, ry, rz] = geoToScenePos(
+      nearestAp.ref_lat_deg,
+      nearestAp.ref_lon_deg,
+      nearestAp.elevation_ft,
+      origin
+    );
+    return [rx + 140, ry + 32, rz - 80];
+  }
+
+  return [160, fallbackElevFt * M_PER_FT + 35.0, -90];
+}
+
+/** Partition charted 3D obstacles by `kind` for GPU-instanced rendering. */
+export function groupObstaclesByKind(
+  obstacles: VerticalObstacleData[]
+): Record<string, VerticalObstacleData[]> {
+  const groups: Record<string, VerticalObstacleData[]> = {};
+  for (const obs of obstacles) {
+    const k = obs.kind || "OTHER";
+    if (!groups[k]) groups[k] = [];
+    groups[k].push(obs);
+  }
+  return groups;
 }

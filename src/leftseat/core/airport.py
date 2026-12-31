@@ -734,13 +734,35 @@ def build_kpao_airport() -> Airport:
 
 
 NORCAL_AIRPORT_ICAOS: tuple[str, ...] = (
+    # Peninsula & Coast
     "KPAO",
     "KSQL",
     "KHAF",
-    "KSJC",
-    "KLVK",
+    "KSFO",
     "KMRY",
+    # South Bay & Monterey Bay
+    "KSJC",
+    "KRHV",
+    "KWVI",
+    # East Bay & Tri-Valley
+    "KOAK",
+    "KHWD",
+    "KCCR",
+    "KLVK",
+    # North Bay / Wine Country
+    "KDVO",
+    "KAPC",
+    "KSTS",
+    # Central Valley
+    "KSAC",
+    "KSCK",
+    "KMOD",
+    # Sierra Foothills, Tahoe & Reno
+    "KPVF",
+    "KGOO",
     "KTVL",
+    "KTRK",
+    "KRNO",
 )
 
 
@@ -770,5 +792,5 @@ def load_airport(icao: str, airports_dir: Path | None = None) -> Airport:
 
 
 def load_norcal_airports(airports_dir: Path | None = None) -> dict[str, Airport]:
-    """Load all 7 curated NorCal airports into a dict keyed by ICAO code."""
+    """Load all 23 curated NorCal–Bay–Valley–Sierra airports into a dict keyed by ICAO code."""
     return {code: load_airport(code, airports_dir=airports_dir) for code in NORCAL_AIRPORT_ICAOS}

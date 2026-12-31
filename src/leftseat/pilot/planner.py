@@ -30,6 +30,7 @@ from leftseat.core.geo import (
     wrap_360,
 )
 from leftseat.core.nav import IlsApproach
+from leftseat.core.obstacles import ObstacleCatalog
 from leftseat.core.terrain import TerrainGrid
 
 
@@ -110,6 +111,7 @@ def build_flight_plan(
     cruise_alt_msl_ft: float | None = None,
     cruise_ias_kt: float = 95.0,
     terrain: TerrainGrid | None = None,
+    obstacles: ObstacleCatalog | None = None,
     wind_from_true_deg: float = 310.0,
     min_terrain_clearance_ft: float = 1200.0,
 ) -> FlightPlan:
@@ -150,7 +152,8 @@ def build_flight_plan(
     )
     lead_lat, lead_lon = dest.enu_to_latlon(lead_e, lead_n)
 
-    # Sample terrain along direct corridor to guarantee safe VFR obstacle clearance
+    # Sample terrain + charted obstacle tops along direct corridor for safe VFR clearance
+    obs_cat = obstacles if obstacles is not None else (terrain.obstacle_catalog if terrain is not None else None)
     max_terr = max(departure.elevation_ft, dest.elevation_ft)
     if terrain is not None:
         max_terr = max(
@@ -161,8 +164,15 @@ def build_flight_plan(
                 lead_lat,
                 lead_lon,
                 samples=50,
+                obstacle_catalog=obs_cat,
             ),
         )
+    elif obs_cat is not None and len(obs_cat) > 0:
+        for obs, _ in obs_cat.obstacles_along_segment(
+            departure.ref_lat_deg, departure.ref_lon_deg, lead_lat, lead_lon, corridor_half_width_m=1800.0
+        ):
+            if obs.top_msl_ft > max_terr:
+                max_terr = obs.top_msl_ft
 
     # Choose VFR hemispherical cruise altitude (odd+500 eastbound, even+500 westbound)
     # clearing max terrain by at least `min_terrain_clearance_ft`
@@ -386,10 +396,16 @@ class GlideFootprintSolver:
         self,
         airports: dict[str, Airport],
         terrain: TerrainGrid | None = None,
+        obstacles: ObstacleCatalog | None = None,
         base_clean_ld: float = 8.4,
     ) -> None:
         self.airports = dict(airports)
         self.terrain = terrain
+        self.obstacles = (
+            obstacles
+            if obstacles is not None
+            else (terrain.obstacle_catalog if terrain is not None else None)
+        )
         self.base_clean_ld = base_clean_ld
         self._last_solve_t: float = -1000.0
         self.last_solution: GlideSolution | None = None
@@ -507,9 +523,6 @@ class GlideFootprintSolver:
             h_avail_ft = alt_msl_ft - elev_ft
             margin_ft = h_avail_ft - turn_loss_ft - glide_req_ft
 
-            if is_turnback and site_type == "RUNWAY":
-                best_turnback_margin = max(best_turnback_margin, margin_ft)
-
             # Strict EFATO ("Impossible Turn") energy guard:
             # Below 700 ft AGL, reject turnbacks, reciprocal runways, or >60 deg heading turns!
             if low_efato_regime and (is_turnback or turn_deg > 60.0 or site_hdg_diff > 60.0):
@@ -518,6 +531,26 @@ class GlideFootprintSolver:
                 reachable = margin_ft >= self.TURNBACK_RESERVE_FT
             else:
                 reachable = margin_ft >= 0.0
+
+            # Phase 8: Ray-marched 3D terrain & vertical obstacle ridge-occlusion check
+            if reachable and self.terrain is not None and d_m > 350.0:
+                min_clr_ft, _ = self.terrain.raycast_ridge_clearance_ft(
+                    lat_deg,
+                    lon_deg,
+                    alt_msl_ft - turn_loss_ft,
+                    t_lat,
+                    t_lon,
+                    elev_ft + 35.0,
+                    step_m=250.0,
+                    clearance_pad_ft=50.0,
+                    obstacle_catalog=self.obstacles,
+                )
+                if min_clr_ft < 0.0:
+                    reachable = False
+                    margin_ft = min(margin_ft - abs(min_clr_ft), min_clr_ft)
+
+            if is_turnback and site_type == "RUNWAY":
+                best_turnback_margin = max(best_turnback_margin, margin_ft)
 
             # Wind alignment bonus (prefer landing into headwind)
             ue, un = heading_to_unit_en(site_hdg)
@@ -618,10 +651,12 @@ class GlideFootprintSolver:
             t_loss_f = compute_turn_altitude_loss_ft(
                 abs(offset_deg), alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=20.0, base_clean_ld=self.base_clean_ld
             )
+            fwd_is_water = bool(self.terrain is not None and self.terrain.is_water(fwd_lat, fwd_lon))
             raw_margin_ft = (alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld
             fwd_margin_ft = max(0.0, raw_margin_ft)
-            # Small preference for straight ahead when terrain is flat, overridden by lower terrain
-            fwd_score = 50.0 + min(180.0, raw_margin_ft) - 0.6 * abs(offset_deg)
+            # Strongly prefer dry land within +-25 deg over ditching into water when shoreline is reachable
+            water_penalty = -180.0 if fwd_is_water else 0.0
+            fwd_score = 50.0 + min(180.0, raw_margin_ft) - 0.6 * abs(offset_deg) + water_penalty
             cand = GlideCandidate(
                 site_id="FORWARD_SECTOR",
                 name="Straight-Ahead Forced Landing Sector",
@@ -670,20 +705,25 @@ class GlideFootprintSolver:
                 ditch_dist_m = best_fwd_cand.distance_m
                 ditch_lat = best_fwd_cand.lat_deg
                 ditch_lon = best_fwd_cand.lon_deg
+            ditch_elev_ft = self.terrain.elevation_ft(ditch_lat, ditch_lon)
             ditch_turn_deg = abs(heading_diff_deg(ditch_hdg, heading_true_deg))
             t_loss_d = compute_turn_altitude_loss_ft(
                 ditch_turn_deg, alt_msl_ft=alt_msl_ft, oat_c=oat_c, bank_deg=25.0, base_clean_ld=self.base_clean_ld
             )
-            raw_margin_d = alt_msl_ft - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld
+            raw_margin_d = (alt_msl_ft - ditch_elev_ft) - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld
             best_fwd_cand = GlideCandidate(
                 site_id="WATER_DITCHING",
-                name="Emergency Water Ditching (Into Wind)",
+                name=(
+                    "Emergency Alpine Lake Ditching (Into Wind)"
+                    if ditch_elev_ft > 100.0
+                    else "Emergency Water Ditching (Into Wind)"
+                ),
                 site_type="WATER_DITCHING",
                 airport_icao=None,
                 runway_end_id=None,
                 lat_deg=ditch_lat,
                 lon_deg=ditch_lon,
-                elevation_ft=0.0,
+                elevation_ft=ditch_elev_ft,
                 heading_true_deg=ditch_hdg,
                 length_ft=1800.0,
                 width_ft=150.0,
@@ -703,10 +743,10 @@ class GlideFootprintSolver:
         evaluated.sort(key=lambda c: c.score, reverse=True)
         best = evaluated[0]
 
-        # 4. Compute 24-azimuth 360-degree reachable glide-footprint polygon (for Phase 5 3D ribbon)
+        # 4. Compute 36-azimuth (10 deg resolution) ray-marched reachable glide-footprint polygon
         ring: list[tuple[float, float]] = []
-        for idx in range(24):
-            az = idx * 15.0
+        for idx in range(36):
+            az = idx * 10.0
             dpsi = abs(heading_diff_deg(az, heading_true_deg))
             t_loss = compute_turn_altitude_loss_ft(
                 dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
@@ -714,8 +754,21 @@ class GlideFootprintSolver:
             ld_az = compute_effective_glide_ratio(
                 az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
             )
-            h_rem_ft = max(0.0, agl_ft - t_loss)
-            r_m = (h_rem_ft * M_PER_FT) * ld_az
+            if self.terrain is not None:
+                start_alt_ft = alt_msl_ft - t_loss
+                r_m = self.terrain.raycast_glide_impact_m(
+                    lat_deg,
+                    lon_deg,
+                    start_alt_ft,
+                    az,
+                    ld_az,
+                    max_dist_m=45000.0,
+                    step_m=250.0,
+                    obstacle_catalog=self.obstacles,
+                )
+            else:
+                h_rem_ft = max(0.0, agl_ft - t_loss)
+                r_m = (h_rem_ft * M_PER_FT) * ld_az
             ue_a, un_a = heading_to_unit_en(az)
             rlat, rlon = enu_to_latlon(r_m * ue_a, r_m * un_a, lat_deg, lon_deg)
             ring.append((rlat, rlon))
@@ -791,13 +844,19 @@ def select_weather_diversion_alternate(
                 if require_ils and thr.ils is None:
                     continue
                 hw = math.cos(math.radians(heading_diff_deg(wind_from_true_deg, thr.heading_true_deg)))
-                # Score: strongly prefer ILS + close distance + long runway + headwind
+                # Score: strongly prefer ILS + close distance + long runway + headwind,
+                # applying realistic GA airspace avoidance weights to Class B (KSFO) & Bravo-veil Metro (KOAK)
                 ils_bonus = 50000.0 if thr.ils is not None else 0.0
                 len_bonus = min(4000.0, rwy.length_ft * 0.35)
                 hw_bonus = 1800.0 * hw
                 # Prefer primary left/right runway (e.g. 30L over 30R when equal)
                 primary_bonus = 200.0 if thr.id.endswith("L") else 0.0
-                score = ils_bonus + len_bonus + hw_bonus + primary_bonus - d_m
+                airspace_penalty = (
+                    -30000.0
+                    if ap.frequencies.airspace_class.upper() == "B"
+                    else (-18000.0 if ap.icao.upper() == "KOAK" else 0.0)
+                )
+                score = ils_bonus + len_bonus + hw_bonus + primary_bonus + airspace_penalty - d_m
                 if best_tuple is None or score > best_tuple[0]:
                     best_tuple = (score, ap, thr.id, thr.ils)
 
@@ -880,11 +939,30 @@ def select_wind_diversion_alternate(
                     if xwind_kt > max_crosswind_kt
                     else 0.0
                 )
-                xwind_score = -2500.0 * xwind_kt
-                hw_score = 1200.0 * hw_kt
+                # Balance minimum crosswind (strong preference for head-on alignment in gales)
+                # against diversion distance, towered services, and Class B/Metro avoidance.
+                if xwind_kt <= 14.5:
+                    xwind_score = -1400.0 * xwind_kt
+                else:
+                    xwind_score = -1400.0 * 14.5 - 3200.0 * (xwind_kt - 14.5)
+                hw_score = 600.0 * hw_kt
                 len_bonus = min(3000.0, rwy.length_ft * 0.40)
-                dist_penalty = -0.25 * d_m
-                score = limit_penalty + xwind_score + hw_score + len_bonus + dist_penalty
+                tower_bonus = 3500.0 if ap.frequencies.towered else 0.0
+                airspace_penalty = (
+                    -30000.0
+                    if ap.frequencies.airspace_class.upper() == "B"
+                    else (-18000.0 if ap.icao.upper() == "KOAK" else 0.0)
+                )
+                dist_penalty = -0.65 * d_m
+                score = (
+                    limit_penalty
+                    + xwind_score
+                    + hw_score
+                    + len_bonus
+                    + tower_bonus
+                    + airspace_penalty
+                    + dist_penalty
+                )
                 if best_tuple is None or score > best_tuple[0]:
                     best_tuple = (score, ap, thr.id, thr.ils)
 

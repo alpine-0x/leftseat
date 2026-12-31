@@ -40,6 +40,7 @@ from leftseat.core.geo import (
     project_onto_segment_m,
     wrap_360,
 )
+from leftseat.core.obstacles import ObstacleCatalog
 from leftseat.core.radio import RadioIntent
 from leftseat.core.terrain import TerrainGrid
 from leftseat.pilot.control.approach import ApproachAndLandingController
@@ -549,6 +550,7 @@ class TakeoffAndClimbNode(BTNode):
         lateral: L1LateralController,
         runway_end_id: str = "31",
         handoff_agl_ft: float = 450.0,
+        obstacle_clearance_agl_ft: float = 50.0,
     ) -> None:
         super().__init__(name)
         self.airport = airport
@@ -557,6 +559,7 @@ class TakeoffAndClimbNode(BTNode):
         self.lateral = lateral
         self.runway_end_id = runway_end_id
         self.handoff_agl_ft = handoff_agl_ft
+        self.obstacle_clearance_agl_ft = obstacle_clearance_agl_ft
         self._ctrl: TakeoffController | None = None
         self._last_sub = ""
 
@@ -569,6 +572,7 @@ class TakeoffAndClimbNode(BTNode):
                 lateral=self.lateral,
                 handoff_agl_ft=self.handoff_agl_ft,
                 takeoff_mixture=bb.takeoff_mixture,
+                obstacle_clearance_agl_ft=self.obstacle_clearance_agl_ft,
             )
             bb.phase = "TakeoffRoll"
             bb.active_checklist = "TakeoffAndClimb"
@@ -634,6 +638,7 @@ class CrossCountryEnrouteNode(BTNode):
         lateral: L1LateralController,
         radio: RadioClient | None = None,
         use_atc: bool = False,
+        terrain: TerrainGrid | None = None,
     ) -> None:
         super().__init__(name)
         self.plan = flight_plan
@@ -642,6 +647,7 @@ class CrossCountryEnrouteNode(BTNode):
         self.lateral = lateral
         self.radio = radio
         self.use_atc = use_atc
+        self.terrain = terrain
 
         self._mixture_ctrl = MixtureLeaningController()
         self._stage = "INIT"  # INIT -> CLIMB -> CRUISE -> DESCENT
@@ -930,6 +936,20 @@ class CrossCountryEnrouteNode(BTNode):
                 min(1.0, (dist_to_entry_m - 1200.0) / max(1500.0, self.plan.top_of_descent_dist_m - 1200.0)),
             )
             target_alt = dest_pat_alt + frac * max(0.0, cruise_alt - dest_pat_alt)
+            # Zero-cheat TAWS terrain-clearance floor during mountain descents (e.g. Sierra crest -> KTVL)
+            if self.terrain is not None and dist_to_dest_m > 2200.0:
+                look_dist_m = min(dist_to_wp_m, 4500.0)
+                if dist_to_wp_m > 100.0:
+                    f_look = look_dist_m / dist_to_wp_m
+                    look_lat = ac_lat + f_look * (wp.lat_deg - ac_lat)
+                    look_lon = ac_lon + f_look * (wp.lon_deg - ac_lon)
+                else:
+                    look_lat, look_lon = ac_lat, ac_lon
+                terr_ahead_ft = self.terrain.max_elevation_along_segment_ft(
+                    ac_lat, ac_lon, look_lat, look_lon, samples=12, corridor_half_width_deg=0.012
+                )
+                clr_pad_ft = 650.0 if dist_to_dest_m > 4000.0 else 350.0
+                target_alt = max(target_alt, terr_ahead_ft + clr_pad_ft)
             desc_ias = 75.0 if est.flaps_deg > 12.0 else 90.0
             self.tecs.step(
                 est=est,
@@ -937,10 +957,10 @@ class CrossCountryEnrouteNode(BTNode):
                 dt=bb.dt,
                 target_ias_kt=desc_ias,
                 target_alt_ft=target_alt,
-                min_vs_fpm=-550.0,
-                max_vs_fpm=300.0,
-                min_pitch_deg=-6.0,
-                max_pitch_deg=8.0,
+                min_vs_fpm=-700.0 if (target_alt < est.alt_msl_ft - 350.0) else -550.0,
+                max_vs_fpm=450.0,
+                min_pitch_deg=-6.5,
+                max_pitch_deg=9.0,
             )
 
         # Lateral L1 guidance along active leg in current estimator ENU frame
@@ -1719,6 +1739,8 @@ def build_phase2_flight_mission_tree(
     flight_plan: FlightPlan | None = None,
     radio: RadioClient | None = None,
     use_atc: bool = False,
+    obstacle_clearance_agl_ft: float = 50.0,
+    terrain: TerrainGrid | None = None,
 ) -> BTNode:
     """Build the complete Gate-to-Gate or Cross-Country Flight Behavior Tree."""
     dest_airport = flight_plan.destination if flight_plan is not None else airport
@@ -1763,6 +1785,7 @@ def build_phase2_flight_mission_tree(
             lateral=lateral,
             runway_end_id=runway_end_id,
             handoff_agl_ft=450.0,
+            obstacle_clearance_agl_ft=obstacle_clearance_agl_ft,
         ),
     ]
     if is_xc and flight_plan is not None:
@@ -1775,6 +1798,7 @@ def build_phase2_flight_mission_tree(
                 lateral=lateral,
                 radio=radio,
                 use_atc=use_atc,
+                terrain=terrain,
             )
         )
     airborne_steps.extend(
@@ -2001,6 +2025,7 @@ class GateToGatePilot:
         destination_parking_id: str = "PARK_1",
         cruise_alt_msl_ft: float | None = None,
         terrain: TerrainGrid | None = None,
+        obstacles: ObstacleCatalog | None = None,
         use_atc: bool = False,
         callsign: str = "N172LS",
         llm_radio_adapter: LLMRadioAdapter | None = None,
@@ -2013,6 +2038,11 @@ class GateToGatePilot:
         self.airport = airport
         self.destination_airport = destination_airport or airport
         self.terrain = terrain
+        self.obstacles = (
+            obstacles
+            if obstacles is not None
+            else (terrain.obstacle_catalog if terrain is not None else None)
+        )
         self.enable_emergencies = enable_emergencies
         self.start_airborne = start_airborne
         self.stop_after_diversion_landing = stop_after_diversion_landing
@@ -2048,6 +2078,18 @@ class GateToGatePilot:
             cruise_alt_msl_ft=cruise_alt_msl_ft,
             cruise_ias_kt=cruise_ias_kt,
             terrain=terrain,
+            obstacles=self.obstacles,
+        )
+
+        # Automatically raise Vx obstacle-clearance height when ObstacleCatalog reports
+        # departure-corridor trees, bridges, or towers within 1.5 km of departure end
+        dep_obs_agl_ft = (
+            self.obstacles.max_departure_obstacle_agl_ft(airport, dep_rwy_id, corridor_len_m=1500.0)
+            if self.obstacles is not None
+            else 0.0
+        )
+        self.departure_obstacle_clearance_agl_ft = (
+            max(50.0, min(250.0, dep_obs_agl_ft + 35.0)) if dep_obs_agl_ft > 15.0 else 50.0
         )
 
         _, thr, _ = self.destination_airport.get_runway_by_end(dst_rwy_id)
@@ -2060,7 +2102,9 @@ class GateToGatePilot:
         self.lateral = L1LateralController()
         self.radio = RadioClient(callsign=callsign, llm_adapter=llm_radio_adapter)
         self.use_atc = use_atc
-        self.glide_solver = GlideFootprintSolver(airports=self.airports_catalog, terrain=terrain)
+        self.glide_solver = GlideFootprintSolver(
+            airports=self.airports_catalog, terrain=terrain, obstacles=self.obstacles
+        )
 
         # Phase 4 Emergency Supervisors & Preemption State
         self._alt_supervisor = AlternatorFailureSupervisor()
@@ -2191,6 +2235,8 @@ class GateToGatePilot:
                 flight_plan=self.flight_plan,
                 radio=self.radio,
                 use_atc=use_atc,
+                obstacle_clearance_agl_ft=self.departure_obstacle_clearance_agl_ft,
+                terrain=terrain,
             )
         self.last_status: Status = Status.RUNNING
 
@@ -2615,6 +2661,7 @@ class GateToGatePilot:
                     lateral=self.lateral,
                     radio=self.radio,
                     use_atc=self.use_atc,
+                    terrain=self.terrain,
                 )
             )
         steps.extend(

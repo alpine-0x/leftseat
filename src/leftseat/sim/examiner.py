@@ -11,7 +11,15 @@ from dataclasses import dataclass, field
 
 from leftseat.core.airport import Airport
 from leftseat.core.bus import CockpitActuatorBus, MagnetoPosition
-from leftseat.core.geo import distance_m, heading_diff_deg, heading_to_unit_en
+from leftseat.core.geo import (
+    FT_PER_M,
+    M_PER_FT,
+    distance_m,
+    heading_diff_deg,
+    heading_to_unit_en,
+    latlon_to_enu_m,
+)
+from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 from leftseat.core.terrain import TerrainGrid
 from leftseat.sim.truth import SimTruthState
 
@@ -68,6 +76,7 @@ class CheckrideMetrics:
     high_da_mixture_leaned: bool = False
     min_flight_mixture: float = 1.0
     min_enroute_agl_ft: float = 99999.0
+    min_obstacle_clearance_ft: float = 99999.0
 
     # Ground taxi metrics
     taxi_max_straight_kt: float = 0.0
@@ -166,6 +175,7 @@ class CheckrideExaminer:
         emergency_mode: bool = False,
         alternate_airports: dict[str, Airport] | None = None,
         terrain: TerrainGrid | None = None,
+        obstacles: ObstacleCatalog | tuple[VerticalObstacle, ...] | None = None,
         ignore_initial_stall_s: float = 0.0,
     ) -> None:
         self.airport = airport
@@ -183,6 +193,14 @@ class CheckrideExaminer:
         self.emergency_mode = emergency_mode
         self.alternate_airports = dict(alternate_airports) if alternate_airports else {}
         self.terrain = terrain
+        if isinstance(obstacles, ObstacleCatalog):
+            self._obstacle_catalog: ObstacleCatalog | None = obstacles
+        elif obstacles is not None:
+            self._obstacle_catalog = ObstacleCatalog(tuple(obstacles))
+        elif terrain is not None and terrain.obstacle_catalog is not None:
+            self._obstacle_catalog = terrain.obstacle_catalog
+        else:
+            self._obstacle_catalog = None
         self.ignore_initial_stall_s = max(0.0, float(ignore_initial_stall_s))
 
         self.metrics = CheckrideMetrics()
@@ -208,6 +226,45 @@ class CheckrideExaminer:
         )
         self._rwy_ue, self._rwy_un = heading_to_unit_en(self.rwy_thr.heading_true_deg)
         self._rwy_re, self._rwy_rn = self._rwy_un, -self._rwy_ue
+
+    def _is_on_any_airport_surface(self, lat_deg: float, lon_deg: float) -> bool:
+        """Return True if `(lat_deg, lon_deg)` lies on any published runway or taxiway surface."""
+        checked: set[str] = set()
+        candidates = [self.dest_airport, self.airport, *self.alternate_airports.values()]
+        for ap in candidates:
+            if ap.icao in checked:
+                continue
+            checked.add(ap.icao)
+            if distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg) > 6500.0:
+                continue
+            for rwy in ap.runways.values():
+                al_m, cr_m = rwy.local_frame(
+                    rwy.end_a.id, lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg
+                )
+                if -40.0 <= al_m <= (rwy.length_m + 40.0) and abs(cr_m) <= (rwy.width_m * 0.5 + 18.0):
+                    return True
+            twy_dist_m, _ = ap.nearest_taxiway_distance_m(lat_deg, lon_deg, include_runway=True)
+            if twy_dist_m <= 22.0:
+                return True
+        return False
+
+    def _is_on_emergency_field(self, lat_deg: float, lon_deg: float) -> bool:
+        """Return True if `(lat_deg, lon_deg)` lies inside any surveyed emergency landing field."""
+        if self.terrain is None or not self.terrain.emergency_fields:
+            return False
+        for ef in self.terrain.emergency_fields:
+            d_m = distance_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg)
+            half_len_m = 0.5 * ef.length_ft * M_PER_FT + 120.0
+            if d_m > half_len_m + 150.0:
+                continue
+            e_ef, n_ef = latlon_to_enu_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg)
+            ue, un = heading_to_unit_en(ef.heading_true_deg)
+            re, rn = un, -ue
+            al = abs(e_ef * ue + n_ef * un)
+            cr = abs(e_ef * re + n_ef * rn)
+            if al <= half_len_m and cr <= (0.5 * ef.width_ft * M_PER_FT + 60.0):
+                return True
+        return False
 
     def _add_violation(
         self,
@@ -402,6 +459,82 @@ class CheckrideExaminer:
         if pilot_phase == "CruiseNavigation" and not truth.weight_on_wheels:
             m.min_enroute_agl_ft = min(m.min_enroute_agl_ft, truth.alt_agl_ft)
 
+        # 3b. Phase 8: 3D Vertical Obstacle Collision & Proximity Audit
+        if self._obstacle_catalog is not None and len(self._obstacle_catalog) > 0:
+            nearby_obs = self._obstacle_catalog.obstacles_near(
+                truth.lat_deg, truth.lon_deg, radius_m=150.0
+            )
+            ac_rad_m = 6.0
+            ac_half_h_ft = 2.5 * FT_PER_M  # +-2.5 m vertical fuselage/tail bounding envelope
+            for obs in nearby_obs:
+                e_o, n_o = latlon_to_enu_m(
+                    truth.lat_deg, truth.lon_deg, obs.lat_deg, obs.lon_deg
+                )
+                ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
+                re_o, rn_o = un_o, -ue_o
+                along_o = e_o * ue_o + n_o * un_o
+                cross_o = e_o * re_o + n_o * rn_o
+
+                dx_m = max(0.0, abs(cross_o) - (obs.width_m * 0.5 + ac_rad_m))
+                dy_m = max(0.0, abs(along_o) - (obs.depth_m * 0.5 + ac_rad_m))
+                horiz_gap_m = math.hypot(dx_m, dy_m)
+                vert_overlap = (
+                    (truth.alt_msl_ft - ac_half_h_ft <= obs.top_msl_ft)
+                    and (truth.alt_msl_ft + ac_half_h_ft >= obs.base_elev_ft)
+                )
+
+                if horiz_gap_m <= 0.0 and vert_overlap:
+                    m.min_obstacle_clearance_ft = 0.0
+                    self._add_violation(
+                        "OBSTACLE_COLLISION",
+                        "FAIL",
+                        t,
+                        f"3D collision with {obs.name} ({obs.kind}, top={obs.top_msl_ft:.0f} ft MSL)",
+                        truth.alt_msl_ft,
+                        obs.top_msl_ft,
+                    )
+                elif (not truth.weight_on_wheels) and horiz_gap_m <= 120.0:
+                    if truth.alt_msl_ft - ac_half_h_ft > obs.top_msl_ft:
+                        dz_ft = (truth.alt_msl_ft - ac_half_h_ft) - obs.top_msl_ft
+                    elif truth.alt_msl_ft + ac_half_h_ft < obs.base_elev_ft:
+                        dz_ft = obs.base_elev_ft - (truth.alt_msl_ft + ac_half_h_ft)
+                    else:
+                        dz_ft = 0.0
+                    clr_ft = math.hypot(horiz_gap_m * FT_PER_M, dz_ft)
+                    m.min_obstacle_clearance_ft = min(m.min_obstacle_clearance_ft, clr_ft)
+
+        # 3c. Phase 8: Ground-Truth CFIT (Controlled Flight Into Terrain) Audit
+        if (
+            (m.max_alt_agl_ft >= 50.0 or m.took_off)
+            and (truth.alt_agl_ft <= 1.0 or truth.weight_on_wheels)
+            and pilot_phase not in ("TaxiToRunup", "HoldShort", "TaxiToParking", "ShutdownAndSecure")
+        ):
+            on_airport_surface = self._is_on_any_airport_surface(truth.lat_deg, truth.lon_deg)
+            if not on_airport_surface:
+                slope_deg = (
+                    self.terrain.slope_deg(truth.lat_deg, truth.lon_deg)
+                    if self.terrain is not None
+                    else 0.0
+                )
+                if slope_deg > 12.0:
+                    self._add_violation(
+                        "TERRAIN_CFIT_IMPACT",
+                        "FAIL",
+                        t,
+                        f"Steep-terrain CFIT impact (slope={slope_deg:.1f} deg > 12.0 deg)",
+                        slope_deg,
+                        12.0,
+                    )
+                elif (not self.emergency_mode) and (not self._is_on_emergency_field(truth.lat_deg, truth.lon_deg)):
+                    self._add_violation(
+                        "TERRAIN_CFIT_IMPACT",
+                        "FAIL",
+                        t,
+                        f"Controlled flight into terrain outside runway/taxiway/emergency strip (AGL={truth.alt_agl_ft:.1f} ft)",
+                        truth.alt_agl_ft,
+                        1.0,
+                    )
+
         # 4. Destination runway local coordinates (fast precomputed projection)
         ac_e, ac_n = self.dest_airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)
         pe = ac_e - self._thr_e
@@ -472,7 +605,7 @@ class CheckrideExaminer:
             is_emergency_off_field = self.emergency_mode and (not on_runway)
             is_water_td = is_emergency_off_field and (
                 (self.terrain is not None and self.terrain.is_water(truth.lat_deg, truth.lon_deg))
-                or (pilot_phase == "WaterDitching" and truth.alt_msl_ft <= 8.0)
+                or (pilot_phase == "WaterDitching" and (truth.alt_msl_ft <= 8.0 or truth.alt_agl_ft <= 12.0))
             )
             td_label = (
                 td_rwy_id

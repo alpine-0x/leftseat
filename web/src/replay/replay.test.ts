@@ -393,5 +393,62 @@ describe("replayLoader", () => {
     await expect(decodeReplayArrayBuffer(badFrameShape.buffer)).rejects.toThrow(
       /telemetry frame structure/i
     );
+
+    // 4. Phase 8 Dual-LOD terrain patches & 3D obstacles round-trip cleanly alongside legacy archives
+    const phase8Sample = {
+      ...sample,
+      world: {
+        ...sample.world,
+        terrain: {
+          ref_lat_deg: 37.46,
+          ref_lon_deg: -122.11,
+          span_m: 65000,
+          grid_size: 2,
+          elev_ft: [
+            [0, 10],
+            [20, 30],
+          ],
+          emergency_fields: [],
+          patches: [
+            {
+              id: "regional_norcal",
+              lod: "regional",
+              lat_min_deg: 36.2,
+              lat_max_deg: 39.8,
+              lon_min_deg: -123.3,
+              lon_max_deg: -119.5,
+              n_lat: 2,
+              n_lon: 2,
+              elev_ft: [
+                [0, 500],
+                [6225, 9000],
+              ],
+              water_mask_rows: ["10", "10"],
+            },
+          ],
+        },
+        obstacles: [
+          {
+            id: "KSFO_TOWER",
+            kind: "TOWER",
+            name: "KSFO Control Tower",
+            lat_deg: 37.619,
+            lon_deg: -122.375,
+            base_elev_ft: 13,
+            height_agl_ft: 190,
+            width_m: 14,
+            depth_m: 14,
+            heading_true_deg: 298,
+            lit_beacon: true,
+            airport_icao: "KSFO",
+          },
+        ],
+      },
+    };
+    const p8Bytes = new TextEncoder().encode(JSON.stringify(phase8Sample));
+    const p8Decoded = await decodeReplayArrayBuffer(p8Bytes.buffer);
+    expect(p8Decoded.world.terrain?.patches?.length).toBe(1);
+    expect(p8Decoded.world.obstacles?.length).toBe(1);
+    expect(p8Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");
   });
 });

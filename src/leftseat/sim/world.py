@@ -26,6 +26,7 @@ from leftseat.core.nav import (
     compute_ils_reading,
     compute_vor_reading,
 )
+from leftseat.core.obstacles import ObstacleCatalog, build_norcal_obstacles
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
 from leftseat.sim.truth import EnvironmentState
 
@@ -244,6 +245,7 @@ class WorldModel:
         visible_moisture: bool = False,
         airports: dict[str, Airport] | None = None,
         terrain: TerrainGrid | None = None,
+        obstacles: ObstacleCatalog | None = None,
         weather_cells: list[WeatherCell] | None = None,
         vors: tuple[VorBeacon, ...] = NORCAL_VORS,
         turbulence_intensity: float = 0.0,
@@ -253,6 +255,16 @@ class WorldModel:
         self.airports: dict[str, Airport] = dict(airports) if airports is not None else {self.airport.icao: self.airport}
         self.airports.setdefault(self.airport.icao, self.airport)
         self.terrain = terrain
+        if obstacles is not None:
+            self.obstacles = obstacles
+        elif terrain is not None and terrain.obstacle_catalog is not None:
+            self.obstacles = terrain.obstacle_catalog
+        elif terrain is not None:
+            self.obstacles = build_norcal_obstacles(self.airports, terrain)
+        else:
+            self.obstacles = ObstacleCatalog()
+        if self.terrain is not None and len(self.obstacles) > 0:
+            self.terrain.set_obstacle_catalog(self.obstacles)
         self.wind = wind or WindModel.calm()
         self.weather_cells: list[WeatherCell] = list(weather_cells) if weather_cells else []
         self.vors = tuple(vors)
@@ -595,14 +607,17 @@ class WorldModel:
         turbulence_intensity: float = 0.0,
         seed: int = 42,
     ) -> WorldModel:
-        """Construct the full 7-airport NorCal world with SRTM terrain & VOR/ILS beacons."""
+        """Construct the full 23-airport NorCal world with real SRTM DEM, 3D obstacles & VOR/ILS beacons."""
         airports = load_norcal_airports()
         primary = airports[primary_icao.upper()]
         terrain = load_norcal_terrain()
+        obstacles = build_norcal_obstacles(airports, terrain)
+        terrain.set_obstacle_catalog(obstacles)
         return cls(
             airport=primary,
             airports=airports,
             terrain=terrain,
+            obstacles=obstacles,
             wind=wind or WindModel.calm(),
             weather_cells=weather_cells,
             oat_c=oat_c,

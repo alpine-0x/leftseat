@@ -36,7 +36,7 @@ def test_rest_endpoints_world_scenarios_and_error_handling() -> None:
         r = client.get("/api/world")
         assert r.status_code == 200
         world = r.json()
-        assert len(world["airports"]) == 7
+        assert len(world["airports"]) == 23
         for ap in world["airports"]:
             assert len(ap["runways"]) >= 1
             for rwy in ap["runways"]:
@@ -182,7 +182,7 @@ def test_built_frontend_served_if_dist_present() -> None:
             assert "LeftSeat" in r.text
 
 
-EXPECTED_20_SCENARIOS = {
+EXPECTED_24_SCENARIOS = {
     # Existing 7
     "airborne_bay_cruise",
     "kpao_gate_to_gate",
@@ -191,7 +191,7 @@ EXPECTED_20_SCENARIOS = {
     "imc_ksjc_ils",
     "kpao_to_khaf_xc",
     "ktvl_high_da",
-    # New 13
+    # Phase 7 (13)
     "efato_kpao_350ft",
     "dead_stick_ksjc_glide",
     "pacific_water_ditching",
@@ -205,19 +205,24 @@ EXPECTED_20_SCENARIOS = {
     "deep_stall_recovery_bay",
     "extreme_15kt_crosswind_kpao",
     "oil_loss_precautionary_diversion",
+    # Phase 8 (4)
+    "ksfo_to_ktvl_sierra_xc",
+    "ktvl_tahoe_offshore_ditch",
+    "ridge_shadow_efato_kgoo",
+    "ksjc_downtown_skyline_ils",
 }
 
 
-def test_all_20_scenarios_load_step_and_serialize_cleanly() -> None:
-    """Every one of the 20 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
-    assert set(SCENARIOS.keys()) == EXPECTED_20_SCENARIOS
+def test_all_24_scenarios_load_step_and_serialize_cleanly() -> None:
+    """Every one of the 24 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
+    assert set(SCENARIOS.keys()) == EXPECTED_24_SCENARIOS
 
     app = create_app(initial_scenario="airborne_bay_cruise", auto_run=False)
     with TestClient(app) as client:
         r = client.get("/api/scenarios")
         assert r.status_code == 200
         api_ids = {s["id"] for s in r.json()["scenarios"]}
-        assert api_ids == EXPECTED_20_SCENARIOS
+        assert api_ids == EXPECTED_24_SCENARIOS
 
     sess = SimulationSession(initial_scenario="airborne_bay_cruise")
     for sid, spec in SCENARIOS.items():

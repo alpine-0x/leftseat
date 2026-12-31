@@ -202,7 +202,7 @@ def test_efato_350ft_rejects_impossible_turn_and_selects_forward_field() -> None
     assert sol.best_candidate.site_id == "EF_PAO_BAYLANDS_A"
     assert sol.best_candidate.reachable
     assert not sol.best_candidate.is_turnback
-    assert len(sol.footprint_ring_latlon) == 24
+    assert len(sol.footprint_ring_latlon) == 36
 
     # 2 Hz caching behavior: calling 0.2 s later returns cached solution; 0.55 s later re-solves
     sol_cached = solver.maybe_update(

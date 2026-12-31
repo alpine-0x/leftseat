@@ -1593,6 +1593,161 @@ def _export_oil_loss_to_dead_stick_save(sample_hz: float) -> FlightReplayArchive
     return archive
 
 
+def _export_sierra_crossing_kpvf_to_ktvl(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal("KPVF", wind=WindModel.calm(), oat_c=10.0, seed=813)
+    kpvf = world.airports["KPVF"]
+    ktvl = world.airports["KTVL"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        parking_node_id="PARK_1",
+        seed=813,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    pilot = GateToGatePilot(
+        airport=kpvf,
+        runway_end_id="23",
+        destination_airport=ktvl,
+        destination_runway_id="18",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=10500.0,
+        cruise_ias_kt=88.0,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        use_atc=True,
+        mission_timeout_s=3600.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpvf,
+        target_runway_id="23",
+        parking_node_id="PARK_1",
+        destination_airport=ktvl,
+        destination_runway_id="18",
+        destination_parking_id="PARK_1",
+        cruise_alt_msl_ft=pilot.flight_plan.cruise_alt_msl_ft,
+        cruise_ias_kt=88.0,
+        require_gate_to_gate=True,
+        require_high_da_leaning=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+    )
+
+    archive = _record_flight(
+        spec_id="sierra_crossing_kpvf_to_ktvl",
+        title="Sierra Crest Cross-Country (KPVF → KTVL)",
+        subtitle="Real SRTM Sierra DEM · Vx Obstacle Departure · 10,500 ft Peak-EGT · Alpine Lake Tahoe",
+        description=(
+            "Complete ramp-to-ramp Sierra Nevada crossing departing Placerville foothill mesa "
+            "(KPVF 2,585 ft) with Vx=60 KIAS departure-tree obstacle clearance, climbing to "
+            "10,500 ft MSL across the real SRTM Desolation Crest with Peak-EGT mixture leaning, "
+            "TAWS terrain-cleared descent into Lake Tahoe (KTVL 6,268 ft RWY 18), taxi to parking, "
+            "and shutdown with zero CFIT or obstacle violations."
+        ),
+        category="Sierra / Theater",
+        seed=813,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=3500.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"KPVF->KTVL failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "FLIGHT_COMPLETE"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_tahoe_alpine_water_ditching(sample_hz: float) -> FlightReplayArchive:
+    wind = WindModel(wind_from_true_deg=240.0, speed_kt=9.0, gust_kt=2.0, seed=814)
+    world = WorldModel.norcal("KTVL", wind=wind, oat_c=12.0, seed=814)
+    ktvl = world.airports["KTVL"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(engine_seized=True),
+        seed=814,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    sim.reset_airborne(
+        lat_deg=39.09,
+        lon_deg=-120.04,
+        alt_msl_ft=7600.0,
+        ias_kt=80.0,
+        heading_true_deg=10.0,
+        throttle=0.0,
+    )
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="36",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+        enable_emergencies=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="36",
+        require_gate_to_gate=False,
+        require_high_da_leaning=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+    )
+
+    custom_marks = [
+        ReplayHighlight(
+            sim_time_s=0.0,
+            label="Engine Seized Over Lake Tahoe (7,600 ft)",
+            kind="emergency",
+        )
+    ]
+
+    def _boost_hz(s: C172PSimulation, _p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 3.0) if s.truth.alt_agl_ft < 300.0 else None
+
+    archive = _record_flight(
+        spec_id="tahoe_alpine_water_ditching",
+        title="Lake Tahoe (6,225 ft) Alpine Water Ditching",
+        subtitle="Real DEM Alpine Water Mask · 36-Azimuth Ridge-Occluded Glide Ring · Into-Wind Ditch",
+        description=(
+            "Engine seizure offshore over Lake Tahoe at 7,600 ft MSL beyond shore glide range. "
+            "LeftSeat's 36-azimuth ray-marched glide-footprint solver deforms realistically against "
+            "the Carson Range and Sierra slopes, recognizes Lake Tahoe's 6,225 ft MSL alpine water "
+            "mask, turns into wind, executes the POH securing checklist, and ditches safely."
+        ),
+        category="Emergency",
+        seed=814,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=360.0,
+        sample_hz=sample_hz,
+        boost_hz_fn=_boost_hz,
+        custom_marks=custom_marks,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Tahoe ditch failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "WATER_DITCHING_SAFE"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
 CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
     "nominal_kpao_khaf_xc": CuratedReplaySpec(
         id="nominal_kpao_khaf_xc",
@@ -1728,6 +1883,24 @@ CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
         category="Emergency",
         sample_hz=2.0,
         runner=_export_oil_loss_to_dead_stick_save,
+    ),
+    "sierra_crossing_kpvf_to_ktvl": CuratedReplaySpec(
+        id="sierra_crossing_kpvf_to_ktvl",
+        title="Sierra Crest Cross-Country (KPVF → KTVL)",
+        subtitle="Real SRTM Sierra DEM · Vx Obstacle Departure · 10,500 ft Peak-EGT · Alpine Lake Tahoe",
+        description="Full ramp-to-ramp Sierra crossing from Placerville mesa over 9,500 ft crest to Lake Tahoe.",
+        category="Sierra / Theater",
+        sample_hz=1.0,
+        runner=_export_sierra_crossing_kpvf_to_ktvl,
+    ),
+    "tahoe_alpine_water_ditching": CuratedReplaySpec(
+        id="tahoe_alpine_water_ditching",
+        title="Lake Tahoe (6,225 ft) Alpine Water Ditching",
+        subtitle="Real DEM Alpine Water Mask · 36-Azimuth Ridge-Occluded Glide Ring · Into-Wind Ditch",
+        description="Engine seizure over 6,225 ft MSL Lake Tahoe demonstrating alpine water ditching & ridge-occluded glide ring.",
+        category="Emergency",
+        sample_hz=2.0,
+        runner=_export_tahoe_alpine_water_ditching,
     ),
 }
 

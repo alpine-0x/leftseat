@@ -386,8 +386,8 @@ class ApproachAndLandingController:
                 n1=self._n1,
                 e2=self._e2,
                 n2=self._n2,
-                l1_period_s=25.0 if est.partial_panel_active else 17.0,
-                l1_damping=0.95 if est.partial_panel_active else 0.90,
+                l1_period_s=24.0 if est.partial_panel_active else 17.0,
+                l1_damping=1.10 if est.partial_panel_active else 0.90,
                 min_l1_m=170.0 if est.partial_panel_active else 115.0,
                 max_bank_deg=10.0 if est.partial_panel_active else 18.0,
             )
@@ -517,7 +517,7 @@ class ApproachAndLandingController:
             actuators.rudder = pp_rud
             return
         elif est.partial_panel_active:
-            pp_bank = max(-3.0, min(3.0, ff_bank_deg - 0.18 * cross_m - 0.45 * cross_vel_mps))
+            pp_bank = max(-3.5, min(3.5, ff_bank_deg - 0.24 * cross_m - 0.70 * cross_vel_mps))
             pp_rud = max(-0.35, min(0.35, 0.06 * crab_err_deg - 0.065 * est.yaw_rate_dps))
             self.lateral.apply_bank_and_yaw(
                 est=est,
