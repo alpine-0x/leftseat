@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from leftseat.core.airport import build_kpao_airport, load_norcal_airports
 from leftseat.core.bus import AvionicsSensorBus, CockpitActuatorBus, FisbMetar
+from leftseat.core.geo import heading_diff_deg
 from leftseat.core.terrain import load_norcal_terrain
 from leftseat.pilot.control.ils import IlsApproachController
 from leftseat.pilot.control.lateral import L1LateralController
@@ -29,7 +30,12 @@ from leftseat.pilot.planner import (
     is_metar_below_ils_minimums,
     is_metar_imc,
     select_weather_diversion_alternate,
+    select_wind_diversion_alternate,
 )
+from leftseat.sim.electrical import ElectricalSystem
+from leftseat.sim.simulation import C172PSimulation
+from leftseat.sim.truth import EnvironmentState, FaultConfig
+from leftseat.sim.world import WeatherCell, WindModel, WorldModel
 
 
 def _airborne_sensors(
@@ -789,3 +795,310 @@ def test_second_engine_failure_during_resumed_diversion_finishes_dead_stick() ->
     assert pilot.bb.flight_completed
     assert pilot.bb.outcome in ("DEAD_STICK_LANDING_SAFE", "EFATO_LANDING_SAFE")
     assert pilot.bb.events.count("RESUMING_DIVERSION_AFTER_ENGINE_RESTART") == 1
+
+
+def test_static_port_blockage_voter_criterion_a_wind_freeze_pitot_guard_and_recovery() -> None:
+    """Criterion A (>65 ft disagree >= 1s), GPS alt/VSI fallback, synthetic IAS, wind freeze, pitot guard & recovery."""
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    # 1. Establish steady 4 s airborne cruise at 3,000 ft MSL, 90 KIAS, 94 kt GS (heading 311, track 324)
+    for k in range(240):
+        s = _airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0, alt_ft=3000.0)
+        st = est.update(s, dt)
+    assert not st.static_port_blocked
+    assert not st.pitot_blocked
+
+    # 2. Static port freezes at 3,000 ft while aircraft climbs at +1800 fpm at climb power (2450 RPM);
+    #    physically, trapped static pressure corrupts raw pitot IAS progressively with altitude delta
+    gps_alt = 3000.0
+    corrupted_ias = 90.0
+    wind_e_frozen = None
+    wind_n_frozen = None
+    for k in range(240, 720):  # 8 s climb (+240 ft)
+        t = k * dt
+        gps_alt += (1800.0 / 60.0) * dt
+        delta_h = gps_alt - 3000.0
+        corrupted_ias = max(40.0, 90.0 - 0.065 * delta_h)
+        s = _airborne_sensors(t, ias_kt=corrupted_ias, gps_gs_kt=94.0, alt_ft=3000.0, pitch_deg=7.5, rpm=2450.0)
+        s.gps_alt_msl_ft = gps_alt
+        s.vsi_fpm = 0.0
+        st = est.update(s, dt)
+        if st.static_port_blocked and wind_e_frozen is None:
+            wind_e_frozen = st.wind_east_mps
+            wind_n_frozen = st.wind_north_mps
+
+    assert st.static_port_blocked
+    assert wind_e_frozen is not None
+    assert not st.pitot_blocked, "Pitot voter must NOT false-trip when static port is blocked!"
+    assert not st.pitot_heat_recommended
+    assert abs(st.raw_baro_alt_msl_ft - 3000.0) < 0.5
+    # Output altitude & VSI switch cleanly to GPS
+    assert st.alt_msl_ft > 3150.0
+    assert st.vsi_fpm > 1000.0
+    assert st.vs_mps > 5.0
+    # Synthetic IAS forced instead of corrupted raw pitot (~74.4 kt)
+    assert st.ias_kt >= 80.0
+    assert st.ias_kt > corrupted_ias + 5.0
+    # Wind-triangle updates frozen once static port blocked
+    assert st.wind_east_mps == wind_e_frozen
+    assert st.wind_north_mps == wind_n_frozen
+
+    # 3. Static port clears and matches GPS altitude & VSI within tolerance for >= 3.0 s -> clean recovery
+    for k in range(720, 1260):  # 9.0 s (allows 10 Hz GPS alpha-beta VSI to settle + 3.0 s recovery timer)
+        t = k * dt
+        s = _airborne_sensors(t, ias_kt=90.0, gps_gs_kt=94.0, alt_ft=gps_alt, pitch_deg=1.3, rpm=2065.0)
+        s.gps_alt_msl_ft = gps_alt
+        s.vsi_fpm = 0.0
+        st = est.update(s, dt)
+    assert not st.static_port_blocked
+    assert abs(st.alt_msl_ft - gps_alt) < 15.0
+
+
+def test_static_port_blockage_voter_criterion_b_frozen_vsi_detection() -> None:
+    """Criterion B: baro VSI frozen (<40 fpm) while GPS climbs/descends >220 fpm for >=1.2 s."""
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    for k in range(180):
+        st = est.update(_airborne_sensors(k * dt, ias_kt=88.0, gps_gs_kt=90.0, alt_ft=2500.0), dt)
+    assert not st.static_port_blocked
+
+    # Climb at +450 fpm in GPS while baro VSI & altimeter freeze (even before >65 ft alt delta!)
+    gps_alt = 2500.0
+    for k in range(180, 360):  # 3 s -> +22.5 ft (< 65 ft, so ONLY Criterion B can trip!)
+        t = k * dt
+        gps_alt += (450.0 / 60.0) * dt
+        s = _airborne_sensors(t, ias_kt=82.0, gps_gs_kt=86.0, alt_ft=2500.0, pitch_deg=4.5, rpm=2300.0)
+        s.gps_alt_msl_ft = gps_alt
+        s.vsi_fpm = 0.0
+        st = est.update(s, dt)
+
+    assert st.static_port_blocked
+    assert st.vsi_fpm > 220.0
+
+
+def test_terrain_is_water_and_glide_solver_water_ditching_candidate() -> None:
+    """TerrainGrid.is_water classifies ocean/bay vs all 7 airports; GlideFootprintSolver aligns ditching into wind."""
+    terrain = load_norcal_terrain()
+    airports = load_norcal_airports()
+
+    # Open Pacific offshore KHAF & Monterey Bay are water
+    assert terrain.is_water(37.5134, -122.6512) is True
+    assert terrain.is_water(36.6870, -121.9630) is True
+    # All 7 NorCal airports are land (>= 4 ft)
+    for icao, ap in airports.items():
+        assert terrain.is_water(ap.ref_lat_deg, ap.ref_lon_deg) is False, f"{icao} flagged as water"
+
+    # Offshore KHAF with 10 kt wind from 290 deg (>= 6 kt) -> WATER_DITCHING aligned into 290 deg
+    solver = GlideFootprintSolver(airports=airports, terrain=terrain)
+    wind = WindModel(wind_from_true_deg=290.0, speed_kt=10.0)
+    wn_fps, we_fps, _ = wind.sample_ne_down_fps(0.0, 1500.0)
+    sol = solver.solve(
+        sim_time_s=0.0,
+        lat_deg=37.5134,
+        lon_deg=-122.6512,
+        alt_msl_ft=1500.0,
+        heading_true_deg=180.0,
+        wind_east_mps=we_fps * 0.3048,
+        wind_north_mps=wn_fps * 0.3048,
+    )
+    assert sol.best_candidate.site_type == "WATER_DITCHING"
+    assert sol.best_candidate.site_id == "WATER_DITCHING"
+    assert sol.best_candidate.elevation_ft == 0.0
+    assert abs(heading_diff_deg(sol.best_candidate.heading_true_deg, 290.0)) < 5.0
+
+
+def test_select_wind_diversion_alternate_picks_low_crosswind_runway() -> None:
+    """22 kt crosswind on KPAO 31/13 (~054 deg) diverts away from KPAO to wind-aligned KLVK 07L/07R."""
+    airports = load_norcal_airports()
+    terrain = load_norcal_terrain()
+    kpao = airports["KPAO"]
+    _, thr31, _ = kpao.get_runway_by_end("31")
+    wind_from_deg = (thr31.heading_true_deg + 90.0) % 360.0  # ~054 deg beam crosswind to KPAO 31/13
+
+    div = select_wind_diversion_alternate(
+        lat_deg=kpao.ref_lat_deg,
+        lon_deg=kpao.ref_lon_deg,
+        airports=airports,
+        wind_from_true_deg=wind_from_deg,
+        wind_speed_kt=22.0,
+        exclude_icaos={"KPAO"},
+        terrain=terrain,
+    )
+    assert div.alternate_airport.icao != "KPAO"
+    assert div.alternate_airport.icao == "KLVK"
+    assert div.runway_end_id in ("07L", "07R")
+    assert div.iaf_alt_msl_ft >= div.alternate_airport.elevation_ft + 1600.0
+
+
+def test_electrical_system_inoperable_flaps_freezes_position_and_zeroes_load() -> None:
+    """When faults.flaps_inoperable=True, flaps_deg stays frozen and flap_load_a == 0.0."""
+    elec = ElectricalSystem(initial_soc=0.95, initial_flaps_deg=10.0)
+    act = CockpitActuatorBus(master_bat=True, master_alt=True, avionics_master=True, flaps_detent_deg=30)
+
+    # Normal baseline with operable flaps moving -> draws +8.0 A flap motor load
+    out_ok = elec.step(1.0 / 60.0, act, engine_rpm=1800.0, faults=FaultConfig(flaps_inoperable=False))
+    load_moving = out_ok.total_load_a
+    flaps_after_move = out_ok.flaps_deg
+    assert flaps_after_move > 10.0
+
+    # Fault active -> position frozen and 8.0 A flap load zeroed out
+    faults_inop = FaultConfig(flaps_inoperable=True)
+    for _ in range(60):
+        out_inop = elec.step(1.0 / 60.0, act, engine_rpm=1800.0, faults=faults_inop)
+    assert abs(out_inop.flaps_deg - flaps_after_move) < 1e-6
+    assert abs((load_moving - out_inop.total_load_a) - 8.0) < 1e-3
+
+
+def test_jsbsim_and_simulation_trim_override_latches_and_clears() -> None:
+    """JSBSimBridge trim_override and C172PSimulation elevator_trim_stuck latch & clear cleanly."""
+    world = WorldModel.norcal("KPAO")
+    kpao = world.airports["KPAO"]
+    sim = C172PSimulation(world=world, seed=712, noise_scale=0.0)
+    sim.reset_airborne(kpao.ref_lat_deg, kpao.ref_lon_deg, 2500.0, 88.0, 324.0)
+
+    # 1. Implicit latch: set elevator_trim=0.22, engage elevator_trim_stuck, then try commanding -0.40
+    sim.actuators.elevator_trim = 0.22
+    sim.faults.elevator_trim_stuck = True
+    assert sim._effective_trim_override() == 0.22
+
+    sim.actuators.elevator_trim = -0.40
+    sim.step_physics(sim.actuators)
+    # Latched trim stays 0.22 (JSBSim fcs/pitch-trim-cmd-norm == -eff_trim == -0.22)
+    assert sim._effective_trim_override() == 0.22
+    assert abs(sim.jsb._n_trim.get_double_value() - (-0.22)) < 1e-4
+
+    # 2. Explicit stuck_elevator_trim_value overrides latched value
+    sim.faults.stuck_elevator_trim_value = -0.55
+    sim.step_physics(sim.actuators)
+    assert abs(sim.jsb._n_trim.get_double_value() - 0.55) < 1e-4
+
+    # 3. Direct JSBSimBridge.step(..., trim_override=0.33) applies override
+    sim.jsb.step(
+        sim.actuators,
+        sim.electrical.last_output,
+        sim.engine.last_output,
+        sim.env,
+        trim_override=0.33,
+    )
+    assert abs(sim.jsb._n_trim.get_double_value() - (-0.33)) < 1e-4
+
+    # 4. Clearing fault restores live actuator trim
+    sim.faults.elevator_trim_stuck = False
+    sim.faults.stuck_elevator_trim_value = None
+    assert sim._effective_trim_override() is None
+    sim.step_physics(sim.actuators)
+    assert abs(sim.jsb._n_trim.get_double_value() - 0.40) < 1e-4
+
+    # 5. reset_airborne clears latched trim
+    sim.faults.elevator_trim_stuck = True
+    sim.actuators.elevator_trim = 0.15
+    assert sim._effective_trim_override() == 0.15
+    sim.reset_airborne(kpao.ref_lat_deg, kpao.ref_lon_deg, 2500.0, 88.0, 324.0)
+    assert sim._latched_stuck_trim is None
+
+
+def test_weather_cell_downdraft_fpm_agl_blending() -> None:
+    """WeatherCell.downdraft_fpm ramps from 0 below 35 ft AGL to full strength above 100 ft AGL."""
+    cell = WeatherCell(
+        name="MicroburstCell",
+        center_lat_deg=37.46,
+        center_lon_deg=-122.11,
+        radius_nm=1.0,
+        downdraft_fpm=1050.0,
+    )
+    _, _, vd_low = cell.wind_ne_down_fps(0.0, 20.0, 20.0)
+    _, _, vd_35 = cell.wind_ne_down_fps(0.0, 35.0, 35.0)
+    _, _, vd_mid = cell.wind_ne_down_fps(0.0, 67.5, 67.5)
+    _, _, vd_100 = cell.wind_ne_down_fps(0.0, 100.0, 100.0)
+    _, _, vd_hi = cell.wind_ne_down_fps(0.0, 500.0, 500.0)
+
+    full_fps = 1050.0 / 60.0  # +17.5 fps down-positive
+    assert vd_low == 0.0
+    assert vd_35 == 0.0
+    assert abs(vd_mid - 0.5 * full_fps) < 1e-4
+    assert abs(vd_100 - full_fps) < 1e-4
+    assert abs(vd_hi - full_fps) < 1e-4
+
+
+def test_static_port_blockage_level_off_extreme_ias_no_pitot_false_trip() -> None:
+    """After static blockage at altitude, climbing/descending & leveling off with ias_kt=45/154 keeps pitot_blocked=False."""
+    dt = 1.0 / 60.0
+
+    for label, target_alt_ft, corrupted_ias_kt in [
+        ("climb_leveloff_low_ias_45", 4200.0, 45.0),
+        ("descend_leveloff_high_ias_154", 1000.0, 154.0),
+    ]:
+        ap = build_kpao_airport()
+        est = StateEstimator(ap)
+
+        # 1. Establish healthy airborne cruise at 3,000 ft MSL for 4 s
+        for k in range(240):
+            st = est.update(_airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0, alt_ft=3000.0), dt)
+        assert not st.static_port_blocked
+        assert not st.pitot_blocked
+
+        # 2. Static port blocks at 3,000 ft while aircraft climbs/descends to target_alt_ft, then levels off for 6 s
+        gps_alt = 3000.0
+        rate_fps = (target_alt_ft - 3000.0) / 8.0
+        for k in range(240, 240 + 14 * 60):  # 8 s transition + 6 s leveled off at target_alt_ft
+            t = k * dt
+            if k < 240 + 8 * 60:
+                gps_alt += rate_fps * dt
+            else:
+                gps_alt = target_alt_ft
+            frac = min(1.0, abs(gps_alt - 3000.0) / abs(target_alt_ft - 3000.0))
+            raw_ias = 90.0 + frac * (corrupted_ias_kt - 90.0)
+            s = _airborne_sensors(t, ias_kt=raw_ias, gps_gs_kt=94.0, alt_ft=3000.0, pitch_deg=1.3, rpm=2065.0)
+            s.gps_alt_msl_ft = gps_alt
+            s.vsi_fpm = 0.0
+            st = est.update(s, dt)
+
+        assert st.static_port_blocked, f"[{label}] static_port_blocked should remain True"
+        assert not st.pitot_blocked, f"[{label}] pitot_blocked false-tripped on static blockage!"
+        assert not st.pitot_heat_recommended, f"[{label}] pitot_heat_recommended false-tripped!"
+        assert abs(st.alt_msl_ft - target_alt_ft) < 30.0
+        assert 75.0 <= st.ias_kt <= 105.0, f"[{label}] expected synthetic IAS, got {st.ias_kt:.1f} kt"
+
+
+def test_static_port_slow_100fpm_drift_does_not_chase_bias_or_falsely_recover() -> None:
+    """Slow ~100 fpm GPS altitude drift with frozen static port must not pull _baro_gps_bias_ft or prevent/clear detection."""
+    ap = build_kpao_airport()
+    est = StateEstimator(ap)
+    dt = 1.0 / 60.0
+
+    # 1. Establish 4 s unblocked cruise at 3,000 ft MSL
+    for k in range(240):
+        st = est.update(_airborne_sensors(k * dt, ias_kt=90.0, gps_gs_kt=94.0, alt_ft=3000.0), dt)
+    assert not st.static_port_blocked
+
+    # 2. Freeze static port at 3,000 ft while drifting slowly at +100 fpm for 75 s (+125 ft total)
+    gps_alt = 3000.0
+    tripped = False
+    for k in range(240, 240 + 75 * 60):
+        t = k * dt
+        gps_alt += (100.0 / 60.0) * dt
+        s = _airborne_sensors(t, ias_kt=88.0, gps_gs_kt=94.0, alt_ft=3000.0, pitch_deg=1.8, rpm=2120.0)
+        s.gps_alt_msl_ft = gps_alt
+        s.vsi_fpm = 0.0
+        st = est.update(s, dt)
+        if st.static_port_blocked:
+            tripped = True
+        elif tripped:
+            raise AssertionError(f"static_port_blocked falsely recovered during slow drift at t={t:.2f}s")
+
+    assert tripped, "Slow 100 fpm drift failed to trigger static_port_blocked once discrepancy exceeded 65 ft"
+    assert st.static_port_blocked
+    assert abs(est._baro_gps_bias_ft) < 10.0, f"Bias chased slow drift: {est._baro_gps_bias_ft:.2f} ft"
+
+    # 3. Level off with static port still frozen for 10 more seconds -> remains blocked, never falsely recovers
+    for k in range(240 + 75 * 60, 240 + 85 * 60):
+        t = k * dt
+        s = _airborne_sensors(t, ias_kt=88.0, gps_gs_kt=94.0, alt_ft=3000.0, pitch_deg=1.3, rpm=2065.0)
+        s.gps_alt_msl_ft = gps_alt
+        s.vsi_fpm = 0.0
+        st = est.update(s, dt)
+        assert st.static_port_blocked, f"static_port_blocked falsely recovered while leveled off at t={t:.2f}s"

@@ -22,6 +22,11 @@ export function MindViewPanel({ pilot, events, glideRingPoints }: MindViewPanelP
     },
     pilot.ils_approach_active && { label: "ILS AUTOLAND", cls: "flag-cyan" },
     pilot.cruise_mixture_leaned && { label: "PEAK-EGT LEANED", cls: "flag-green" },
+    pilot.static_port_fault_detected && { label: "STATIC PORT BLOCKED", cls: "flag-amber" },
+    pilot.low_oil_pressure_inflight_detected && { label: "LOW OIL DIVERSION", cls: "flag-red" },
+    pilot.flaps_inoperable_detected && { label: "FLAPS INOPERABLE", cls: "flag-amber" },
+    pilot.water_ditching_active && { label: "WATER DITCHING", cls: "flag-red" },
+    pilot.electrical_blackout_detected && { label: "ELEC BLACKOUT", cls: "flag-red" },
   ].filter(Boolean) as { label: string; cls: string }[];
 
   return (

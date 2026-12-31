@@ -55,6 +55,38 @@ const CHAOS_BUTTONS: {
     hint: "Places intruder N911RW on active destination runway; forces ADS-B/ATC Go-Around",
     isActive: (f) => f.runway_incursion,
   },
+  {
+    type: "block_static",
+    label: "Block Static Port",
+    hint: "Freezes static pressure; Voter detects GPS/baro divergence & switches to WAAS GPS alt",
+    isActive: (f) => f.static_port_blocked ?? false,
+  },
+  {
+    type: "fail_oil_pump",
+    label: "Fail Oil Pump",
+    hint: "Drops oil pressure < 25 psi; LeftSeat executes precautionary diversion before seizure",
+    isActive: (f) => f.oil_pump_failed ?? false,
+    danger: true,
+  },
+  {
+    type: "jam_flaps",
+    label: "Jam Flaps",
+    hint: "Trips flap motor breaker; adapts no-flap final (+7 kt) or enforces Vfe <= 85 KIAS",
+    isActive: (f) => f.flaps_inoperable ?? false,
+  },
+  {
+    type: "microburst",
+    label: "Trigger Microburst",
+    hint: "Spawns 1,050 fpm downdraft & tailwind shear; triggers WIND_SHEAR_ESCAPE go-around",
+    isActive: (f) => f.microburst_active ?? false,
+    danger: true,
+  },
+  {
+    type: "crosswind_gale",
+    label: "22 kt Crosswind Gale",
+    hint: "Sets 22 kt beam crosswind exceeding C172P limit; triggers wind-diversion go-around",
+    isActive: (f) => f.crosswind_gale ?? false,
+  },
 ];
 
 export function ChaosPanel({ activeFaults, onInjectChaos }: ChaosPanelProps) {

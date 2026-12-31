@@ -71,10 +71,12 @@ class ElectricalSystem:
         )
 
     def _battery_ocv(self) -> float:
-        """12-cell 24V lead-acid open-circuit voltage curve (21.0 V .. 25.4 V)."""
+        """12-cell 24V lead-acid open-circuit voltage curve (0.0 V deep discharge .. 25.4 V)."""
         soc = self.battery_soc
+        if soc <= 0.02:
+            return (max(0.0, soc) / 0.02) * 18.0
         if soc <= 0.05:
-            return 18.0 + (soc / 0.05) * 3.0
+            return 18.0 + ((soc - 0.02) / 0.03) * 3.0
         return 21.0 + 4.4 * soc
 
     def _battery_r_int(self) -> float:
@@ -156,8 +158,12 @@ class ElectricalSystem:
         avionics_load_a = 6.5 if actuators.avionics_master else 0.0
 
         flap_error = float(actuators.flaps_detent_deg) - self.flaps_deg
-        flap_moving = abs(flap_error) > 0.05
-        flap_load_a = 8.0 if flap_moving else 0.0
+        if faults.flaps_inoperable:
+            flap_moving = False
+            flap_load_a = 0.0
+        else:
+            flap_moving = abs(flap_error) > 0.05
+            flap_load_a = 8.0 if flap_moving else 0.0
 
         non_starter_load_a = (
             base_load_a
@@ -232,7 +238,7 @@ class ElectricalSystem:
         low_volts_light = (8.0 <= v_bus < self.LOW_VOLTS_THRESHOLD_V)
 
         # Update electric flap actuator position
-        if flap_moving and v_bus >= 16.0:
+        if (not faults.flaps_inoperable) and flap_moving and v_bus >= 16.0:
             rate = self.FLAP_RATE_DEG_S * min(1.1, v_bus / 28.0)
             step_deg = rate * dt
             if abs(flap_error) <= step_deg:

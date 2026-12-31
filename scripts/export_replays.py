@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 import time
@@ -76,6 +77,9 @@ def _extract_highlights(
     prev_td_count = 0
 
     has_custom_efato = any("EFATO" in m.label or "Seized" in m.label for m in marks)
+    divert_count = 0
+    ua_rec_count = 0
+    ua_episode_open = False
 
     for fr in frames:
         t = fr.sim_time_s
@@ -125,11 +129,103 @@ def _extract_highlights(
         if fr.pilot.pitot_fault_detected:
             _add_once("pitot_fault", t, "Pitot Fault (Synth IAS)", "warning")
 
+        if fr.pilot.static_port_fault_detected or "STATIC_PORT_BLOCKED_GPS_ALT_ACTIVE" in evs:
+            _add_once("static_port_fault", t, "Static Port Blocked (GPS Alt)", "warning")
+
+        if "STATIC_PORT_BLOCKED_RECOVERED" in evs:
+            _add_once("static_port_recovered", t, "Static Port Cleared", "recovery")
+
+        if fr.pilot.alternator_failed_detected or "ALTERNATOR_LOW_VOLTS_RESET_ATTEMPT" in evs:
+            _add_once("alt_failed", t, "Alternator Failed (Reset)", "warning")
+
+        if fr.pilot.electrical_load_shed_active or "ALTERNATOR_FAILED_LOAD_SHED_ACTIVE" in evs:
+            _add_once("alt_load_shed", t, "Alternator Load Shed", "emergency")
+
+        if fr.pilot.electrical_blackout_detected or "ELECTRICAL_BLACKOUT_STEAM_GAUGES_ONLY" in evs:
+            _add_once("elec_blackout", t, "Electrical Blackout (Steam Gauges)", "emergency")
+
+        if fr.pilot.flaps_inoperable_detected or any(
+            e.startswith("FLAPS_INOPERABLE_DETECTED_") for e in evs
+        ):
+            _add_once("flaps_inop", t, "Flaps Inoperable (No-Flap Mode)", "warning")
+
+        if fr.pilot.low_oil_pressure_inflight_detected or "INFLIGHT_LOW_OIL_PRESSURE_PRECAUTIONARY_DIVERSION" in evs:
+            _add_once("low_oil_diversion", t, "Low Oil Pressure Diversion", "emergency")
+
+        if (
+            ("AUTO_STALL_UPSET_RECOVERY_ENGAGED" in evs)
+            or (fr.pilot.unusual_attitude_recovery_active and "ENGAGE_LEFTSEAT_UA_RECOVERY" not in evs)
+        ) and "ua_engage" not in seen_keys:
+            _add_once("ua_engage", t, "Stall / UA Recovery Engaged", "emergency")
+            ua_episode_open = True
+
+        if "ENGAGE_LEFTSEAT_UA_RECOVERY" in evs and "ua_inverted" not in seen_keys:
+            _add_once("ua_inverted", t, "Inverted Upset Recovery", "emergency")
+            ua_episode_open = True
+
+        if fr.pilot.unusual_attitude_recovery_active:
+            ua_episode_open = True
+
+        if (
+            ua_episode_open
+            and (not fr.pilot.unusual_attitude_recovery_active)
+            and "UNUSUAL_ATTITUDE_RECOVERED" in evs
+        ):
+            ua_episode_open = False
+            ua_rec_count += 1
+            rec_key = f"ua_recovered_{ua_rec_count}"
+            rec_label = (
+                "Stall Recovered" if ua_rec_count == 1 else f"Upset Recovered (#{ua_rec_count})"
+            )
+            _add_once(rec_key, t, rec_label, "recovery")
+
         if fr.pilot.efato_triggered and not has_custom_efato:
             _add_once("efato", t, "EFATO Engine Loss", "emergency")
 
+        if (
+            fr.pilot.engine_failure_detected
+            and not fr.pilot.efato_triggered
+            and not fr.pilot.water_ditching_active
+            and not has_custom_efato
+        ):
+            _add_once("engine_out", t, "Engine Failure (Dead-Stick Glide)", "emergency")
+
+        if "ENGINE_RESTART_FAILED_COMMITTING_DEAD_STICK" in evs:
+            _add_once("dead_stick_commit", t, "Restart Failed (Dead-Stick)", "warning")
+
+        if fr.pilot.water_ditching_active or fr.pilot_phase == "WaterDitching":
+            _add_once("water_ditching", t, "Water Ditching Initiated", "emergency")
+
         if fr.pilot.efato_turnback_rejected:
             _add_once("turnback_rejected", t, "180° Turnback Rejected", "recovery")
+
+        if any(e.startswith("VFR_INTO_IMC_ABORTING_") for e in evs):
+            _add_once("vfr_imc_abort", t, "VFR-into-IMC Escape", "emergency")
+
+        if any(e.startswith("DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_") for e in evs):
+            _add_once("alt_below_mins", t, "Alternate Below Minimums", "warning")
+
+        for e in sorted(evs):
+            if e.startswith("DIVERTING_TO_") and divert_count < 2:
+                parts = e.split("_")
+                if len(parts) >= 3:
+                    icao = parts[2]
+                    key = f"divert_{icao}"
+                    if key not in seen_keys:
+                        divert_count += 1
+                        _add_once(key, t, f"Diverting → {icao}", "milestone")
+            elif e.startswith("WIND_DIVERSION_TO_"):
+                parts = e.split("_")
+                if len(parts) >= 4:
+                    _add_once("wind_diversion", t, f"Wind Diversion → {parts[3]}", "recovery")
+
+        if "GO_AROUND_WIND_SHEAR_ESCAPE" in evs:
+            _add_once("windshear_escape", t, "Wind-Shear Escape", "emergency")
+        elif fr.pilot_phase == "GoAround" or any(
+            e.startswith("GO_AROUND_") and e not in ("GO_AROUND_RESEQUENCING_PATTERN", "GO_AROUND_WIND_SHEAR_ESCAPE")
+            for e in evs
+        ):
+            _add_once("go_around", t, "Missed Approach Go-Around", "warning")
 
         if fr.pilot.cruise_mixture_leaned:
             _add_once("cruise_lean", t, "Peak-EGT Cruise Lean", "milestone")
@@ -143,11 +239,12 @@ def _extract_highlights(
         td_count = len(fr.checkride.touchdowns)
         if td_count > prev_td_count:
             td = fr.checkride.touchdowns[-1]
-            td_label = (
-                f"Off-Field Touchdown ({td.sink_rate_fpm:.0f} fpm)"
-                if td.runway_end_id == "OFF_FIELD"
-                else f"Touchdown RWY {td.runway_end_id} ({td.sink_rate_fpm:.0f} fpm)"
-            )
+            if td.runway_end_id == "WATER_DITCHING":
+                td_label = f"Water Ditching Touchdown ({td.sink_rate_fpm:.0f} fpm)"
+            elif td.runway_end_id == "OFF_FIELD":
+                td_label = f"Off-Field Touchdown ({td.sink_rate_fpm:.0f} fpm)"
+            else:
+                td_label = f"Touchdown RWY {td.runway_end_id} ({td.sink_rate_fpm:.0f} fpm)"
             _add_once(f"td_{td_count}", td.sim_time_s, td_label, "success")
             has_touched_down = True
         elif has_lifted_off and (not has_touched_down) and prev_wow is False and fr.weight_on_wheels:
@@ -180,6 +277,7 @@ def _record_flight(
     max_sim_seconds: float,
     sample_hz: float,
     step_hook: Callable[[C172PSimulation, GateToGatePilot, list[str]], None] | None = None,
+    control_override_fn: Callable[[C172PSimulation, GateToGatePilot, CheckrideExaminer, list[str]], bool] | None = None,
     boost_hz_fn: Callable[[C172PSimulation, GateToGatePilot], float | None] | None = None,
     custom_marks: list[ReplayHighlight] | None = None,
 ) -> FlightReplayArchive:
@@ -210,8 +308,11 @@ def _record_flight(
         if step_hook is not None:
             step_hook(sim, pilot, server_events)
 
-        actuators, done = pilot.step(sim.sensors, sim.pilot_dt)
-        sim.step_pilot_cycle(actuators, examiner=examiner, pilot_phase=pilot.bb.phase)
+        if control_override_fn is not None and control_override_fn(sim, pilot, examiner, server_events):
+            done = False
+        else:
+            actuators, done = pilot.step(sim.sensors, sim.pilot_dt)
+            sim.step_pilot_cycle(actuators, examiner=examiner, pilot_phase=pilot.bb.phase)
 
         cur_t = sim.truth.sim_time_s
         eff_hz = (boost_hz_fn(sim, pilot) if boost_hz_fn is not None else None) or sample_hz
@@ -597,6 +698,901 @@ def _export_carb_ice_fouled_mag_runbook(sample_hz: float) -> FlightReplayArchive
     return archive
 
 
+def _export_dead_stick_ksjc_runway(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal("KSJC", wind=WindModel.calm(), oat_c=15.0, seed=420)
+    ksjc = world.airports["KSJC"]
+    rwy, thr, _ = ksjc.get_runway_by_end("30L")
+    e0, n0 = rwy.enu_from_local("30L", -6500.0, -350.0, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+    lat0, lon0 = ksjc.enu_to_latlon(e0, n0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=420, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, 3200.0, 90.0, thr.heading_true_deg, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=ksjc,
+        runway_end_id="30L",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=ksjc,
+        target_runway_id="30L",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    injected = False
+    custom_marks: list[ReplayHighlight] = []
+
+    def _inject_engine_out(s: C172PSimulation, _p: GateToGatePilot, evs: list[str]) -> None:
+        nonlocal injected
+        if (not injected) and s.truth.sim_time_s >= 3.0:
+            injected = True
+            s.faults.engine_seized = True
+            evs.append("FAULT_INJECTED_ENGINE_SEIZURE_3200FT")
+            custom_marks.append(
+                ReplayHighlight(
+                    sim_time_s=round(s.truth.sim_time_s, 1),
+                    label="Engine Seized @ 3,200 ft",
+                    kind="emergency",
+                )
+            )
+
+    def _boost_hz(s: C172PSimulation, _p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 3.0) if not s.truth.weight_on_wheels else None
+
+    archive = _record_flight(
+        spec_id="dead_stick_ksjc_runway",
+        title="Dead-Stick Glide to Runway (KSJC 30L)",
+        subtitle="3,200 ft Engine Seizure · 2 Hz Glide Solver · S-Turns & Forward Slip to Paved Runway",
+        description=(
+            "Complete O-320 engine seizure at 3,200 ft MSL approaching San Jose International "
+            "(KSJC RWY 30L). LeftSeat executes the POH restart checklist, computes the 2 Hz "
+            "wind-adjusted glide footprint, performs high-key S-turns and a steep forward slip "
+            "with Flaps 30° to dissipate excess altitude, and lands dead-stick on centerline."
+        ),
+        category="Emergency",
+        seed=420,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=450.0,
+        sample_hz=sample_hz,
+        step_hook=_inject_engine_out,
+        boost_hz_fn=_boost_hz,
+        custom_marks=custom_marks,
+    )
+
+    assert injected
+    assert pilot.last_status == Status.SUCCESS, f"Dead-stick KSJC failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "DEAD_STICK_LANDING_SAFE"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_pacific_water_ditching(sample_hz: float) -> FlightReplayArchive:
+    base_world = WorldModel.norcal("KHAF")
+    _, thr30, _ = base_world.airports["KHAF"].get_runway_by_end("30")
+    wind = WindModel.crosswind_for_runway(
+        thr30.heading_true_deg,
+        crosswind_kt=10.0,
+        gust_kt=2.0,
+        from_right=True,
+        headwind_kt=2.0,
+        seed=701,
+    )
+    world = WorldModel.norcal("KHAF", wind=wind, oat_c=14.0, seed=701)
+    khaf = world.airports["KHAF"]
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(engine_seized=True),
+        seed=701,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    sim.reset_airborne(37.5134, -122.6512, 1800.0, 85.0, 270.0, throttle=0.0)
+
+    pilot = GateToGatePilot(
+        airport=khaf,
+        runway_end_id="30",
+        destination_airport=khaf,
+        destination_runway_id="30",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=khaf,
+        target_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    def _boost_hz(s: C172PSimulation, _p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 3.0) if s.truth.alt_agl_ft < 350.0 else None
+
+    archive = _record_flight(
+        spec_id="pacific_water_ditching",
+        title="Pacific Ocean Water Ditching (Offshore KHAF)",
+        subtitle="Engine Loss Beyond Land Glide · Into-Wind Alignment · POH Ditching Checklist",
+        description=(
+            "Engine failure offshore west of Half Moon Bay beyond land glide range. LeftSeat's "
+            "terrain-aware glide solver confirms water beneath the forward sector, aligns into the "
+            "surface wind, transmits Mayday, executes the C172P POH ditching sequence (Flaps 30°, "
+            "Mixture ICO, Fuel/Mags OFF, Master OFF), and completes a low-sink tail-low splashdown."
+        ),
+        category="Emergency",
+        seed=701,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=360.0,
+        sample_hz=sample_hz,
+        boost_hz_fn=_boost_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Water ditching failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "WATER_DITCHING_SAFE"
+    assert pilot.bb.water_ditching_active
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_triple_fault_kmry_ils(sample_hz: float) -> FlightReplayArchive:
+    world_ref = WorldModel.norcal("KMRY")
+    kmry_ref = world_ref.airports["KMRY"]
+    _, thr_ref, _ = kmry_ref.get_runway_by_end("10R")
+    wind = WindModel.crosswind_for_runway(
+        thr_ref.heading_true_deg,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        from_right=True,
+        headwind_kt=6.0,
+        seed=703,
+    )
+    imc_cell = WeatherCell(
+        name="MontereyMarineLayer",
+        center_lat_deg=kmry_ref.ref_lat_deg,
+        center_lon_deg=kmry_ref.ref_lon_deg,
+        radius_nm=20.0,
+        wind=wind,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.5,
+        cloud_base_msl_ft=kmry_ref.elevation_ft + 350.0,
+        cloud_top_msl_ft=4500.0,
+        visibility_sm=1.2,
+    )
+    world = WorldModel.norcal(
+        "KMRY",
+        wind=wind,
+        weather_cells=[imc_cell],
+        oat_c=12.0,
+        turbulence_intensity=0.10,
+        seed=703,
+    )
+    kmry = world.airports["KMRY"]
+    rwy, thr, _ = kmry.get_runway_by_end("10R")
+    e0, n0 = rwy.enu_from_local("10R", -13500.0, 600.0, kmry.ref_lat_deg, kmry.ref_lon_deg)
+    lat0, lon0 = kmry.enu_to_latlon(e0, n0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(
+            vacuum_pump_failed=True,
+            pitot_blocked=True,
+            alternator_failed=True,
+        ),
+        seed=703,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    sim.reset_airborne(lat0, lon0, 2500.0, 88.0, thr.heading_true_deg, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=kmry,
+        runway_end_id="10R",
+        destination_airport=kmry,
+        destination_runway_id="10R",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+        force_ils_approach=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kmry,
+        target_runway_id="10R",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    archive = _record_flight(
+        spec_id="triple_fault_kmry_ils",
+        title="Triple-Fault IMC ILS Autoland (KMRY 10R)",
+        subtitle="Vacuum + Pitot + Alternator Failures · Partial-Panel + Synth IAS + Load Shedding",
+        description=(
+            "Precision ILS RWY 10R approach into Monterey (KMRY) in 350 ft IMC marine layer "
+            "with simultaneous dry vacuum pump failure, blocked pitot tube, and failed alternator. "
+            "LeftSeat isolates all three faults across the zero-cheat sensor bus, sheds "
+            "non-essential electrical loads, and flies partial-panel synthetic-IAS ILS to touchdown."
+        ),
+        category="IMC / Compound",
+        seed=703,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=600.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"KMRY triple fault failed: {pilot.bb.phase}"
+    assert pilot.bb.vacuum_fault_detected and pilot.bb.pitot_fault_detected
+    assert pilot.bb.electrical_load_shed_active
+    assert pilot.bb.ils_loc_captured and pilot.bb.ils_gs_captured
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_double_diversion_fog_klvk(sample_hz: float) -> FlightReplayArchive:
+    world_ref = WorldModel.norcal("KPAO")
+    khaf_r = world_ref.airports["KHAF"]
+    ksjc_r = world_ref.airports["KSJC"]
+    fog_khaf = WeatherCell(
+        name="CoastalMarineFogKHAF",
+        center_lat_deg=khaf_r.ref_lat_deg,
+        center_lon_deg=khaf_r.ref_lon_deg,
+        radius_nm=10.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.8,
+        cloud_base_msl_ft=khaf_r.elevation_ft + 200.0,
+        cloud_top_msl_ft=2500.0,
+        visibility_sm=0.5,
+    )
+    fog_ksjc = WeatherCell(
+        name="DenseFogKSJC",
+        center_lat_deg=ksjc_r.ref_lat_deg,
+        center_lon_deg=ksjc_r.ref_lon_deg,
+        radius_nm=12.0,
+        oat_sl_c=11.0,
+        dewpoint_sl_c=10.9,
+        cloud_base_msl_ft=ksjc_r.elevation_ft + 100.0,
+        cloud_top_msl_ft=2200.0,
+        visibility_sm=0.25,
+    )
+    world = WorldModel.norcal("KPAO", weather_cells=[fog_khaf, fog_ksjc], oat_c=15.0, seed=719)
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=719, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(37.45, -122.28, 3500.0, 92.0, 290.0, throttle=0.68)
+
+    pilot = GateToGatePilot(
+        airport=world.airports["KPAO"],
+        runway_end_id="31",
+        destination_airport=world.airports["KHAF"],
+        destination_runway_id="30",
+        cruise_alt_msl_ft=3500.0,
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=world.airports["KPAO"],
+        target_runway_id="31",
+        destination_airport=world.airports["KHAF"],
+        destination_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    archive = _record_flight(
+        spec_id="double_diversion_fog_klvk",
+        title="Double Diversion Fog Gauntlet (KHAF → KSJC → KLVK)",
+        subtitle="VFR-into-IMC Escape · Primary Alternate Below Cat I Minimums · KLVK ILS 25R",
+        description=(
+            "Cross-country toward Half Moon Bay encounters 200 ft / 0.5 SM coastal fog, forcing "
+            "an initial VFR-into-IMC diversion to San Jose (KSJC). When San Jose FIS-B METAR "
+            "drops below Cat I ILS minimums (100 ft / 0.25 SM), LeftSeat executes a secondary "
+            "diversion across the East Bay hills to Livermore (KLVK ILS RWY 25R)."
+        ),
+        category="IMC / Diversion",
+        seed=719,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=2300.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Double diversion failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "DIVERSION_LANDING_SAFE"
+    assert pilot.bb.diversion_airport_icao == "KLVK"
+    assert any(e.startswith("DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_") for e in pilot.bb.events)
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_static_port_blocked_recovery(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal("KPAO", wind=WindModel.calm(), oat_c=15.0, seed=704)
+    kpao = world.airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+    e0, n0 = rwy.enu_from_local("31", -2000.0, -1150.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat0, lon0 = kpao.enu_to_latlon(e0, n0)
+
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(static_port_blocked=True),
+        seed=704,
+        noise_scale=1.0,
+    )
+    sim.reset_airborne(lat0, lon0, 1400.0, 86.0, (thr.heading_true_deg + 180.0) % 360.0, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=False,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        terrain=world.terrain,
+    )
+
+    def _thaw_static_port(s: C172PSimulation, p: GateToGatePilot, evs: list[str]) -> None:
+        if (
+            p.bb.static_port_fault_detected
+            and s.faults.static_port_blocked
+            and s.truth.sim_time_s > 60.0
+            and p.bb.phase == "ApproachAndLanding"
+        ):
+            s.faults.static_port_blocked = False
+            evs.append("STATIC_PORT_ICE_CLEARED")
+
+    archive = _record_flight(
+        spec_id="static_port_blocked_recovery",
+        title="Blocked Static Port & Recovery (KPAO)",
+        subtitle="Frozen Static Line · WAAS GPS Alt/VSI & Synth IAS Voter · Thaw & Clean Landing",
+        description=(
+            "Pattern descent and approach at Palo Alto (KPAO RWY 31) with a frozen static port "
+            "causing trapped barometric altitude and false pitot airspeed. LeftSeat's Static Port "
+            "Voter isolates the divergence against 10 Hz WAAS GPS altitude, switches to GPS alt/VSI "
+            "plus synthetic IAS, cleanly handles port clearing, and lands on centerline."
+        ),
+        category="Sensor Fault",
+        seed=704,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=None,
+        max_sim_seconds=650.0,
+        sample_hz=sample_hz,
+        step_hook=_thaw_static_port,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Static port recovery failed: {pilot.bb.phase}"
+    assert pilot.bb.static_port_fault_detected
+    assert "STATIC_PORT_BLOCKED_RECOVERED" in pilot.bb.events
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_inoperable_flaps_kpao(sample_hz: float) -> FlightReplayArchive:
+    base_world = WorldModel.norcal("KPAO")
+    _, thr31, _ = base_world.airports["KPAO"].get_runway_by_end("31")
+    wind = WindModel.crosswind_for_runway(
+        thr31.heading_true_deg,
+        crosswind_kt=8.0,
+        gust_kt=2.0,
+        from_right=True,
+        headwind_kt=2.0,
+        seed=705,
+    )
+    world = WorldModel.norcal("KPAO", wind=wind, oat_c=15.0, seed=705)
+    kpao = world.airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+    e0, n0 = rwy.enu_from_local("31", 250.0, -1150.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat0, lon0 = kpao.enu_to_latlon(e0, n0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        faults=FaultConfig(flaps_inoperable=True),
+        seed=705,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    sim.reset_airborne(lat0, lon0, kpao.elevation_ft + 1000.0, 86.0, (thr.heading_true_deg + 180.0) % 360.0, throttle=0.68)
+
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    archive = _record_flight(
+        spec_id="inoperable_flaps_kpao",
+        title="No-Flap Crosswind Landing (KPAO RWY 31)",
+        subtitle="Tripped Flap Motor Breaker · 8 kt Gusting Crosswind · +7 kt Final & Flatter Flare",
+        description=(
+            "Flap actuator failure leaves wing flaps jammed retracted at 0° on downwind at Palo Alto "
+            "(KPAO RWY 31) in an 8 kt gusting crosswind. LeftSeat detects the command/position "
+            "mismatch, adds +7 KIAS to final approach speed, executes a flatter no-flap flare with "
+            "firmer rollout braking, and taxis cleanly to ramp shutdown."
+        ),
+        category="Mechanical Fault",
+        seed=705,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=500.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"No-flap landing failed: {pilot.bb.phase}"
+    assert pilot.bb.flaps_inoperable_detected
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_microburst_windshear_escape(sample_hz: float) -> FlightReplayArchive:
+    base_world = WorldModel.norcal("KPAO")
+    kpao_ref = base_world.airports["KPAO"]
+    rwy_ref, thr_ref, _ = kpao_ref.get_runway_by_end("31")
+    wind = WindModel.crosswind_for_runway(
+        thr_ref.heading_true_deg,
+        crosswind_kt=6.0,
+        gust_kt=2.0,
+        from_right=True,
+        headwind_kt=2.0,
+        seed=708,
+    )
+    e_mb, n_mb = rwy_ref.enu_from_local("31", -820.0, 0.0, kpao_ref.ref_lat_deg, kpao_ref.ref_lon_deg)
+    lat_mb, lon_mb = kpao_ref.enu_to_latlon(e_mb, n_mb)
+    mb_cell = WeatherCell(
+        name="FinalMicroburstKPAO",
+        center_lat_deg=lat_mb,
+        center_lon_deg=lon_mb,
+        radius_nm=0.60,
+        wind=WindModel(
+            wind_from_true_deg=(thr_ref.heading_true_deg + 180.0) % 360.0,
+            speed_kt=16.0,
+            gust_kt=6.0,
+            seed=708,
+        ),
+        oat_sl_c=18.0,
+        dewpoint_sl_c=16.5,
+        cloud_base_msl_ft=kpao_ref.elevation_ft + 1200.0,
+        cloud_top_msl_ft=kpao_ref.elevation_ft + 5000.0,
+        visibility_sm=3.0,
+        turbulence_intensity=0.70,
+        precipitation=True,
+        downdraft_fpm=1150.0,
+    )
+    world = WorldModel.norcal("KPAO", wind=wind, weather_cells=[mb_cell], oat_c=18.0, seed=708)
+    kpao = world.airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+    e_dw, n_dw = rwy.enu_from_local("31", 250.0, -1150.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat_dw, lon_dw = kpao.enu_to_latlon(e_dw, n_dw)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=708, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat_dw, lon_dw, kpao.elevation_ft + 1000.0, 86.0, (thr.heading_true_deg + 180.0) % 360.0, throttle=0.68)
+
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    escape_t: float | None = None
+
+    def _dissipate_microburst(s: C172PSimulation, p: GateToGatePilot, evs: list[str]) -> None:
+        nonlocal escape_t
+        if p.bb.wind_shear_escape_triggered and escape_t is None:
+            escape_t = s.truth.sim_time_s
+        if escape_t is not None and (s.truth.sim_time_s - escape_t) > 20.0 and world.weather_cells:
+            world.weather_cells.clear()
+            evs.append("MICROBURST_DISSIPATED")
+
+    def _boost_hz(_s: C172PSimulation, p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 3.0) if p.bb.phase == "GoAround" else None
+
+    archive = _record_flight(
+        spec_id="microburst_windshear_escape",
+        title="Microburst Wind-Shear Escape (KPAO 31)",
+        subtitle="1,150 fpm Downdraft + 16 kt Tailwind Shear · Full-Power Escape & Re-Sequenced Landing",
+        description=(
+            "Severe 1,150 fpm microburst downdraft and tailwind shear on short final to Palo Alto "
+            "(KPAO RWY 31). LeftSeat detects severe sink/airspeed loss, triggers WIND_SHEAR_ESCAPE "
+            "go-around with staged flap retraction, re-sequences around the pattern after cell "
+            "dissipation, and completes a precision landing and shutdown."
+        ),
+        category="Wind Shear",
+        seed=708,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=800.0,
+        sample_hz=sample_hz,
+        step_hook=_dissipate_microburst,
+        boost_hz_fn=_boost_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Microburst escape failed: {pilot.bb.phase}"
+    assert pilot.bb.wind_shear_escape_triggered
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_gust_go_around_wind_diversion(sample_hz: float) -> FlightReplayArchive:
+    wind = WindModel(wind_from_true_deg=82.0, speed_kt=24.0, gust_kt=2.0, seed=710)
+    world = WorldModel.norcal("KPAO", wind=wind, oat_c=16.0, seed=710)
+    kpao = world.airports["KPAO"]
+    rwy, thr, _ = kpao.get_runway_by_end("31")
+    e0, n0 = rwy.enu_from_local("31", 250.0, -1150.0, kpao.ref_lat_deg, kpao.ref_lon_deg)
+    lat0, lon0 = kpao.enu_to_latlon(e0, n0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=710, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, kpao.elevation_ft + 1000.0, 86.0, (thr.heading_true_deg + 180.0) % 360.0, throttle=0.68)
+
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    archive = _record_flight(
+        spec_id="gust_go_around_wind_diversion",
+        title="24 kt Crosswind Go-Around & Wind Diversion (KPAO → KLVK)",
+        subtitle="18+ kt Crosswind Limit Exceeded · Balked Landing · Wind-Aligned KLVK RWY 07L",
+        description=(
+            "A 24 kt gale from 082° places an 18+ kt crosswind component across Palo Alto RWY 31, "
+            "exceeding C172P limits at the 200 ft stabilized gate. LeftSeat aborts the approach, "
+            "runs `select_wind_diversion_alternate` to pick wind-aligned Livermore RWY 07L (088°), "
+            "and executes a precision headwind landing."
+        ),
+        category="Wind Shear",
+        seed=710,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1800.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"Wind diversion failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "DIVERSION_LANDING_SAFE"
+    assert pilot.bb.diversion_airport_icao == "KLVK"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_deep_stall_and_inverted_recovery(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal("KPAO", wind=WindModel.calm(), oat_c=15.0, seed=707)
+    kpao = world.airports["KPAO"]
+    khaf = world.airports["KHAF"]
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=707, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(37.46, -122.15, 3800.0, 44.0, 250.0, pitch_deg=23.0, roll_deg=25.0, throttle=0.0)
+
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        destination_airport=khaf,
+        destination_runway_id="30",
+        cruise_alt_msl_ft=3800.0,
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        destination_airport=khaf,
+        destination_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        ignore_initial_stall_s=5.0,
+    )
+
+    inv_stage = "WAIT"  # WAIT -> ROLLING -> DONE
+    max_roll_deg = 0.0
+
+    def _manual_inverted_upset(
+        s: C172PSimulation, p: GateToGatePilot, ex: CheckrideExaminer, evs: list[str]
+    ) -> bool:
+        nonlocal inv_stage, max_roll_deg
+        if inv_stage == "WAIT" and s.truth.sim_time_s >= 35.0 and not p.unusual_attitude_recovery_active:
+            inv_stage = "ROLLING"
+            evs.append("MANUAL_INVERTED_UPSET_INJECTED")
+        if inv_stage == "ROLLING":
+            upset_act = copy.copy(s.actuators)
+            upset_act.aileron = 0.95
+            upset_act.elevator = -0.05
+            upset_act.rudder = 0.05
+            upset_act.throttle = 0.25
+            p.step_manual_shadow(s.sensors, upset_act, s.pilot_dt)
+            s.step_pilot_cycle(upset_act, examiner=ex, pilot_phase="ManualTakeover")
+            max_roll_deg = max(max_roll_deg, abs(s.truth.roll_deg))
+            if abs(s.truth.roll_deg) >= 160.0:
+                p.engage_from_manual(s.sensors, upset_act)
+                inv_stage = "DONE"
+                evs.append("ENGAGE_LEFTSEAT_UA_RECOVERY")
+            return True
+        return False
+
+    def _boost_hz(s: C172PSimulation, p: GateToGatePilot) -> float | None:
+        if inv_stage == "ROLLING" or p.unusual_attitude_recovery_active or s.truth.sim_time_s < 25.0:
+            return max(sample_hz, 4.0)
+        return None
+
+    archive = _record_flight(
+        spec_id="deep_stall_and_inverted_recovery",
+        title="Deep Stall & 160° Inverted Upset Recovery (KPAO → KHAF)",
+        subtitle="44 kt Banked Stall + 160° Inverted Roll Upset · Zero-G-Violation POH Recovery",
+        description=(
+            "Initialized in a deep 44 KIAS nose-high banked stall over SF Bay, LeftSeat unloads "
+            "the wing, levels roll, and restores airspeed. Once stabilized, a manual 160° inverted "
+            "roll upset is induced and handed back to LeftSeat, which rolls upright, pulls out "
+            "within the C172P +3.8G envelope, and continues across the ridge to land at Half Moon Bay."
+        ),
+        category="Upset Recovery",
+        seed=707,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1650.0,
+        sample_hz=sample_hz,
+        control_override_fn=_manual_inverted_upset,
+        boost_hz_fn=_boost_hz,
+    )
+
+    assert max_roll_deg >= 155.0
+    assert pilot.last_status == Status.SUCCESS, f"Stall/inverted recovery failed: {pilot.bb.phase}"
+    assert "AUTO_STALL_UPSET_RECOVERY_ENGAGED" in pilot.bb.events
+    assert "ENGAGE_LEFTSEAT_UA_RECOVERY" in pilot.bb.events
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_extreme_crosswind_15kt_kpao(sample_hz: float) -> FlightReplayArchive:
+    base_world = WorldModel.norcal("KPAO")
+    _, thr31, _ = base_world.airports["KPAO"].get_runway_by_end("31")
+    wind = WindModel.crosswind_for_runway(
+        thr31.heading_true_deg,
+        crosswind_kt=15.0,
+        gust_kt=0.0,
+        from_right=True,
+        headwind_kt=5.0,
+        seed=714,
+    )
+    world = WorldModel.norcal("KPAO", wind=wind, oat_c=17.0, turbulence_intensity=0.15, seed=714)
+    kpao = world.airports["KPAO"]
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(
+        world=world,
+        parking_node_id="PARK_1",
+        seed=714,
+        noise_scale=1.0,
+        atc=atc,
+    )
+    pilot = GateToGatePilot(
+        airport=kpao,
+        runway_end_id="31",
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=kpao,
+        target_runway_id="31",
+        parking_node_id="PARK_1",
+        require_gate_to_gate=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    archive = _record_flight(
+        spec_id="extreme_crosswind_15kt_kpao",
+        title="POH Limit 15 kt Crosswind Gate-to-Gate (KPAO)",
+        subtitle="Cold & Dark Ramp-to-Ramp · 15 kt POH Max Demonstrated Crosswind + Turbulence",
+        description=(
+            "Full cold-and-dark gate-to-gate flight at Palo Alto (KPAO RWY 31) at the Cessna 172P "
+            "15 kt POH maximum demonstrated crosswind limit with Dryden turbulence: POH crosswind "
+            "taxi aileron correction, crabbed pattern & final, wing-low rudder de-crab flare, "
+            "and ramp shutdown."
+        ),
+        category="Crosswind",
+        seed=714,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=1200.0,
+        sample_hz=sample_hz,
+    )
+
+    assert pilot.last_status == Status.SUCCESS, f"15kt crosswind failed: {pilot.bb.phase}"
+    assert pilot.bb.outcome == "FLIGHT_COMPLETE"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
+def _export_oil_loss_to_dead_stick_save(sample_hz: float) -> FlightReplayArchive:
+    world = WorldModel.norcal("KSJC", wind=WindModel.calm(), oat_c=15.0, seed=718)
+    ksjc = world.airports["KSJC"]
+    rwy, thr, _ = ksjc.get_runway_by_end("30L")
+    e0, n0 = rwy.enu_from_local("30L", -8000.0, -400.0, ksjc.ref_lat_deg, ksjc.ref_lon_deg)
+    lat0, lon0 = ksjc.enu_to_latlon(e0, n0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=718, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, 3400.0, 90.0, thr.heading_true_deg, throttle=0.65)
+
+    pilot = GateToGatePilot(
+        airport=ksjc,
+        runway_end_id="30L",
+        destination_airport=world.airports["KHAF"],
+        destination_runway_id="30",
+        cruise_alt_msl_ft=3400.0,
+        terrain=world.terrain,
+        airports_catalog=world.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    examiner = CheckrideExaminer(
+        airport=ksjc,
+        target_runway_id="30L",
+        destination_airport=world.airports["KHAF"],
+        destination_runway_id="30",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+    )
+
+    oil_inj = False
+    seiz_inj = False
+    custom_marks: list[ReplayHighlight] = []
+
+    def _cascade_oil_to_seizure(s: C172PSimulation, p: GateToGatePilot, evs: list[str]) -> None:
+        nonlocal oil_inj, seiz_inj
+        if (not oil_inj) and s.truth.sim_time_s >= 3.0:
+            oil_inj = True
+            s.faults.oil_pump_failed = True
+            evs.append("FAULT_INJECTED_OIL_PUMP_FAILED")
+        if p.bb.low_oil_pressure_inflight_detected and (not seiz_inj) and s.truth.sim_time_s >= 22.0:
+            seiz_inj = True
+            s.faults.engine_seized = True
+            evs.append("FAULT_INJECTED_ENGINE_SEIZURE_OIL_STARVATION")
+            custom_marks.append(
+                ReplayHighlight(
+                    sim_time_s=round(s.truth.sim_time_s, 1),
+                    label="Engine Seized (Oil Starvation)",
+                    kind="emergency",
+                )
+            )
+
+    def _boost_hz(s: C172PSimulation, _p: GateToGatePilot) -> float | None:
+        return max(sample_hz, 3.0) if not s.truth.weight_on_wheels else None
+
+    archive = _record_flight(
+        spec_id="oil_loss_to_dead_stick_save",
+        title="Oil Pressure Loss → Dead-Stick Save (KSJC 30L)",
+        subtitle="In-Flight Oil Pump Failure · Precautionary Diversion · Seizure Cascade to Paved Runway",
+        description=(
+            "Oil pump failure drops oil pressure below 25 psi in flight, prompting LeftSeat to "
+            "initiate a precautionary diversion toward San Jose (KSJC RWY 30L). When oil starvation "
+            "seizes the engine 19 seconds later, EngineOutEmergencyNode cleanly preempts the "
+            "diversion and lands dead-stick on KSJC RWY 30L."
+        ),
+        category="Emergency",
+        seed=718,
+        sim=sim,
+        pilot=pilot,
+        examiner=examiner,
+        world=world,
+        atc=atc,
+        max_sim_seconds=600.0,
+        sample_hz=sample_hz,
+        step_hook=_cascade_oil_to_seizure,
+        boost_hz_fn=_boost_hz,
+        custom_marks=custom_marks,
+    )
+
+    assert oil_inj and seiz_inj
+    assert pilot.last_status == Status.SUCCESS, f"Oil loss cascade failed: {pilot.bb.phase}"
+    assert pilot.bb.low_oil_pressure_inflight_detected
+    assert pilot.bb.outcome == "DEAD_STICK_LANDING_SAFE"
+    assert archive.meta.checkride_passed, f"Checkride failed: {archive.frames[-1].checkride.violations}"
+    assert len(archive.frames[-1].checkride.violations) == 0
+    return archive
+
+
 CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
     "nominal_kpao_khaf_xc": CuratedReplaySpec(
         id="nominal_kpao_khaf_xc",
@@ -633,6 +1629,105 @@ CURATED_REPLAYS: dict[str, CuratedReplaySpec] = {
         category="Ground Runbook",
         sample_hz=2.0,
         runner=_export_carb_ice_fouled_mag_runbook,
+    ),
+    "dead_stick_ksjc_runway": CuratedReplaySpec(
+        id="dead_stick_ksjc_runway",
+        title="Dead-Stick Glide to Runway (KSJC 30L)",
+        subtitle="3,200 ft Engine Seizure · 2 Hz Glide Solver · S-Turns & Forward Slip to Paved Runway",
+        description="High-altitude engine failure glided via S-turns and forward slip onto KSJC RWY 30L.",
+        category="Emergency",
+        sample_hz=2.0,
+        runner=_export_dead_stick_ksjc_runway,
+    ),
+    "pacific_water_ditching": CuratedReplaySpec(
+        id="pacific_water_ditching",
+        title="Pacific Ocean Water Ditching (Offshore KHAF)",
+        subtitle="Engine Loss Beyond Land Glide · Into-Wind Alignment · POH Ditching Checklist",
+        description="Offshore engine failure beyond land reach executing POH into-wind water ditching.",
+        category="Emergency",
+        sample_hz=2.5,
+        runner=_export_pacific_water_ditching,
+    ),
+    "triple_fault_kmry_ils": CuratedReplaySpec(
+        id="triple_fault_kmry_ils",
+        title="Triple-Fault IMC ILS Autoland (KMRY 10R)",
+        subtitle="Vacuum + Pitot + Alternator Failures · Partial-Panel + Synth IAS + Load Shedding",
+        description="Monterey ILS 10R approach in IMC surviving simultaneous vacuum, pitot, and alternator failures.",
+        category="IMC / Compound",
+        sample_hz=2.5,
+        runner=_export_triple_fault_kmry_ils,
+    ),
+    "double_diversion_fog_klvk": CuratedReplaySpec(
+        id="double_diversion_fog_klvk",
+        title="Double Diversion Fog Gauntlet (KHAF → KSJC → KLVK)",
+        subtitle="VFR-into-IMC Escape · Primary Alternate Below Cat I Minimums · KLVK ILS 25R",
+        description="KHAF coastal fog escape to KSJC followed by below-minimums re-diversion to KLVK ILS 25R.",
+        category="IMC / Diversion",
+        sample_hz=1.5,
+        runner=_export_double_diversion_fog_klvk,
+    ),
+    "static_port_blocked_recovery": CuratedReplaySpec(
+        id="static_port_blocked_recovery",
+        title="Blocked Static Port & Recovery (KPAO)",
+        subtitle="Frozen Static Line · WAAS GPS Alt/VSI & Synth IAS Voter · Thaw & Clean Landing",
+        description="Static port blockage isolated via WAAS GPS altitude/VSI voter with clean thaw recovery.",
+        category="Sensor Fault",
+        sample_hz=2.0,
+        runner=_export_static_port_blocked_recovery,
+    ),
+    "inoperable_flaps_kpao": CuratedReplaySpec(
+        id="inoperable_flaps_kpao",
+        title="No-Flap Crosswind Landing (KPAO RWY 31)",
+        subtitle="Tripped Flap Motor Breaker · 8 kt Gusting Crosswind · +7 kt Final & Flatter Flare",
+        description="Flaps jammed retracted at 0° in 8 kt crosswind with adapted +7 kt final and no-flap flare.",
+        category="Mechanical Fault",
+        sample_hz=2.0,
+        runner=_export_inoperable_flaps_kpao,
+    ),
+    "microburst_windshear_escape": CuratedReplaySpec(
+        id="microburst_windshear_escape",
+        title="Microburst Wind-Shear Escape (KPAO 31)",
+        subtitle="1,150 fpm Downdraft + 16 kt Tailwind Shear · Full-Power Escape & Re-Sequenced Landing",
+        description="Severe final microburst wind-shear escape go-around and re-sequenced KPAO landing.",
+        category="Wind Shear",
+        sample_hz=2.0,
+        runner=_export_microburst_windshear_escape,
+    ),
+    "gust_go_around_wind_diversion": CuratedReplaySpec(
+        id="gust_go_around_wind_diversion",
+        title="24 kt Crosswind Go-Around & Wind Diversion (KPAO → KLVK)",
+        subtitle="18+ kt Crosswind Limit Exceeded · Balked Landing · Wind-Aligned KLVK RWY 07L",
+        description="Excessive crosswind go-around at KPAO followed by wind-aligned diversion to KLVK RWY 07L.",
+        category="Wind Shear",
+        sample_hz=1.5,
+        runner=_export_gust_go_around_wind_diversion,
+    ),
+    "deep_stall_and_inverted_recovery": CuratedReplaySpec(
+        id="deep_stall_and_inverted_recovery",
+        title="Deep Stall & 160° Inverted Upset Recovery (KPAO → KHAF)",
+        subtitle="44 kt Banked Stall + 160° Inverted Roll Upset · Zero-G-Violation POH Recovery",
+        description="Autonomous deep-stall recovery followed by 160° inverted roll upset recovery and landing.",
+        category="Upset Recovery",
+        sample_hz=1.5,
+        runner=_export_deep_stall_and_inverted_recovery,
+    ),
+    "extreme_crosswind_15kt_kpao": CuratedReplaySpec(
+        id="extreme_crosswind_15kt_kpao",
+        title="POH Limit 15 kt Crosswind Gate-to-Gate (KPAO)",
+        subtitle="Cold & Dark Ramp-to-Ramp · 15 kt POH Max Demonstrated Crosswind + Turbulence",
+        description="Full ramp-to-ramp KPAO flight at the 15 kt POH demonstrated crosswind limit.",
+        category="Crosswind",
+        sample_hz=1.5,
+        runner=_export_extreme_crosswind_15kt_kpao,
+    ),
+    "oil_loss_to_dead_stick_save": CuratedReplaySpec(
+        id="oil_loss_to_dead_stick_save",
+        title="Oil Pressure Loss → Dead-Stick Save (KSJC 30L)",
+        subtitle="In-Flight Oil Pump Failure · Precautionary Diversion · Seizure Cascade to Paved Runway",
+        description="In-flight oil pressure loss diversion escalating to engine seizure and dead-stick KSJC landing.",
+        category="Emergency",
+        sample_hz=2.0,
+        runner=_export_oil_loss_to_dead_stick_save,
     ),
 }
 
@@ -717,7 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         choices=list(CURATED_REPLAYS.keys()),
         default=None,
-        help="Optional subset of replay scenario IDs to export (defaults to all 4).",
+        help="Optional subset of replay scenario IDs to export (defaults to all 15).",
     )
     parser.add_argument(
         "--sample-hz",

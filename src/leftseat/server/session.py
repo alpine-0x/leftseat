@@ -19,7 +19,7 @@ from leftseat.core.bus import (
     FuelSelector,
     MagnetoPosition,
 )
-from leftseat.core.geo import enu_to_latlon, wind_ne_fps_to_from_kt
+from leftseat.core.geo import distance_m, enu_to_latlon, wind_ne_fps_to_from_kt
 from leftseat.core.telemetry import (
     ActiveFaultsSnapshot,
     ActuatorsSnapshot,
@@ -38,6 +38,7 @@ from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.sim.atc_traffic import AtcEngine, TrafficAircraft, TrafficManager
 from leftseat.sim.examiner import CheckrideExaminer
 from leftseat.sim.simulation import C172PSimulation
+from leftseat.sim.truth import FaultConfig
 from leftseat.sim.world import WeatherCell, WindModel, WorldModel
 
 
@@ -60,6 +61,13 @@ class ScenarioSpec:
     oat_c: float = 15.0
     spawn_pattern_traffic: bool = True
     seed: int = 42
+    category: str = "Nominal"
+    turbulence_intensity: float = 0.0
+    initial_faults: dict[str, Any] | None = None
+    weather_profile: str | None = None
+    airborne_preset: dict[str, Any] | None = None
+    timed_trigger: dict[str, Any] | None = None
+    emergency_mode: bool = False
 
 
 SCENARIOS: dict[str, ScenarioSpec] = {
@@ -141,6 +149,8 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         oat_c=12.0,
         spawn_pattern_traffic=False,
         seed=503,
+        category="IMC / Partial-Panel",
+        weather_profile="san_jose_imc",
     ),
     "kpao_to_khaf_xc": ScenarioSpec(
         id="kpao_to_khaf_xc",
@@ -172,6 +182,307 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         oat_c=22.0,
         spawn_pattern_traffic=False,
         seed=505,
+        category="Mountain / High-DA",
+    ),
+    "efato_kpao_350ft": ScenarioSpec(
+        id="efato_kpao_350ft",
+        name="EFATO @ 350 ft AGL (KPAO RWY 31)",
+        description="Engine seizure automatically injected at 350 ft AGL after KPAO RWY 31 takeoff in an 8 kt crosswind; tests impossible-turn rejection and off-field forced landing.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=False,
+        crosswind_kt=8.0,
+        gust_kt=2.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=412,
+        category="Emergency",
+        timed_trigger={"type": "alt_agl_ft", "value": 350.0, "chaos": "kill_engine"},
+        emergency_mode=True,
+    ),
+    "dead_stick_ksjc_glide": ScenarioSpec(
+        id="dead_stick_ksjc_glide",
+        name="Dead-Stick Glide to KSJC RWY 30L",
+        description="Engine failure at 3,200 ft MSL approaching KSJC; tests 2 Hz glide-footprint solver, S-turns, forward slip, and dead-stick runway touchdown.",
+        departure_icao="KSJC",
+        destination_icao="KSJC",
+        departure_runway="30L",
+        destination_runway="30L",
+        start_airborne=True,
+        cruise_alt_msl_ft=3200.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=420,
+        category="Emergency",
+        airborne_preset={
+            "airport": "KSJC",
+            "runway": "30L",
+            "along_m": -6500.0,
+            "cross_m": -350.0,
+            "alt_msl_ft": 3200.0,
+            "ias_kt": 90.0,
+        },
+        timed_trigger={"type": "sim_time_s", "value": 3.0, "chaos": "kill_engine"},
+        emergency_mode=True,
+    ),
+    "pacific_water_ditching": ScenarioSpec(
+        id="pacific_water_ditching",
+        name="Pacific Ocean Water Ditching (Offshore KHAF)",
+        description="Engine failure offshore west of Half Moon Bay beyond land glide range; executes C172P POH into-wind water ditching checklist.",
+        departure_icao="KHAF",
+        destination_icao="KHAF",
+        departure_runway="30",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=1800.0,
+        crosswind_kt=10.0,
+        gust_kt=2.0,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=701,
+        category="Emergency",
+        initial_faults={"engine_seized": True},
+        airborne_preset={
+            "lat_deg": 37.5134,
+            "lon_deg": -122.6512,
+            "alt_msl_ft": 1800.0,
+            "ias_kt": 85.0,
+            "heading_true_deg": 270.0,
+            "throttle": 0.0,
+        },
+        emergency_mode=True,
+    ),
+    "triple_fault_kmry_ils": ScenarioSpec(
+        id="triple_fault_kmry_ils",
+        name="KMRY Triple-Fault IMC ILS 10R",
+        description="Monterey ILS 10R approach in IMC & 10 kt crosswind with simultaneous Vacuum, Pitot, and Alternator failures.",
+        departure_icao="KMRY",
+        destination_icao="KMRY",
+        departure_runway="10R",
+        destination_runway="10R",
+        start_airborne=True,
+        force_ils_approach=True,
+        cruise_alt_msl_ft=2500.0,
+        crosswind_kt=10.0,
+        gust_kt=3.0,
+        oat_c=12.0,
+        spawn_pattern_traffic=False,
+        seed=703,
+        category="IMC / Compound",
+        turbulence_intensity=0.30,
+        initial_faults={
+            "vacuum_pump_failed": True,
+            "pitot_blocked": True,
+            "alternator_failed": True,
+        },
+        weather_profile="kmry_imc",
+        airborne_preset={
+            "airport": "KMRY",
+            "runway": "10R",
+            "along_m": -14000.0,
+            "cross_m": 600.0,
+            "alt_msl_ft": 2500.0,
+            "ias_kt": 88.0,
+        },
+        emergency_mode=True,
+    ),
+    "double_diversion_fog_gauntlet": ScenarioSpec(
+        id="double_diversion_fog_gauntlet",
+        name="Double Diversion Fog Gauntlet (KPAO → KHAF → KSJC → KLVK)",
+        description="Coastal fog closes KHAF triggering ILS diversion to KSJC, followed by a short-final runway incursion forcing secondary diversion to KLVK.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=4500.0,
+        crosswind_kt=6.0,
+        gust_kt=1.5,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=719,
+        category="IMC / Diversion",
+        weather_profile="khaf_coastal_fog",
+        airborne_preset={
+            "lat_deg": 37.495,
+            "lon_deg": -122.34,
+            "alt_msl_ft": 4500.0,
+            "ias_kt": 92.0,
+            "heading_true_deg": 275.0,
+        },
+        timed_trigger={"type": "diversion_final_m", "value": 3600.0, "chaos": "runway_incursion"},
+        emergency_mode=True,
+    ),
+    "static_port_blocked_xc": ScenarioSpec(
+        id="static_port_blocked_xc",
+        name="Blocked Static Port Cross-Country (KPAO → KHAF)",
+        description="Airborne Peninsula cruise with a frozen static port; voter detects baro/GPS divergence and switches to WAAS GPS altitude & synthetic IAS.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=704,
+        category="Sensor Fault",
+        initial_faults={"static_port_blocked": True},
+    ),
+    "inoperable_flaps_kpao": ScenarioSpec(
+        id="inoperable_flaps_kpao",
+        name="No-Flap Crosswind Landing (KPAO RWY 31)",
+        description="Flap motor circuit breaker tripped in KPAO pattern with 8 kt crosswind; adapts final IAS (+7 kt), flatter flare, and firmer braking.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=1004.0,
+        crosswind_kt=8.0,
+        gust_kt=2.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=705,
+        category="Mechanical Fault",
+        initial_faults={"flaps_inoperable": True},
+        emergency_mode=True,
+    ),
+    "stuck_flaps_30_vfe_cap": ScenarioSpec(
+        id="stuck_flaps_30_vfe_cap",
+        name="Jammed Flaps 30° Vfe Envelope Protection (KPAO)",
+        description="Flaps jammed full down at 30° in KPAO pattern; enforces strict < 85 KIAS Vfe envelope cap across climbs, go-arounds, and approaches.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=1004.0,
+        crosswind_kt=5.0,
+        gust_kt=1.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=706,
+        category="Mechanical Fault",
+        initial_faults={"flaps_inoperable": True},
+        airborne_preset={
+            "airport": "KPAO",
+            "runway": "31",
+            "along_m": 250.0,
+            "cross_m": -1150.0,
+            "alt_msl_ft": 1004.0,
+            "ias_kt": 70.0,
+            "flaps_deg": 30.0,
+        },
+        emergency_mode=True,
+    ),
+    "microburst_final_kpao": ScenarioSpec(
+        id="microburst_final_kpao",
+        name="Microburst Wind Shear on Final (KPAO RWY 31)",
+        description="Severe 1,050 fpm downdraft & tailwind microburst cell on KPAO RWY 31 short final; triggers WIND_SHEAR_ESCAPE go-around and re-sequencing.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=1004.0,
+        crosswind_kt=6.0,
+        gust_kt=2.0,
+        oat_c=18.0,
+        spawn_pattern_traffic=False,
+        seed=708,
+        category="Wind Shear",
+        weather_profile="kpao_final_microburst",
+        emergency_mode=True,
+    ),
+    "gust_go_around_wind_diversion": ScenarioSpec(
+        id="gust_go_around_wind_diversion",
+        name="22 kt Crosswind Gale → Wind Diversion (KPAO → KLVK)",
+        description="22 kt beam crosswind gale on KPAO RWY 31 exceeds C172P limit, forcing balked-landing go-around and diversion to wind-aligned KLVK RWY 07L.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=1004.0,
+        crosswind_kt=22.0,
+        gust_kt=5.0,
+        oat_c=16.0,
+        spawn_pattern_traffic=False,
+        seed=710,
+        category="Wind Shear",
+        emergency_mode=True,
+    ),
+    "deep_stall_recovery_bay": ScenarioSpec(
+        id="deep_stall_recovery_bay",
+        name="Deep Banked Stall Recovery (SF Bay)",
+        description="Aircraft initialized in a deep nose-high banked aerodynamic stall over SF Bay; autonomous upset recovery unloads, levels wings, and restores cruise.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=3800.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=707,
+        category="Upset Recovery",
+        airborne_preset={
+            "lat_deg": 37.46,
+            "lon_deg": -122.15,
+            "alt_msl_ft": 3800.0,
+            "ias_kt": 46.0,
+            "heading_true_deg": 250.0,
+            "pitch_deg": 18.0,
+            "roll_deg": 20.0,
+            "throttle": 0.0,
+            "ignore_initial_stall_s": 5.0,
+        },
+        emergency_mode=True,
+    ),
+    "extreme_15kt_crosswind_kpao": ScenarioSpec(
+        id="extreme_15kt_crosswind_kpao",
+        name="POH Max 15 kt Crosswind + Heavy Turbulence (KPAO)",
+        description="Full cold-and-dark gate-to-gate flight at KPAO at the 15 kt POH demonstrated crosswind limit with 5 kt gusts and 0.65 Dryden turbulence.",
+        departure_icao="KPAO",
+        destination_icao="KPAO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=False,
+        crosswind_kt=15.0,
+        gust_kt=5.0,
+        oat_c=17.0,
+        spawn_pattern_traffic=False,
+        seed=714,
+        category="Crosswind",
+        turbulence_intensity=0.65,
+    ),
+    "oil_loss_precautionary_diversion": ScenarioSpec(
+        id="oil_loss_precautionary_diversion",
+        name="In-Flight Oil Pressure Loss Diversion (KPAO → KHAF)",
+        description="Oil pump failure drops oil pressure below 25 psi in cruise; triggers precautionary diversion to nearest paved runway with dead-stick handoff readiness.",
+        departure_icao="KPAO",
+        destination_icao="KHAF",
+        departure_runway="31",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=3500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.0,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=718,
+        category="Emergency",
+        timed_trigger={"type": "sim_time_s", "value": 3.0, "chaos": "fail_oil_pump"},
+        emergency_mode=True,
     ),
 }
 
@@ -180,11 +491,18 @@ def _build_active_faults_snapshot(
     sim: C172PSimulation,
     atc: AtcEngine | None = None,
     chaos_fog_active: bool = False,
+    chaos_microburst_active: bool = False,
+    chaos_crosswind_gale_active: bool = False,
+    world: WorldModel | None = None,
 ) -> ActiveFaultsSnapshot:
     f = sim.faults
     has_incursion = bool(
         atc is not None
         and any(ac.active and ac.stage == "RUNWAY_INCURSION" for ac in atc.traffic.aircraft)
+    )
+    has_microburst_cell = bool(
+        world is not None
+        and any(getattr(c, "downdraft_fpm", 0.0) >= 500.0 for c in world.weather_cells)
     )
     return ActiveFaultsSnapshot(
         carb_ice=(f.force_carb_icing_rate > 0.0 or sim.engine.carb_ice_fraction > 0.08),
@@ -195,6 +513,11 @@ def _build_active_faults_snapshot(
         engine_seized=bool(f.engine_seized),
         coastal_fog=bool(chaos_fog_active),
         runway_incursion=has_incursion,
+        static_port_blocked=bool(f.static_port_blocked),
+        oil_pump_failed=bool(f.oil_pump_failed),
+        flaps_inoperable=bool(getattr(f, "flaps_inoperable", False)),
+        microburst_active=bool(chaos_microburst_active or has_microburst_cell),
+        crosswind_gale=bool(chaos_crosswind_gale_active),
     )
 
 
@@ -211,6 +534,8 @@ def build_telemetry_frame(
     paused: bool = False,
     server_events: list[str] | None = None,
     chaos_fog_active: bool = False,
+    chaos_microburst_active: bool = False,
+    chaos_crosswind_gale_active: bool = False,
     final_checkride_report: Any | None = None,
 ) -> FlightTelemetryFrame:
     """Build a complete deterministic `FlightTelemetryFrame` snapshot for live WS or replay export."""
@@ -319,6 +644,7 @@ def build_telemetry_frame(
         estimated_vsi_fpm=round(est.vsi_fpm, 1),
         wind_from_true_deg=round(est.wind_from_true_deg, 1),
         wind_speed_kt=round(est.wind_speed_kt, 1),
+        static_port_blocked=bool(getattr(est, "static_port_blocked", False)),
     )
 
     pilot_snap = PilotMindSnapshot(
@@ -354,6 +680,11 @@ def build_telemetry_frame(
         ils_loc_captured=bool(bb.ils_loc_captured),
         ils_gs_captured=bool(bb.ils_gs_captured),
         cruise_mixture_leaned=bool(bb.cruise_mixture_leaned),
+        static_port_fault_detected=bool(getattr(bb, "static_port_fault_detected", False)),
+        low_oil_pressure_inflight_detected=bool(getattr(bb, "low_oil_pressure_inflight_detected", False)),
+        flaps_inoperable_detected=bool(getattr(bb, "flaps_inoperable_detected", False)),
+        water_ditching_active=bool(getattr(bb, "water_ditching_active", False)),
+        electrical_blackout_detected=bool(getattr(bb, "electrical_blackout_detected", False)),
         voter=voter,
     )
 
@@ -504,6 +835,9 @@ def build_telemetry_frame(
             sim=sim,
             atc=atc,
             chaos_fog_active=chaos_fog_active,
+            chaos_microburst_active=chaos_microburst_active,
+            chaos_crosswind_gale_active=chaos_crosswind_gale_active,
+            world=world,
         ),
     )
 
@@ -589,6 +923,10 @@ class SimulationSession:
         self.paused: bool = False
         self.server_events: list[str] = []
         self._chaos_fog_active: bool = False
+        self._chaos_microburst_active: bool = False
+        self._chaos_crosswind_gale_active: bool = False
+        self._timed_trigger_fired: bool = False
+        self._base_wind: WindModel = WindModel.calm()
         self._world_cache: dict[str, Any] | None = None
 
         self.world: WorldModel
@@ -606,6 +944,7 @@ class SimulationSession:
                 "id": s.id,
                 "name": s.name,
                 "description": s.description,
+                "category": s.category,
                 "departure_icao": s.departure_icao,
                 "destination_icao": s.destination_icao,
                 "departure_runway": s.departure_runway,
@@ -628,6 +967,9 @@ class SimulationSession:
             self.paused = False
             self.server_events.clear()
             self._chaos_fog_active = False
+            self._chaos_microburst_active = False
+            self._chaos_crosswind_gale_active = False
+            self._timed_trigger_fired = False
 
             base_world = WorldModel.norcal(spec.departure_icao)
             dep_ap = base_world.airports[spec.departure_icao]
@@ -646,9 +988,71 @@ class SimulationSession:
                 )
             else:
                 wind = WindModel.calm()
+            self._base_wind = wind
 
             weather_cells: list[WeatherCell] = []
-            if spec.force_ils_approach:
+            if spec.weather_profile == "kmry_imc":
+                weather_cells.append(
+                    WeatherCell(
+                        name="MontereyMarineLayer",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=20.0,
+                        wind=wind,
+                        oat_sl_c=spec.oat_c,
+                        dewpoint_sl_c=spec.oat_c - 0.5,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 350.0,
+                        cloud_top_msl_ft=4500.0,
+                        visibility_sm=1.2,
+                    )
+                )
+            elif spec.weather_profile == "khaf_coastal_fog":
+                weather_cells.append(
+                    WeatherCell(
+                        name="CoastalMarineFogKHAF",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=8.0,
+                        oat_sl_c=12.0,
+                        dewpoint_sl_c=11.8,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 200.0,
+                        cloud_top_msl_ft=2500.0,
+                        visibility_sm=0.5,
+                    )
+                )
+            elif spec.weather_profile == "kpao_final_microburst":
+                rwy_mb, thr_mb, _ = dst_ap.get_runway_by_end(spec.destination_runway)
+                e_mb, n_mb = rwy_mb.enu_from_local(
+                    spec.destination_runway,
+                    -950.0,
+                    0.0,
+                    dst_ap.ref_lat_deg,
+                    dst_ap.ref_lon_deg,
+                )
+                lat_mb, lon_mb = dst_ap.enu_to_latlon(e_mb, n_mb)
+                weather_cells.append(
+                    WeatherCell(
+                        name="FinalMicroburstKPAO",
+                        center_lat_deg=lat_mb,
+                        center_lon_deg=lon_mb,
+                        radius_nm=0.75,
+                        wind=WindModel(
+                            wind_from_true_deg=(thr_mb.heading_true_deg + 180.0) % 360.0,
+                            speed_kt=15.0,
+                            gust_kt=6.0,
+                            seed=spec.seed,
+                        ),
+                        oat_sl_c=spec.oat_c,
+                        dewpoint_sl_c=spec.oat_c - 1.5,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 1200.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 5000.0,
+                        visibility_sm=3.0,
+                        turbulence_intensity=0.70,
+                        precipitation=True,
+                        downdraft_fpm=1050.0,
+                    )
+                )
+            elif spec.force_ils_approach or spec.weather_profile == "san_jose_imc":
                 weather_cells.append(
                     WeatherCell(
                         name="SanJoseMarineLayer",
@@ -670,6 +1074,7 @@ class SimulationSession:
                 weather_cells=weather_cells,
                 oat_c=spec.oat_c,
                 dewpoint_c=min(spec.oat_c - 3.0, 9.0),
+                turbulence_intensity=spec.turbulence_intensity,
                 seed=spec.seed,
             )
 
@@ -698,10 +1103,12 @@ class SimulationSession:
                         )
                     )
 
+            init_faults = FaultConfig(**spec.initial_faults) if spec.initial_faults else FaultConfig()
             self.atc = AtcEngine(world=self.world, traffic=traffic, player_callsign="N172LS")
             self.sim = C172PSimulation(
                 world=self.world,
                 parking_node_id="PARK_1",
+                faults=init_faults,
                 seed=spec.seed,
                 noise_scale=1.0,
                 atc=self.atc,
@@ -725,8 +1132,38 @@ class SimulationSession:
             )
 
             if spec.start_airborne:
-                if spec.force_ils_approach:
-                    # Position ~9.5 nm out on KSJC ILS 30L extended centerline at 2,500 ft MSL
+                init_pitch = 1.0
+                init_roll = 0.0
+                init_flaps = 0.0
+                init_throttle = 0.68
+
+                if spec.airborne_preset:
+                    preset = spec.airborne_preset
+                    if "airport" in preset and "runway" in preset:
+                        p_ap = self.world.airports[str(preset["airport"])]
+                        p_rwy_id = str(preset["runway"])
+                        p_rwy, p_thr, _ = p_ap.get_runway_by_end(p_rwy_id)
+                        e0, n0 = p_rwy.enu_from_local(
+                            p_rwy_id,
+                            float(preset.get("along_m", -5000.0)),
+                            float(preset.get("cross_m", 0.0)),
+                            p_ap.ref_lat_deg,
+                            p_ap.ref_lon_deg,
+                        )
+                        init_lat, init_lon = p_ap.enu_to_latlon(e0, n0)
+                        init_hdg = float(preset.get("heading_true_deg", p_thr.heading_true_deg))
+                    else:
+                        init_lat = float(preset.get("lat_deg", dep_ap.ref_lat_deg))
+                        init_lon = float(preset.get("lon_deg", dep_ap.ref_lon_deg))
+                        init_hdg = float(preset.get("heading_true_deg", 250.0))
+                    init_alt = float(preset.get("alt_msl_ft", spec.cruise_alt_msl_ft or 3500.0))
+                    init_ias = float(preset.get("ias_kt", 88.0))
+                    init_pitch = float(preset.get("pitch_deg", 1.0))
+                    init_roll = float(preset.get("roll_deg", 0.0))
+                    init_flaps = float(preset.get("flaps_deg", 0.0))
+                    init_throttle = float(preset.get("throttle", 0.68))
+                elif spec.force_ils_approach:
+                    # Position ~9.5 nm out on ILS extended centerline
                     rwy, _, _ = dst_ap.get_runway_by_end(spec.destination_runway)
                     e0, n0 = rwy.enu_from_local(
                         spec.destination_runway,
@@ -740,7 +1177,7 @@ class SimulationSession:
                     init_hdg = dst_thr.heading_true_deg
                     init_ias = 88.0
                 elif dep_ap.icao == dst_ap.icao:
-                    # Position on left downwind for KPAO RWY 31
+                    # Position on left downwind for destination runway
                     rwy, _, _ = dst_ap.get_runway_by_end(spec.destination_runway)
                     e0, n0 = rwy.enu_from_local(
                         spec.destination_runway,
@@ -767,16 +1204,21 @@ class SimulationSession:
                     alt_msl_ft=init_alt,
                     ias_kt=init_ias,
                     heading_true_deg=init_hdg,
-                    pitch_deg=1.0,
-                    roll_deg=0.0,
-                    flaps_deg=0.0,
-                    throttle=0.68,
+                    pitch_deg=init_pitch,
+                    roll_deg=init_roll,
+                    flaps_deg=init_flaps,
+                    throttle=init_throttle,
                     seed=spec.seed,
                 )
                 # Prime estimator + glide ring for immediate crisp 3D display on frame 0
                 self.pilot.step_manual_shadow(self.sim.sensors, _copy_actuators(self.sim.actuators), self.sim.pilot_dt)
 
             self.manual_actuators = _copy_actuators(self.sim.actuators)
+            ignore_stall_s = (
+                float(spec.airborne_preset.get("ignore_initial_stall_s", 0.0))
+                if spec.airborne_preset
+                else 0.0
+            )
             self.examiner = CheckrideExaminer(
                 airport=dep_ap,
                 target_runway_id=spec.departure_runway,
@@ -787,6 +1229,9 @@ class SimulationSession:
                 destination_airport=dst_ap,
                 destination_runway_id=spec.destination_runway,
                 destination_parking_id="PARK_1",
+                terrain=self.world.terrain,
+                emergency_mode=spec.emergency_mode,
+                ignore_initial_stall_s=ignore_stall_s,
                 alternate_airports=self.world.airports,
             )
             self.examiner.update(self.sim.truth, self.sim.actuators, 0.0, pilot_phase=self.pilot.bb.phase)
@@ -966,6 +1411,91 @@ class SimulationSession:
                 )
                 self.atc.traffic.add(intruder)
                 self.server_events.append(f"CHAOS_INJECTED_RUNWAY_INCURSION_{dst_ap.icao}_RWY{dst_rwy}")
+            elif key == "block_static":
+                f.static_port_blocked = True
+                self.server_events.append("CHAOS_INJECTED_STATIC_PORT_BLOCKED")
+            elif key == "fail_oil_pump":
+                f.oil_pump_failed = True
+                self.examiner.emergency_mode = True
+                self.server_events.append("CHAOS_INJECTED_OIL_PUMP_FAILED")
+            elif key == "jam_flaps":
+                f.flaps_inoperable = True
+                self.examiner.emergency_mode = True
+                self.server_events.append("CHAOS_INJECTED_FLAPS_INOPERABLE")
+            elif key == "microburst":
+                dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
+                dst_rwy = self.pilot.bb.diversion_runway_id or self.pilot.bb.destination_runway_id
+                dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                try:
+                    _, dst_thr, _ = dst_ap.get_runway_by_end(dst_rwy)
+                except KeyError:
+                    first_rwy = next(iter(dst_ap.runways.values()))
+                    dst_thr = first_rwy.end_a
+                d_to_dst = distance_m(
+                    self.sim.truth.lat_deg,
+                    self.sim.truth.lon_deg,
+                    dst_thr.lat_deg,
+                    dst_thr.lon_deg,
+                )
+                if d_to_dst <= 5500.0:
+                    mb_lat, mb_lon = dst_thr.lat_deg, dst_thr.lon_deg
+                    mb_radius_nm = 3.5
+                else:
+                    mb_lat, mb_lon = self.sim.truth.lat_deg, self.sim.truth.lon_deg
+                    mb_radius_nm = 3.0
+                self.world.weather_cells = [
+                    c for c in self.world.weather_cells if c.name != "ChaosMicroburst"
+                ]
+                self.world.weather_cells.append(
+                    WeatherCell(
+                        name="ChaosMicroburst",
+                        center_lat_deg=mb_lat,
+                        center_lon_deg=mb_lon,
+                        radius_nm=mb_radius_nm,
+                        wind=WindModel(
+                            wind_from_true_deg=(dst_thr.heading_true_deg + 180.0) % 360.0,
+                            speed_kt=14.0,
+                            gust_kt=6.0,
+                            seed=88,
+                        ),
+                        oat_sl_c=18.0,
+                        dewpoint_sl_c=15.0,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 1200.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 5200.0,
+                        visibility_sm=3.0,
+                        turbulence_intensity=0.75,
+                        precipitation=True,
+                        downdraft_fpm=1050.0,
+                    )
+                )
+                self.sim._metar_cached = None
+                self.sim._metar_cache_t = -10.0
+                self._chaos_microburst_active = True
+                self.examiner.emergency_mode = True
+                self.server_events.append(f"CHAOS_INJECTED_MICROBURST_{dst_ap.icao}")
+            elif key == "crosswind_gale":
+                dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
+                dst_rwy = self.pilot.bb.diversion_runway_id or self.pilot.bb.destination_runway_id
+                dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+                try:
+                    _, dst_thr, _ = dst_ap.get_runway_by_end(dst_rwy)
+                except KeyError:
+                    first_rwy = next(iter(dst_ap.runways.values()))
+                    dst_rwy = first_rwy.end_a.id
+                    dst_thr = first_rwy.end_a
+                self.world.wind = WindModel.crosswind_for_runway(
+                    dst_thr.heading_true_deg,
+                    crosswind_kt=22.0,
+                    gust_kt=5.0,
+                    from_right=True,
+                    headwind_kt=2.0,
+                    seed=99,
+                )
+                self.sim._metar_cached = None
+                self.sim._metar_cache_t = -10.0
+                self._chaos_crosswind_gale_active = True
+                self.examiner.emergency_mode = True
+                self.server_events.append(f"CHAOS_INJECTED_CROSSWIND_GALE_{dst_ap.icao}_RWY{dst_rwy}")
             elif key == "clear_faults":
                 f.pitot_blocked = False
                 f.static_port_blocked = False
@@ -973,14 +1503,23 @@ class SimulationSession:
                 f.alternator_failed = False
                 f.alternator_overvoltage = False
                 f.engine_seized = False
+                f.oil_pump_failed = False
+                f.flaps_inoperable = False
+                f.elevator_trim_stuck = False
+                f.stuck_elevator_trim_value = None
                 f.force_carb_icing_rate = 0.0
                 self.sim.engine.carb_ice_fraction = 0.0
                 self.world.weather_cells = [
-                    c for c in self.world.weather_cells if c.name != "ChaosCoastalFog"
+                    c
+                    for c in self.world.weather_cells
+                    if c.name not in ("ChaosCoastalFog", "ChaosMicroburst")
                 ]
+                self.world.wind = self._base_wind
                 self.sim._metar_cached = None
                 self.sim._metar_cache_t = -10.0
                 self._chaos_fog_active = False
+                self._chaos_microburst_active = False
+                self._chaos_crosswind_gale_active = False
                 self.atc.traffic.aircraft = [
                     ac
                     for ac in self.atc.traffic.aircraft
@@ -992,11 +1531,46 @@ class SimulationSession:
 
             return {"status": "ok", "chaos_type": key, "active_faults": self._active_faults_snapshot().model_dump()}
 
+    def _evaluate_timed_trigger(self) -> None:
+        spec = SCENARIOS[self.scenario_id]
+        trig = spec.timed_trigger
+        if not trig or self._timed_trigger_fired:
+            return
+        t_type = str(trig.get("type", ""))
+        val = trig.get("value")
+        truth = self.sim.truth
+        fired = False
+        if t_type == "sim_time_s":
+            fired = truth.sim_time_s >= float(val)
+        elif t_type == "alt_agl_ft":
+            fired = (not truth.weight_on_wheels) and truth.alt_agl_ft >= float(val)
+        elif t_type == "phase":
+            fired = self.pilot.bb.phase == str(val)
+        elif t_type == "dist_to_dest_m":
+            dst_icao = self.pilot.bb.diversion_airport_icao or self.pilot.bb.destination_icao
+            dst_ap = self.world.airports.get(dst_icao, self.world.airport)
+            d_m = distance_m(truth.lat_deg, truth.lon_deg, dst_ap.ref_lat_deg, dst_ap.ref_lon_deg)
+            fired = d_m <= float(val)
+        elif t_type == "diversion_final_m":
+            div_icao = self.pilot.bb.diversion_airport_icao
+            if div_icao and div_icao in self.world.airports:
+                div_ap = self.world.airports[div_icao]
+                d_m = distance_m(truth.lat_deg, truth.lon_deg, div_ap.ref_lat_deg, div_ap.ref_lon_deg)
+                fired = d_m <= float(val)
+
+        if fired:
+            self._timed_trigger_fired = True
+            chaos = trig.get("chaos")
+            if chaos:
+                self.inject_chaos(str(chaos))
+            self.server_events.append(f"TIMED_TRIGGER_{str(chaos or t_type).upper()}")
+
     def step_once(self, force: bool = False) -> None:
         """Advance simulation by one 60 Hz pilot cycle (2 x 120 Hz JSBSim substeps)."""
         with self._lock:
             if self.paused and not force:
                 return
+            self._evaluate_timed_trigger()
             dt = self.sim.pilot_dt
             if self.control_mode == "MANUAL":
                 self.pilot.step_manual_shadow(self.sim.sensors, self.manual_actuators, dt)
@@ -1025,6 +1599,9 @@ class SimulationSession:
             sim=self.sim,
             atc=self.atc,
             chaos_fog_active=self._chaos_fog_active,
+            chaos_microburst_active=self._chaos_microburst_active,
+            chaos_crosswind_gale_active=self._chaos_crosswind_gale_active,
+            world=self.world,
         )
 
     def telemetry_frame(self) -> FlightTelemetryFrame:
@@ -1042,6 +1619,8 @@ class SimulationSession:
                 paused=self.paused,
                 server_events=self.server_events,
                 chaos_fog_active=self._chaos_fog_active,
+                chaos_microburst_active=self._chaos_microburst_active,
+                chaos_crosswind_gale_active=self._chaos_crosswind_gale_active,
             )
 
     def world_data(self) -> dict[str, Any]:

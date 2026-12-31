@@ -19,6 +19,7 @@ ZERO-CHEAT INVARIANT: Imports ONLY `leftseat.core` and `leftseat.pilot`.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 
 from leftseat.core.airport import Airport, AirportNode, NodeType, load_norcal_airports
@@ -30,6 +31,7 @@ from leftseat.core.bus import (
     MagnetoPosition,
 )
 from leftseat.core.geo import (
+    FT_PER_M,
     G_MPS2,
     MPS_TO_KT,
     distance_m,
@@ -78,6 +80,7 @@ from leftseat.pilot.planner import (
     is_metar_below_ils_minimums,
     is_metar_imc,
     select_weather_diversion_alternate,
+    select_wind_diversion_alternate,
 )
 from leftseat.pilot.radio import LLMRadioAdapter, RadioClient
 
@@ -790,17 +793,19 @@ class CrossCountryEnrouteNode(BTNode):
                 bb.log_event(f"XC_TOP_OF_DESCENT_{dest.icao}")
 
         # Longitudinal, mixture, and lighting control per stage
-        bb.actuators.flaps_detent_deg = 0
+        if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+            bb.actuators.flaps_detent_deg = 0
         bb.actuators.landing_light = False
 
         if self._stage == "CLIMB":
             bb.actuators.carb_heat = False
             bb.actuators.mixture = bb.takeoff_mixture
+            climb_ias = 75.0 if est.flaps_deg > 12.0 else 76.0
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=76.0,
+                target_ias_kt=climb_ias,
                 target_alt_ft=cruise_alt,
                 min_vs_fpm=150.0,
                 max_vs_fpm=750.0,
@@ -839,16 +844,26 @@ class CrossCountryEnrouteNode(BTNode):
                     bb.log_event("CRUISE_CARB_ICE_DETECTED_HEAT_ON")
 
             if not bb.actuators.carb_heat:
-                mix_st = self._mixture_ctrl.step_cruise_lean(bb.sensors, bb.actuators, bb.dt)
+                lean_sensors = (
+                    replace(bb.sensors, altimeter_ft=est.alt_msl_ft)
+                    if est.static_port_blocked
+                    else bb.sensors
+                )
+                mix_st = self._mixture_ctrl.step_cruise_lean(lean_sensors, bb.actuators, bb.dt)
                 if mix_st.leaned and not self._lean_logged:
                     self._lean_logged = True
                     bb.cruise_mixture_leaned = True
                     bb.log_event(f"CRUISE_MIXTURE_LEANED_PEAK_EGT_{mix_st.commanded_mixture:.2f}")
+            cruise_ias = self.plan.cruise_ias_kt
+            if est.flaps_deg > 12.0:
+                cruise_ias = min(cruise_ias, 75.0)
+            elif est.flaps_deg > 2.0:
+                cruise_ias = min(cruise_ias, 98.0)
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=self.plan.cruise_ias_kt,
+                target_ias_kt=cruise_ias,
                 target_alt_ft=cruise_alt,
                 min_vs_fpm=-500.0,
                 max_vs_fpm=500.0,
@@ -915,11 +930,12 @@ class CrossCountryEnrouteNode(BTNode):
                 min(1.0, (dist_to_entry_m - 1200.0) / max(1500.0, self.plan.top_of_descent_dist_m - 1200.0)),
             )
             target_alt = dest_pat_alt + frac * max(0.0, cruise_alt - dest_pat_alt)
+            desc_ias = 75.0 if est.flaps_deg > 12.0 else 90.0
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=90.0,
+                target_ias_kt=desc_ias,
                 target_alt_ft=target_alt,
                 min_vs_fpm=-550.0,
                 max_vs_fpm=300.0,
@@ -1077,15 +1093,21 @@ class PatternAndLandingNode(BTNode):
         if self._stage == "CROSSWIND":
             e1, n1 = self._enu(self._xwind_along_m, 0.0)
             e2, n2 = self._enu(self._xwind_along_m, self.DOWNWIND_CROSS_M)
-            bb.actuators.flaps_detent_deg = 0
+            if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+                bb.actuators.flaps_detent_deg = 0
             bb.actuators.carb_heat = False
             bb.actuators.mixture = pat_mix
             bb.actuators.landing_light = False
+            xwind_ias = 78.0 if est.alt_msl_ft < pat_alt_msl - 80.0 else bb.cruise_ias_kt
+            if est.flaps_deg > 12.0:
+                xwind_ias = min(xwind_ias, 75.0)
+            elif est.flaps_deg > 2.0:
+                xwind_ias = min(xwind_ias, 98.0)
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=78.0 if est.alt_msl_ft < pat_alt_msl - 80.0 else bb.cruise_ias_kt,
+                target_ias_kt=xwind_ias,
                 target_alt_ft=pat_alt_msl,
                 min_vs_fpm=-450.0,
                 max_vs_fpm=750.0,
@@ -1110,14 +1132,20 @@ class PatternAndLandingNode(BTNode):
         if self._stage == "DOWNWIND_CRUISE":
             e1, n1 = self._enu(self._xwind_along_m, self.DOWNWIND_CROSS_M)
             e2, n2 = self._enu(self.MAX_EXTEND_ALONG_M, self.DOWNWIND_CROSS_M)
-            bb.actuators.flaps_detent_deg = 0
+            if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+                bb.actuators.flaps_detent_deg = 0
             bb.actuators.carb_heat = False
             bb.actuators.mixture = pat_mix
+            dw_ias = bb.cruise_ias_kt
+            if est.flaps_deg > 12.0:
+                dw_ias = min(dw_ias, 75.0)
+            elif est.flaps_deg > 2.0:
+                dw_ias = min(dw_ias, 98.0)
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=bb.cruise_ias_kt,
+                target_ias_kt=dw_ias,
                 target_alt_ft=pat_alt_msl,
                 min_vs_fpm=-500.0,
                 max_vs_fpm=600.0,
@@ -1218,17 +1246,18 @@ class PatternAndLandingNode(BTNode):
             bb.actuators.carb_heat = True
             bb.actuators.landing_light = True
             bb.actuators.mixture = pat_mix
-            if est.ias_kt < 98.0:
-                bb.actuators.flaps_detent_deg = 10
+            if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0 and est.ias_kt < 98.0:
+                bb.actuators.flaps_detent_deg = max(bb.actuators.flaps_detent_deg, 10)
 
             # Smooth descent schedule along downwind from pattern alt -> 680 ft AGL (hold 680 ft if extended)
             frac = max(0.0, min(1.0, (50.0 - along_m) / (50.0 - self.BASE_ALONG_M)))
             target_alt = pat_alt_msl - frac * (pat_alt_msl - (self.thr.elevation_ft + 680.0))
+            dw_desc_ias = 75.0 if est.flaps_deg > 12.0 else 78.0
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=78.0,
+                target_ias_kt=dw_desc_ias,
                 target_alt_ft=target_alt,
                 min_vs_fpm=-550.0,
                 max_vs_fpm=250.0,
@@ -1279,15 +1308,16 @@ class PatternAndLandingNode(BTNode):
             ue, un = heading_to_unit_en(rwy_hdg)
             re, rn = un, -ue
             w_cross_kt = abs(est.wind_east_mps * re + est.wind_north_mps * rn) * MPS_TO_KT
-            base_flap_cap = 10 if w_cross_kt > 10.0 else 20
-            desired_flaps = bb.actuators.flaps_detent_deg
-            if est.ias_kt < 80.0:
-                desired_flaps = max(desired_flaps, base_flap_cap)
-            elif est.ias_kt < 98.0:
-                desired_flaps = max(desired_flaps, 10)
-            if est.ias_kt > 82.5 and desired_flaps > 10:
-                desired_flaps = 10
-            bb.actuators.flaps_detent_deg = desired_flaps
+            if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+                base_flap_cap = 10 if w_cross_kt > 10.0 else 20
+                desired_flaps = bb.actuators.flaps_detent_deg
+                if est.ias_kt < 80.0:
+                    desired_flaps = max(desired_flaps, base_flap_cap)
+                elif est.ias_kt < 98.0:
+                    desired_flaps = max(desired_flaps, 10)
+                if est.ias_kt > 82.5 and desired_flaps > 10:
+                    desired_flaps = 10
+                bb.actuators.flaps_detent_deg = desired_flaps
 
             # Scale base altitude to match 3.0 deg glideslope if downwind was extended for spacing
             dist_final_m = max(1800.0, 80.0 - self._base_along_m)
@@ -1296,11 +1326,13 @@ class PatternAndLandingNode(BTNode):
                 min(850.0, dist_final_m * math.tan(math.radians(3.0)) * 3.28084),
             )
             base_alt_msl = self.thr.elevation_ft + base_agl
+            no_flap_base = (est.flaps_inoperable or est.bus_voltage_v < 16.0) and est.flaps_deg < 5.0
+            base_ias = 75.0 if (no_flap_base or est.flaps_deg > 12.0) else 70.0
             self.tecs.step(
                 est=est,
                 actuators=bb.actuators,
                 dt=bb.dt,
-                target_ias_kt=70.0,
+                target_ias_kt=base_ias,
                 target_alt_ft=base_alt_msl,
                 min_vs_fpm=-600.0,
                 max_vs_fpm=250.0,
@@ -1375,6 +1407,8 @@ class PatternAndLandingNode(BTNode):
                 bb.phase = "GoAround"
                 bb.go_around_count += 1
                 bb.last_go_around_reason = app_st.go_around_reason
+                if app_st.go_around_reason == "WIND_SHEAR_ESCAPE":
+                    bb.wind_shear_escape_triggered = True
                 bb.log_event(f"GO_AROUND_{app_st.go_around_reason}")
                 if self.use_atc and self.radio is not None:
                     fac = "TOWER" if self.airport.frequencies.towered else "CTAF"
@@ -1457,6 +1491,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         self._taxi_ctrl: StanleyTaxiController | None = None
         self._exit_node_id: str = "RWY_EXIT_MID"
         self._clear_reported = False
+        self._blackout_stop_s = 0.0
 
     def _select_runway_exit(self, along_m: float) -> str:
         """Select the next forward runway exit node with a smooth taxiway exit angle."""
@@ -1513,6 +1548,40 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         along_m, cross_m = self.runway.local_frame(
             self.runway_end_id, lat, lon, self.airport.ref_lat_deg, self.airport.ref_lon_deg
         )
+
+        if self._stage == "INIT":
+            # In total electrical blackout (no GPS / no avionics), brake smoothly to a safe stop
+            # on the runway rather than attempting blind GPS-less A* taxiing to parking.
+            if bb.electrical_blackout_detected or (not est.valid_position):
+                self._stage = "BLACKOUT_STOP"
+                bb.phase = "RolloutAndExit"
+                bb.actuators.throttle = 0.0
+                bb.log_event("ELECTRICAL_BLACKOUT_STOPPING_ON_RUNWAY")
+
+        if self._stage == "BLACKOUT_STOP":
+            bb.actuators.throttle = 0.0
+            bb.actuators.aileron = 0.0
+            bb.actuators.elevator = 0.0
+            hdg_err = heading_diff_deg(self.thr.heading_true_deg, est.heading_true_deg)
+            bb.actuators.rudder = max(-0.65, min(0.65, 0.055 * hdg_err - 0.03 * est.yaw_rate_dps))
+            if est.raw_pitot_ias_kt <= 10.0 and est.groundspeed_kt <= 2.0:
+                self._blackout_stop_s += bb.dt
+                if self._blackout_stop_s >= 1.5:
+                    bb.actuators.left_brake = 0.0
+                    bb.actuators.right_brake = 0.0
+                    bb.actuators.parking_brake = True
+                    bb.flight_completed = True
+                    bb.log_event("ELECTRICAL_BLACKOUT_STOPPED_SAFE")
+                    self.reset()
+                    self.last_status = Status.SUCCESS
+                    return Status.SUCCESS
+            else:
+                self._blackout_stop_s = 0.0
+                bb.actuators.parking_brake = False
+                bb.actuators.left_brake = 0.75
+                bb.actuators.right_brake = 0.75
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
 
         if self._stage == "INIT":
             self._exit_node_id = self._select_runway_exit(along_m)
@@ -1633,6 +1702,7 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
         self._runway_ctrl = None
         self._taxi_ctrl = None
         self._clear_reported = False
+        self._blackout_stop_s = 0.0
 
 
 def build_phase2_flight_mission_tree(
@@ -2005,7 +2075,17 @@ class GateToGatePilot:
         self._imc_detect_s = 0.0
         self._auto_pitot_heat = False
         self._pitot_fault_logged = False
+        self._static_fault_logged = False
         self._vac_fault_logged = False
+        self._low_oil_s = 0.0
+        self._flaps_stuck_s = 0.0
+        self._flaps_track_ok_s = 0.0
+        self._prev_flaps_pos_deg: float | None = None
+        self._blackout_s = 0.0
+        self._auto_stall_s = 0.0
+        self._dg_steady_s = 0.0
+        self._dg_sync_cooldown_s = 0.0
+        self._dg_sync_pulse_active = False
 
         # Phase 5 Manual Takeover -> Engage LeftSeat Unusual-Attitude Recovery state
         self._ua_recovery_active = False
@@ -2151,6 +2231,96 @@ class GateToGatePilot:
             stop_after_landing=self.stop_after_diversion_landing,
         )
 
+    def _trigger_nearest_runway_diversion(self, est: EstimatedState, reason: str) -> None:
+        """Preempt nominal flight to land ASAP at the nearest paved runway (e.g. low oil pressure)."""
+        wind_dir = est.wind_from_true_deg if est.wind_speed_kt > 2.0 else 310.0
+        best_score = -1e12
+        best_choice: tuple[Airport, str] | None = None
+        for ap in self.airports_catalog.values():
+            d_m = distance_m(est.lat_deg, est.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
+            for rwy in ap.runways.values():
+                for thr in (rwy.end_a, rwy.end_b):
+                    hw = math.cos(math.radians(heading_diff_deg(wind_dir, thr.heading_true_deg)))
+                    score = -d_m + 300.0 * hw + min(300.0, rwy.length_ft * 0.05)
+                    if score > best_score:
+                        best_score = score
+                        best_choice = (ap, thr.id)
+        if best_choice is None:
+            return
+        alt_ap, rwy_id = best_choice
+        rwy_obj, thr, _ = alt_ap.get_runway_by_end(rwy_id)
+        iaf_dist_m = 3600.0
+        iaf_e, iaf_n = rwy_obj.enu_from_local(
+            rwy_id, -iaf_dist_m, 0.0, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg
+        )
+        iaf_lat, iaf_lon = alt_ap.enu_to_latlon(iaf_e, iaf_n)
+        gs_deg = thr.ils.glideslope_deg if thr.ils is not None else 3.0
+        iaf_alt = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
+        iaf_alt = max(thr.elevation_ft + 700.0, min(thr.elevation_ft + 1200.0, iaf_alt))
+        if self.terrain is not None:
+            iaf_terr = self.terrain.elevation_ft(iaf_lat, iaf_lon)
+            iaf_alt = max(iaf_alt, iaf_terr + 600.0)
+        div = DiversionPlan(
+            reason=reason,
+            alternate_airport=alt_ap,
+            runway_end_id=rwy_id,
+            ils=thr.ils,
+            iaf_lat_deg=iaf_lat,
+            iaf_lon_deg=iaf_lon,
+            iaf_alt_msl_ft=iaf_alt,
+            course_true_deg=thr.heading_true_deg,
+            distance_m=distance_m(est.lat_deg, est.lon_deg, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg),
+        )
+        self._active_emergency_node = WeatherDiversionAndIlsNode(
+            "LowOilPrecautionaryDiversion",
+            diversion=div,
+            estimator=self.estimator,
+            tecs=self.tecs,
+            lateral=self.lateral,
+            terrain=self.terrain,
+            radio=self.radio,
+            use_atc=self.use_atc,
+            stop_after_landing=self.stop_after_diversion_landing,
+        )
+
+    def _trigger_wind_diversion(self, est: EstimatedState, sensors: AvionicsSensorBus, reason: str) -> None:
+        """Preempt go-around with a wind-aligned airport diversion."""
+        w_dir = (
+            est.wind_from_true_deg
+            if est.wind_speed_kt > 2.0
+            else (sensors.fisb_metar.wind_dir_deg if sensors.fisb_metar is not None else 310.0)
+        )
+        w_spd = max(
+            est.wind_speed_kt,
+            sensors.fisb_metar.wind_speed_kt if sensors.fisb_metar is not None else 0.0,
+        )
+        exclude = {self.destination_airport.icao.upper()}
+        div = select_wind_diversion_alternate(
+            lat_deg=est.lat_deg,
+            lon_deg=est.lon_deg,
+            airports=self.airports_catalog,
+            wind_from_true_deg=w_dir,
+            wind_speed_kt=w_spd,
+            exclude_icaos=exclude,
+            terrain=self.terrain,
+            reason=reason,
+        )
+        self.bb.abort_reason = None
+        self.bb.outcome = "IN_PROGRESS"
+        self.last_status = Status.RUNNING
+        self.bb.log_event(f"WIND_DIVERSION_TO_{div.alternate_airport.icao}_RWY_{div.runway_end_id}")
+        self._active_emergency_node = WeatherDiversionAndIlsNode(
+            "WindDiversionAndIls",
+            diversion=div,
+            estimator=self.estimator,
+            tecs=self.tecs,
+            lateral=self.lateral,
+            terrain=self.terrain,
+            radio=self.radio,
+            use_atc=self.use_atc,
+            stop_after_landing=True,
+        )
+
     def _update_emergency_monitors(self, sensors: AvionicsSensorBus, est: EstimatedState, dt: float) -> None:
         """Zero-cheat 60 Hz sensor-fault, engine-out, and VFR-into-IMC preemption monitors."""
         if not self.enable_emergencies:
@@ -2176,6 +2346,17 @@ class GateToGatePilot:
             elif est.oat_c > 4.0 and self._auto_pitot_heat:
                 self._auto_pitot_heat = False
 
+        # 1b. Static Port Blockage Voter -> GPS altitude/VSI + synthetic IAS logging
+        if est.static_port_blocked:
+            self.bb.static_port_fault_detected = True
+            if not self._static_fault_logged:
+                self._static_fault_logged = True
+                self.bb.log_event("STATIC_PORT_BLOCKED_GPS_ALT_ACTIVE")
+        else:
+            if self._static_fault_logged:
+                self._static_fault_logged = False
+                self.bb.log_event("STATIC_PORT_BLOCKED_RECOVERED")
+
         # 2. Vacuum Gyro Failure Voter -> partial-panel status logging
         if est.vacuum_gyro_failed:
             self.bb.vacuum_fault_detected = True
@@ -2185,6 +2366,126 @@ class GateToGatePilot:
                 self.bb.log_event("VACUUM_GYRO_FAILED_PARTIAL_PANEL_ACTIVE")
         else:
             self.bb.partial_panel_active = False
+
+        # 2b. Total Electrical Blackout monitor (bus < 10V airborne with engine running)
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and est.wheel_agl_ft >= 25.0
+            and sensors.engine_audible_firing
+            and sensors.tach_rpm >= 900.0
+            and sensors.bus_voltage_v < 10.0
+            and not isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+            and not self.bb.flight_completed
+        ):
+            self._blackout_s += dt
+            if self._blackout_s >= 0.5:
+                self.bb.electrical_blackout_detected = True
+                est.flaps_inoperable = True
+                self.bb.log_event("ELECTRICAL_BLACKOUT_STEAM_GAUGES_ONLY")
+        else:
+            self._blackout_s = 0.0
+
+        # 2c. Inoperable Flaps monitor (position frozen despite commanded detent & bus >= 18V)
+        if self._prev_flaps_pos_deg is None:
+            flap_rate_dps = 0.0
+        else:
+            flap_rate_dps = abs(sensors.flaps_position_deg - self._prev_flaps_pos_deg) / max(1e-4, dt)
+        self._prev_flaps_pos_deg = sensors.flaps_position_deg
+        flap_err_deg = abs(float(self.bb.actuators.flaps_detent_deg) - sensors.flaps_position_deg)
+        if self.bb.actuators.master_bat and sensors.bus_voltage_v >= 18.0:
+            if not est.flaps_inoperable:
+                if flap_err_deg > 4.0 and flap_rate_dps < 0.8:
+                    self._flaps_stuck_s += dt
+                    if self._flaps_stuck_s >= 2.2:
+                        est.flaps_inoperable = True
+                        self.bb.flaps_inoperable_detected = True
+                        self.bb.flaps_stuck_deg = sensors.flaps_position_deg
+                        self.bb.log_event(
+                            f"FLAPS_INOPERABLE_DETECTED_AT_{round(sensors.flaps_position_deg):.0f}DEG"
+                        )
+                else:
+                    self._flaps_stuck_s = max(0.0, self._flaps_stuck_s - 2.0 * dt)
+            else:
+                if flap_err_deg <= 2.0:
+                    self._flaps_track_ok_s += dt
+                    if self._flaps_track_ok_s >= 1.0:
+                        est.flaps_inoperable = False
+                        self._flaps_stuck_s = 0.0
+                        self._flaps_track_ok_s = 0.0
+                        self.bb.log_event("FLAPS_OPERATION_RESTORED")
+                else:
+                    self._flaps_track_ok_s = 0.0
+        else:
+            self._flaps_stuck_s = 0.0
+            self._flaps_track_ok_s = 0.0
+
+        # 2d. In-Flight Oil Pressure Loss monitor -> Precautionary Diversion (preemptable by engine seizure)
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and est.wheel_agl_ft >= 100.0
+            and sensors.engine_audible_firing
+            and sensors.tach_rpm >= 1000.0
+            and sensors.oil_pressure_psi < 25.0
+            and not isinstance(self._active_emergency_node, EngineOutEmergencyNode)
+            and not self.bb.flight_completed
+        ):
+            self._low_oil_s += dt
+            if self._low_oil_s >= 3.0:
+                if not self.bb.low_oil_pressure_inflight_detected:
+                    self.bb.low_oil_pressure_inflight_detected = True
+                    self.bb.log_event("INFLIGHT_LOW_OIL_PRESSURE_PRECAUTIONARY_DIVERSION")
+                if self._active_emergency_node is None and est.valid_position:
+                    self._trigger_nearest_runway_diversion(est, reason="LOW_OIL_PRESSURE")
+        else:
+            self._low_oil_s = max(0.0, self._low_oil_s - 2.0 * dt)
+
+        # 2e. Autonomous Stall / Unusual-Attitude Protection Hook (outside flare / dead-stick / takeoff)
+        if (
+            self._has_been_airborne
+            and (not est.weight_on_wheels)
+            and est.wheel_agl_ft >= 80.0
+            and (not self._ua_recovery_active)
+            and (not isinstance(self._active_emergency_node, EngineOutEmergencyNode))
+            and (not self.bb.flight_completed)
+            and self.bb.phase
+            not in (
+                "TakeoffRoll",
+                "AbortedTakeoff",
+                "RolloutAndExit",
+                "TaxiToParking",
+                "ShutdownAndSecure",
+                "UnusualAttitudeRecovery",
+            )
+        ):
+            severe_upset = abs(est.roll_deg) > 42.0 or est.pitch_deg > 22.0 or est.pitch_deg < -18.0
+            deep_stall = (
+                self.bb.phase != "ApproachAndLanding"
+                and est.stall_warning
+                and (est.ias_kt < 52.0 or abs(est.roll_deg) > 22.0 or est.pitch_deg > 16.0)
+            )
+            if severe_upset or deep_stall:
+                self._auto_stall_s += dt
+                if self._auto_stall_s >= 0.15:
+                    self._auto_stall_s = 0.0
+                    self._ua_recovery_active = True
+                    self._ua_stable_s = 0.0
+                    self._ua_elapsed_s = 0.0
+                    self._ua_pre_phase = self.bb.phase
+                    self.lateral.reset()
+                    self.tecs.reset(
+                        initial_throttle=max(0.20, min(1.0, self.bb.actuators.throttle)),
+                        initial_pitch_deg=max(-10.0, min(12.0, est.pitch_deg)),
+                        initial_trim=max(-0.55, min(0.55, self.bb.actuators.elevator_trim)),
+                    )
+                    self.bb.phase = "UnusualAttitudeRecovery"
+                    self.bb.active_checklist = "UnusualAttitudeRecovery"
+                    self.bb.log_event("AUTO_STALL_UPSET_RECOVERY_ENGAGED")
+            else:
+                self._auto_stall_s = max(0.0, self._auto_stall_s - 2.0 * dt)
+        else:
+            self._auto_stall_s = 0.0
 
         # 3. Continuous 2 Hz background glide-footprint ring update while airborne
         if self._has_been_airborne and (not est.weight_on_wheels) and est.valid_position:
@@ -2378,6 +2679,7 @@ class GateToGatePilot:
 
         # Keep 2 Hz reachable glide-footprint ring & fault-voter flags fresh during manual flight
         self.bb.pitot_fault_detected = self.bb.pitot_fault_detected or est.pitot_blocked
+        self.bb.static_port_fault_detected = self.bb.static_port_fault_detected or est.static_port_blocked
         self.bb.vacuum_fault_detected = self.bb.vacuum_fault_detected or est.vacuum_gyro_failed
         self.bb.partial_panel_active = est.partial_panel_active
         if self._has_been_airborne and (not est.weight_on_wheels) and est.valid_position:
@@ -2501,11 +2803,12 @@ class GateToGatePilot:
         self.bb.phase = "UnusualAttitudeRecovery"
         self.bb.active_checklist = "UnusualAttitudeRecovery"
 
-        # Protect flaps from overspeed while recovering
-        if act.flaps_detent_deg > 10 and est.ias_kt > 82.0:
-            act.flaps_detent_deg = 10
-        elif act.flaps_detent_deg > 0 and est.ias_kt > 104.0:
-            act.flaps_detent_deg = 0
+        # Protect flaps from overspeed while recovering (if flaps operable)
+        if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+            if act.flaps_detent_deg > 10 and est.ias_kt > 82.0:
+                act.flaps_detent_deg = 10
+            elif act.flaps_detent_deg > 0 and est.ias_kt > 104.0:
+                act.flaps_detent_deg = 0
 
         # Ensure engine controls are safe for powered recovery
         if act.mixture < 0.80:
@@ -2514,15 +2817,17 @@ class GateToGatePilot:
         act.left_brake = 0.0
         act.right_brake = 0.0
 
-        nose_high_or_slow = (
+        flaps_extended = est.flaps_deg > 12.0
+        fast_limit_kt = 79.0 if flaps_extended else 108.0
+        nose_low_or_fast = (
+            est.pitch_deg < -8.0
+            or est.ias_kt > fast_limit_kt
+            or (est.vsi_fpm < -1500.0 and not (est.pitch_deg > 0.0 and est.ias_kt < 60.0))
+        )
+        nose_high_or_slow = (not nose_low_or_fast) and (
             est.pitch_deg > 10.0
             or est.ias_kt < 64.0
             or est.stall_warning
-        )
-        nose_low_or_fast = (
-            est.pitch_deg < -8.0
-            or est.ias_kt > 108.0
-            or est.vsi_fpm < -1100.0
         )
 
         # Always roll wings level smoothly & keep turn coordinated
@@ -2533,11 +2838,16 @@ class GateToGatePilot:
             bank_cmd_deg=0.0,
             max_bank_deg=35.0,
         )
+        if est.partial_panel_active and (abs(est.roll_deg) > 8.0 or abs(est.yaw_rate_dps) > 2.0):
+            act.aileron = max(
+                -0.42,
+                min(0.42, act.aileron - 0.016 * est.roll_deg - 0.022 * est.yaw_rate_dps),
+            )
 
         if abs(est.roll_deg) > 60.0:
             # Inverted or knife-edge upset: UNLOAD elevator (neutral pitch) & ROLL UPRIGHT FIRST!
             # Pulling positive elevator while inverted drives a high-G split-S dive or stall.
-            if est.ias_kt > 95.0 or est.pitch_deg < -10.0:
+            if est.ias_kt > (76.0 if flaps_extended else 95.0) or est.pitch_deg < -10.0:
                 act.throttle = 0.05
             elif est.ias_kt < 65.0:
                 act.carb_heat = False
@@ -2546,41 +2856,66 @@ class GateToGatePilot:
                 act.throttle = 0.25
             act.elevator = max(-0.08, min(0.08, -0.015 * est.pitch_rate_dps))
         elif nose_high_or_slow:
-            # FAA POH Nose-High / Slow recovery: Power FULL, unload AoA smoothly, roll wings level
+            # FAA POH Nose-High / Slow / Stall recovery: Power FULL, carb heat cold, unload AoA, roll wings level
             act.carb_heat = False
             act.throttle = 1.0
-            target_pitch = -4.5 if (est.stall_warning or est.ias_kt < 58.0) else 0.0
-            pitch_err = target_pitch - est.pitch_deg
-            max_up = 0.14 if (est.stall_warning or est.ias_kt < 62.0) else 0.38
-            ele_cmd = max(-0.55, min(max_up, 0.050 * pitch_err - 0.020 * est.pitch_rate_dps))
+            if est.stall_warning or est.ias_kt < 62.0:
+                target_pitch = -5.0
+                max_up = -0.02 if est.stall_warning else 0.08
+                ele_cmd = max(-0.60, min(max_up, 0.055 * (target_pitch - est.pitch_deg) - 0.022 * est.pitch_rate_dps))
+            else:
+                target_pitch = 1.5 if est.vsi_fpm < -300.0 else 0.5
+                ele_cmd = max(-0.45, min(0.32, 0.048 * (target_pitch - est.pitch_deg) - 0.020 * est.pitch_rate_dps))
             act.elevator = ele_cmd
         elif nose_low_or_fast:
             # FAA POH Nose-Low / Fast recovery: Power IDLE/reduced, ROLL WINGS LEVEL FIRST, then gentle G-limited pull-up!
-            act.throttle = 0.05 if est.ias_kt > 102.0 else 0.30
-            # Dynamic-pressure scaling keeps pull-out well inside C172P +3.8G structural envelope
-            v_kt = max(85.0, est.ias_kt)
-            q_scale = (85.0 / v_kt) ** 2
-            if abs(est.roll_deg) > 18.0:
-                # Never pull hard into a banked graveyard spiral — hold gentle pitch while rolling level
-                target_pitch = min(0.0, est.pitch_deg + 1.5)
-                max_pull = min(0.08, 0.10 * q_scale)
+            sigma_ua = max(
+                0.45,
+                min(
+                    1.15,
+                    (max(0.1, 1.0 - 6.8756e-6 * max(0.0, est.alt_msl_ft)) ** 5.2559)
+                    * (288.15 / max(220.0, est.oat_c + 273.15)),
+                ),
+            )
+            v_3d_ias_kt = math.hypot(est.ias_kt, est.vs_mps * math.sqrt(sigma_ua) * MPS_TO_KT)
+            v_kt = max(85.0, est.ias_kt, v_3d_ias_kt)
+            act.throttle = 0.05 if v_kt > (76.0 if flaps_extended else 102.0) else 0.30
+            # Dynamic-pressure scaling + zero-cheat normal load-factor guard keep pull-out <= 3.1 G
+            q_scale = (85.0 / v_kt) ** 2.3
+            v_tas_mps = max(25.0, (v_kt / MPS_TO_KT) / math.sqrt(sigma_ua))
+            est_nz = (
+                math.cos(math.radians(est.pitch_deg))
+                * math.cos(math.radians(max(-80.0, min(80.0, est.roll_deg))))
+                + (v_tas_mps * math.radians(est.pitch_rate_dps)) / G_MPS2
+            )
+            pp_rolling_or_turning = est.partial_panel_active and (
+                abs(est.roll_deg) > 10.0 or abs(est.roll_rate_dps) > 10.0 or abs(est.yaw_rate_dps) > 2.0
+            )
+            if abs(est.roll_deg) > 35.0 or pp_rolling_or_turning:
+                # Never pull into a banked dive or Turn-Coordinator roll lag — unload while rolling upright!
+                target_pitch = min(0.0, est.pitch_deg + 1.0)
+                max_pull = min(0.05, 0.06 * q_scale)
             else:
-                # Wings nearly level -> smooth G-limited recovery to slight nose-up horizon
+                # Wings level -> smooth G-limited recovery to slight nose-up horizon
                 target_pitch = 2.0 if est.vsi_fpm < -400.0 else 1.0
-                max_pull = min(0.24, 0.22 * q_scale)
+                base_pull = 0.16 if est.partial_panel_active else 0.22
+                max_pull = min(base_pull, base_pull * q_scale)
+            if est_nz > 2.75:
+                max_pull = min(max_pull, max(-0.04, 0.08 * (3.05 - est_nz)))
             pitch_err = target_pitch - est.pitch_deg
-            # Rate-limit pitch-up velocity so peak load factor stays well below +3.8G even from -45 deg dive
+            # Rate-limit pitch-up velocity so peak load factor stays well below +3.8G even from -60 deg dive
             q_damp = 0.038 * est.pitch_rate_dps
             ele_cmd = max(-0.35, min(max_pull, 0.032 * q_scale * pitch_err - q_damp))
             act.elevator = ele_cmd
         else:
-            # Steep bank or residual rate stabilization -> wings level at 85 KIAS level flight
+            # Steep bank or residual rate stabilization -> wings level at safe level-flight speed (Vfe-capped)
             target_alt = max(est.alt_msl_ft, self.bb.pattern_alt_msl_ft)
+            ua_ias = 75.0 if flaps_extended else 85.0
             self.tecs.step(
                 est=est,
                 actuators=act,
                 dt=dt,
-                target_ias_kt=85.0,
+                target_ias_kt=ua_ias,
                 target_alt_ft=target_alt,
                 min_vs_fpm=-500.0,
                 max_vs_fpm=650.0,
@@ -2591,10 +2926,11 @@ class GateToGatePilot:
         # Gently relax trim toward neutral during recovery so elevator authority stays centered
         act.elevator_trim = max(-0.35, min(0.35, act.elevator_trim * (1.0 - 0.6 * dt)))
 
+        max_stab_ias = 79.0 if flaps_extended else 114.0
         stabilized = (
             abs(est.roll_deg) < 7.0
             and -5.5 <= est.pitch_deg <= 10.5
-            and 64.0 <= est.ias_kt <= 114.0
+            and 64.0 <= est.ias_kt <= max_stab_ias
             and (not est.stall_warning)
             and abs(est.vsi_fpm) < 950.0
         )
@@ -2634,13 +2970,18 @@ class GateToGatePilot:
         self.radio.update(sensors)
         self.bb.sensors = sensors
         self.bb.dt = dt
-        # Clear single-tick TX pulse from previous cycle before BT ticks
+        # Clear single-tick TX pulse (and any periodic DG sync pulse) from previous cycle
         self.bb.actuators.radio_tx = None
+        if self._dg_sync_pulse_active:
+            self.bb.actuators.dg_sync_heading_deg = None
+            self._dg_sync_pulse_active = False
+        self._dg_sync_cooldown_s = max(0.0, self._dg_sync_cooldown_s - dt)
 
         if self.last_status != Status.RUNNING:
             if self.bb.outcome == "DIVERTED_MAX_GO_AROUNDS":
                 act = self.bb.actuators
-                act.flaps_detent_deg = 0
+                if (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
+                    act.flaps_detent_deg = 0
                 act.carb_heat = False
                 act.mixture = self.bb.takeoff_mixture if self.bb.takeoff_mixture_leaned else 1.0
                 act.landing_light = False
@@ -2649,6 +2990,8 @@ class GateToGatePilot:
                     if est.alt_msl_ft < self.bb.pattern_alt_msl_ft - 80.0
                     else self.bb.cruise_ias_kt
                 )
+                if est.flaps_deg > 12.0:
+                    target_ias = min(target_ias, 75.0)
                 self.tecs.step(
                     est=est,
                     actuators=act,
@@ -2719,6 +3062,54 @@ class GateToGatePilot:
                     self.last_status = em_status
         else:
             self.last_status = self.tree.tick(self.bb)
+            if self.enable_emergencies and self._active_emergency_node is None and len(self.airports_catalog) > 1:
+                wind_ga_reasons = (
+                    "EXCESSIVE_CROSSWIND_LIMIT",
+                    "BALKED_LANDING_GUST",
+                    "WIND_SHEAR_ESCAPE",
+                )
+                should_wind_divert = (
+                    self.bb.outcome == "DIVERTED_MAX_GO_AROUNDS"
+                    and self.bb.last_go_around_reason in wind_ga_reasons
+                ) or (
+                    self.bb.last_go_around_reason == "EXCESSIVE_CROSSWIND_LIMIT"
+                    and self.bb.go_around_count >= 1
+                    and est.wheel_agl_ft >= 450.0
+                    and est.vsi_fpm > 100.0
+                    and ((est.flaps_deg < 2.0) or est.flaps_inoperable)
+                )
+                if should_wind_divert and self.bb.last_go_around_reason is not None:
+                    self._trigger_wind_diversion(est, sensors, self.bb.last_go_around_reason)
+
+        # Periodic steady-flight DG-to-compass sync (post-BT so Pattern nodes don't overwrite it;
+        # keeps heading true across long diversions, gusty approaches, and electrical blackouts)
+        roll_lim = 2.6 if est.valid_position else 0.8
+        yaw_lim = 1.0 if est.valid_position else 0.4
+        ias_dot_lim = 0.25 if est.valid_position else 0.14
+        if (
+            (not est.weight_on_wheels)
+            and (not est.partial_panel_active)
+            and (not in_dead_stick)
+            and abs(est.roll_deg) < roll_lim
+            and abs(est.roll_rate_dps) < 1.5
+            and abs(est.yaw_rate_dps) < yaw_lim
+            and abs(est.ias_dot_mps2) < ias_dot_lim
+        ):
+            self._dg_steady_s += dt
+            cd = 10.0 if not est.valid_position else 15.0
+            steady_req = 1.0 if est.valid_position else 3.8
+            thresh = 0.35 if est.valid_position else 0.12
+            if (
+                self._dg_steady_s >= steady_req
+                and self._dg_sync_cooldown_s <= 0.0
+                and abs(heading_diff_deg(est.heading_mag_deg, est.mag_compass_avg_deg)) > thresh
+            ):
+                self.bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg
+                self._dg_sync_pulse_active = True
+                self._dg_sync_cooldown_s = cd
+                self._dg_steady_s = 0.0
+        else:
+            self._dg_steady_s = 0.0
 
         # Post-tick Phase 4 cockpit supervisors (never fight dead-stick shutdown/Master OFF)
         in_dead_stick = isinstance(self._active_emergency_node, EngineOutEmergencyNode)

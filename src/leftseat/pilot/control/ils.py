@@ -16,6 +16,7 @@ from leftseat.core.airport import Airport
 from leftseat.core.bus import AdsbTarget, CockpitActuatorBus
 from leftseat.core.geo import (
     FT_PER_M,
+    G_MPS2,
     MPS_TO_KT,
     bearing_deg,
     distance_m,
@@ -92,6 +93,7 @@ class IlsApproachController:
         self._prev_loc_dots = 0.0
         self._loc_dot_rate = 0.0
         self._loc_int = 0.0
+        self._pp_roll_int = 0.0
         self._final_ctrl: ApproachAndLandingController | None = None
         self.max_abs_loc_dots_on_beam = 0.0
         self.max_abs_gs_dots_on_beam = 0.0
@@ -110,6 +112,7 @@ class IlsApproachController:
         self._prev_loc_dots = 0.0
         self._loc_dot_rate = 0.0
         self._loc_int = 0.0
+        self._pp_roll_int = 0.0
         self._final_ctrl = None
         self.lateral.reset()
 
@@ -122,6 +125,7 @@ class IlsApproachController:
         self._prev_loc_dots = 0.0
         self._loc_dot_rate = 0.0
         self._loc_int = 0.0
+        self._pp_roll_int = 0.0
         self._final_ctrl = None
         self.max_abs_loc_dots_on_beam = 0.0
         self.max_abs_gs_dots_on_beam = 0.0
@@ -341,7 +345,12 @@ class IlsApproachController:
             # Smooth climb/descent toward IAF altitude (use Vy-adjacent climb speed on missed-approach climb)
             target_alt = self.iaf_alt_msl_ft
             enroute_ias = 80.0 if (self._missed_approach_outbound and est.alt_msl_ft < target_alt - 150.0) else 90.0
-            actuators.flaps_detent_deg = 0
+            if est.flaps_deg > 12.0:
+                enroute_ias = min(enroute_ias, 75.0)
+            elif est.flaps_deg > 2.0:
+                enroute_ias = min(enroute_ias, 98.0)
+            if (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered):
+                actuators.flaps_detent_deg = 0
             actuators.carb_heat = est.alt_msl_ft > target_alt + 250.0
             actuators.landing_light = False
             self.tecs.step(
@@ -359,14 +368,14 @@ class IlsApproachController:
             # Localizer tracking: use physical cockpit `ils_loc_dots` when in valid beam!
             if est.ils_valid and abs(est.ils_loc_dots) < 4.9 and along_m < -400.0:
                 # Schedule angular gain smoothly with distance so needle stays dead-center without hunting
-                dist_scale = max(0.45, min(1.0, abs(along_m) / 5500.0))
-                if abs(est.ils_loc_dots) < 1.5:
-                    self._loc_int = max(-6.0, min(6.0, self._loc_int + 0.45 * est.ils_loc_dots * dt))
-                delta_trk = (11.0 * dist_scale) * est.ils_loc_dots + (16.0 * dist_scale) * self._loc_dot_rate + self._loc_int
+                dist_scale = max(0.62, min(1.0, abs(along_m) / 5000.0))
+                if abs(est.ils_loc_dots) < 1.8:
+                    self._loc_int = max(-7.5, min(7.5, self._loc_int + 0.65 * est.ils_loc_dots * dt))
+                delta_trk = (14.5 * dist_scale) * est.ils_loc_dots + (16.0 * dist_scale) * self._loc_dot_rate + self._loc_int
                 max_intercept = 30.0 if not self._loc_captured else 18.0
                 delta_trk = max(-max_intercept, min(max_intercept, delta_trk))
                 target_trk = wrap_360(crs_true + delta_trk)
-                self.lateral.track_heading(
+                lat_out = self.lateral.track_heading(
                     est=est,
                     actuators=actuators,
                     dt=dt,
@@ -374,6 +383,15 @@ class IlsApproachController:
                     use_track=True,
                     max_bank_deg=max_bank,
                 )
+                if est.partial_panel_active and not est.weight_on_wheels:
+                    # Blend gentle extra Turn-Coordinator authority ON TOP of lateral.py's
+                    # trimmed roll integrator & slip-ball yaw coordination (never discard _roll_int!)
+                    v_mps = max(24.0, est.ias_mps, est.groundspeed_mps)
+                    phi_cmd = max(-15.0, min(15.0, lat_out.bank_cmd_deg))
+                    omega_cmd = max(-4.0, min(4.0, math.degrees(G_MPS2 * math.tan(math.radians(phi_cmd)) / v_mps)))
+                    omega_meas = math.degrees(G_MPS2 * math.tan(math.radians(est.roll_deg)) / v_mps)
+                    omega_err = omega_cmd - omega_meas
+                    actuators.aileron = max(-0.28, min(0.28, actuators.aileron + 0.008 * omega_err))
             else:
                 # Extended centerline L1 intercept until localizer signal comes alive
                 self.lateral.track_line(
@@ -401,20 +419,25 @@ class IlsApproachController:
 
             if self._gs_captured:
                 # Track physical cockpit ILS Glideslope (`ils_gs_dots`)!
-                if along_m > -5500.0 and est.ias_kt < 78.0:
-                    target_flaps = max_flaps
-                elif along_m > -8500.0 and est.ias_kt < 80.0:
-                    target_flaps = min(20, max_flaps)
-                elif est.ias_kt < 98.0:
-                    target_flaps = min(10, max_flaps)
-                else:
-                    target_flaps = actuators.flaps_detent_deg
-                actuators.flaps_detent_deg = max(actuators.flaps_detent_deg, target_flaps)
-                if est.ias_kt > 82.5 and actuators.flaps_detent_deg > 10:
-                    actuators.flaps_detent_deg = 10
+                can_command_flaps = (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered)
+                if can_command_flaps:
+                    if along_m > -5500.0 and est.ias_kt < 78.0:
+                        target_flaps = max_flaps
+                    elif along_m > -8500.0 and est.ias_kt < 80.0:
+                        target_flaps = min(20, max_flaps)
+                    elif est.ias_kt < 98.0:
+                        target_flaps = min(10, max_flaps)
+                    else:
+                        target_flaps = actuators.flaps_detent_deg
+                    actuators.flaps_detent_deg = max(actuators.flaps_detent_deg, target_flaps)
+                    if est.ias_kt > 82.5 and actuators.flaps_detent_deg > 10:
+                        actuators.flaps_detent_deg = 10
 
-                target_ias = 66.0 if along_m > -5500.0 else 74.0
+                no_flap_mode = (not can_command_flaps) and est.flaps_deg < 5.0
+                target_ias = (72.0 if no_flap_mode else 66.0) if along_m > -5500.0 else (78.0 if no_flap_mode else 74.0)
                 target_ias += min(6.0, 0.5 * max(0.0, w_cross_kt - 5.0))
+                if est.flaps_deg > 12.0:
+                    target_ias = min(target_ias, 75.0)
 
                 vg_fpm = max(2600.0, est.groundspeed_mps * FT_PER_M * 60.0)
                 nominal_gs_vs = -vg_fpm * math.tan(math.radians(self.glideslope_deg))
@@ -443,13 +466,14 @@ class IlsApproachController:
                 )
             else:
                 # Level at IAF altitude awaiting glideslope intercept from below
-                if est.ias_kt < 98.0:
+                if (not est.flaps_inoperable) and (est.bus_voltage_v >= 16.0 or est.avionics_powered) and est.ias_kt < 98.0:
                     actuators.flaps_detent_deg = max(actuators.flaps_detent_deg, 10)
+                hold_ias = 75.0 if est.flaps_deg > 12.0 else 80.0
                 self.tecs.step(
                     est=est,
                     actuators=actuators,
                     dt=dt,
-                    target_ias_kt=80.0,
+                    target_ias_kt=hold_ias,
                     target_alt_ft=self.iaf_alt_msl_ft,
                     min_vs_fpm=-500.0,
                     max_vs_fpm=450.0,

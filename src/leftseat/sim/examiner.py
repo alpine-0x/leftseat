@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from leftseat.core.airport import Airport
 from leftseat.core.bus import CockpitActuatorBus, MagnetoPosition
 from leftseat.core.geo import distance_m, heading_diff_deg, heading_to_unit_en
+from leftseat.core.terrain import TerrainGrid
 from leftseat.sim.truth import SimTruthState
 
 
@@ -164,6 +165,8 @@ class CheckrideExaminer:
         require_high_da_leaning: bool = True,
         emergency_mode: bool = False,
         alternate_airports: dict[str, Airport] | None = None,
+        terrain: TerrainGrid | None = None,
+        ignore_initial_stall_s: float = 0.0,
     ) -> None:
         self.airport = airport
         self.dest_airport = destination_airport or airport
@@ -179,6 +182,8 @@ class CheckrideExaminer:
         self.require_high_da_leaning = require_high_da_leaning
         self.emergency_mode = emergency_mode
         self.alternate_airports = dict(alternate_airports) if alternate_airports else {}
+        self.terrain = terrain
+        self.ignore_initial_stall_s = max(0.0, float(ignore_initial_stall_s))
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -314,7 +319,9 @@ class CheckrideExaminer:
                     )
             if truth.alt_agl_ft > 15.0:
                 m.max_alpha_airborne_deg = max(m.max_alpha_airborne_deg, truth.alpha_deg)
-                if truth.alpha_deg >= self.STALL_ALPHA_DEG:
+                if t < self.ignore_initial_stall_s:
+                    self._stall_sustained_s = 0.0
+                elif truth.alpha_deg >= self.STALL_ALPHA_DEG:
                     self._stall_sustained_s += dt
                     if self._stall_sustained_s >= 0.35:
                         self._add_violation(
@@ -462,10 +469,21 @@ class CheckrideExaminer:
                     if on_runway:
                         break
 
+            is_emergency_off_field = self.emergency_mode and (not on_runway)
+            is_water_td = is_emergency_off_field and (
+                (self.terrain is not None and self.terrain.is_water(truth.lat_deg, truth.lon_deg))
+                or (pilot_phase == "WaterDitching" and truth.alt_msl_ft <= 8.0)
+            )
+            td_label = (
+                td_rwy_id
+                if on_runway
+                else ("WATER_DITCHING" if is_water_td else "OFF_FIELD")
+            )
+
             crab_deg = abs(heading_diff_deg(truth.heading_true_deg, td_thr.heading_true_deg))
             td = TouchdownRecord(
                 sim_time_s=t,
-                runway_end_id=td_rwy_id if on_runway else "OFF_FIELD",
+                runway_end_id=td_label,
                 along_m=td_along,
                 cross_m=td_cross,
                 sink_rate_fpm=sink_fpm,
@@ -480,7 +498,6 @@ class CheckrideExaminer:
             if on_runway:
                 m.landed_on_runway = True
 
-            is_emergency_off_field = self.emergency_mode and (not on_runway)
             is_dead_stick_phase = self.emergency_mode and pilot_phase in ("EFATOForcedLanding", "EngineOutGlide")
 
             # Grade primary touchdown precision (for paved runway landings) & survivable sink rate
@@ -513,7 +530,12 @@ class CheckrideExaminer:
                         crab_deg,
                         self.MAX_TOUCHDOWN_CRAB_DEG,
                     )
-            sink_limit = 380.0 if (is_emergency_off_field or is_dead_stick_phase) else self.MAX_TOUCHDOWN_SINK_FPM
+            if is_water_td:
+                sink_limit = 350.0
+            elif is_emergency_off_field or is_dead_stick_phase:
+                sink_limit = 380.0
+            else:
+                sink_limit = self.MAX_TOUCHDOWN_SINK_FPM
             if sink_fpm >= sink_limit:
                 self._add_violation(
                     "HARD_LANDING",
@@ -643,7 +665,11 @@ class CheckrideExaminer:
         score = max(0.0, 100.0 - 20.0 * fail_count - 5.0 * warn_count)
         if m.touchdowns:
             td = m.touchdowns[0]
-            cl_penalty = 0.0 if td.runway_end_id == "OFF_FIELD" else abs(td.cross_m) * 0.5
+            cl_penalty = (
+                0.0
+                if td.runway_end_id in ("OFF_FIELD", "WATER_DITCHING")
+                else abs(td.cross_m) * 0.5
+            )
             score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - cl_penalty)
         score = max(0.0, min(100.0, score))
         return CheckrideReport(
@@ -739,7 +765,11 @@ class CheckrideExaminer:
         # Deduct small precision bonus points based on touchdown & taxi smoothness
         if m.touchdowns:
             td = m.touchdowns[0]
-            cl_penalty = 0.0 if td.runway_end_id == "OFF_FIELD" else abs(td.cross_m) * 0.5
+            cl_penalty = (
+                0.0
+                if td.runway_end_id in ("OFF_FIELD", "WATER_DITCHING")
+                else abs(td.cross_m) * 0.5
+            )
             score = max(0.0, score - max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - cl_penalty)
         score = max(0.0, min(100.0, score))
 

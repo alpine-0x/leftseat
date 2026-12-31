@@ -93,6 +93,7 @@ export interface SensorVoterSnapshot {
   estimated_vsi_fpm: number;
   wind_from_true_deg: number;
   wind_speed_kt: number;
+  static_port_blocked?: boolean;
 }
 
 export interface PilotMindSnapshot {
@@ -128,6 +129,11 @@ export interface PilotMindSnapshot {
   ils_loc_captured: boolean;
   ils_gs_captured: boolean;
   cruise_mixture_leaned: boolean;
+  static_port_fault_detected?: boolean;
+  low_oil_pressure_inflight_detected?: boolean;
+  flaps_inoperable_detected?: boolean;
+  water_ditching_active?: boolean;
+  electrical_blackout_detected?: boolean;
   voter: SensorVoterSnapshot;
 }
 
@@ -218,6 +224,11 @@ export interface ActiveFaultsSnapshot {
   engine_seized: boolean;
   coastal_fog: boolean;
   runway_incursion: boolean;
+  static_port_blocked?: boolean;
+  oil_pump_failed?: boolean;
+  flaps_inoperable?: boolean;
+  microburst_active?: boolean;
+  crosswind_gale?: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -271,6 +282,7 @@ export interface ScenarioSummary {
   id: string;
   name: string;
   description: string;
+  category?: string;
   departure_icao: string;
   destination_icao: string;
   departure_runway: string;
@@ -383,9 +395,14 @@ export type CameraMode = "chase" | "cockpit" | "orbit" | "tower";
 export type ChaosType =
   | "carb_ice"
   | "block_pitot"
+  | "block_static"
   | "fail_vacuum"
   | "fail_alternator"
+  | "fail_oil_pump"
+  | "jam_flaps"
   | "kill_engine"
   | "coastal_fog"
+  | "microburst"
+  | "crosswind_gale"
   | "runway_incursion"
   | "clear_faults";

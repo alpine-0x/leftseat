@@ -70,6 +70,7 @@ class DeadStickGlideController:
         self._sturn_side = -1.0
         self._slip_active = False
         self._wow_s = 0.0
+        self._flare_wow_latched = False
         self._rollout_s = 0.0
         self._flare_ele_int = 0.0
         self._flare_entry_h_ft = self.FLARE_START_AGL_FT
@@ -77,6 +78,7 @@ class DeadStickGlideController:
         self._flare_prev_vs_fpm = -850.0
         self._flare_vs_dot_fpm_s = 0.0
         self._flare_ele_prev = 0.0
+        self._rad_baro_bias_ft = 0.0
         self._tecs_seeded = False
 
         # Diagnostic flags for verification & telemetry
@@ -98,6 +100,7 @@ class DeadStickGlideController:
         self._sturn_side = -1.0
         self._slip_active = False
         self._wow_s = 0.0
+        self._flare_wow_latched = False
         self._rollout_s = 0.0
         self._flare_ele_int = 0.0
         self._flare_entry_h_ft = self.FLARE_START_AGL_FT
@@ -105,6 +108,7 @@ class DeadStickGlideController:
         self._flare_prev_vs_fpm = -850.0
         self._flare_vs_dot_fpm_s = 0.0
         self._flare_ele_prev = 0.0
+        self._rad_baro_bias_ft = 0.0
         self._tecs_seeded = False
         self.forward_slip_used = False
         self.flaps_energy_mgmt_used = False
@@ -148,12 +152,16 @@ class DeadStickGlideController:
         aim_along_m = min(100.0, 0.25 * target.length_ft * M_PER_FT)
         dist_aim_m = math.hypot(aim_along_m - along_m, cross_m)
 
-        # Height above target landing surface (use crisp radar altimeter when close & valid!)
+        # Height above target landing surface (use crisp radar altimeter when close & valid,
+        # and keep baro-to-radar elevation bias synced so cutting Master BAT at 4 ft stays bumpless!)
         baro_h_ft = max(0.0, est.alt_msl_ft - target.elevation_ft - 4.4)
         if est.radar_alt_valid and (est.wheel_agl_ft < 120.0 or dist_aim_m < 1800.0):
             h_agl_ft = est.wheel_agl_ft
+            self._rad_baro_bias_ft += (dt / (0.25 + dt)) * (
+                (baro_h_ft - est.wheel_agl_ft) - self._rad_baro_bias_ft
+            )
         else:
-            h_agl_ft = baro_h_ft
+            h_agl_ft = max(0.0, baro_h_ft - self._rad_baro_bias_ft)
 
         # Effective clean glide ratio along bearing to aimpoint
         brg_aim = bearing_deg(ac_lat, ac_lon, target.lat_deg, target.lon_deg) if dist_aim_m > 10.0 else target.heading_true_deg
@@ -185,8 +193,15 @@ class DeadStickGlideController:
         else:
             self._wow_s = 0.0
 
-        # --- FLARE ENTRY (< 26 ft wheel AGL) ---
-        if self._subphase != "FLARE" and h_agl_ft <= self.FLARE_START_AGL_FT:
+        # High-density-altitude TAS/IAS compensation (only active > 4,000 ft DA like KTVL; sea level unchanged)
+        t_k = max(220.0, est.oat_c + 273.15)
+        p_ratio = max(0.1, 1.0 - 6.8756e-6 * max(0.0, est.alt_msl_ft)) ** 5.2559
+        sigma = max(0.45, min(1.20, p_ratio * (288.15 / t_k)))
+        da_scale = max(1.0, 1.0 / math.sqrt(sigma))
+        eff_flare_start_agl = 29.5 if (da_scale > 1.08 and est.vsi_fpm < -550.0) else self.FLARE_START_AGL_FT
+
+        # --- FLARE ENTRY (< 26 ft wheel AGL, or 34 ft at high DA > 4,000 ft) ---
+        if self._subphase != "FLARE" and h_agl_ft <= eff_flare_start_agl:
             self._subphase = "FLARE"
             self._slip_active = False
             self._flare_entry_h_ft = max(12.0, h_agl_ft)
@@ -204,7 +219,7 @@ class DeadStickGlideController:
         max_bank = 14.0 if (self.is_efato or h_agl_ft < 400.0) else (15.0 if est.partial_panel_active else 20.0)
         hdg_align_err = abs(heading_diff_deg(target.heading_true_deg, est.track_true_deg))
 
-        if self.is_efato or target.site_type == "FORWARD_CORRIDOR":
+        if self.is_efato or target.site_type in ("FORWARD_CORRIDOR", "WATER_DITCHING"):
             self._subphase = "FINAL_GLIDE"
             self._orbiting = False
         else:
@@ -231,7 +246,7 @@ class DeadStickGlideController:
 
         # --- FLAP ENERGY MANAGEMENT (strictly < Vfe, only when field is guaranteed made!) ---
         desired_flaps = actuators.flaps_detent_deg
-        if allow_flaps:
+        if allow_flaps and (not est.flaps_inoperable) and est.bus_voltage_v >= 16.0:
             if self._subphase == "FINAL_GLIDE":
                 if target.site_type != "RUNWAY" and h_agl_ft <= 165.0 and est.ias_kt < 80.0:
                     # POH Off-field forced landing: Flaps 30 deg before touchdown for minimum groundspeed
@@ -278,6 +293,8 @@ class DeadStickGlideController:
         target_ias = self.FINAL_FLAP_GLIDE_KIAS if actuators.flaps_detent_deg >= 20 else self.BEST_GLIDE_KIAS
         if self._slip_active:
             target_ias = 63.0
+        if est.flaps_deg > 12.0:
+            target_ias = min(target_ias, 74.0)
         self.tecs.step(
             est=est,
             actuators=actuators,
@@ -410,6 +427,11 @@ class DeadStickGlideController:
         actuators.right_brake = 0.0
         actuators.parking_brake = False
 
+        t_k = max(220.0, est.oat_c + 273.15)
+        p_ratio = max(0.1, 1.0 - 6.8756e-6 * max(0.0, est.alt_msl_ft)) ** 5.2559
+        sigma = max(0.45, min(1.20, p_ratio * (288.15 / t_k)))
+        da_scale = max(1.0, 1.0 / math.sqrt(sigma))
+
         # Calibrated C172P dead-stick flare (< 26 ft wheel AGL):
         # Smooth zero-step height-scheduled roundout with phase-lead vertical-acceleration
         # damping cancels sensor lag so high-sink Flaps-30 glides arrest smoothly without ballooning.
@@ -418,30 +440,39 @@ class DeadStickGlideController:
         raw_vs_dot = max(-3000.0, min(3000.0, (vs_meas_fpm - self._flare_prev_vs_fpm) / dt))
         self._flare_prev_vs_fpm = vs_meas_fpm
         self._flare_vs_dot_fpm_s += min(1.0, dt / 0.14) * (raw_vs_dot - self._flare_vs_dot_fpm_s)
-        vs_pred_fpm = vs_meas_fpm + 0.36 * self._flare_vs_dot_fpm_s
+        vs_pred_fpm = vs_meas_fpm + 0.52 * self._flare_vs_dot_fpm_s
 
-        vs_target_fpm = -100.0 + (self._flare_entry_vs_fpm + 100.0) * ((1.0 - progress) ** 1.15)
+        vs_target_fpm = (-60.0 if da_scale > 1.08 else -100.0) + (self._flare_entry_vs_fpm + (60.0 if da_scale > 1.08 else 100.0)) * ((1.0 - progress) ** 1.15)
         vs_err_fpm = vs_target_fpm - vs_pred_fpm
 
         if vs_err_fpm > 0.0:
-            self._flare_ele_int = max(0.0, min(0.26, self._flare_ele_int + 0.00022 * vs_err_fpm * dt))
+            self._flare_ele_int = max(0.0, min(0.32 if da_scale > 1.08 else 0.26, self._flare_ele_int + 0.00022 * vs_err_fpm * dt))
             ele_p = 0.00038 * vs_err_fpm
         else:
             self._flare_ele_int = max(0.0, self._flare_ele_int + 0.00030 * vs_err_fpm * dt)
             ele_p = 0.00042 * vs_err_fpm
-        ele_ff = 0.06 + 0.28 * (progress ** 1.15)
+        ele_ff = 0.05 + 0.22 * (progress ** 1.15)
         ele_cmd = ele_ff + ele_p + self._flare_ele_int
 
         # Smooth height-scheduled ceiling + anti-balloon guard + rate limiter
-        ele_cap = 0.20 + 0.42 * progress
-        if vs_pred_fpm > -30.0 and h_agl_ft > 5.0:
-            ele_cap = min(ele_cap, 0.06)
+        # High-DA (>4,000 ft DA) boost helps arrest high-TAS sink without altering sea-level EFATO!
+        da_ele_boost = 0.21 if da_scale > 1.08 else 0.0
+
+        ele_cap = (0.16 + da_ele_boost) + (0.14 + 0.5 * da_ele_boost) * progress
+        if vs_pred_fpm > 10.0:
+            ele_cap = min(ele_cap, -0.05 if da_scale > 1.08 else 0.08)
+        elif vs_pred_fpm > -180.0:
+            ele_cap = min(ele_cap, 0.22 if da_scale > 1.08 else 0.20)
         if est.stall_warning:
-            ele_cap = min(ele_cap, 0.26)
+            ele_cap = min(ele_cap, 0.22)
+        if self._wow_s > 0.0:
+            ele_cap = min(ele_cap, 0.0)
         ele_target = max(0.0, min(ele_cap, ele_cmd))
+        ele_up_rate = 0.65 if da_scale > 1.08 else 0.38
+        ele_down_rate = 0.90 if self._wow_s > 0.0 else 0.55
         ele_limited = max(
-            self._flare_ele_prev - 0.55 * dt,
-            min(self._flare_ele_prev + 0.38 * dt, ele_target),
+            self._flare_ele_prev - ele_down_rate * dt,
+            min(self._flare_ele_prev + ele_up_rate * dt, ele_target),
         )
         self._flare_ele_prev = ele_limited
         actuators.elevator = ele_limited
@@ -488,7 +519,19 @@ class DeadStickGlideController:
         """Firm dead-stick rollout braking to a complete stop (works with or without GPS/Master)."""
         self._rollout_s += dt
         actuators.throttle = 0.0
-        actuators.elevator = 0.14 if self._rollout_s < 4.0 else 0.0
+        if not est.weight_on_wheels:
+            # Keep nose from ballooning if climbing, yet smoothly re-flare if settling into valley/runway
+            vs_chk = est.flare_vs_fpm if est.radar_alt_valid else est.vsi_fpm
+            if vs_chk > -60.0 or est.pitch_deg > 11.5:
+                actuators.elevator = -0.06 if est.pitch_deg > 4.0 else 0.0
+            elif vs_chk < -200.0:
+                actuators.elevator = max(0.0, min(0.55, -0.00085 * vs_chk))
+            else:
+                actuators.elevator = 0.12
+        elif self._rollout_s < 3.5 and est.pitch_deg < 6.0:
+            actuators.elevator = 0.08
+        else:
+            actuators.elevator = 0.0
         actuators.aileron = 0.0
 
         hdg_err = heading_diff_deg(target.heading_true_deg, est.heading_true_deg)

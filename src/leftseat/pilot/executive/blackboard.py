@@ -96,6 +96,15 @@ class PilotBlackboard:
     ils_gs_captured: bool = False
     glide_footprint_ring: tuple[tuple[float, float], ...] = field(default_factory=tuple)
 
+    # Phase 7 Extreme Edge-Case & Torture diagnostics (zero-cheat)
+    static_port_fault_detected: bool = False
+    low_oil_pressure_inflight_detected: bool = False
+    flaps_inoperable_detected: bool = False
+    flaps_stuck_deg: float | None = None
+    water_ditching_active: bool = False
+    wind_shear_escape_triggered: bool = False
+    electrical_blackout_detected: bool = False
+
     def log_event(self, event: str) -> None:
         if not self.events or self.events[-1] != event:
             self.events.append(event)

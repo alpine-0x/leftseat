@@ -28,6 +28,11 @@ export function ReplayInfoPanel({
   if (activeFaults.alternator_failed) activeFaultBadges.push("ALT FAILED");
   if (activeFaults.coastal_fog) activeFaultBadges.push("COASTAL FOG");
   if (activeFaults.runway_incursion) activeFaultBadges.push("RWY INCURSION");
+  if (activeFaults.static_port_blocked) activeFaultBadges.push("STATIC BLOCKED");
+  if (activeFaults.oil_pump_failed) activeFaultBadges.push("OIL PUMP FAILED");
+  if (activeFaults.flaps_inoperable) activeFaultBadges.push("FLAPS JAMMED");
+  if (activeFaults.microburst_active) activeFaultBadges.push("MICROBURST");
+  if (activeFaults.crosswind_gale) activeFaultBadges.push("22KT XWIND GALE");
 
   return (
     <div className="panel-card">

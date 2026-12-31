@@ -41,6 +41,7 @@ class TECSController:
         self._thr_int = 0.55
         self._pitch_int_deg = 2.0
         self._ele_trim = 0.0
+        self._ele_int = 0.0
         self._initialized = False
 
     def reset(
@@ -52,6 +53,7 @@ class TECSController:
         self._thr_int = max(0.0, min(1.0, initial_throttle))
         self._pitch_int_deg = max(-8.0, min(12.0, initial_pitch_deg))
         self._ele_trim = max(-0.5, min(0.5, initial_trim))
+        self._ele_int = 0.0
         self._initialized = True
 
     def step(
@@ -108,9 +110,11 @@ class TECSController:
         vs_cmd_mps = (vs_cmd_fpm / 60.0) * M_PER_FT
         vs_meas_mps = est.vs_mps
 
-        # Desired longitudinal acceleration from airspeed error (tau_v ~ 3.5 s)
+        # Desired longitudinal acceleration from airspeed error (tighter only in powered cruise/approach)
         v_err_mps = v_cmd_mps - est.ias_mps
-        vdot_cmd = max(-1.6, min(1.6, 0.30 * v_err_mps))
+        v_gain = 0.30 if (engine_out or target_alt_ft is None) else 0.42
+        vdot_lim = 1.6 if engine_out else 2.0
+        vdot_cmd = max(-vdot_lim, min(vdot_lim, v_gain * v_err_mps))
         vdot_meas = est.ias_dot_mps2
 
         # 3. Specific energy rates (dimensionless flight-path angle equivalents)
@@ -142,7 +146,13 @@ class TECSController:
                 # Full emergency climb power on low speed / stall warning
                 thr_raw = max_throttle
             else:
-                thr_raw = self._thr_int + 1.85 * edot_err + 0.35 * (ff_thr - self._thr_int)
+                v_gust_term = (
+                    0.025 * (v_cmd_kt - est.ias_kt)
+                    if (target_alt_ft is not None and not est.partial_panel_active)
+                    else 0.0
+                )
+                edot_k = 2.15 if (target_alt_ft is not None and not est.partial_panel_active) else 1.85
+                thr_raw = self._thr_int + edot_k * edot_err + 0.35 * (ff_thr - self._thr_int) + v_gust_term
             thr_cmd = max(min_throttle, min(max_throttle, thr_raw))
 
             # Anti-windup throttle integrator
@@ -169,7 +179,7 @@ class TECSController:
             w_v = 1.75
         else:
             w_h = 1.0
-            w_v = 1.0
+            w_v = 1.25 if (target_alt_ft is not None and not est.partial_panel_active) else 1.0
 
         bdot_cmd = w_h * gamma_cmd - w_v * ske_cmd
         bdot_meas = w_h * gamma_meas - w_v * ske_meas
@@ -196,8 +206,12 @@ class TECSController:
                 )
 
             pitch_err_deg = pitch_cmd_deg - est.pitch_deg
+            if engine_out:
+                self._ele_int = 0.0
+            elif abs(self._ele_trim) >= 0.48 and abs(pitch_err_deg) < 12.0:
+                self._ele_int = max(-0.45, min(0.45, self._ele_int + 0.020 * pitch_err_deg * dt))
             # Use zero-lag longitudinal acceleration (ias_dot) as additional pitch-rate damping
-            ele_cmd = 0.022 * pitch_err_deg - 0.010 * est.pitch_rate_dps + 0.020 * est.ias_dot_mps2
+            ele_cmd = 0.022 * pitch_err_deg - 0.010 * est.pitch_rate_dps + 0.020 * est.ias_dot_mps2 + self._ele_int
             ele_cmd = max(-0.55, min(0.55, ele_cmd))
             self._ele_trim = max(-0.55, min(0.55, self._ele_trim + 0.30 * ele_cmd * dt))
         else:
@@ -220,8 +234,14 @@ class TECSController:
                 )
 
             # 6. Inner Pitch Attitude PD Loop + Auto-Trim -> Elevator
+            #    Bounded `_ele_int` only activates when trim is saturated (jammed trim tab) so
+            #    normal/engine-out trim dynamics remain completely undisturbed.
             pitch_err_deg = pitch_cmd_deg - est.pitch_deg
-            ele_cmd = 0.056 * pitch_err_deg - 0.017 * est.pitch_rate_dps
+            if engine_out:
+                self._ele_int = 0.0
+            elif abs(self._ele_trim) >= 0.48 and abs(pitch_err_deg) < 12.0:
+                self._ele_int = max(-0.48, min(0.48, self._ele_int + 0.028 * pitch_err_deg * dt))
+            ele_cmd = 0.056 * pitch_err_deg - 0.017 * est.pitch_rate_dps + self._ele_int
             ele_cmd = max(-0.80, min(0.80, ele_cmd))
 
             # Smoothly offload steady elevator deflection onto pitch trim tab

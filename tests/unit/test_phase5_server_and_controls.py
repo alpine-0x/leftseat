@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from leftseat.core.telemetry import FlightTelemetryFrame
+from leftseat.core.telemetry import (
+    ActiveFaultsSnapshot,
+    FlightTelemetryFrame,
+    PilotMindSnapshot,
+    SensorVoterSnapshot,
+)
 from leftseat.server.app import create_app
+from leftseat.server.session import SCENARIOS, SimulationSession
 
 
 def test_rest_endpoints_world_scenarios_and_error_handling() -> None:
@@ -173,3 +180,156 @@ def test_built_frontend_served_if_dist_present() -> None:
             r = client.get("/")
             assert r.status_code == 200
             assert "LeftSeat" in r.text
+
+
+EXPECTED_20_SCENARIOS = {
+    # Existing 7
+    "airborne_bay_cruise",
+    "kpao_gate_to_gate",
+    "kpao_crosswind",
+    "airborne_kpao_pattern",
+    "imc_ksjc_ils",
+    "kpao_to_khaf_xc",
+    "ktvl_high_da",
+    # New 13
+    "efato_kpao_350ft",
+    "dead_stick_ksjc_glide",
+    "pacific_water_ditching",
+    "triple_fault_kmry_ils",
+    "double_diversion_fog_gauntlet",
+    "static_port_blocked_xc",
+    "inoperable_flaps_kpao",
+    "stuck_flaps_30_vfe_cap",
+    "microburst_final_kpao",
+    "gust_go_around_wind_diversion",
+    "deep_stall_recovery_bay",
+    "extreme_15kt_crosswind_kpao",
+    "oil_loss_precautionary_diversion",
+}
+
+
+def test_all_20_scenarios_load_step_and_serialize_cleanly() -> None:
+    """Every one of the 20 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
+    assert set(SCENARIOS.keys()) == EXPECTED_20_SCENARIOS
+
+    app = create_app(initial_scenario="airborne_bay_cruise", auto_run=False)
+    with TestClient(app) as client:
+        r = client.get("/api/scenarios")
+        assert r.status_code == 200
+        api_ids = {s["id"] for s in r.json()["scenarios"]}
+        assert api_ids == EXPECTED_20_SCENARIOS
+
+    sess = SimulationSession(initial_scenario="airborne_bay_cruise")
+    for sid, spec in SCENARIOS.items():
+        res = sess.load_scenario(sid)
+        assert res["status"] == "ok"
+        assert res["scenario_id"] == sid
+        # Step 1.0 s (or 4.0 s for timed_trigger sim_time_s scenarios)
+        steps = 240 if (spec.timed_trigger and spec.timed_trigger.get("type") == "sim_time_s") else 60
+        sess.step_n(steps)
+        frame = FlightTelemetryFrame.model_validate_json(sess.telemetry_frame().model_dump_json())
+        assert frame.scenario_id == sid
+        assert frame.sim_time_s > 0.5
+        assert frame.checkride.passed is True, f"Scenario {sid} failed on initial step: {frame.checkride.violations}"
+
+
+def test_all_12_chaos_triggers_and_clear_faults_restore_state() -> None:
+    """All 12 inject_chaos() triggers + clear_faults update faults, weather/wind, and telemetry cleanly."""
+    sess = SimulationSession(initial_scenario="airborne_bay_cruise")
+    base_wind_dir = sess._base_wind.wind_from_true_deg
+    base_wind_spd = sess._base_wind.speed_kt
+
+    chaos_assertions = [
+        ("carb_ice", lambda f: f.active_faults.carb_ice is True and f.active_faults.carb_ice_fraction >= 0.45),
+        ("block_pitot", lambda f: f.active_faults.pitot_blocked is True),
+        ("fail_vacuum", lambda f: f.active_faults.vacuum_pump_failed is True),
+        ("fail_alternator", lambda f: f.active_faults.alternator_failed is True),
+        ("kill_engine", lambda f: f.active_faults.engine_seized is True),
+        ("coastal_fog", lambda f: f.active_faults.coastal_fog is True and any(c.name == "ChaosCoastalFog" for c in f.weather_clouds)),
+        ("runway_incursion", lambda f: f.active_faults.runway_incursion is True and any(t.icao_hex == "A99999" for t in f.adsb_targets)),
+        ("block_static", lambda f: f.active_faults.static_port_blocked is True),
+        ("fail_oil_pump", lambda f: f.active_faults.oil_pump_failed is True),
+        ("jam_flaps", lambda f: f.active_faults.flaps_inoperable is True),
+        ("microburst", lambda f: f.active_faults.microburst_active is True and any(c.name == "ChaosMicroburst" for c in f.weather_clouds)),
+        ("crosswind_gale", lambda f: f.active_faults.crosswind_gale is True and sess.world.wind.speed_kt >= 20.0),
+    ]
+    assert len(chaos_assertions) == 12
+
+    for chaos_key, predicate in chaos_assertions:
+        sess.load_scenario("airborne_bay_cruise")
+        sess.step_n(30)
+        res = sess.inject_chaos(chaos_key)
+        assert res["status"] == "ok"
+        assert res["chaos_type"] == chaos_key
+        sess.step_n(15)
+        frame = FlightTelemetryFrame.model_validate_json(sess.telemetry_frame().model_dump_json())
+        assert predicate(frame), f"Chaos trigger {chaos_key} did not satisfy expected telemetry state"
+
+        # clear_faults restores clean baseline
+        clr = sess.inject_chaos("clear_faults")
+        assert clr["status"] == "ok"
+        f_clr = sess.telemetry_frame()
+        assert not f_clr.active_faults.carb_ice
+        assert not f_clr.active_faults.pitot_blocked
+        assert not f_clr.active_faults.vacuum_pump_failed
+        assert not f_clr.active_faults.alternator_failed
+        assert not f_clr.active_faults.engine_seized
+        assert not f_clr.active_faults.coastal_fog
+        assert not f_clr.active_faults.runway_incursion
+        assert not f_clr.active_faults.static_port_blocked
+        assert not f_clr.active_faults.oil_pump_failed
+        assert not f_clr.active_faults.flaps_inoperable
+        assert not f_clr.active_faults.microburst_active
+        assert not f_clr.active_faults.crosswind_gale
+        assert not any(c.name in ("ChaosCoastalFog", "ChaosMicroburst") for c in sess.world.weather_cells)
+        assert not any(t.icao_hex == "A99999" for t in f_clr.adsb_targets)
+        assert sess.world.wind.wind_from_true_deg == pytest.approx(base_wind_dir)
+        assert sess.world.wind.speed_kt == pytest.approx(base_wind_spd)
+
+
+def test_new_telemetry_snapshot_fields_default_false_and_serialize() -> None:
+    """New Phase 7 snapshot fields default to False for backwards compatibility and round-trip cleanly."""
+    # Backwards-compatible legacy JSON without any new fields validates cleanly
+    legacy = FlightTelemetryFrame.model_validate({"scenario_id": "kpao_gate_to_gate"})
+    assert legacy.pilot.voter.static_port_blocked is False
+    assert legacy.pilot.static_port_fault_detected is False
+    assert legacy.pilot.low_oil_pressure_inflight_detected is False
+    assert legacy.pilot.flaps_inoperable_detected is False
+    assert legacy.pilot.water_ditching_active is False
+    assert legacy.pilot.electrical_blackout_detected is False
+    assert legacy.active_faults.static_port_blocked is False
+    assert legacy.active_faults.oil_pump_failed is False
+    assert legacy.active_faults.flaps_inoperable is False
+    assert legacy.active_faults.microburst_active is False
+    assert legacy.active_faults.crosswind_gale is False
+
+    # Round-trip serialization when all new flags are True
+    frame = FlightTelemetryFrame(
+        pilot=PilotMindSnapshot(
+            static_port_fault_detected=True,
+            low_oil_pressure_inflight_detected=True,
+            flaps_inoperable_detected=True,
+            water_ditching_active=True,
+            electrical_blackout_detected=True,
+            voter=SensorVoterSnapshot(static_port_blocked=True),
+        ),
+        active_faults=ActiveFaultsSnapshot(
+            static_port_blocked=True,
+            oil_pump_failed=True,
+            flaps_inoperable=True,
+            microburst_active=True,
+            crosswind_gale=True,
+        ),
+    )
+    decoded = FlightTelemetryFrame.model_validate_json(frame.model_dump_json())
+    assert decoded.pilot.voter.static_port_blocked is True
+    assert decoded.pilot.static_port_fault_detected is True
+    assert decoded.pilot.low_oil_pressure_inflight_detected is True
+    assert decoded.pilot.flaps_inoperable_detected is True
+    assert decoded.pilot.water_ditching_active is True
+    assert decoded.pilot.electrical_blackout_detected is True
+    assert decoded.active_faults.static_port_blocked is True
+    assert decoded.active_faults.oil_pump_failed is True
+    assert decoded.active_faults.flaps_inoperable is True
+    assert decoded.active_faults.microburst_active is True
+    assert decoded.active_faults.crosswind_gale is True
