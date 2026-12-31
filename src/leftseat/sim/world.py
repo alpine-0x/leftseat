@@ -13,9 +13,9 @@ from leftseat.core.bus import FisbMetar
 from leftseat.core.geo import (
     KT_TO_FPS,
     M_PER_FT,
-    bearing_deg,
     distance_m,
     heading_diff_deg,
+    wgs84_deg_to_m_scales,
     wind_from_to_ne_fps,
     wind_ne_fps_to_from_kt,
     wrap_360,
@@ -621,13 +621,18 @@ class WorldModel:
         if max_vis_m < 80.0:
             return False
 
-        # Find nearest airport within 6.5 nm
+        # Find nearest airport within 6.5 nm using precomputed coordinates & single WGS84 scale
+        if len(self._airport_coords) != len(self.airports):
+            self._rebuild_ils_index()
+        m_lat, m_lon = wgs84_deg_to_m_scales(lat_deg)
         nearest_ap: Airport | None = None
-        best_ap_d = 6.5 * M_PER_NM
-        for ap in self.airports.values():
-            d = distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
-            if d < best_ap_d:
-                best_ap_d = d
+        best_ap_d2 = (6.5 * M_PER_NM) ** 2
+        for ap, alat, alon in self._airport_coords:
+            n_m = (alat - lat_deg) * m_lat
+            e_m = (alon - lon_deg) * m_lon
+            d2 = e_m * e_m + n_m * n_m
+            if d2 < best_ap_d2:
+                best_ap_d2 = d2
                 nearest_ap = ap
         if nearest_ap is None:
             return False
@@ -639,18 +644,23 @@ class WorldModel:
         if env.visible_moisture and env.visibility_sm < 1.0:
             return False
 
+        max_vis_d2 = max_vis_m * max_vis_m
+        rad_to_deg = 180.0 / math.pi
         for rwy in nearest_ap.runways.values():
             for thr in (rwy.end_a, rwy.end_b):
-                d_horiz_m = distance_m(lat_deg, lon_deg, thr.lat_deg, thr.lon_deg)
-                if d_horiz_m > max_vis_m:
+                n_m = (thr.lat_deg - lat_deg) * m_lat
+                e_m = (thr.lon_deg - lon_deg) * m_lon
+                d_horiz_d2 = e_m * e_m + n_m * n_m
+                if d_horiz_d2 > max_vis_d2:
                     continue
-                dh_m = max(0.0, alt_msl_ft - thr.elevation_ft) * M_PER_FT
-                slant_m = math.hypot(d_horiz_m, dh_m)
-                if slant_m > max_vis_m:
+                dh_m = (alt_msl_ft - thr.elevation_ft) * M_PER_FT
+                if dh_m < 0.0:
+                    dh_m = 0.0
+                if d_horiz_d2 + dh_m * dh_m > max_vis_d2:
                     continue
-                if d_horiz_m < 120.0:
+                if d_horiz_d2 < 14400.0:
                     return True
-                brg = bearing_deg(lat_deg, lon_deg, thr.lat_deg, thr.lon_deg)
+                brg = (math.atan2(e_m, n_m) * rad_to_deg) % 360.0
                 if abs(heading_diff_deg(brg, heading_true_deg)) <= 85.0:
                     return True
         return False

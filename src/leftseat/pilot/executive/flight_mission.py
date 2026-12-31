@@ -687,6 +687,9 @@ class CrossCountryEnrouteNode(BTNode):
         self._requested_airspace_icaos: set[str] = set()
         self._rerouted_bravo_icaos: set[str] = set()
         self._last_airspace_check_t = -10.0
+        self._last_airspace_cap_t = -1000.0
+        self._cached_airspace_cap_ft = 1e9
+        self._cached_airspace_cap_key: tuple[bool, int] | None = None
 
     def _current_latlon(self) -> tuple[float, float]:
         est = self.estimator.state
@@ -891,7 +894,7 @@ class CrossCountryEnrouteNode(BTNode):
         is_enroute_shelf_step = wp.is_shelf_step and (not in_pattern_entry_wp)
         cruise_alt = wp.target_alt_msl_ft if is_enroute_shelf_step else self.plan.cruise_alt_msl_ft
 
-        # Zero-cheat published-chart overhead airspace ceiling guard:
+        # Zero-cheat published-chart overhead airspace ceiling guard (4 Hz refresh):
         # Never climb up into an overhead forbidden Class B / Restricted shelf floor during leg transitions.
         airspace_alt_cap_ft = 1e9
         if self.airspace is not None:
@@ -900,27 +903,38 @@ class CrossCountryEnrouteNode(BTNode):
                 if (self.use_atc and self.radio is not None)
                 else frozenset()
             )
-            look_hdg_cap = est.track_true_deg if est.groundspeed_kt > 15.0 else est.heading_true_deg
-            ue_c, un_c = heading_to_unit_en(look_hdg_cap)
-            for d_probe_m in (0.0, 2800.0, 5600.0):
-                p_lat, p_lon = (
-                    (ac_lat, ac_lon)
-                    if d_probe_m == 0.0
-                    else enu_to_latlon(d_probe_m * ue_c, d_probe_m * un_c, ac_lat, ac_lon)
-                )
-                for shelf in self.airspace.shelves:
-                    if shelf.airspace_class == AirspaceClass.B:
-                        if (not self.avoid_class_b) or ((shelf.primary_icao or "").upper() in cleared_all):
+            cap_key = (self.avoid_class_b, len(cleared_all))
+            cap_t = bb.sensors.sim_time_s
+            if (
+                abs(cap_t - self._last_airspace_cap_t) >= 0.25
+                or cap_key != self._cached_airspace_cap_key
+            ):
+                self._last_airspace_cap_t = cap_t
+                self._cached_airspace_cap_key = cap_key
+                cap_ft = 1e9
+                look_hdg_cap = est.track_true_deg if est.groundspeed_kt > 15.0 else est.heading_true_deg
+                ue_c, un_c = heading_to_unit_en(look_hdg_cap)
+                for d_probe_m in (0.0, 2800.0, 5600.0):
+                    p_lat, p_lon = (
+                        (ac_lat, ac_lon)
+                        if d_probe_m == 0.0
+                        else enu_to_latlon(d_probe_m * ue_c, d_probe_m * un_c, ac_lat, ac_lon)
+                    )
+                    for shelf in self.airspace.shelves:
+                        if shelf.airspace_class == AirspaceClass.B:
+                            if (not self.avoid_class_b) or ((shelf.primary_icao or "").upper() in cleared_all):
+                                continue
+                        elif shelf.airspace_class == AirspaceClass.RESTRICTED:
+                            pass
+                        else:
                             continue
-                    elif shelf.airspace_class == AirspaceClass.RESTRICTED:
-                        pass
-                    else:
-                        continue
-                    if shelf.floor_is_surface or shelf.floor_msl_ft <= 500.0:
-                        continue
-                    if shelf.contains_2d(p_lat, p_lon, lateral_pad_m=500.0):
-                        if est.alt_msl_ft < shelf.floor_msl_ft + 150.0:
-                            airspace_alt_cap_ft = min(airspace_alt_cap_ft, shelf.floor_msl_ft - 250.0)
+                        if shelf.floor_is_surface or shelf.floor_msl_ft <= 500.0:
+                            continue
+                        if shelf.contains_2d(p_lat, p_lon, lateral_pad_m=500.0):
+                            if est.alt_msl_ft < shelf.floor_msl_ft + 150.0:
+                                cap_ft = min(cap_ft, shelf.floor_msl_ft - 250.0)
+                self._cached_airspace_cap_ft = cap_ft
+            airspace_alt_cap_ft = self._cached_airspace_cap_ft
         cruise_alt = min(cruise_alt, airspace_alt_cap_ft)
         near_terminal_entry = (
             wp.name.startswith(("OVERHEAD_", "TEARDROP_", "DOWNWIND_"))
@@ -1178,6 +1192,9 @@ class CrossCountryEnrouteNode(BTNode):
         self._requested_airspace_icaos.clear()
         self._rerouted_bravo_icaos.clear()
         self._last_airspace_check_t = -10.0
+        self._last_airspace_cap_t = -1000.0
+        self._cached_airspace_cap_ft = 1e9
+        self._cached_airspace_cap_key = None
 
 
 class PatternAndLandingNode(BTNode):

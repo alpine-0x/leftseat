@@ -20,6 +20,7 @@ from leftseat.core.geo import (
     distance_m,
     latlon_to_enu_m,
     point_to_segment_distance_m,
+    wgs84_deg_to_m_scales,
     wrap_360,
 )
 from leftseat.core.nav import M_PER_NM
@@ -286,6 +287,86 @@ class AirspaceCatalog:
         self.shelves: tuple[AirspaceShelf, ...] = tuple(shelves)
         self._by_id: dict[str, AirspaceShelf] = {s.id: s for s in self.shelves}
 
+        # Precompute per-shelf WGS84 scales, lat/lon bounding boxes, and local polygons
+        # to eliminate redundant trig/projection work in 60 Hz examiner & pilot queries.
+        entries: list[
+            tuple[
+                AirspaceShelf,
+                float,
+                float,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float | None,
+                float | None,
+                tuple[tuple[float, float], ...] | None,
+            ]
+        ] = []
+        by_class_lists: dict[AirspaceClass, list[tuple]] = {}
+        for shelf in self.shelves:
+            if shelf.polygon_latlon:
+                c_lat = shelf.center_lat_deg or shelf.polygon_latlon[0][0]
+                c_lon = shelf.center_lon_deg or shelf.polygon_latlon[0][1]
+                m_lat, m_lon = wgs84_deg_to_m_scales(c_lat)
+                poly_en: tuple[tuple[float, float], ...] | None = tuple(
+                    latlon_to_enu_m(plat, plon, c_lat, c_lon)
+                    for plat, plon in shelf.polygon_latlon
+                )
+                min_lat = min(p[0] for p in shelf.polygon_latlon)
+                max_lat = max(p[0] for p in shelf.polygon_latlon)
+                min_lon = min(p[1] for p in shelf.polygon_latlon)
+                max_lon = max(p[1] for p in shelf.polygon_latlon)
+                inner_m = 0.0
+                outer_m = 0.0
+            else:
+                c_lat = shelf.center_lat_deg
+                c_lon = shelf.center_lon_deg
+                m_lat, m_lon = wgs84_deg_to_m_scales(c_lat)
+                poly_en = None
+                inner_m = shelf.inner_radius_nm * M_PER_NM
+                outer_m = shelf.outer_radius_nm * M_PER_NM
+                dlat_b = (outer_m / m_lat) + 1e-5
+                dlon_b = (outer_m / max(1.0, m_lon)) + 1e-5
+                min_lat = c_lat - dlat_b
+                max_lat = c_lat + dlat_b
+                min_lon = c_lon - dlon_b
+                max_lon = c_lon + dlon_b
+
+            entry = (
+                shelf,
+                shelf.floor_msl_ft,
+                shelf.ceiling_msl_ft,
+                shelf.floor_is_surface,
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                c_lat,
+                c_lon,
+                m_lat,
+                m_lon,
+                inner_m,
+                outer_m,
+                shelf.azimuth_start_deg,
+                shelf.azimuth_end_deg,
+                poly_en,
+            )
+            entries.append(entry)
+            by_class_lists.setdefault(shelf.airspace_class, []).append(entry)
+
+        self._entries = tuple(entries)
+        self._by_class: dict[AirspaceClass, tuple[tuple, ...]] = {
+            cls_k: tuple(lst) for cls_k, lst in by_class_lists.items()
+        }
+
     def __len__(self) -> int:
         return len(self.shelves)
 
@@ -302,15 +383,83 @@ class AirspaceCatalog:
     ) -> list[AirspaceShelf]:
         """Return all airspace shelves containing `(lat, lon, alt_msl_ft)`."""
         hits: list[AirspaceShelf] = []
-        for shelf in self.shelves:
-            if shelf.contains_3d(
-                lat_deg,
-                lon_deg,
-                alt_msl_ft,
-                lateral_pad_m=lateral_pad_m,
-                vertical_pad_ft=vertical_pad_ft,
+        if lateral_pad_m > 0.0:
+            dlat_pad = (lateral_pad_m / 110500.0) + 1e-5
+            cos_lat = math.cos(lat_deg * (math.pi / 180.0))
+            if cos_lat < 0.2:
+                cos_lat = 0.2
+            dlon_pad = (lateral_pad_m / (111320.0 * cos_lat)) + 1e-5
+        else:
+            dlat_pad = 0.0
+            dlon_pad = 0.0
+        rad_to_deg = 180.0 / math.pi
+
+        for (
+            shelf,
+            floor_ft,
+            ceil_ft,
+            floor_is_surface,
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+            c_lat,
+            c_lon,
+            m_lat,
+            m_lon,
+            inner_m,
+            outer_m,
+            az_start,
+            az_end,
+            poly_en,
+        ) in self._entries:
+            if alt_msl_ft > ceil_ft + vertical_pad_ft:
+                continue
+            if (not floor_is_surface) and alt_msl_ft < floor_ft - vertical_pad_ft:
+                continue
+            if (
+                lat_deg < min_lat - dlat_pad
+                or lat_deg > max_lat + dlat_pad
+                or lon_deg < min_lon - dlon_pad
+                or lon_deg > max_lon + dlon_pad
             ):
+                continue
+
+            dlon = lon_deg - c_lon
+            if dlon >= 180.0 or dlon < -180.0:
+                dlon = ((dlon + 180.0) % 360.0) - 180.0
+            e_m = dlon * m_lon
+            n_m = (lat_deg - c_lat) * m_lat
+
+            if poly_en is not None:
+                if _point_in_polygon_2d(e_m, n_m, poly_en, lateral_pad_m=lateral_pad_m):
+                    hits.append(shelf)
+                continue
+
+            r2 = e_m * e_m + n_m * n_m
+            outer_lim = outer_m + lateral_pad_m + 1e-6
+            if r2 > outer_lim * outer_lim:
+                continue
+            inner_lim = (inner_m - lateral_pad_m) - 1e-6
+            if inner_lim > 0.0 and r2 < inner_lim * inner_lim:
+                continue
+            if az_start is None or az_end is None or r2 < 1e-6:
                 hits.append(shelf)
+                continue
+            az = (math.atan2(e_m, n_m) * rad_to_deg) % 360.0
+            if lateral_pad_m <= 0.0:
+                if _azimuth_in_arc(az, az_start, az_end):
+                    hits.append(shelf)
+            else:
+                span = (az_end - az_start) % 360.0
+                r_m = math.sqrt(r2)
+                ang_pad_deg = (lateral_pad_m / (400.0 if r_m < 400.0 else r_m)) * rad_to_deg
+                if span + 2.0 * ang_pad_deg >= 359.5 or _azimuth_in_arc(
+                    az,
+                    (az_start - ang_pad_deg) % 360.0,
+                    (az_end + ang_pad_deg) % 360.0,
+                ):
+                    hits.append(shelf)
         return hits
 
     def highest_class_at(
@@ -369,13 +518,48 @@ class AirspaceCatalog:
         airspace_class: AirspaceClass,
     ) -> float:
         """Return minimum horizontal distance (m) to any vertically overlapping shelf of `airspace_class`."""
+        entries = self._by_class.get(airspace_class)
+        if not entries:
+            return float("inf")
         best = float("inf")
-        for shelf in self.shelves:
-            if shelf.airspace_class != airspace_class:
+        for (
+            shelf,
+            floor_ft,
+            ceil_ft,
+            floor_is_surface,
+            _min_lat,
+            _max_lat,
+            _min_lon,
+            _max_lon,
+            c_lat,
+            c_lon,
+            m_lat,
+            m_lon,
+            inner_m,
+            outer_m,
+            az_start,
+            az_end,
+            poly_en,
+        ) in entries:
+            if alt_msl_ft > ceil_ft:
                 continue
-            if not shelf.contains_alt(alt_msl_ft):
+            if (not floor_is_surface) and alt_msl_ft < floor_ft:
                 continue
-            d = shelf.horizontal_distance_m(lat_deg, lon_deg)
+            if poly_en is None and (az_start is None or az_end is None):
+                dlon = lon_deg - c_lon
+                if dlon >= 180.0 or dlon < -180.0:
+                    dlon = ((dlon + 180.0) % 360.0) - 180.0
+                r_m = math.hypot(dlon * m_lon, (lat_deg - c_lat) * m_lat)
+                if r_m < inner_m:
+                    d = inner_m - r_m
+                elif r_m > outer_m:
+                    d = r_m - outer_m
+                else:
+                    return 0.0
+            else:
+                d = shelf.horizontal_distance_m(lat_deg, lon_deg)
+                if d <= 0.0:
+                    return 0.0
             if d < best:
                 best = d
         return best

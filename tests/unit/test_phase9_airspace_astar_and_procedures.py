@@ -571,3 +571,118 @@ def test_server_phase9_scenarios_world_data_and_chaos_actions() -> None:
         sess.step_n(5)
         frame = sess.telemetry_frame()
         assert frame.scenario_id == sid
+
+
+def test_airspace_catalog_indexed_queries_and_runway_in_sight_parity(norcal_env) -> None:
+    """Verify precomputed AirspaceCatalog queries and fast compute_runway_in_sight match exact geodesy."""
+    import random
+
+    from leftseat.core.airspace import AirspaceCatalog, AirspaceShelf
+    from leftseat.core.geo import M_PER_FT, bearing_deg, distance_m, heading_diff_deg
+    from leftseat.core.nav import M_PER_NM
+    from leftseat.sim.truth import EnvironmentState
+    from leftseat.sim.world import WorldModel
+
+    airports, _, _, airspace, _ = norcal_env
+    poly_shelf = AirspaceShelf(
+        id="TEST_POLY_R",
+        name="Synthetic Polygon Restricted",
+        airspace_class=AirspaceClass.RESTRICTED,
+        floor_msl_ft=1000.0,
+        ceiling_msl_ft=5000.0,
+        center_lat_deg=37.5,
+        center_lon_deg=-122.0,
+        polygon_latlon=(
+            (37.48, -122.02),
+            (37.48, -121.98),
+            (37.52, -121.98),
+            (37.52, -122.02),
+        ),
+    )
+    sector_shelf = AirspaceShelf(
+        id="TEST_SECTOR_B",
+        name="Synthetic Sector Class B",
+        airspace_class=AirspaceClass.B,
+        primary_icao="KSFO",
+        floor_msl_ft=2000.0,
+        ceiling_msl_ft=8000.0,
+        center_lat_deg=37.62,
+        center_lon_deg=-122.37,
+        inner_radius_nm=5.0,
+        outer_radius_nm=15.0,
+        azimuth_start_deg=300.0,
+        azimuth_end_deg=60.0,
+    )
+    cat = AirspaceCatalog((*airspace.shelves, poly_shelf, sector_shelf))
+
+    rng = random.Random(909)
+    for _ in range(300):
+        lat = rng.uniform(36.4, 39.6)
+        lon = rng.uniform(-123.2, -119.7)
+        alt = rng.uniform(0.0, 11000.0)
+        lpad = rng.choice([0.0, 250.0, 500.0])
+        vpad = rng.choice([0.0, 100.0])
+
+        got_ids = [s.id for s in cat.shelves_at(lat, lon, alt, lateral_pad_m=lpad, vertical_pad_ft=vpad)]
+        ref_ids = [s.id for s in cat.shelves if s.contains_3d(lat, lon, alt, lateral_pad_m=lpad, vertical_pad_ft=vpad)]
+        assert got_ids == ref_ids
+
+        for cls in (AirspaceClass.RESTRICTED, AirspaceClass.B, AirspaceClass.C):
+            d_got = cat.min_distance_to_class_m(lat, lon, alt, cls)
+            d_ref = min(
+                (s.horizontal_distance_m(lat, lon) for s in cat.shelves if s.airspace_class == cls and s.contains_alt(alt)),
+                default=float("inf"),
+            )
+            if math.isinf(d_ref):
+                assert math.isinf(d_got)
+            else:
+                assert d_got == pytest.approx(d_ref, abs=1e-5)
+
+    world = WorldModel(airport=airports["KPAO"], airports=airports, airspace=airspace)
+    ap_list = list(world.airports.values())
+    for _ in range(300):
+        ap = rng.choice(ap_list)
+        lat = ap.ref_lat_deg + rng.uniform(-0.12, 0.12)
+        lon = ap.ref_lon_deg + rng.uniform(-0.12, 0.12)
+        alt = ap.elevation_ft + rng.uniform(0.0, 5000.0)
+        hdg = rng.uniform(0.0, 360.0)
+        env = EnvironmentState(
+            visibility_sm=rng.choice([0.1, 0.5, 1.5, 3.0, 10.0]),
+            ceiling_agl_ft=rng.choice([400.0, 1200.0, 12000.0]),
+            visible_moisture=rng.choice([False, True]),
+        )
+        wow = rng.choice([False, False, False, True])
+
+        got = world.compute_runway_in_sight(lat, lon, alt, hdg, env, wow)
+        if wow:
+            ref = env.visibility_sm >= 0.2
+        else:
+            max_vis_m = min(5.5 * M_PER_NM, max(0.0, env.visibility_sm) * 1609.34)
+            nearest_ap = None
+            best_d = 6.5 * M_PER_NM
+            for cand in ap_list:
+                d = distance_m(lat, lon, cand.ref_lat_deg, cand.ref_lon_deg)
+                if d < best_d:
+                    best_d = d
+                    nearest_ap = cand
+            if max_vis_m < 80.0 or nearest_ap is None:
+                ref = False
+            elif env.ceiling_agl_ft < 8500.0 and max(0.0, alt - nearest_ap.elevation_ft) >= max(0.0, env.ceiling_agl_ft - 12.0):
+                ref = False
+            elif env.visible_moisture and env.visibility_sm < 1.0:
+                ref = False
+            else:
+                ref = False
+                for rwy in nearest_ap.runways.values():
+                    for thr in (rwy.end_a, rwy.end_b):
+                        dh = distance_m(lat, lon, thr.lat_deg, thr.lon_deg)
+                        if dh > max_vis_m:
+                            continue
+                        if math.hypot(dh, max(0.0, alt - thr.elevation_ft) * M_PER_FT) > max_vis_m:
+                            continue
+                        if dh < 120.0 or abs(heading_diff_deg(bearing_deg(lat, lon, thr.lat_deg, thr.lon_deg), hdg)) <= 85.0:
+                            ref = True
+                            break
+                    if ref:
+                        break
+        assert got is ref
