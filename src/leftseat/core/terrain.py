@@ -398,9 +398,7 @@ class TerrainGrid:
 
         n_steps = max(2, int(math.ceil(dist_m / max(25.0, step_m))))
         # Interior sample fractions (exclude t=0 start and t=1 touchdown threshold)
-        t_vals = np.linspace(1.0 / n_steps, 1.0 - 1.0 / n_steps, max(1, n_steps - 1))
-        if t_vals.size == 0:
-            t_vals = np.array([0.5], dtype=np.float64)
+        t_vals = np.arange(1, n_steps, dtype=np.float64) * (1.0 / n_steps)
 
         lats = lat1 + t_vals * (lat2 - lat1)
         lons = lon1 + t_vals * (lon2 - lon1)
@@ -462,7 +460,7 @@ class TerrainGrid:
         n_steps = max(2, int(math.ceil(search_m / max(50.0, step_m))))
 
         ue, un = heading_to_unit_en(azimuth_true_deg)
-        dists = np.linspace(search_m / n_steps, search_m, n_steps)
+        dists = np.arange(1, n_steps + 1, dtype=np.float64) * (search_m / n_steps)
         m_per_deg_lat = 110992.0
         m_per_deg_lon = 111320.0 * max(0.2, math.cos(math.radians(lat_deg)))
         lats = lat_deg + (dists * un) / m_per_deg_lat
@@ -503,6 +501,88 @@ class TerrainGrid:
 
         return max(0.0, impact_m)
 
+    def raycast_glide_ring_m(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        start_alts_msl_ft: np.ndarray,
+        ue_arr: np.ndarray,
+        un_arr: np.ndarray,
+        eff_lds: np.ndarray,
+        max_dist_m: float = 45000.0,
+        step_m: float = 250.0,
+        obstacle_catalog: ObstacleCatalog | None = None,
+    ) -> np.ndarray:
+        """Vectorized multi-azimuth glide ray-march across DEM terrain and charted obstacles."""
+        n_az = int(start_alts_msl_ft.shape[0])
+        lds = np.maximum(0.5, eff_lds)
+        start_terr = self.elevation_ft(lat_deg, lon_deg)
+        valid = start_alts_msl_ft > start_terr
+        if not np.any(valid):
+            return np.zeros(n_az, dtype=np.float64)
+
+        sea_level_range = np.maximum(120.0, ((start_alts_msl_ft + 50.0) * M_PER_FT) * lds)
+        search_m = np.minimum(max_dist_m, sea_level_range)
+        search_m = np.where(valid, search_m, 0.0)
+        max_search = float(np.max(search_m))
+        n_steps = max(2, int(math.ceil(max_search / max(50.0, step_m))))
+
+        fracs = np.arange(1, n_steps + 1, dtype=np.float64) * (1.0 / n_steps)
+        dists = search_m[:, None] * fracs[None, :]
+        inv_lat = 1.0 / 110992.0
+        inv_lon = 1.0 / (111320.0 * max(0.2, math.cos(math.radians(lat_deg))))
+        lats = lat_deg + (dists * un_arr[:, None]) * inv_lat
+        lons = lon_deg + (dists * ue_arr[:, None]) * inv_lon
+
+        ray_alts = start_alts_msl_ft[:, None] - (dists * FT_PER_M) / lds[:, None]
+        terr_alts = self._elevation_ft_vec(lats, lons)
+        clr = ray_alts - terr_alts
+
+        hit_mask = clr <= 0.0
+        has_hit = np.any(hit_mask, axis=1)
+        first_idx = np.argmax(hit_mask, axis=1)
+
+        impacts = search_m.copy()
+        impacts[~valid] = 0.0
+        hit_rows = np.flatnonzero(valid & has_hit)
+        for r in hit_rows:
+            idx = int(first_idx[r])
+            if idx == 0:
+                c0 = max(0.0, float(start_alts_msl_ft[r]) - start_terr)
+                c1 = float(clr[r, 0])
+                frac = c0 / max(1e-6, c0 - c1)
+                impacts[r] = float(dists[r, 0]) * max(0.0, min(1.0, frac))
+            else:
+                c0 = float(clr[r, idx - 1])
+                c1 = float(clr[r, idx])
+                frac = c0 / max(1e-6, c0 - c1)
+                d0 = float(dists[r, idx - 1])
+                impacts[r] = d0 + frac * (float(dists[r, idx]) - d0)
+
+        cat = obstacle_catalog if obstacle_catalog is not None else self.obstacle_catalog
+        if cat is not None and len(cat) > 0:
+            for r in range(n_az):
+                imp = float(impacts[r])
+                if imp <= 50.0:
+                    continue
+                end_lat = lat_deg + (imp * float(un_arr[r])) * inv_lat
+                end_lon = lon_deg + (imp * float(ue_arr[r])) * inv_lon
+                hits = cat.obstacles_along_segment(
+                    lat_deg, lon_deg, end_lat, end_lon, corridor_half_width_m=45.0
+                )
+                if hits:
+                    s_alt = float(start_alts_msl_ft[r])
+                    inv_ld_ft = FT_PER_M / float(lds[r])
+                    for obs, along_m in hits:
+                        if along_m <= 30.0 or along_m >= imp:
+                            continue
+                        if s_alt - along_m * inv_ld_ft <= obs.top_msl_ft:
+                            imp = along_m
+                    impacts[r] = imp
+
+        np.maximum(impacts, 0.0, out=impacts)
+        return impacts
+
     def max_elevation_along_segment_ft(
         self,
         lat1_deg: float,
@@ -525,7 +605,7 @@ class TerrainGrid:
         else:
             plat, plon = 0.0, 0.0
 
-        t = np.linspace(0.0, 1.0, n + 1)
+        t = np.arange(n + 1, dtype=np.float64) * (1.0 / n)
         base_lat = lat1_deg + t * dlat
         base_lon = lon1_deg + t * dlon
         max_elev = -math.inf

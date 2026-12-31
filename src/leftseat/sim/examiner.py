@@ -461,23 +461,12 @@ class CheckrideExaminer:
 
         # 3b. Phase 8: 3D Vertical Obstacle Collision & Proximity Audit
         if self._obstacle_catalog is not None and len(self._obstacle_catalog) > 0:
-            nearby_obs = self._obstacle_catalog.obstacles_near(
-                truth.lat_deg, truth.lon_deg, radius_m=150.0
-            )
             ac_rad_m = 6.0
             ac_half_h_ft = 2.5 * FT_PER_M  # +-2.5 m vertical fuselage/tail bounding envelope
-            for obs in nearby_obs:
-                e_o, n_o = latlon_to_enu_m(
-                    truth.lat_deg, truth.lon_deg, obs.lat_deg, obs.lon_deg
-                )
-                ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
-                re_o, rn_o = un_o, -ue_o
-                along_o = e_o * ue_o + n_o * un_o
-                cross_o = e_o * re_o + n_o * rn_o
-
-                dx_m = max(0.0, abs(cross_o) - (obs.width_m * 0.5 + ac_rad_m))
-                dy_m = max(0.0, abs(along_o) - (obs.depth_m * 0.5 + ac_rad_m))
-                horiz_gap_m = math.hypot(dx_m, dy_m)
+            nearby_obs = self._obstacle_catalog.obstacles_near_with_gap(
+                truth.lat_deg, truth.lon_deg, radius_m=120.0, pad_obb_m=ac_rad_m
+            )
+            for obs, horiz_gap_m in nearby_obs:
                 vert_overlap = (
                     (truth.alt_msl_ft - ac_half_h_ft <= obs.top_msl_ft)
                     and (truth.alt_msl_ft + ac_half_h_ft >= obs.base_elev_ft)
@@ -493,7 +482,7 @@ class CheckrideExaminer:
                         truth.alt_msl_ft,
                         obs.top_msl_ft,
                     )
-                elif (not truth.weight_on_wheels) and horiz_gap_m <= 120.0:
+                elif not truth.weight_on_wheels:
                     if truth.alt_msl_ft - ac_half_h_ft > obs.top_msl_ft:
                         dz_ft = (truth.alt_msl_ft - ac_half_h_ft) - obs.top_msl_ft
                     elif truth.alt_msl_ft + ac_half_h_ft < obs.base_elev_ft:
@@ -501,7 +490,8 @@ class CheckrideExaminer:
                     else:
                         dz_ft = 0.0
                     clr_ft = math.hypot(horiz_gap_m * FT_PER_M, dz_ft)
-                    m.min_obstacle_clearance_ft = min(m.min_obstacle_clearance_ft, clr_ft)
+                    if clr_ft < m.min_obstacle_clearance_ft:
+                        m.min_obstacle_clearance_ft = clr_ft
 
         # 3c. Phase 8: Ground-Truth CFIT (Controlled Flight Into Terrain) Audit
         if (

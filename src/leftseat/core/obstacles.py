@@ -19,6 +19,7 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_to_unit_en,
     latlon_to_enu_m,
+    wgs84_deg_to_m_scales,
 )
 
 if TYPE_CHECKING:
@@ -91,25 +92,47 @@ class ObstacleCatalog:
     ) -> None:
         self.obstacles: tuple[VerticalObstacle, ...] = tuple(obstacles)
         self._cell_deg = max(0.005, float(cell_deg))
-        self._buckets: dict[tuple[int, int], list[VerticalObstacle]] = {}
+        self._inv_cell_deg = 1.0 / self._cell_deg
+        # Precomputed OBB projection tuples per bucket entry:
+        # (obs, obs_id, lat, lon, m_lat, m_lon, ue, un, re, rn, hw, hd, top_msl_ft)
+        self._buckets: dict[
+            tuple[int, int],
+            list[tuple[VerticalObstacle, str, float, float, float, float, float, float, float, float, float, float, float]],
+        ] = {}
         self._by_airport: dict[str, list[VerticalObstacle]] = {}
         for obs in self.obstacles:
             ue, un = heading_to_unit_en(obs.heading_true_deg)
             re, rn = un, -ue
             hw = 0.5 * obs.width_m
             hd = 0.5 * obs.depth_m
+            m_lat, m_lon = wgs84_deg_to_m_scales(obs.lat_deg)
             half_e_m = abs(hw * re) + abs(hd * ue)
             half_n_m = abs(hw * rn) + abs(hd * un)
             pad_lat = half_n_m / 110500.0
             cos_lat = max(0.2, math.cos(math.radians(obs.lat_deg)))
             pad_lon = half_e_m / (111320.0 * cos_lat)
-            ci0 = int(math.floor((obs.lat_deg - pad_lat) / self._cell_deg))
-            ci1 = int(math.floor((obs.lat_deg + pad_lat) / self._cell_deg))
-            cj0 = int(math.floor((obs.lon_deg - pad_lon) / self._cell_deg))
-            cj1 = int(math.floor((obs.lon_deg + pad_lon) / self._cell_deg))
+            ci0 = int(math.floor((obs.lat_deg - pad_lat) * self._inv_cell_deg))
+            ci1 = int(math.floor((obs.lat_deg + pad_lat) * self._inv_cell_deg))
+            cj0 = int(math.floor((obs.lon_deg - pad_lon) * self._inv_cell_deg))
+            cj1 = int(math.floor((obs.lon_deg + pad_lon) * self._inv_cell_deg))
+            entry = (
+                obs,
+                obs.id,
+                obs.lat_deg,
+                obs.lon_deg,
+                m_lat,
+                m_lon,
+                ue,
+                un,
+                re,
+                rn,
+                hw,
+                hd,
+                obs.top_msl_ft,
+            )
             for ci in range(ci0, ci1 + 1):
                 for cj in range(cj0, cj1 + 1):
-                    self._buckets.setdefault((ci, cj), []).append(obs)
+                    self._buckets.setdefault((ci, cj), []).append(entry)
             if obs.airport_icao:
                 self._by_airport.setdefault(obs.airport_icao.upper(), []).append(obs)
 
@@ -122,45 +145,83 @@ class ObstacleCatalog:
     def __len__(self) -> int:
         return len(self.obstacles)
 
+    def obstacles_near_with_gap(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        radius_m: float = 250.0,
+        pad_obb_m: float = 0.0,
+    ) -> list[tuple[VerticalObstacle, float]]:
+        """Return `(obstacle, horiz_gap_m)` for all obstacles within `radius_m` of OBB inflated by `pad_obb_m`."""
+        if not self.obstacles:
+            return []
+        inv = self._inv_cell_deg
+        eff_r = radius_m + pad_obb_m
+        pad_lat = eff_r / 110500.0
+        cos_lat = math.cos(lat_deg * (math.pi / 180.0))
+        if cos_lat < 0.2:
+            cos_lat = 0.2
+        pad_lon = eff_r / (111320.0 * cos_lat)
+        ci0 = int(math.floor((lat_deg - pad_lat) * inv))
+        ci1 = int(math.floor((lat_deg + pad_lat) * inv))
+        cj0 = int(math.floor((lon_deg - pad_lon) * inv))
+        cj1 = int(math.floor((lon_deg + pad_lon) * inv))
+
+        buckets = self._buckets
+        single_cell = (ci0 == ci1) and (cj0 == cj1)
+        if single_cell:
+            bucket = buckets.get((ci0, cj0))
+            if not bucket:
+                return []
+            out: list[tuple[VerticalObstacle, float]] = []
+            r2 = radius_m * radius_m
+            for obs, _oid, olat, olon, m_lat, m_lon, ue, un, re, rn, hw, hd, _top in bucket:
+                e_o = (lon_deg - olon) * m_lon
+                n_o = (lat_deg - olat) * m_lat
+                dx = abs(e_o * re + n_o * rn) - (hw + pad_obb_m)
+                dy = abs(e_o * ue + n_o * un) - (hd + pad_obb_m)
+                if dx < 0.0:
+                    dx = 0.0
+                if dy < 0.0:
+                    dy = 0.0
+                d2 = dx * dx + dy * dy
+                if d2 <= r2:
+                    out.append((obs, math.sqrt(d2)))
+            return out
+
+        out = []
+        seen: set[str] = set()
+        r2 = radius_m * radius_m
+        for ci in range(ci0, ci1 + 1):
+            for cj in range(cj0, cj1 + 1):
+                bucket = buckets.get((ci, cj))
+                if not bucket:
+                    continue
+                for obs, oid, olat, olon, m_lat, m_lon, ue, un, re, rn, hw, hd, _top in bucket:
+                    if oid in seen:
+                        continue
+                    seen.add(oid)
+                    e_o = (lon_deg - olon) * m_lon
+                    n_o = (lat_deg - olat) * m_lat
+                    dx = abs(e_o * re + n_o * rn) - (hw + pad_obb_m)
+                    dy = abs(e_o * ue + n_o * un) - (hd + pad_obb_m)
+                    if dx < 0.0:
+                        dx = 0.0
+                    if dy < 0.0:
+                        dy = 0.0
+                    d2 = dx * dx + dy * dy
+                    if d2 <= r2:
+                        out.append((obs, math.sqrt(d2)))
+        return out
+
     def obstacles_near(
         self,
         lat_deg: float,
         lon_deg: float,
         radius_m: float = 250.0,
     ) -> list[VerticalObstacle]:
-        """Return all obstacles whose center lies within `radius_m` of `(lat_deg, lon_deg)`."""
-        if not self.obstacles:
-            return []
-        pad_lat = radius_m / 110500.0
-        cos_lat = max(0.2, math.cos(math.radians(lat_deg)))
-        pad_lon = radius_m / (111320.0 * cos_lat)
-        ci0 = int(math.floor((lat_deg - pad_lat) / self._cell_deg))
-        ci1 = int(math.floor((lat_deg + pad_lat) / self._cell_deg))
-        cj0 = int(math.floor((lon_deg - pad_lon) / self._cell_deg))
-        cj1 = int(math.floor((lon_deg + pad_lon) / self._cell_deg))
-
-        out: list[VerticalObstacle] = []
-        seen: set[str] = set()
-        for ci in range(ci0, ci1 + 1):
-            for cj in range(cj0, cj1 + 1):
-                bucket = self._buckets.get((ci, cj))
-                if not bucket:
-                    continue
-                for obs in bucket:
-                    if obs.id in seen:
-                        continue
-                    seen.add(obs.id)
-                    # Exact distance from query point to obstacle's oriented 2D bounding box
-                    e_o, n_o = latlon_to_enu_m(lat_deg, lon_deg, obs.lat_deg, obs.lon_deg)
-                    ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
-                    re_o, rn_o = un_o, -ue_o
-                    along_o = e_o * ue_o + n_o * un_o
-                    cross_o = e_o * re_o + n_o * rn_o
-                    dx_m = max(0.0, abs(cross_o) - 0.5 * obs.width_m)
-                    dy_m = max(0.0, abs(along_o) - 0.5 * obs.depth_m)
-                    if math.hypot(dx_m, dy_m) <= radius_m:
-                        out.append(obs)
-        return out
+        """Return all obstacles whose oriented 2D bounding box lies within `radius_m` of `(lat_deg, lon_deg)`."""
+        return [obs for obs, _ in self.obstacles_near_with_gap(lat_deg, lon_deg, radius_m=radius_m)]
 
     def obstacles_along_segment(
         self,
@@ -177,60 +238,88 @@ class ObstacleCatalog:
         if seg_dist_m < 1.0:
             return [(o, 0.0) for o in self.obstacles_near(lat1_deg, lon1_deg, corridor_half_width_m)]
 
+        inv = self._inv_cell_deg
         pad_lat = (corridor_half_width_m + 50.0) / 110500.0
         mid_lat = 0.5 * (lat1_deg + lat2_deg)
-        cos_lat = max(0.2, math.cos(math.radians(mid_lat)))
+        cos_lat = math.cos(mid_lat * (math.pi / 180.0))
+        if cos_lat < 0.2:
+            cos_lat = 0.2
         pad_lon = (corridor_half_width_m + 50.0) / (111320.0 * cos_lat)
 
-        ci0 = int(math.floor((min(lat1_deg, lat2_deg) - pad_lat) / self._cell_deg))
-        ci1 = int(math.floor((max(lat1_deg, lat2_deg) + pad_lat) / self._cell_deg))
-        cj0 = int(math.floor((min(lon1_deg, lon2_deg) - pad_lon) / self._cell_deg))
-        cj1 = int(math.floor((max(lon1_deg, lon2_deg) + pad_lon) / self._cell_deg))
+        min_lat = lat1_deg if lat1_deg < lat2_deg else lat2_deg
+        max_lat = lat2_deg if lat1_deg < lat2_deg else lat1_deg
+        min_lon = lon1_deg if lon1_deg < lon2_deg else lon2_deg
+        max_lon = lon2_deg if lon1_deg < lon2_deg else lon1_deg
+        ci0 = int(math.floor((min_lat - pad_lat) * inv))
+        ci1 = int(math.floor((max_lat + pad_lat) * inv))
+        cj0 = int(math.floor((min_lon - pad_lon) * inv))
+        cj1 = int(math.floor((max_lon + pad_lon) * inv))
 
+        buckets = self._buckets
         out: list[tuple[VerticalObstacle, float]] = []
-        seen: set[str] = set()
+        seen: set[str] | None = None if (ci0 == ci1 and cj0 == cj1) else set()
         for ci in range(ci0, ci1 + 1):
             for cj in range(cj0, cj1 + 1):
-                bucket = self._buckets.get((ci, cj))
+                bucket = buckets.get((ci, cj))
                 if not bucket:
                     continue
-                for obs in bucket:
-                    if obs.id in seen:
-                        continue
-                    seen.add(obs.id)
-                    # Exact 2D segment-vs-OBB slab intersection in obstacle's local (cross, along) frame
-                    p1_e, p1_n = latlon_to_enu_m(lat1_deg, lon1_deg, obs.lat_deg, obs.lon_deg)
-                    p2_e, p2_n = latlon_to_enu_m(lat2_deg, lon2_deg, obs.lat_deg, obs.lon_deg)
-                    ue_o, un_o = heading_to_unit_en(obs.heading_true_deg)
-                    re_o, rn_o = un_o, -ue_o
+                for obs, oid, olat, olon, m_lat, m_lon, ue_o, un_o, re_o, rn_o, hw, hd, _top in bucket:
+                    if seen is not None:
+                        if oid in seen:
+                            continue
+                        seen.add(oid)
+                    p1_e = (lon1_deg - olon) * m_lon
+                    p1_n = (lat1_deg - olat) * m_lat
+                    p2_e = (lon2_deg - olon) * m_lon
+                    p2_n = (lat2_deg - olat) * m_lat
                     x1 = p1_e * re_o + p1_n * rn_o
-                    y1 = p1_e * ue_o + p1_n * un_o
                     x2 = p2_e * re_o + p2_n * rn_o
-                    y2 = p2_e * ue_o + p2_n * un_o
-                    hx = 0.5 * obs.width_m + corridor_half_width_m
-                    hy = 0.5 * obs.depth_m + corridor_half_width_m
+                    hx = hw + corridor_half_width_m
+                    dx = x2 - x1
+                    t0 = 0.0
+                    t1 = 1.0
+                    if -1e-9 < dx < 1e-9:
+                        if x1 < -hx or x1 > hx:
+                            continue
+                    else:
+                        inv_dx = 1.0 / dx
+                        ta = (-hx - x1) * inv_dx
+                        tb = (hx - x1) * inv_dx
+                        if ta > tb:
+                            ta, tb = tb, ta
+                        if ta > t0:
+                            t0 = ta
+                        if tb < t1:
+                            t1 = tb
+                        if t0 > t1:
+                            continue
 
-                    t0, t1 = 0.0, 1.0
-                    hit = True
-                    for p0, dp, h in ((x1, x2 - x1, hx), (y1, y2 - y1, hy)):
-                        if abs(dp) < 1e-9:
-                            if abs(p0) > h:
-                                hit = False
-                                break
-                        else:
-                            ta = (-h - p0) / dp
-                            tb = (h - p0) / dp
-                            if ta > tb:
-                                ta, tb = tb, ta
-                            if ta > t0:
-                                t0 = ta
-                            if tb < t1:
-                                t1 = tb
-                            if t0 > t1:
-                                hit = False
-                                break
-                    if hit:
-                        out.append((obs, max(0.0, min(seg_dist_m, t0 * seg_dist_m))))
+                    y1 = p1_e * ue_o + p1_n * un_o
+                    y2 = p2_e * ue_o + p2_n * un_o
+                    hy = hd + corridor_half_width_m
+                    dy = y2 - y1
+                    if -1e-9 < dy < 1e-9:
+                        if y1 < -hy or y1 > hy:
+                            continue
+                    else:
+                        inv_dy = 1.0 / dy
+                        ta = (-hy - y1) * inv_dy
+                        tb = (hy - y1) * inv_dy
+                        if ta > tb:
+                            ta, tb = tb, ta
+                        if ta > t0:
+                            t0 = ta
+                        if tb < t1:
+                            t1 = tb
+                        if t0 > t1:
+                            continue
+
+                    along = t0 * seg_dist_m
+                    if along < 0.0:
+                        along = 0.0
+                    elif along > seg_dist_m:
+                        along = seg_dist_m
+                    out.append((obs, along))
         return out
 
     def max_departure_obstacle_agl_ft(

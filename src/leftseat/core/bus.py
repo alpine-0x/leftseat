@@ -106,23 +106,33 @@ class CockpitActuatorBus:
 
     def clamp_inplace(self) -> None:
         """Enforce physical travel stops on all analog actuators."""
-        self.aileron = max(-1.0, min(1.0, float(self.aileron)))
-        self.elevator = max(-1.0, min(1.0, float(self.elevator)))
-        self.rudder = max(-1.0, min(1.0, float(self.rudder)))
-        self.elevator_trim = max(-1.0, min(1.0, float(self.elevator_trim)))
-        self.left_brake = max(0.0, min(1.0, float(self.left_brake)))
-        self.right_brake = max(0.0, min(1.0, float(self.right_brake)))
-        self.throttle = max(0.0, min(1.0, float(self.throttle)))
-        self.mixture = max(0.0, min(1.0, float(self.mixture)))
-        self.kollsman_inhg = max(28.00, min(31.00, float(self.kollsman_inhg)))
-        self.com_freq_mhz = max(118.00, min(136.975, float(self.com_freq_mhz)))
-        self.nav_freq_mhz = max(108.00, min(117.95, float(self.nav_freq_mhz)))
+        v = self.aileron
+        self.aileron = -1.0 if v < -1.0 else (1.0 if v > 1.0 else float(v))
+        v = self.elevator
+        self.elevator = -1.0 if v < -1.0 else (1.0 if v > 1.0 else float(v))
+        v = self.rudder
+        self.rudder = -1.0 if v < -1.0 else (1.0 if v > 1.0 else float(v))
+        v = self.elevator_trim
+        self.elevator_trim = -1.0 if v < -1.0 else (1.0 if v > 1.0 else float(v))
+        v = self.left_brake
+        self.left_brake = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        v = self.right_brake
+        self.right_brake = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        v = self.throttle
+        self.throttle = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        v = self.mixture
+        self.mixture = 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+        v = self.kollsman_inhg
+        self.kollsman_inhg = 28.00 if v < 28.00 else (31.00 if v > 31.00 else float(v))
+        v = self.com_freq_mhz
+        self.com_freq_mhz = 118.00 if v < 118.00 else (136.975 if v > 136.975 else float(v))
+        v = self.nav_freq_mhz
+        self.nav_freq_mhz = 108.00 if v < 108.00 else (117.95 if v > 117.95 else float(v))
         self.obs_deg = float(self.obs_deg) % 360.0
-        if self.flaps_detent_deg not in (0, 10, 20, 30):
+        f = self.flaps_detent_deg
+        if f != 0 and f != 10 and f != 20 and f != 30:
             # Snap to nearest mechanical flap detent
-            self.flaps_detent_deg = min(
-                (0, 10, 20, 30), key=lambda d: abs(d - self.flaps_detent_deg)
-            )
+            self.flaps_detent_deg = min((0, 10, 20, 30), key=lambda d: abs(d - f))
 
     @classmethod
     def cold_and_dark(cls) -> CockpitActuatorBus:

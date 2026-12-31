@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
+
 from leftseat.core.airport import Airport
 from leftseat.core.bus import FisbMetar
 from leftseat.core.geo import (
@@ -27,8 +29,14 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_diff_deg,
     heading_to_unit_en,
+    wgs84_deg_to_m_scales,
     wrap_360,
 )
+
+_RING_AZ_DEG = tuple(idx * 10.0 for idx in range(36))
+_RING_AZ_RAD = np.deg2rad(np.arange(0.0, 360.0, 10.0, dtype=np.float64))
+_RING_UE_ARR = np.sin(_RING_AZ_RAD)
+_RING_UN_ARR = np.cos(_RING_AZ_RAD)
 from leftseat.core.nav import IlsApproach
 from leftseat.core.obstacles import ObstacleCatalog
 from leftseat.core.terrain import TerrainGrid
@@ -472,6 +480,10 @@ class GlideFootprintSolver:
 
         evaluated: list[GlideCandidate] = []
         best_turnback_margin = -9999.0
+        m_per_deg_lat, m_per_deg_lon = wgs84_deg_to_m_scales(lat_deg)
+        inv_m_lat = 1.0 / m_per_deg_lat
+        inv_m_lon = 1.0 / m_per_deg_lon
+        rad_to_deg = 180.0 / math.pi
 
         def _eval_site(
             site_id: str,
@@ -487,10 +499,13 @@ class GlideFootprintSolver:
             width_ft: float,
         ) -> None:
             nonlocal best_turnback_margin
-            d_m = distance_m(lat_deg, lon_deg, t_lat, t_lon)
-            if d_m > 45000.0:
+            e_m = (t_lon - lon_deg) * m_per_deg_lon
+            n_m = (t_lat - lat_deg) * m_per_deg_lat
+            d2 = e_m * e_m + n_m * n_m
+            if d2 > 2025000000.0:  # 45000.0 ** 2
                 return
-            brg = bearing_deg(lat_deg, lon_deg, t_lat, t_lon) if d_m > 5.0 else heading_true_deg
+            d_m = math.sqrt(d2)
+            brg = (math.atan2(e_m, n_m) * rad_to_deg) % 360.0 if d_m > 5.0 else heading_true_deg
             turn_deg = abs(heading_diff_deg(brg, heading_true_deg))
             # Heading reversal relative to runway landing direction (catches reciprocal runway ends
             # whose far threshold lies ahead during climbout on a long runway like KTVL!)
@@ -744,34 +759,54 @@ class GlideFootprintSolver:
         best = evaluated[0]
 
         # 4. Compute 36-azimuth (10 deg resolution) ray-marched reachable glide-footprint polygon
-        ring: list[tuple[float, float]] = []
-        for idx in range(36):
-            az = idx * 10.0
-            dpsi = abs(heading_diff_deg(az, heading_true_deg))
-            t_loss = compute_turn_altitude_loss_ft(
-                dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
-            )
-            ld_az = compute_effective_glide_ratio(
-                az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
-            )
-            if self.terrain is not None:
-                start_alt_ft = alt_msl_ft - t_loss
-                r_m = self.terrain.raycast_glide_impact_m(
-                    lat_deg,
-                    lon_deg,
-                    start_alt_ft,
-                    az,
-                    ld_az,
-                    max_dist_m=45000.0,
-                    step_m=250.0,
-                    obstacle_catalog=self.obstacles,
+        if self.terrain is not None:
+            start_alts = np.empty(36, dtype=np.float64)
+            eff_lds = np.empty(36, dtype=np.float64)
+            for idx, az in enumerate(_RING_AZ_DEG):
+                dpsi = abs(heading_diff_deg(az, heading_true_deg))
+                t_loss = compute_turn_altitude_loss_ft(
+                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
                 )
-            else:
+                start_alts[idx] = alt_msl_ft - t_loss
+                eff_lds[idx] = compute_effective_glide_ratio(
+                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
+                )
+            r_arr = self.terrain.raycast_glide_ring_m(
+                lat_deg,
+                lon_deg,
+                start_alts,
+                _RING_UE_ARR,
+                _RING_UN_ARR,
+                eff_lds,
+                max_dist_m=45000.0,
+                step_m=250.0,
+                obstacle_catalog=self.obstacles,
+            )
+            ring = [
+                (
+                    lat_deg + (float(r_arr[idx]) * float(_RING_UN_ARR[idx])) * inv_m_lat,
+                    lon_deg + (float(r_arr[idx]) * float(_RING_UE_ARR[idx])) * inv_m_lon,
+                )
+                for idx in range(36)
+            ]
+        else:
+            ring = []
+            for idx, az in enumerate(_RING_AZ_DEG):
+                dpsi = abs(heading_diff_deg(az, heading_true_deg))
+                t_loss = compute_turn_altitude_loss_ft(
+                    dpsi, alt_msl_ft=alt_msl_ft, oat_c=oat_c, base_clean_ld=self.base_clean_ld
+                )
+                ld_az = compute_effective_glide_ratio(
+                    az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, self.base_clean_ld
+                )
                 h_rem_ft = max(0.0, agl_ft - t_loss)
                 r_m = (h_rem_ft * M_PER_FT) * ld_az
-            ue_a, un_a = heading_to_unit_en(az)
-            rlat, rlon = enu_to_latlon(r_m * ue_a, r_m * un_a, lat_deg, lon_deg)
-            ring.append((rlat, rlon))
+                ring.append(
+                    (
+                        lat_deg + (r_m * float(_RING_UN_ARR[idx])) * inv_m_lat,
+                        lon_deg + (r_m * float(_RING_UE_ARR[idx])) * inv_m_lon,
+                    )
+                )
 
         turnback_viable = (not low_efato_regime) and (best_turnback_margin >= self.TURNBACK_RESERVE_FT)
         return GlideSolution(

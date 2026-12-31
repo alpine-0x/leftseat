@@ -574,6 +574,7 @@ class AtcEngine:
         # 4. Proactive Tower runway-incursion GO-AROUND if player is on short final & runway occupied
         if (
             not truth.weight_on_wheels
+            and self.traffic.aircraft
             and (sim_time_s - self._last_go_around_t) > 15.0
         ):
             nearest = self.world.nearest_airport(truth.lat_deg, truth.lon_deg)
@@ -582,6 +583,11 @@ class AtcEngine:
                 if abs(com_freq_mhz - twr_freq) <= 0.025:
                     for rwy in nearest.runways.values():
                         for thr in (rwy.end_a, rwy.end_b):
+                            agl = truth.alt_msl_ft - thr.elevation_ft
+                            if agl < 15.0 or agl > 550.0:
+                                continue
+                            if abs(heading_diff_deg(truth.heading_true_deg, thr.heading_true_deg)) >= 35.0:
+                                continue
                             along_m, cross_m = rwy.local_frame(
                                 thr.id,
                                 truth.lat_deg,
@@ -589,9 +595,7 @@ class AtcEngine:
                                 nearest.ref_lat_deg,
                                 nearest.ref_lon_deg,
                             )
-                            agl = truth.alt_msl_ft - thr.elevation_ft
-                            aligned = abs(heading_diff_deg(truth.heading_true_deg, thr.heading_true_deg)) < 35.0
-                            if -2200.0 <= along_m <= -60.0 and abs(cross_m) <= 120.0 and 15.0 <= agl <= 550.0 and aligned:
+                            if -2200.0 <= along_m <= -60.0 and abs(cross_m) <= 120.0:
                                 occ = self.traffic.runway_occupancy(nearest, thr.id)
                                 if occ.on_runway:
                                     self._last_go_around_t = sim_time_s

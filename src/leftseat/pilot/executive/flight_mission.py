@@ -664,6 +664,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._carb_heat_cooldown_s = 0.0
         self._last_dg_sync_t = -1000.0
         self._level_unaccel_s = 0.0
+        self._last_taws_t = -1000.0
+        self._cached_terr_ahead_ft = -9999.0
 
     def _current_latlon(self) -> tuple[float, float]:
         est = self.estimator.state
@@ -936,20 +938,22 @@ class CrossCountryEnrouteNode(BTNode):
                 min(1.0, (dist_to_entry_m - 1200.0) / max(1500.0, self.plan.top_of_descent_dist_m - 1200.0)),
             )
             target_alt = dest_pat_alt + frac * max(0.0, cruise_alt - dest_pat_alt)
-            # Zero-cheat TAWS terrain-clearance floor during mountain descents (e.g. Sierra crest -> KTVL)
+            # Zero-cheat TAWS terrain-clearance floor during mountain descents (2 Hz refresh)
             if self.terrain is not None and dist_to_dest_m > 2200.0:
-                look_dist_m = min(dist_to_wp_m, 4500.0)
-                if dist_to_wp_m > 100.0:
-                    f_look = look_dist_m / dist_to_wp_m
-                    look_lat = ac_lat + f_look * (wp.lat_deg - ac_lat)
-                    look_lon = ac_lon + f_look * (wp.lon_deg - ac_lon)
-                else:
-                    look_lat, look_lon = ac_lat, ac_lon
-                terr_ahead_ft = self.terrain.max_elevation_along_segment_ft(
-                    ac_lat, ac_lon, look_lat, look_lon, samples=12, corridor_half_width_deg=0.012
-                )
+                if (bb.sensors.sim_time_s - self._last_taws_t) >= 0.5:
+                    self._last_taws_t = bb.sensors.sim_time_s
+                    look_dist_m = min(dist_to_wp_m, 4500.0)
+                    if dist_to_wp_m > 100.0:
+                        f_look = look_dist_m / dist_to_wp_m
+                        look_lat = ac_lat + f_look * (wp.lat_deg - ac_lat)
+                        look_lon = ac_lon + f_look * (wp.lon_deg - ac_lon)
+                    else:
+                        look_lat, look_lon = ac_lat, ac_lon
+                    self._cached_terr_ahead_ft = self.terrain.max_elevation_along_segment_ft(
+                        ac_lat, ac_lon, look_lat, look_lon, samples=12, corridor_half_width_deg=0.012
+                    )
                 clr_pad_ft = 650.0 if dist_to_dest_m > 4000.0 else 350.0
-                target_alt = max(target_alt, terr_ahead_ft + clr_pad_ft)
+                target_alt = max(target_alt, self._cached_terr_ahead_ft + clr_pad_ft)
             desc_ias = 75.0 if est.flaps_deg > 12.0 else 90.0
             self.tecs.step(
                 est=est,
@@ -1010,6 +1014,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._carb_heat_cooldown_s = 0.0
         self._last_dg_sync_t = -1000.0
         self._level_unaccel_s = 0.0
+        self._last_taws_t = -1000.0
+        self._cached_terr_ahead_ft = -9999.0
 
 
 class PatternAndLandingNode(BTNode):
