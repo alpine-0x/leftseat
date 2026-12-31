@@ -1,15 +1,28 @@
 import { Html } from "@react-three/drei";
 import * as THREE from "three";
 import type { AdsbTargetSnapshot, WeatherCloudSnapshot } from "../types/telemetry";
-import { M_PER_FT, M_PER_NM, attitudeToEulerYXZ, geoToScenePos, type GeoOrigin } from "./geo3d";
+import {
+  M_PER_FT,
+  M_PER_NM,
+  attitudeToEulerYXZ,
+  geoToScenePos,
+  shouldShowTrafficBadge,
+  type GeoOrigin,
+} from "./geo3d";
 
 interface WeatherAndTrafficProps {
   origin: GeoOrigin;
+  aircraftPos: [number, number, number];
   clouds: WeatherCloudSnapshot[];
   adsbTargets: AdsbTargetSnapshot[];
 }
 
-export function WeatherAndTraffic({ origin, clouds, adsbTargets }: WeatherAndTrafficProps) {
+export function WeatherAndTraffic({
+  origin,
+  aircraftPos,
+  clouds,
+  adsbTargets,
+}: WeatherAndTrafficProps) {
   return (
     <group>
       {/* 3D Weather Cells & Coastal Fog Decks */}
@@ -68,24 +81,29 @@ export function WeatherAndTraffic({ origin, clouds, adsbTargets }: WeatherAndTra
                 <meshStandardMaterial color={bodyColor} />
               </mesh>
             </group>
-            <Html position={[0, 14, 0]} center zIndexRange={[15, 0]}>
-              <div
-                style={{
-                  background: isIntruder ? "rgba(185, 28, 28, 0.9)" : "rgba(15, 23, 42, 0.85)",
-                  border: `1px solid ${bodyColor}`,
-                  color: "#f8fafc",
-                  padding: "2px 6px",
-                  borderRadius: 4,
-                  fontSize: 10,
-                  fontFamily: "monospace",
-                  whiteSpace: "nowrap",
-                  pointerEvents: "none",
-                }}
-              >
-                {tgt.callsign} {Math.round(tgt.alt_msl_ft)}ft {Math.round(tgt.groundspeed_kt)}kt
-                {isIntruder ? " ⚠ INTRUDER" : ""}
-              </div>
-            </Html>
+            {shouldShowTrafficBadge(pos, aircraftPos, isIntruder) && (
+              <Html position={[0, 14, 0]} center zIndexRange={[15, 0]}>
+                <div
+                  style={{
+                    background: isIntruder ? "rgba(185, 28, 28, 0.9)" : "rgba(15, 23, 42, 0.85)",
+                    border: `1px solid ${bodyColor}`,
+                    color: "#f8fafc",
+                    padding: "2px 6px",
+                    borderRadius: 4,
+                    fontSize: 10,
+                    lineHeight: "14px",
+                    fontFamily: "monospace",
+                    whiteSpace: "nowrap",
+                    pointerEvents: "none",
+                    userSelect: "none",
+                    boxShadow: "0 1px 4px rgba(0, 0, 0, 0.45)",
+                  }}
+                >
+                  {tgt.callsign} {Math.round(tgt.alt_msl_ft)}ft {Math.round(tgt.groundspeed_kt)}kt
+                  {isIntruder ? " ⚠ INTRUDER" : ""}
+                </div>
+              </Html>
+            )}
           </group>
         );
       })}

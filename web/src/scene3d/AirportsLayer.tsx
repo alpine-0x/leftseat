@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { Html, Line } from "@react-three/drei";
-import type { AirportData, EmergencyFieldData } from "../types/telemetry";
+import type { AirportData, CameraMode, EmergencyFieldData } from "../types/telemetry";
 import {
   M_PER_FT,
   degToRad,
@@ -14,21 +14,36 @@ interface AirportsLayerProps {
   emergencyFields: EmergencyFieldData[];
   origin: GeoOrigin;
   aircraftPos: [number, number, number];
+  departureIcao: string;
+  activeDestinationIcao: string;
+  diversionIcao: string | null;
+  cameraMode: CameraMode;
+}
+
+interface StaticAirportsGeometryProps {
+  airports: AirportData[];
+  emergencyFields: EmergencyFieldData[];
+  origin: GeoOrigin;
+  departureIcao: string;
   activeDestinationIcao: string;
   diversionIcao: string | null;
 }
 
-export function AirportsLayer({
+/**
+ * Memoized static 3D geometry for all 23 airports (runways, centerlines, thresholds,
+ * active ILS corridors, taxiways, and surveyed emergency fields). Isolated from `aircraftPos`
+ * so 60 Hz telemetry updates never re-reconcile hundreds of runway/taxiway meshes and lines.
+ */
+const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
   airports,
   emergencyFields,
   origin,
-  aircraftPos,
+  departureIcao,
   activeDestinationIcao,
   diversionIcao,
-}: AirportsLayerProps) {
+}: StaticAirportsGeometryProps) {
   const airportMeshes = useMemo(() => {
     return airports.map((ap) => {
-      const apCenter = geoToScenePos(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft, origin);
       const nodeMap = new Map(ap.nodes.map((n) => [n.id, n]));
 
       const runways = ap.runways.map((rwy) => {
@@ -99,7 +114,7 @@ export function AirportsLayer({
         })
         .filter(Boolean) as { key: string; pts: [number, number, number][] }[];
 
-      return { ap, apCenter, runways, taxiSegments };
+      return { ap, runways, taxiSegments };
     });
   }, [airports, origin]);
 
@@ -118,11 +133,11 @@ export function AirportsLayer({
 
   return (
     <group>
-      {airportMeshes.map(({ ap, apCenter, runways, taxiSegments }) => {
+      {airportMeshes.map(({ ap, runways, taxiSegments }) => {
         const isDiversion = diversionIcao === ap.icao;
         const isDest = activeDestinationIcao === ap.icao;
-        const badgeColor = isDiversion ? "#f59e0b" : isDest ? "#22d3ee" : "#94a3b8";
-        const showBadge = shouldShowAirportBadge(apCenter, aircraftPos, isDest, isDiversion);
+        const isDeparture = departureIcao === ap.icao;
+        const showIls = isDiversion || isDest || isDeparture;
 
         return (
           <group key={ap.icao}>
@@ -150,20 +165,22 @@ export function AirportsLayer({
                   <sphereGeometry args={[2.2, 8, 8]} />
                   <meshBasicMaterial color="#34d399" />
                 </mesh>
-                {/* ILS glideslope corridor beams */}
-                {rwy.ilsBeams.map((beam) => (
-                  <Line
-                    key={beam.key}
-                    points={beam.pts}
-                    color={isDiversion ? "#fbbf24" : "#38bdf8"}
-                    lineWidth={2}
-                    dashed
-                    dashSize={140}
-                    gapSize={80}
-                    transparent
-                    opacity={0.7}
-                  />
-                ))}
+                {/* Active airport ILS glideslope corridor beams (fog-aware, culled for non-active airports) */}
+                {showIls &&
+                  rwy.ilsBeams.map((beam) => (
+                    <Line
+                      key={beam.key}
+                      points={beam.pts}
+                      color={isDiversion ? "#fbbf24" : "#38bdf8"}
+                      lineWidth={2}
+                      dashed
+                      dashSize={140}
+                      gapSize={80}
+                      transparent
+                      opacity={0.7}
+                      fog
+                    />
+                  ))}
               </group>
             ))}
 
@@ -175,38 +192,9 @@ export function AirportsLayer({
                 lineWidth={1.5}
                 transparent
                 opacity={0.75}
+                fog
               />
             ))}
-
-            {/* Compact screen-space airport ICAO badge (culled beyond range, no runaway distanceFactor scaling) */}
-            {showBadge && (
-              <Html
-                position={[apCenter[0], apCenter[1] + 85, apCenter[2]]}
-                center
-                zIndexRange={[10, 0]}
-              >
-                <div
-                  style={{
-                    background: "rgba(10, 15, 28, 0.78)",
-                    border: `1px solid ${badgeColor}`,
-                    color: badgeColor,
-                    padding: "1px 5px",
-                    borderRadius: 4,
-                    fontSize: 10,
-                    lineHeight: "14px",
-                    fontFamily: "monospace",
-                    fontWeight: 700,
-                    whiteSpace: "nowrap",
-                    pointerEvents: "none",
-                    userSelect: "none",
-                    boxShadow: "0 1px 4px rgba(0, 0, 0, 0.45)",
-                  }}
-                >
-                  {ap.icao}
-                  {isDiversion ? " (DIV)" : isDest ? " (DST)" : ""}
-                </div>
-              </Html>
-            )}
           </group>
         );
       })}
@@ -224,6 +212,87 @@ export function AirportsLayer({
           />
         </mesh>
       ))}
+    </group>
+  );
+});
+
+export function AirportsLayer({
+  airports,
+  emergencyFields,
+  origin,
+  aircraftPos,
+  departureIcao,
+  activeDestinationIcao,
+  diversionIcao,
+  cameraMode,
+}: AirportsLayerProps) {
+  const airportCenters = useMemo(() => {
+    return airports.map((ap) => ({
+      icao: ap.icao,
+      apCenter: geoToScenePos(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft, origin),
+    }));
+  }, [airports, origin]);
+
+  return (
+    <group>
+      <StaticAirportsGeometry
+        airports={airports}
+        emergencyFields={emergencyFields}
+        origin={origin}
+        departureIcao={departureIcao}
+        activeDestinationIcao={activeDestinationIcao}
+        diversionIcao={diversionIcao}
+      />
+
+      {/* Lightweight distance-culled screen-space airport ICAO badges (no runaway distanceFactor scaling) */}
+      {airportCenters.map(({ icao, apCenter }) => {
+        const isDiversion = diversionIcao === icao;
+        const isDest = activeDestinationIcao === icao;
+        const isDeparture = departureIcao === icao;
+        if (
+          !shouldShowAirportBadge(
+            apCenter,
+            aircraftPos,
+            isDest,
+            isDiversion,
+            isDeparture,
+            cameraMode
+          )
+        ) {
+          return null;
+        }
+        const badgeColor = isDiversion ? "#f59e0b" : isDest ? "#22d3ee" : "#94a3b8";
+
+        return (
+          <Html
+            key={`${icao}-badge`}
+            position={[apCenter[0], apCenter[1] + 85, apCenter[2]]}
+            center
+            zIndexRange={[10, 0]}
+          >
+            <div
+              style={{
+                background: "rgba(10, 15, 28, 0.78)",
+                border: `1px solid ${badgeColor}`,
+                color: badgeColor,
+                padding: "1px 5px",
+                borderRadius: 4,
+                fontSize: 10,
+                lineHeight: "14px",
+                fontFamily: "monospace",
+                fontWeight: 700,
+                whiteSpace: "nowrap",
+                pointerEvents: "none",
+                userSelect: "none",
+                boxShadow: "0 1px 4px rgba(0, 0, 0, 0.45)",
+              }}
+            >
+              {icao}
+              {isDiversion ? " (DIV)" : isDest ? " (DST)" : ""}
+            </div>
+          </Html>
+        );
+      })}
     </group>
   );
 }

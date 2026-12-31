@@ -162,8 +162,10 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
             emergencyFields={world.terrain?.emergency_fields ?? []}
             origin={origin}
             aircraftPos={aircraftPos}
+            departureIcao={world.flight_plan.departure_icao}
             activeDestinationIcao={frame?.pilot.destination_icao ?? world.flight_plan.destination_icao}
             diversionIcao={frame?.pilot.diversion_airport_icao ?? null}
+            cameraMode={cameraMode}
           />
         )}
 
@@ -185,16 +187,20 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
 
         <TrajectoryAndGlide
           origin={origin}
-          originElevationFt={world?.origin.elevation_ft ?? 0}
+          localGroundElevFt={
+            frame ? Math.max(0, frame.alt_msl_ft - frame.alt_agl_ft) : (world?.origin.elevation_ft ?? 0)
+          }
           trail={trail}
           waypoints={world?.flight_plan.waypoints ?? []}
           glideRingLatLon={frame?.glide_footprint_ring ?? []}
           aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
+          aircraftAltAglFt={frame?.alt_agl_ft ?? 0}
           engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
         />
 
         <WeatherAndTraffic
           origin={origin}
+          aircraftPos={aircraftPos}
           clouds={frame?.weather_clouds ?? []}
           adsbTargets={frame?.adsb_targets ?? []}
         />

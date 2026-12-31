@@ -4,6 +4,7 @@ import type { AirportData, TerrainPatchData, VerticalObstacleData } from "../typ
 import {
   M_PER_FT,
   attitudeToEulerYXZ,
+  computeGlideRingElevFt,
   geoToScenePos,
   groupObstaclesByKind,
   isPatchCellWater,
@@ -11,6 +12,7 @@ import {
   samplePatchElevationFt,
   selectNearestTowerEyePos,
   shouldShowAirportBadge,
+  shouldShowTrafficBadge,
   terrainVertexColor,
 } from "./geo3d";
 
@@ -207,22 +209,51 @@ describe("geo3d coordinate and attitude transforms", () => {
     ).toBe(false);
   });
 
-  it("culls far-away non-active airport badges while keeping nearby and active destination/diversion badges visible", () => {
+  it("culls far-away non-active airport badges while keeping nearby, active route, and orbit-panorama badges visible", () => {
     const acPos: [number, number, number] = [0, 1900, 0];
 
     // Parked / close to local airport (< 14 km): visible
     expect(shouldShowAirportBadge([150, 780, -80], acPos, false, false)).toBe(true);
     expect(shouldShowAirportBadge([12000, 0, 0], acPos, false, false)).toBe(true);
 
-    // Distant non-active airports (e.g. KTRK ~35 km or KRNO ~55 km from Tahoe): culled cleanly
+    // Distant non-active airports (e.g. KTRK ~35 km or KRNO ~55 km from Tahoe): culled cleanly in chase
     expect(shouldShowAirportBadge([0, 1800, -35000], acPos, false, false)).toBe(false);
     expect(shouldShowAirportBadge([20000, 1345, -52000], acPos, false, false)).toBe(false);
 
-    // Approaching active destination or diversion within 45 km: visible
+    // Approaching active destination, diversion, or recent departure (e.g. KSFO 22.7 km away): visible
     expect(shouldShowAirportBadge([0, 1910, -38000], acPos, true, false)).toBe(true);
     expect(shouldShowAirportBadge([30000, 100, -25000], acPos, false, true)).toBe(true);
+    expect(shouldShowAirportBadge([-20000, 4, 11000], acPos, false, false, true)).toBe(true);
 
-    // Cross-state destination > 45 km away: culled until closer to keep horizon clean
+    // Cross-state departure/destination > 45 km away in chase: culled until closer to keep horizon clean
     expect(shouldShowAirportBadge([150000, 1910, -160000], acPos, true, false)).toBe(false);
+    expect(shouldShowAirportBadge([-75000, 780, 0], acPos, false, false, true, "chase")).toBe(false);
+
+    // Orbit mode widens regional panorama range (e.g. 26 km Bay Area airport visible in orbit, > 40 km still culled)
+    expect(shouldShowAirportBadge([26000, 10, 0], acPos, false, false, false, "orbit")).toBe(true);
+    expect(shouldShowAirportBadge([40000, 10, 0], acPos, false, false, false, "orbit")).toBe(false);
+  });
+
+  it("culls distant non-intruder ADS-B traffic badges while always labeling runway intruders", () => {
+    const acPos: [number, number, number] = [0, 300, 0];
+
+    // Nearby traffic (< 25 km): visible
+    expect(shouldShowTrafficBadge([8000, 300, -4000], acPos, false)).toBe(true);
+    // Distant traffic across theater (> 25 km): culled
+    expect(shouldShowTrafficBadge([32000, 1500, -12000], acPos, false)).toBe(false);
+    // Runway intruder: always visible even at extreme distances
+    expect(shouldShowTrafficBadge([60000, 10, 0], acPos, true)).toBe(true);
+    expect(shouldShowTrafficBadge([50, 2, -20], acPos, true)).toBe(true);
+  });
+
+  it("computes 3D glide-footprint ring elevation above local terrain across sea-level and Sierra passes", () => {
+    // Sea-level Bay cruise at 3,500 ft over 4 ft terrain -> floats 280 ft above ground
+    expect(computeGlideRingElevFt(4, 3500)).toBeCloseTo(284, 3);
+    // Cross-country KSFO (13 ft origin) arriving over 7,000 ft Sierra crest at 10,500 ft -> floats at 7,280 ft, NOT buried underground!
+    expect(computeGlideRingElevFt(7000, 10500)).toBeCloseTo(7280, 3);
+    // Lake Tahoe water ditching at 7,600 ft over 6,225 ft lake -> floats at 6,505 ft
+    expect(computeGlideRingElevFt(6225, 7600)).toBeCloseTo(6505, 3);
+    // Low final at 6,350 ft over 6,268 ft KTVL -> clamped at localGround + 65 ft (6,333 ft)
+    expect(computeGlideRingElevFt(6268, 6350)).toBeCloseTo(6333, 3);
   });
 });

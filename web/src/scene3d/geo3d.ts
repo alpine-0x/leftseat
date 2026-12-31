@@ -5,6 +5,7 @@
 
 import type {
   AirportData,
+  CameraMode,
   TerrainPatchData,
   VerticalObstacleData,
 } from "../types/telemetry";
@@ -268,14 +269,17 @@ export function groupObstaclesByKind(
 
 /**
  * Decide whether to render an airport ICAO screen-space badge based on horizontal distance
- * from the aircraft. Keeps nearby fields and approaching destination/diversion airports
+ * from the aircraft. Keeps nearby fields and active departure/destination/diversion airports
  * labeled while culling far-away non-active airports so mountain horizons stay unobstructed.
+ * In `orbit` mode, expands culling radii so theater-wide Bay/Sierra panoramas show regional labels.
  */
 export function shouldShowAirportBadge(
   airportPos: [number, number, number],
   aircraftPos: [number, number, number],
   isDestination: boolean,
   isDiversion: boolean,
+  isDeparture: boolean = false,
+  cameraMode: CameraMode = "chase",
   nearbyRadiusM: number = 14000,
   activeRadiusM: number = 45000
 ): boolean {
@@ -283,8 +287,42 @@ export function shouldShowAirportBadge(
     airportPos[0] - aircraftPos[0],
     airportPos[2] - aircraftPos[2]
   );
-  if (isDiversion || isDestination) {
-    return horizDistM <= activeRadiusM;
+  const effectiveNearbyM = cameraMode === "orbit" ? nearbyRadiusM * 2.25 : nearbyRadiusM;
+  const effectiveActiveM = cameraMode === "orbit" ? activeRadiusM * 2.0 : activeRadiusM;
+  if (isDiversion || isDestination || isDeparture) {
+    return horizDistM <= effectiveActiveM;
   }
-  return horizDistM <= nearbyRadiusM;
+  return horizDistM <= effectiveNearbyM;
+}
+
+/**
+ * Decide whether to render an ADS-B traffic callsign `<Html>` badge.
+ * Runway intruders are always labeled; normal airborne traffic is culled beyond `maxRadiusM`
+ * so distant traffic across the 400 km theater does not clutter the horizon.
+ */
+export function shouldShowTrafficBadge(
+  targetPos: [number, number, number],
+  aircraftPos: [number, number, number],
+  isIntruder: boolean,
+  maxRadiusM: number = 25000
+): boolean {
+  if (isIntruder) return true;
+  const horizDistM = Math.hypot(
+    targetPos[0] - aircraftPos[0],
+    targetPos[2] - aircraftPos[2]
+  );
+  return horizDistM <= maxRadiusM;
+}
+
+/**
+ * Compute elevation (ft MSL) for rendering the 3D reachable glide-footprint ring cleanly
+ * above the aircraft's local terrain (works from sea-level KPAO to 10,500 ft Sierra passes
+ * without burying the ring underground on cross-country mountain arrivals).
+ */
+export function computeGlideRingElevFt(
+  localGroundElevFt: number,
+  aircraftAltMslFt: number
+): number {
+  const minRingFt = localGroundElevFt + 65;
+  return Math.max(minRingFt, Math.min(localGroundElevFt + 280, aircraftAltMslFt - 120));
 }
