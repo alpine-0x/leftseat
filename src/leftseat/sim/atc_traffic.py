@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from leftseat.core.airport import Airport, AirportNode, NodeType
+from leftseat.core.airport import Airport, AirportNode
 from leftseat.core.bus import AdsbTarget
 from leftseat.core.geo import (
     FT_PER_M,
@@ -74,6 +74,9 @@ class TrafficAircraft:
     depart_runway_id: str = ""
     yield_to_others: bool = True
     current_taxiway_name: str = ""
+    _cached_adsb: AdsbTarget | None = None
+    _cached_rwy: object | None = None
+    _cached_rwy_id: str = ""
 
     def __post_init__(self) -> None:
         if self.mode == "PATTERN" and self.airport is not None and self.runway_end_id:
@@ -400,7 +403,7 @@ class TrafficAircraft:
                 for other in other_aircraft:
                     if other is self or not other.active or not other.on_ground:
                         continue
-                    ot = other.to_adsb_target()
+                    ot = other.cached_adsb_target()
                     d_o = distance_m(self.lat_deg, self.lon_deg, ot.lat_deg, ot.lon_deg)
                     if d_o < 22.0:
                         brg_o = bearing_deg(self.lat_deg, self.lon_deg, ot.lat_deg, ot.lon_deg)
@@ -460,6 +463,7 @@ class TrafficAircraft:
         """Advance traffic kinematics by `dt` and optionally emit a CTAF self-announce packet."""
         if not self.active:
             return None
+        self._cached_adsb = None
 
         if self.mode == "ENROUTE":
             self._step_enroute(dt, player_pos=player_pos)
@@ -611,9 +615,15 @@ class TrafficAircraft:
         _ = prev_stage
         return radio_out
 
+    def cached_adsb_target(self) -> AdsbTarget:
+        """Return the cached `AdsbTarget` for the current tick (computing once if invalidated)."""
+        if self._cached_adsb is None:
+            self._cached_adsb = self.to_adsb_target()
+        return self._cached_adsb
+
     def to_adsb_target(self) -> AdsbTarget:
         if self.mode in ("ENROUTE", "GROUND_TAXI") or self.airport is None:
-            return AdsbTarget(
+            tgt = AdsbTarget(
                 icao_hex=self.icao_hex,
                 callsign=self.callsign,
                 lat_deg=self.lat_deg,
@@ -624,7 +634,14 @@ class TrafficAircraft:
                 vertical_rate_fpm=self.vs_fpm,
                 on_ground=self.on_ground,
             )
-        rwy, _, _ = self.airport.get_runway_by_end(self.runway_end_id)
+            self._cached_adsb = tgt
+            return tgt
+        if self._cached_rwy is None or self._cached_rwy_id != self.runway_end_id:
+            rwy, _, _ = self.airport.get_runway_by_end(self.runway_end_id)
+            self._cached_rwy = rwy
+            self._cached_rwy_id = self.runway_end_id
+        else:
+            rwy = self._cached_rwy
         e, n = rwy.enu_from_local(
             self.runway_end_id,
             self.along_m,
@@ -633,7 +650,7 @@ class TrafficAircraft:
             self.airport.ref_lon_deg,
         )
         lat, lon = self.airport.enu_to_latlon(e, n)
-        return AdsbTarget(
+        tgt = AdsbTarget(
             icao_hex=self.icao_hex,
             callsign=self.callsign,
             lat_deg=lat,
@@ -644,6 +661,8 @@ class TrafficAircraft:
             vertical_rate_fpm=self.vs_fpm,
             on_ground=self.on_ground,
         )
+        self._cached_adsb = tgt
+        return tgt
 
 
 @dataclass(slots=True)
@@ -717,7 +736,7 @@ class TrafficManager:
         return occ
 
     def current_adsb_targets(self) -> tuple[AdsbTarget, ...]:
-        return tuple(ac.to_adsb_target() for ac in self.aircraft if ac.active)
+        return tuple(ac.cached_adsb_target() for ac in self.aircraft if ac.active)
 
     def runway_occupancy(self, airport: Airport, runway_end_id: str) -> RunwayOccupancySnapshot:
         """Inspect kinematic traffic relative to `(airport, runway_end_id)`."""
@@ -849,6 +868,7 @@ class AtcEngine:
         self._active_ground_hold_freq: float = 0.0
         self._ground_hold_clear_since: float | None = None
         self._pending_direct_rx: list[RadioMessage] = []
+        self._last_tracon_step_t: float = -10.0
 
     def _compute_terminal_mva_ft(
         self,
@@ -1130,6 +1150,7 @@ class AtcEngine:
         # 4. Proactive Tower runway-incursion GO-AROUND if player is on short final & runway occupied
         if (
             not truth.weight_on_wheels
+            and truth.alt_agl_ft <= 700.0
             and self.traffic.aircraft
             and (sim_time_s - self._last_go_around_t) > 15.0
         ):
@@ -1177,12 +1198,14 @@ class AtcEngine:
         if not truth.weight_on_wheels and self.active_taxi_clearances:
             self.active_taxi_clearances.clear()
 
-        # 5. Phase 11: Multi-Sector TRACON / Center Supervision, Handoffs, Radar Vectors & Traffic Point-Outs
+        # 5. Phase 11: Multi-Sector TRACON / Center Supervision (decimated to 4 Hz for >= 150x RT speed)
         if (
             self.flight_following_active
             and (not truth.weight_on_wheels)
             and avionics_powered
+            and (sim_time_s - self._last_tracon_step_t) >= 0.25
         ):
+            self._last_tracon_step_t = sim_time_s
             self._step_tracon_supervision(sim_time_s, truth, com_freq_mhz, adsb_targets, emitted)
 
         # Filter outgoing radio messages to player's tuned COM1 frequency

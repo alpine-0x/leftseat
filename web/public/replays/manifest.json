@@ -1,6 +1,6 @@
 {
   "format_version": "3.0",
-  "generated_at_utc": "2026-12-31T17:11:23Z",
+  "generated_at_utc": "2026-12-31T17:40:54Z",
   "replays": [
     {
       "id": "nominal_kpao_khaf_xc",
@@ -393,14 +393,14 @@
       "description": "Full multi-sector NorCal TRACON radar flight from Concord (KCCR) to San Jose (KSJC): receives discrete Mode C squawk, executes live sector handoff from NCT East Bay (125.35) to NCT South Bay (120.10), flies MVA-safe downwind/base/30\u00b0 final radar vectors onto KSJC ILS Runway 30L, and transfers to KSJC Tower (124.00) for touchdown and ramp parking.",
       "category": "TRACON & Traffic",
       "file": "tracon_multi_sector_vectors_ksjc_ils.flightreplay.json.gz",
-      "size_bytes": 1292544,
-      "duration_s": 2327.83,
-      "frame_count": 2334,
+      "size_bytes": 1295957,
+      "duration_s": 2325.07,
+      "frame_count": 2332,
       "departure_icao": "KCCR",
       "destination_icao": "KSJC",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.3
+      "checkride_score": 99.4
     },
     {
       "id": "far91113_enroute_cpa_collision_avoidance",
@@ -409,8 +409,8 @@
       "description": "Central Valley cruise from Livermore (KLVK) to Modesto (KMOD) encountering two non-cooperative ADS-B intruders: a head-on reciprocal target (\u00a791.113(e)) followed by a converging aircraft from the right (\u00a791.113(d)). LeftSeat computes 3D CPA purely from ADS-B vectors, executes right-hand evasive offsets with >= 0.45 nm separation, re-intercepts the airway, and lands cleanly at KMOD 28R.",
       "category": "TRACON & Traffic",
       "file": "far91113_enroute_cpa_collision_avoidance.flightreplay.json.gz",
-      "size_bytes": 1018196,
-      "duration_s": 1470.28,
+      "size_bytes": 1008863,
+      "duration_s": 1482.37,
       "frame_count": 1786,
       "departure_icao": "KLVK",
       "destination_icao": "KMOD",

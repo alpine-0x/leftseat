@@ -13,8 +13,6 @@ from leftseat.core.airport import Airport, AirportNode
 from leftseat.core.bus import AdsbTarget
 from leftseat.core.geo import (
     KT_TO_MPS,
-    bearing_deg,
-    distance_m,
     heading_diff_deg,
     heading_to_unit_en,
     latlon_to_enu_m,
@@ -207,12 +205,17 @@ class Far91113TrafficSupervisor:
         ref_track = nominal_track_deg if nominal_track_deg is not None else own_track
 
         assessments: list[TrafficCpaAssessment] = []
+        own_lat = est.lat_deg
+        own_lon = est.lon_deg
         for tgt in adsb_targets:
             if tgt.on_ground:
                 continue
+            # Fast bounding-box reject (> ~9.5 nm) before full 3D ENU CPA math
+            if abs(tgt.lat_deg - own_lat) > 0.16 or abs(tgt.lon_deg - own_lon) > 0.20:
+                continue
             a = compute_traffic_cpa(
-                est.lat_deg,
-                est.lon_deg,
+                own_lat,
+                own_lon,
                 est.alt_msl_ft,
                 est.groundspeed_kt,
                 own_track,
@@ -235,13 +238,13 @@ class Far91113TrafficSupervisor:
                 avoid_alt_offset_ft=0.0,
             )
 
-        # Pick most critical threat for display & trigger evaluation
-        worst = min(
-            assessments,
-            key=lambda a: (-_THREAT_RANK[a.threat_level], a.d_h_cpa_nm, a.range_nm),
+        # Order assessments strictly by urgency (RA > TA > PROXIMITY > NONE, earliest CPA, tightest CPA)
+        assessments.sort(
+            key=lambda a: (-_THREAT_RANK[a.threat_level], a.t_cpa_s, a.d_h_cpa_nm, a.range_nm)
         )
+        worst = assessments[0]
 
-        # Check if an avoidance trigger fires on any threat (or escalates to a closer threat)
+        # Check if an avoidance trigger fires on the highest-priority threat
         trigger_cand: tuple[TrafficCpaAssessment, float, float, str] | None = None
         for a in assessments:
             # Skip non-closing far traffic unless already inside RA bubble
@@ -289,13 +292,18 @@ class Far91113TrafficSupervisor:
                 self._avoid_alt_offset_ft = alt_off
                 self._clear_since_s = None
         else:
-            # Track the latched threat (or switch if a brand-new closer RA appears)
+            # Track the latched threat (or switch if a brand-new closer / higher-urgency RA appears)
             tracked = next((a for a in assessments if a.icao_hex == self._threat_icao), None)
             if (
                 trigger_cand is not None
                 and trigger_cand[0].icao_hex != self._threat_icao
                 and trigger_cand[0].threat_level == "RA"
-                and (tracked is None or trigger_cand[0].range_nm < tracked.range_nm)
+                and (
+                    tracked is None
+                    or _THREAT_RANK[trigger_cand[0].threat_level] > _THREAT_RANK[tracked.threat_level]
+                    or trigger_cand[0].t_cpa_s + 3.0 < tracked.t_cpa_s
+                    or trigger_cand[0].range_nm < tracked.range_nm
+                )
             ):
                 a, offset_deg, alt_off, geom = trigger_cand
                 self._threat_icao = a.icao_hex
@@ -306,7 +314,8 @@ class Far91113TrafficSupervisor:
                 self._clear_since_s = None
                 tracked = a
 
-            # Evaluate post-CPA divergence hysteresis (3.0 s) before resuming own navigation
+            # Evaluate post-CPA divergence hysteresis (3.0 s) before resuming own navigation.
+            # NEVER clear an active closing threat simply because range_nm >= 1.35 nm!
             is_clear = False
             if tracked is None:
                 is_clear = True
@@ -315,12 +324,15 @@ class Far91113TrafficSupervisor:
                 is_clear = (
                     (abs(tracked.rel_bearing_deg) > 105.0 and tracked.range_nm >= 0.35)
                     or (tracked.range_rate_mps > 0.5 and tracked.range_nm >= 0.85)
-                    or tracked.vert_sep_ft >= 600.0
+                    or tracked.vert_sep_ft >= 650.0
                 )
             else:
                 is_clear = (
                     (tracked.range_rate_mps > 0.5 and (tracked.range_nm >= 0.75 or tracked.vert_sep_ft >= 600.0))
-                    or tracked.range_nm >= 1.35
+                    or (abs(tracked.rel_bearing_deg) > 100.0 and tracked.range_nm >= 0.65)
+                    or tracked.vert_sep_ft >= 650.0
+                    or (tracked.range_rate_mps >= -1.0 and tracked.range_nm >= 1.60)
+                    or tracked.range_nm >= 4.8
                 )
 
             if is_clear:

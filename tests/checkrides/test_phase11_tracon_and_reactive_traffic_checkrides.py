@@ -436,3 +436,114 @@ def test_phase11_checkride5_high_sierra_zoa_center_to_reno_approach_krno_class_c
         m.intent == RadioIntent.CONTACT_FREQUENCY and m.handoff_freq_mhz is not None and abs(m.handoff_freq_mhz - 118.70) <= 0.025
         for m in atc.transcript
     ), "Expected Reno Approach -> KRNO Tower (118.70) handoff"
+
+
+def test_phase11_checkride6_unable_vector_sierra_ridge_and_non_ils_vector_release() -> None:
+    """Verify TAWS corridor UNABLE_VECTOR rejection over rising Sierra ridge & non-ILS towered vector release."""
+    # Part A: Rising Sierra ridge 3 nm ahead over Lake Tahoe -> UNABLE_VECTOR + safe MVA re-vector
+    world_sierra = WorldModel.norcal(primary_icao="KTVL", seed=1106)
+    ktvl = world_sierra.airports["KTVL"]
+    krno = world_sierra.airports["KRNO"]
+    atc_s = AtcEngine(
+        world=world_sierra,
+        traffic=TrafficManager(),
+        player_callsign="N172LS",
+        destination_icao="KRNO",
+        destination_runway_id="17R",
+    )
+    sim_s = C172PSimulation(world=world_sierra, atc=atc_s, seed=1106)
+    pilot_s = GateToGatePilot(
+        airport=ktvl,
+        destination_airport=krno,
+        runway_end_id="18",
+        destination_runway_id="17R",
+        cruise_alt_msl_ft=9500.0,
+        terrain=world_sierra.terrain,
+        obstacles=world_sierra.obstacles,
+        airspace=world_sierra.airspace,
+        procedures=world_sierra.procedures,
+        airports_catalog=world_sierra.airports,
+        use_atc=True,
+        start_airborne=True,
+    )
+    sim_s.reset_airborne(
+        lat_deg=39.00,
+        lon_deg=-119.95,
+        alt_msl_ft=9500.0,
+        ias_kt=88.0,
+        heading_true_deg=90.0,
+        throttle=0.82,
+        seed=1106,
+    )
+    for k in range(240):
+        if k == 60:
+            atc_s.issue_custom_vector(
+                sim_s.truth.sim_time_s,
+                sim_s.truth,
+                heading_delta_deg=0.0,
+                duration_s=30.0,
+                freq_mhz=sim_s.actuators.com_freq_mhz,
+                altitude_msl_ft=7200.0,
+            )
+        act, done = pilot_s.step(sim_s.sensors, sim_s.pilot_dt)
+        sim_s.step_pilot_cycle(act, pilot_phase=pilot_s.bb.phase)
+        if done:
+            break
+    assert any(m.intent == RadioIntent.UNABLE_VECTOR for m in atc_s.transcript), "Expected UNABLE_VECTOR for ridge ahead"
+    assert (pilot_s.radio.state.vector_alt_msl_ft or 0.0) >= 8500.0
+    assert sim_s.truth.alt_msl_ft >= 8800.0
+
+    # Part B: Non-ILS towered airport (KPAO 31) with radar_vectors_arrival=True releases vectors & lands cleanly
+    world_bay = WorldModel.norcal(primary_icao="KRHV", seed=1107)
+    krhv = world_bay.airports["KRHV"]
+    kpao = world_bay.airports["KPAO"]
+    atc_b = AtcEngine(
+        world=world_bay,
+        traffic=TrafficManager(),
+        player_callsign="N172LS",
+        radar_vectors_arrival=True,
+        destination_icao="KPAO",
+        destination_runway_id="31",
+    )
+    sim_b = C172PSimulation(world=world_bay, atc=atc_b, seed=1107)
+    pilot_b = GateToGatePilot(
+        airport=krhv,
+        destination_airport=kpao,
+        runway_end_id="31R",
+        destination_runway_id="31",
+        cruise_alt_msl_ft=3500.0,
+        terrain=world_bay.terrain,
+        obstacles=world_bay.obstacles,
+        airspace=world_bay.airspace,
+        procedures=world_bay.procedures,
+        airports_catalog=world_bay.airports,
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1200.0,
+    )
+    sim_b.reset_airborne(
+        lat_deg=37.33,
+        lon_deg=-121.82,
+        alt_msl_ft=3500.0,
+        ias_kt=92.0,
+        heading_true_deg=305.0,
+        throttle=0.72,
+        seed=1107,
+    )
+    ex_b = CheckrideExaminer(
+        airport=krhv,
+        target_runway_id="31R",
+        destination_airport=kpao,
+        destination_runway_id="31",
+        require_gate_to_gate=False,
+        terrain=world_bay.terrain,
+        obstacles=world_bay.obstacles,
+        airspace=world_bay.airspace,
+        atc=atc_b,
+    )
+    done_b, events_b = _run_flight(sim_b, pilot_b, ex_b, max_sim_s=1200.0)
+    rep_b = ex_b.finalize()
+    assert done_b, f"Non-ILS vectored flight did not finish: phase={pilot_b.bb.phase}, events={events_b[-10:]}"
+    assert rep_b.passed, rep_b.summary()
+    assert rep_b.metrics.landed_on_runway is True
+    assert any(m.intent == RadioIntent.CLEARED_APPROACH for m in atc_b.transcript)

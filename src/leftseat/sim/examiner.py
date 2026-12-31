@@ -698,12 +698,20 @@ class CheckrideExaminer:
 
             # Check airborne NMAC (< 500 ft horiz & < 200 ft vert) and ground wingtip collision (< 15 m)
             if self.atc.traffic.aircraft:
+                own_wow = truth.weight_on_wheels
+                own_lat = truth.lat_deg
+                own_lon = truth.lon_deg
+                own_alt = truth.alt_msl_ft
                 for ac in self.atc.traffic.aircraft:
                     if not ac.active:
                         continue
-                    tgt = ac.to_adsb_target()
-                    d_horiz_m = distance_m(truth.lat_deg, truth.lon_deg, tgt.lat_deg, tgt.lon_deg)
-                    if truth.weight_on_wheels and tgt.on_ground:
+                    if own_wow != ac.on_ground:
+                        continue
+                    tgt = ac.cached_adsb_target()
+                    if own_wow:
+                        if abs(own_lat - tgt.lat_deg) > 0.05 or abs(own_lon - tgt.lon_deg) > 0.06:
+                            continue
+                        d_horiz_m = distance_m(own_lat, own_lon, tgt.lat_deg, tgt.lon_deg)
                         if d_horiz_m < m.min_ground_traffic_sep_m:
                             m.min_ground_traffic_sep_m = d_horiz_m
                         if d_horiz_m < 15.0 and t > 0.5:
@@ -715,10 +723,13 @@ class CheckrideExaminer:
                                 d_horiz_m,
                                 15.0,
                             )
-                    elif (not truth.weight_on_wheels) and (not tgt.on_ground):
+                    else:
+                        d_vert_ft = abs(own_alt - tgt.alt_msl_ft)
+                        if d_vert_ft > 1000.0:
+                            continue
+                        d_horiz_m = distance_m(own_lat, own_lon, tgt.lat_deg, tgt.lon_deg)
                         d_horiz_nm = d_horiz_m / M_PER_NM
-                        d_vert_ft = abs(truth.alt_msl_ft - tgt.alt_msl_ft)
-                        if d_vert_ft <= 1000.0 and d_horiz_nm < m.min_airborne_traffic_sep_nm:
+                        if d_horiz_nm < m.min_airborne_traffic_sep_nm:
                             m.min_airborne_traffic_sep_nm = d_horiz_nm
                         if d_horiz_m < (500.0 * M_PER_FT) and d_vert_ft < 200.0 and t > 1.0:
                             self._add_violation(
@@ -729,6 +740,47 @@ class CheckrideExaminer:
                                 d_horiz_m * FT_PER_M,
                                 500.0,
                             )
+
+            # Audit HOLD_SHORT_BUST: crossing an active intermediate hold-short node or runway hold-short directive
+            if truth.weight_on_wheels and truth.groundspeed_kt >= 2.0:
+                hs_node_id = self.atc._active_ground_hold_short_node
+                hs_icao = self.atc._active_ground_hold_airport
+                if hs_node_id and hs_icao:
+                    hs_ap = self.atc.world.airports.get(hs_icao)
+                    if hs_ap is not None and hs_node_id in hs_ap.nodes:
+                        hs_node = hs_ap.nodes[hs_node_id]
+                        d_hs = distance_m(truth.lat_deg, truth.lon_deg, hs_node.lat_deg, hs_node.lon_deg)
+                        if d_hs < 6.5:
+                            self._add_violation(
+                                "HOLD_SHORT_BUST",
+                                "FAIL",
+                                t,
+                                f"Crossed active ground hold-short point '{hs_node_id}' at {hs_icao} without CONTINUE_TAXI clearance",
+                                d_hs,
+                                6.5,
+                            )
+                if (
+                    self.atc._holding_short_airport
+                    and not m.took_off
+                    and self.atc._holding_short_airport == self.airport.icao
+                ):
+                    dep_rwy, _, _ = self.airport.get_runway_by_end(self.atc._holding_short_rwy or self.target_runway_id)
+                    dep_al, dep_cr = dep_rwy.local_frame(
+                        self.atc._holding_short_rwy or self.target_runway_id,
+                        truth.lat_deg,
+                        truth.lon_deg,
+                        self.airport.ref_lat_deg,
+                        self.airport.ref_lon_deg,
+                    )
+                    if -20.0 <= dep_al <= (dep_rwy.length_m + 20.0) and abs(dep_cr) <= (dep_rwy.width_m * 0.5 + 2.0):
+                        self._add_violation(
+                            "HOLD_SHORT_BUST",
+                            "FAIL",
+                            t,
+                            f"Entered Runway {self.atc._holding_short_rwy} at {self.airport.icao} while Tower HOLD_SHORT active",
+                            abs(dep_cr),
+                            dep_rwy.width_m * 0.5 + 2.0,
+                        )
 
         # 4. Destination runway local coordinates (fast precomputed projection)
         ac_e, ac_n = self.dest_airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)

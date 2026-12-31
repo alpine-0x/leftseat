@@ -860,6 +860,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._level_unaccel_s = 0.0
         self._last_taws_t = -1000.0
         self._cached_terr_ahead_ft = -9999.0
+        self._last_vec_taws_t = -1000.0
+        self._cached_vec_terr_ft = -9999.0
         self._requested_airspace_icaos: set[str] = set()
         self._rerouted_bravo_icaos: set[str] = set()
         self._last_airspace_check_t = -10.0
@@ -1177,6 +1179,155 @@ class CrossCountryEnrouteNode(BTNode):
             bb.actuators.flaps_detent_deg = 0
         bb.actuators.landing_light = False
 
+        # Phase 11: 60 Hz Zero-Cheat FAR 91.113 Airborne Traffic Avoidance & TRACON Radar Vector Tracking
+        # Evaluated BEFORE CLIMB/CRUISE/DESCENT so `self.tecs.step()` runs strictly ONCE per 60 Hz tick!
+        leg_bearing_true = bearing_deg(ac_lat, ac_lon, wp.lat_deg, wp.lon_deg) if dist_to_wp_m > 50.0 else est.heading_true_deg
+        vec_active = bool(
+            self.use_atc
+            and self.radio is not None
+            and self.radio.state.radar_vector_active
+            and self.radio.state.vector_heading_mag_deg is not None
+        )
+        vec_hdg_true = (
+            wrap_360(self.radio.state.vector_heading_mag_deg + self.estimator.airport.mag_variation_deg)
+            if (vec_active and self.radio is not None and self.radio.state.vector_heading_mag_deg is not None)
+            else None
+        )
+        avoid_cmd = self._traffic_supervisor.step(
+            est=est,
+            adsb_targets=bb.sensors.adsb_targets,
+            nominal_track_deg=vec_hdg_true if vec_hdg_true is not None else leg_bearing_true,
+            min_agl_ft=450.0,
+        )
+        bb.traffic_alert_level = avoid_cmd.alert_level
+        bb.traffic_threat_callsign = avoid_cmd.threat_callsign
+        bb.traffic_cpa_nm = avoid_cmd.cpa_nm
+        bb.traffic_cpa_time_s = avoid_cmd.cpa_time_s
+        bb.traffic_avoidance_active = avoid_cmd.active
+
+        if avoid_cmd.active and avoid_cmd.avoid_heading_true_deg is not None:
+            bb.phase = "TrafficAvoidance"
+            bb.active_checklist = f"FAR91113_{avoid_cmd.geometry}"
+            if not self._avoid_was_active or avoid_cmd.threat_callsign != self._avoid_logged_callsign:
+                self._avoid_was_active = True
+                self._avoid_logged_callsign = avoid_cmd.threat_callsign
+                bb.log_event(f"FAR91113_AVOID_{avoid_cmd.geometry}_{avoid_cmd.threat_callsign}")
+            avoid_alt = cruise_alt + avoid_cmd.avoid_alt_offset_ft
+            avoid_alt = min(avoid_alt, airspace_alt_cap_ft)
+            if self.terrain is not None:
+                avoid_alt = max(avoid_alt, self.terrain.elevation_ft(ac_lat, ac_lon) + 700.0)
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=self.plan.cruise_ias_kt,
+                target_alt_ft=avoid_alt,
+                min_vs_fpm=-500.0,
+                max_vs_fpm=650.0,
+                min_pitch_deg=-5.0,
+                max_pitch_deg=10.0,
+            )
+            self.lateral.track_heading(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_heading_true_deg=avoid_cmd.avoid_heading_true_deg,
+                max_bank_deg=25.0,
+            )
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+        elif self._avoid_was_active:
+            self._avoid_was_active = False
+            self._avoid_logged_callsign = ""
+            # Re-anchor active L1 leg from current position so re-intercept is crisp and smooth
+            self._leg_start_lat = ac_lat
+            self._leg_start_lon = ac_lon
+            self._cruise_stable_s = 0.0
+            bb.log_event("FAR91113_TRAFFIC_CLEAR_RESUMING_COURSE")
+            if self._stage == "CRUISE":
+                bb.phase = (
+                    "CruiseNavigation"
+                    if abs(est.alt_msl_ft - self.plan.cruise_alt_msl_ft) < 55.0
+                    else "Climb"
+                )
+
+        if vec_active and vec_hdg_true is not None and self.radio is not None:
+            bb.phase = "RadarVectors"
+            bb.active_checklist = "TerminalRadarVectors"
+            if not self._vector_logged:
+                self._vector_logged = True
+                bb.log_event(f"TRACON_RADAR_VECTORS_HDG_{int(round(self.radio.state.vector_heading_mag_deg or 0)):03d}")
+            vec_alt = (
+                self.radio.state.vector_alt_msl_ft
+                if self.radio.state.vector_alt_msl_ft is not None
+                else cruise_alt
+            )
+            # Zero-cheat TAWS terrain-corridor floor guard along assigned vector heading (2 Hz refresh)
+            if self.terrain is not None and dist_to_dest_m > 3.5 * M_PER_NM:
+                if (bb.sensors.sim_time_s - self._last_vec_taws_t) >= 0.5:
+                    self._last_vec_taws_t = bb.sensors.sim_time_s
+                    ue_v, un_v = heading_to_unit_en(vec_hdg_true)
+                    look_v_lat, look_v_lon = enu_to_latlon(3.0 * M_PER_NM * ue_v, 3.0 * M_PER_NM * un_v, ac_lat, ac_lon)
+                    self._cached_vec_terr_ft = self.terrain.max_elevation_along_segment_ft(
+                        ac_lat, ac_lon, look_v_lat, look_v_lon, samples=10, corridor_half_width_deg=0.012
+                    )
+                taws_floor = self._cached_vec_terr_ft + 650.0
+                if vec_alt < taws_floor:
+                    vec_alt = taws_floor
+            dest_mix = 1.0 if dest.elevation_ft < 3000.0 else max(0.72, bb.takeoff_mixture)
+            bb.actuators.mixture = min(dest_mix, bb.actuators.mixture + 0.08 * bb.dt)
+            bb.actuators.carb_heat = vec_alt < est.alt_msl_ft - 150.0
+            vec_ias = 82.0 if dist_to_dest_m <= 24000.0 else self.plan.cruise_ias_kt
+            self.tecs.step(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_ias_kt=vec_ias,
+                target_alt_ft=vec_alt,
+                min_vs_fpm=-700.0,
+                max_vs_fpm=650.0,
+                min_pitch_deg=-6.5,
+                max_pitch_deg=9.5,
+            )
+            self.lateral.track_heading(
+                est=est,
+                actuators=bb.actuators,
+                dt=bb.dt,
+                target_heading_true_deg=vec_hdg_true,
+                max_bank_deg=22.0,
+            )
+            # Check ILS / Final Approach capture gate once TRACON issues CLEARED_ILS / CLEARED_APPROACH
+            if self.radio.state.vector_cleared_approach:
+                dst_rwy_obj, dst_thr_v, _ = dest.get_runway_by_end(self.plan.destination_runway_id)
+                al_v, cr_v = dst_rwy_obj.local_frame(
+                    self.plan.destination_runway_id, ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg
+                )
+                loc_close = (est.ils_valid and abs(est.ils_loc_dots) <= 2.1) or (abs(cr_v) <= 2200.0 and al_v <= -4000.0)
+                if dst_thr_v.ils is not None:
+                    if loc_close:
+                        self.radio.state.radar_vector_active = False
+                        self.radio.state.vector_cleared_approach = False
+                        self.estimator.set_reference_airport(dest)
+                        bb.ils_approach_active = True
+                        bb.actuators.carb_heat = False
+                        bb.log_event(f"TRACON_VECTOR_CAPTURED_ILS_{dest.icao}_{self.plan.destination_runway_id}")
+                        self.reset()
+                        self.last_status = Status.SUCCESS
+                        return Status.SUCCESS
+                elif loc_close or dist_to_dest_m <= 16500.0:
+                    # Non-ILS runway cleared for visual/RNAV approach: release vectors & resume approach/pattern
+                    self.radio.state.radar_vector_active = False
+                    self.radio.state.vector_cleared_approach = False
+                    self._leg_start_lat = ac_lat
+                    self._leg_start_lon = ac_lon
+                    self._wp_idx = len(self._waypoints) - 1
+                    bb.actuators.carb_heat = False
+                    bb.log_event(f"TRACON_VECTOR_RELEASED_APPROACH_{dest.icao}_{self.plan.destination_runway_id}")
+            self.last_status = Status.RUNNING
+            return Status.RUNNING
+        else:
+            self._vector_logged = False
+
         if self._stage == "CLIMB":
             bb.actuators.carb_heat = False
             bb.actuators.mixture = bb.takeoff_mixture
@@ -1343,132 +1494,6 @@ class CrossCountryEnrouteNode(BTNode):
                 max_pitch_deg=9.0,
             )
 
-        # Phase 11: 60 Hz Zero-Cheat FAR 91.113 Airborne Traffic Avoidance & TRACON Radar Vector Tracking
-        leg_bearing_true = bearing_deg(ac_lat, ac_lon, wp.lat_deg, wp.lon_deg) if dist_to_wp_m > 50.0 else est.heading_true_deg
-        vec_active = bool(
-            self.use_atc
-            and self.radio is not None
-            and self.radio.state.radar_vector_active
-            and self.radio.state.vector_heading_mag_deg is not None
-        )
-        vec_hdg_true = (
-            wrap_360(self.radio.state.vector_heading_mag_deg + self.estimator.airport.mag_variation_deg)
-            if (vec_active and self.radio is not None and self.radio.state.vector_heading_mag_deg is not None)
-            else None
-        )
-        avoid_cmd = self._traffic_supervisor.step(
-            est=est,
-            adsb_targets=bb.sensors.adsb_targets,
-            nominal_track_deg=vec_hdg_true if vec_hdg_true is not None else leg_bearing_true,
-            min_agl_ft=450.0,
-        )
-        bb.traffic_alert_level = avoid_cmd.alert_level
-        bb.traffic_threat_callsign = avoid_cmd.threat_callsign
-        bb.traffic_cpa_nm = avoid_cmd.cpa_nm
-        bb.traffic_cpa_time_s = avoid_cmd.cpa_time_s
-        bb.traffic_avoidance_active = avoid_cmd.active
-
-        if avoid_cmd.active and avoid_cmd.avoid_heading_true_deg is not None:
-            bb.phase = "TrafficAvoidance"
-            bb.active_checklist = f"FAR91113_{avoid_cmd.geometry}"
-            if not self._avoid_was_active or avoid_cmd.threat_callsign != self._avoid_logged_callsign:
-                self._avoid_was_active = True
-                self._avoid_logged_callsign = avoid_cmd.threat_callsign
-                bb.log_event(f"FAR91113_AVOID_{avoid_cmd.geometry}_{avoid_cmd.threat_callsign}")
-            avoid_alt = cruise_alt + avoid_cmd.avoid_alt_offset_ft
-            avoid_alt = min(avoid_alt, airspace_alt_cap_ft)
-            if self.terrain is not None:
-                avoid_alt = max(avoid_alt, self.terrain.elevation_ft(ac_lat, ac_lon) + 700.0)
-            self.tecs.step(
-                est=est,
-                actuators=bb.actuators,
-                dt=bb.dt,
-                target_ias_kt=self.plan.cruise_ias_kt,
-                target_alt_ft=avoid_alt,
-                min_vs_fpm=-500.0,
-                max_vs_fpm=650.0,
-                min_pitch_deg=-5.0,
-                max_pitch_deg=10.0,
-            )
-            self.lateral.track_heading(
-                est=est,
-                actuators=bb.actuators,
-                dt=bb.dt,
-                target_heading_true_deg=avoid_cmd.avoid_heading_true_deg,
-                max_bank_deg=25.0,
-            )
-            self.last_status = Status.RUNNING
-            return Status.RUNNING
-        elif self._avoid_was_active:
-            self._avoid_was_active = False
-            self._avoid_logged_callsign = ""
-            # Re-anchor active L1 leg from current position so re-intercept is crisp and smooth
-            self._leg_start_lat = ac_lat
-            self._leg_start_lon = ac_lon
-            bb.log_event("FAR91113_TRAFFIC_CLEAR_RESUMING_COURSE")
-            if self._stage == "CRUISE":
-                bb.phase = "CruiseNavigation"
-
-        if vec_active and vec_hdg_true is not None and self.radio is not None:
-            bb.phase = "RadarVectors"
-            bb.active_checklist = "TerminalRadarVectors"
-            if not self._vector_logged:
-                self._vector_logged = True
-                bb.log_event(f"TRACON_RADAR_VECTORS_HDG_{int(round(self.radio.state.vector_heading_mag_deg or 0)):03d}")
-            vec_alt = (
-                self.radio.state.vector_alt_msl_ft
-                if self.radio.state.vector_alt_msl_ft is not None
-                else cruise_alt
-            )
-            # Zero-cheat TAWS terrain floor guard on ATC radar vector altitude
-            if self.terrain is not None:
-                taws_floor = self.terrain.elevation_ft(ac_lat, ac_lon) + 650.0
-                if vec_alt < taws_floor:
-                    vec_alt = taws_floor
-            dest_mix = 1.0 if dest.elevation_ft < 3000.0 else max(0.72, bb.takeoff_mixture)
-            bb.actuators.mixture = min(dest_mix, bb.actuators.mixture + 0.08 * bb.dt)
-            bb.actuators.carb_heat = vec_alt < est.alt_msl_ft - 150.0
-            vec_ias = 82.0 if dist_to_dest_m <= 24000.0 else self.plan.cruise_ias_kt
-            self.tecs.step(
-                est=est,
-                actuators=bb.actuators,
-                dt=bb.dt,
-                target_ias_kt=vec_ias,
-                target_alt_ft=vec_alt,
-                min_vs_fpm=-700.0,
-                max_vs_fpm=650.0,
-                min_pitch_deg=-6.5,
-                max_pitch_deg=9.5,
-            )
-            self.lateral.track_heading(
-                est=est,
-                actuators=bb.actuators,
-                dt=bb.dt,
-                target_heading_true_deg=vec_hdg_true,
-                max_bank_deg=22.0,
-            )
-            # Check ILS / Final Approach capture gate once TRACON issues CLEARED_ILS / CLEARED_APPROACH
-            if self.radio.state.vector_cleared_approach:
-                dst_rwy_obj, dst_thr_v, _ = dest.get_runway_by_end(self.plan.destination_runway_id)
-                al_v, cr_v = dst_rwy_obj.local_frame(
-                    self.plan.destination_runway_id, ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg
-                )
-                loc_close = (est.ils_valid and abs(est.ils_loc_dots) <= 2.1) or (abs(cr_v) <= 2200.0 and al_v <= -4000.0)
-                if loc_close and dst_thr_v.ils is not None:
-                    self.radio.state.radar_vector_active = False
-                    self.radio.state.vector_cleared_approach = False
-                    self.estimator.set_reference_airport(dest)
-                    bb.ils_approach_active = True
-                    bb.actuators.carb_heat = False
-                    bb.log_event(f"TRACON_VECTOR_CAPTURED_ILS_{dest.icao}_{self.plan.destination_runway_id}")
-                    self.reset()
-                    self.last_status = Status.SUCCESS
-                    return Status.SUCCESS
-            self.last_status = Status.RUNNING
-            return Status.RUNNING
-        else:
-            self._vector_logged = False
-
         # Lateral L1 guidance along active leg in current estimator ENU frame
         e1, n1 = self.estimator.airport.latlon_to_enu(self._leg_start_lat, self._leg_start_lon)
         e2, n2 = self.estimator.airport.latlon_to_enu(wp.lat_deg, wp.lon_deg)
@@ -1519,6 +1544,8 @@ class CrossCountryEnrouteNode(BTNode):
         self._level_unaccel_s = 0.0
         self._last_taws_t = -1000.0
         self._cached_terr_ahead_ft = -9999.0
+        self._last_vec_taws_t = -1000.0
+        self._cached_vec_terr_ft = -9999.0
         self._requested_airspace_icaos.clear()
         self._rerouted_bravo_icaos.clear()
         self._last_airspace_check_t = -10.0
@@ -2217,9 +2244,20 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
                             blocked_taxiways=frozenset(self._blocked_taxiways),
                         )
                         if len(new_route) >= 2:
+                            full_route = new_route
+                            if distance_m(est.lat_deg, est.lon_deg, new_route[0].lat_deg, new_route[0].lon_deg) > 4.0:
+                                full_route = [
+                                    AirportNode(
+                                        id="_REROUTE_POS",
+                                        node_type=NodeType.TAXIWAY,
+                                        lat_deg=est.lat_deg,
+                                        lon_deg=est.lon_deg,
+                                    ),
+                                    *new_route,
+                                ]
                             self._taxi_ctrl = StanleyTaxiController(
                                 airport=self.airport,
-                                route=new_route,
+                                route=full_route,
                                 stop_before_m=0.0,
                                 straight_speed_kt=7.2,
                                 turn_speed_kt=2.8,
@@ -2250,9 +2288,20 @@ class RunwayExitAndTaxiToParkingNode(BTNode):
                             blocked_taxiways=frozenset(self._blocked_taxiways),
                         )
                         if len(new_route) >= 2:
+                            full_route = new_route
+                            if distance_m(est.lat_deg, est.lon_deg, new_route[0].lat_deg, new_route[0].lon_deg) > 4.0:
+                                full_route = [
+                                    AirportNode(
+                                        id="_REROUTE_POS",
+                                        node_type=NodeType.TAXIWAY,
+                                        lat_deg=est.lat_deg,
+                                        lon_deg=est.lon_deg,
+                                    ),
+                                    *new_route,
+                                ]
                             self._taxi_ctrl = StanleyTaxiController(
                                 airport=self.airport,
-                                route=new_route,
+                                route=full_route,
                                 stop_before_m=0.0,
                                 straight_speed_kt=7.2,
                                 turn_speed_kt=2.8,
@@ -3075,6 +3124,7 @@ class GateToGatePilot:
         self.initial_fuel_right_gal = float(initial_fuel_right_gal)
         self.enforce_wb_gate = bool(enforce_wb_gate)
         self._wb_preflight_checked = False
+        self._last_wb_sync_t = -10.0
         self._wb_report = self.weight_balance.evaluate(self.initial_fuel_left_gal, self.initial_fuel_right_gal)
 
         dep_rwy_id = runway_end_id or next(iter(airport.runways.values())).end_a.id
@@ -4332,7 +4382,30 @@ class GateToGatePilot:
                     and est.valid_position
                     and st.vector_alt_msl_ft is not None
                 ):
-                    taws_floor = self.terrain.elevation_ft(est.lat_deg, est.lon_deg) + 600.0
+                    d_dest = distance_m(
+                        est.lat_deg,
+                        est.lon_deg,
+                        self.destination_airport.ref_lat_deg,
+                        self.destination_airport.ref_lon_deg,
+                    )
+                    vec_hdg_t = wrap_360(st.vector_heading_mag_deg + self.estimator.airport.mag_variation_deg)
+                    ue_t, un_t = heading_to_unit_en(vec_hdg_t)
+                    look_nm = 3.0 if d_dest > 4.0 * M_PER_NM else 0.5
+                    look_lat, look_lon = enu_to_latlon(
+                        look_nm * M_PER_NM * ue_t,
+                        look_nm * M_PER_NM * un_t,
+                        est.lat_deg,
+                        est.lon_deg,
+                    )
+                    max_terr = self.terrain.max_elevation_along_segment_ft(
+                        est.lat_deg,
+                        est.lon_deg,
+                        look_lat,
+                        look_lon,
+                        samples=10,
+                        corridor_half_width_deg=0.012,
+                    )
+                    taws_floor = max_terr + 600.0
                     if st.vector_alt_msl_ft < taws_floor:
                         unsafe_alt = True
                 if unsafe_alt:
@@ -4468,8 +4541,13 @@ class GateToGatePilot:
                 self.last_status = Status.FAILURE
                 return self.bb.actuators, True
 
-        # Keep live manifest W&B readout synced with sensed fuel quantity when gauges powered
-        if sensors.bus_voltage_v >= 12.0 and (sensors.fuel_left_gal > 0.05 or sensors.fuel_right_gal > 0.05):
+        # Keep live manifest W&B readout synced with sensed fuel quantity (2 Hz refresh)
+        if (
+            (sensors.sim_time_s - self._last_wb_sync_t) >= 0.5
+            and sensors.bus_voltage_v >= 12.0
+            and (sensors.fuel_left_gal > 0.05 or sensors.fuel_right_gal > 0.05)
+        ):
+            self._last_wb_sync_t = sensors.sim_time_s
             live_wb = self.weight_balance.evaluate(sensors.fuel_left_gal, sensors.fuel_right_gal)
             self.bb.gross_weight_lbs = live_wb.gross_weight_lbs
             self.bb.cg_x_in = live_wb.cg_x_in

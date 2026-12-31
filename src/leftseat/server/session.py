@@ -2171,6 +2171,8 @@ class SimulationSession:
                 self.manual_actuators = _copy_actuators(self.sim.actuators)
                 self.control_mode = "MANUAL"
                 self.server_events.append("MANUAL_TAKEOVER_ENGAGED")
+            elif self.control_mode != "MANUAL":
+                self.manual_actuators = _copy_actuators(self.sim.actuators)
 
             act = self.manual_actuators
             float_fields = (
@@ -2596,8 +2598,6 @@ class SimulationSession:
                     examiner=self.examiner,
                     pilot_phase=self.pilot.bb.phase,
                 )
-                # Keep manual_actuators synced so pressing Manual Takeover is always bumpless
-                self.manual_actuators = _copy_actuators(actuators)
 
     def step_n(self, count: int, force: bool = False) -> None:
         """Advance `count` 60 Hz pilot cycles (used by time-warp and deterministic tests)."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from leftseat.core.airport import build_kpao_airport, load_airport, load_norcal_airports
+from leftseat.core.airport import build_kpao_airport, load_norcal_airports
 from leftseat.core.bus import AdsbTarget, CockpitActuatorBus
 from leftseat.core.geo import distance_m, enu_to_latlon, heading_diff_deg, heading_to_unit_en
 from leftseat.core.nav import M_PER_NM
@@ -206,6 +206,34 @@ def test_far91113_3d_cpa_geometries_and_hysteresis_recovery() -> None:
     est.sim_time_s = 14.2
     assert sup.step(est, (tgt_clear,), nominal_track_deg=90.0).active is False
 
+    # 5. Regression: active closing head-on threat at range 2.6..1.6 nm must NEVER chatter off/on
+    sup.reset()
+    transitions = []
+    prev_active = False
+    for step_i in range(40):
+        t = step_i * 0.5
+        est.sim_time_s = t
+        d_nm = 2.6 - 0.05 * t
+        c_lat, c_lon = enu_to_latlon(d_nm * M_PER_NM, 0.0, own_lat, own_lon)
+        tgt_c = AdsbTarget("A1", "N_HO", c_lat, c_lon, own_alt, 95.0, 270.0, 0.0, False)
+        c_cmd = sup.step(est, (tgt_c,), nominal_track_deg=90.0)
+        if c_cmd.active != prev_active:
+            transitions.append((t, c_cmd.active))
+            prev_active = c_cmd.active
+    assert transitions == [(0.0, True)], f"Unexpected avoidance chatter: {transitions}"
+
+    # 6. Regression: dual simultaneous intruders pick imminent RA over earlier-indexed overtaking target
+    sup.reset()
+    est.sim_time_s = 10.0
+    ov2_lat, ov2_lon = enu_to_latlon(0.45 * M_PER_NM, 0.0, own_lat, own_lon)
+    tgt_slow = AdsbTarget("A_OV", "N_SLOW", ov2_lat, ov2_lon, own_alt, 65.0, 90.0, 0.0, False)
+    ho2_lat, ho2_lon = enu_to_latlon(0.8 * M_PER_NM, 0.0, own_lat, own_lon)
+    tgt_imminent = AdsbTarget("A_HO", "N_IMMINENT", ho2_lat, ho2_lon, own_alt, 105.0, 270.0, 0.0, False)
+    cmd_dual = sup.step(est, (tgt_slow, tgt_imminent), nominal_track_deg=90.0)
+    assert cmd_dual.active is True
+    assert cmd_dual.threat_callsign == "N_IMMINENT"
+    assert cmd_dual.geometry == "HEAD_ON"
+
 
 def test_ground_traffic_yield_advisor_queue_crossing_headon_and_stanley_stop() -> None:
     kpao = build_kpao_airport()
@@ -327,6 +355,43 @@ def test_examiner_phase11_nmac_ground_collision_taxi_deviation_and_missed_handof
     t_gnd.sim_time_s = 20.0
     ex_gnd.update(t_gnd, act, 0.1, pilot_phase="TaxiToRunup")
     assert "GROUND_TRAFFIC_COLLISION" in {v.code for v in ex_gnd.snapshot().violations}
+
+    # 4. Intermediate ground hold-short bust & Tower runway HOLD_SHORT bust -> HOLD_SHORT_BUST
+    traffic.clear()
+    atc_hs = AtcEngine(world=world, traffic=traffic, player_callsign="N172LS")
+    atc_hs._active_ground_hold_short_node = "A_2"
+    atc_hs._active_ground_hold_airport = "KSJC"
+    ex_hs = CheckrideExaminer(airport=ksjc, target_runway_id="30L", require_gate_to_gate=False, atc=atc_hs)
+    t_hs = SimTruthState(
+        sim_time_s=15.0,
+        lat_deg=a2.lat_deg,
+        lon_deg=a2.lon_deg,
+        alt_msl_ft=ksjc.elevation_ft + 4.0,
+        alt_agl_ft=4.0,
+        groundspeed_kt=5.0,
+        weight_on_wheels=True,
+        bus_voltage_v=28.0,
+    )
+    ex_hs.update(t_hs, act, 0.1, pilot_phase="TaxiToRunup")
+    assert "HOLD_SHORT_BUST" in {v.code for v in ex_hs.snapshot().violations}
+
+    atc_rw = AtcEngine(world=world, traffic=traffic, player_callsign="N172LS")
+    atc_rw._holding_short_airport = "KSJC"
+    atc_rw._holding_short_rwy = "30L"
+    ex_rw = CheckrideExaminer(airport=ksjc, target_runway_id="30L", require_gate_to_gate=False, atc=atc_rw)
+    _, thr30l, _ = ksjc.get_runway_by_end("30L")
+    t_rw = SimTruthState(
+        sim_time_s=20.0,
+        lat_deg=thr30l.lat_deg,
+        lon_deg=thr30l.lon_deg,
+        alt_msl_ft=ksjc.elevation_ft + 4.0,
+        alt_agl_ft=4.0,
+        groundspeed_kt=5.0,
+        weight_on_wheels=True,
+        bus_voltage_v=28.0,
+    )
+    ex_rw.update(t_rw, act, 0.1, pilot_phase="LineUpAndTakeoff")
+    assert "HOLD_SHORT_BUST" in {v.code for v in ex_rw.snapshot().violations}
 
 
 def test_server_phase11_scenarios_world_data_and_chaos_triggers() -> None:
