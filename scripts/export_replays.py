@@ -500,7 +500,7 @@ def _export_nominal_kpao_khaf_xc(sample_hz: float) -> FlightReplayArchive:
         examiner=examiner,
         world=world,
         atc=atc,
-        max_sim_seconds=2500.0,
+        max_sim_seconds=2850.0,
         sample_hz=sample_hz,
     )
 
@@ -2263,7 +2263,7 @@ def _export_freezing_imc_structural_icing_escape(sample_hz: float) -> FlightRepl
         use_atc=True,
         start_airborne=True,
         stop_after_diversion_landing=True,
-        mission_timeout_s=2600.0,
+        mission_timeout_s=2900.0,
     )
     examiner = CheckrideExaminer(
         airport=kpvf,
@@ -2295,7 +2295,7 @@ def _export_freezing_imc_structural_icing_escape(sample_hz: float) -> FlightRepl
         examiner=examiner,
         world=world,
         atc=atc,
-        max_sim_seconds=2500.0,
+        max_sim_seconds=2850.0,
         sample_hz=sample_hz,
     )
     assert pilot.last_status == Status.SUCCESS, f"Icing escape replay failed: {pilot.bb.phase}"

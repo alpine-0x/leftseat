@@ -1,6 +1,6 @@
 {
   "format_version": "2.0",
-  "generated_at_utc": "2026-12-31T13:58:32Z",
+  "generated_at_utc": "2026-12-31T14:39:16Z",
   "replays": [
     {
       "id": "nominal_kpao_khaf_xc",
@@ -73,14 +73,14 @@
       "description": "Complete O-320 engine seizure at 3,200 ft MSL approaching San Jose International (KSJC RWY 30L). LeftSeat executes the POH restart checklist, computes the 2 Hz wind-adjusted glide footprint, performs high-key S-turns and a steep forward slip with Flaps 30\u00b0 to dissipate excess altitude, and lands dead-stick on centerline.",
       "category": "Emergency",
       "file": "dead_stick_ksjc_runway.flightreplay.json.gz",
-      "size_bytes": 325265,
-      "duration_s": 259.77,
-      "frame_count": 773,
+      "size_bytes": 324767,
+      "duration_s": 258.9,
+      "frame_count": 769,
       "departure_icao": "KSJC",
       "destination_icao": "KSJC",
       "outcome": "DEAD_STICK_LANDING_SAFE",
       "checkride_passed": true,
-      "checkride_score": 97.5
+      "checkride_score": 99.1
     },
     {
       "id": "pacific_water_ditching",
@@ -345,14 +345,14 @@
       "description": "High-wind Sierra crossing from Lake Tahoe to Truckee in a 26 kt westerly flow generating continuous DEM-gradient ridge lift, 1.35x lee-wave downdrafts, and lee-rotor Dryden turbulence, terminating in a crisp headwind landing on KTRK Runway 29.",
       "category": "Study Physics",
       "file": "sierra_lee_wave_and_ridge_lift.flightreplay.json.gz",
-      "size_bytes": 928310,
-      "duration_s": 1879.2,
-      "frame_count": 1886,
+      "size_bytes": 630881,
+      "duration_s": 1297.65,
+      "frame_count": 1304,
       "departure_icao": "KTVL",
       "destination_icao": "KTRK",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.8
+      "checkride_score": 99.4
     },
     {
       "id": "freezing_imc_structural_icing_escape",
@@ -361,14 +361,14 @@
       "description": "Sierra foothills cruise entering a -5\u00b0C supercooled cloud deck that accretes structural wing ice unaffected by pitot/carb heat. LeftSeat infers wing ice purely from cockpit performance deficit, caps flaps <= 10\u00b0, executes an expeditious descent into warm Sacramento Valley air to shed ice, and lands cleanly at KSAC Runway 20 with zero stalls.",
       "category": "Study Physics",
       "file": "freezing_imc_structural_icing_escape.flightreplay.json.gz",
-      "size_bytes": 1105940,
-      "duration_s": 2169.62,
-      "frame_count": 2178,
+      "size_bytes": 1416184,
+      "duration_s": 2810.55,
+      "frame_count": 2818,
       "departure_icao": "KPVF",
       "destination_icao": "KSAC",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.7
+      "checkride_score": 99.6
     },
     {
       "id": "o22_columbia_soft_field_turf",

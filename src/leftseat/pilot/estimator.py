@@ -56,6 +56,31 @@ def c172p_trim_alpha_deg(ias_kt: float, flaps_deg: float, roll_deg: float = 0.0)
     return max(-3.5, min(14.5, alpha))
 
 
+def c172p_clean_icing_polar_ias_kt(
+    rpm: float,
+    flaps_deg: float,
+    vs_mps: float,
+    sigma: float,
+    weight_scale_factor: float = 1.0,
+) -> float:
+    """JSBSim-calibrated clean C172P energy-equilibrium IAS for zero-cheat airframe icing detection.
+
+    Uses the true aerodynamic thrust/drag scaling (`rpm * sqrt(sigma)`, since `T ~ sigma * RPM^2`
+    and `D ~ IAS^2`) plus weight-scaled excess climb power (`s_w**2 * vs_fpm`) from 2,000–10,000 ft.
+    """
+    f = max(0.0, min(30.0, flaps_deg))
+    vs_fpm = vs_mps * (60.0 / M_PER_FT)
+    sig = max(0.45, min(1.20, sigma))
+    s_w = max(1.0, min(1.20, weight_scale_factor))
+
+    rpm_eff = rpm * math.sqrt(sig)
+    weight_drag_kt = 24.0 * max(0.0, s_w - 1.0)
+    v_level = 73.5 + 0.068 * max(0.0, rpm_eff - 1680.0) - 0.42 * f - weight_drag_kt
+    vs_slope = (0.039 * (s_w ** 2)) if vs_fpm >= 0.0 else 0.036
+    v_clean = v_level - vs_slope * vs_fpm
+    return max(45.0, min(145.0, v_clean))
+
+
 def c172p_power_polar_ias_kt(
     rpm: float,
     flaps_deg: float,
@@ -1241,55 +1266,76 @@ class StateEstimator:
             st.wind_from_true_deg = 0.0
 
         # 7. Phase 10 Zero-Cheat Structural Airframe Icing Performance-Deficit Voter
+        # Uses signed low-pass filtering (tau=4.5s) + kinetic-energy acceleration compensation
+        # so zero-mean mountain gusts never rectify into false deficits, while genuine structural
+        # icing is detected cleanly across cruise, climb, descent, and even pitot-blocked flight
+        # (via GPS-minus-wind synthetic IAS).
         if (not sensors.weight_on_wheels) and self._airborne_s >= 4.0:
-            # Clamp negative VSI in powered flight so mountain lee-wave downdrafts never mimic a dive
-            vs_for_ice_polar = max(-0.4, st.vs_mps)
-            v_clean_power_kt = c172p_power_polar_ias_kt(
+            v_clean_power_kt = c172p_clean_icing_polar_ias_kt(
                 rpm=st.rpm,
                 flaps_deg=st.flaps_deg,
-                vs_mps=vs_for_ice_polar,
+                vs_mps=st.vs_mps,
                 sigma=sigma,
                 weight_scale_factor=st.weight_scale_factor,
             )
             pitot_agrees_gps = (not has_gps_wind) or (abs(sensors.ias_kt - gps_wind_ias_kt) < 7.0)
-            healthy_power = sensors.engine_audible_firing and (st.rpm >= 2050.0) and (st.flaps_deg < 2.0)
-            above_pattern_agl = (not sensors.radar_alt_valid) or (st.wheel_agl_ft > 1200.0)
+            ias_obs_valid = ((not self._pitot_blocked) and pitot_agrees_gps) or (
+                self._pitot_blocked and has_gps_wind
+            )
+            ias_meas_kt = gps_wind_ias_kt if (self._pitot_blocked and has_gps_wind) else self._ias_filt_kt
+            healthy_power = sensors.engine_audible_firing and (st.rpm >= 1900.0) and (st.flaps_deg < 2.0)
+            above_pattern_agl = (not sensors.radar_alt_valid) or (st.wheel_agl_ft > 900.0)
             steady_wings = abs(st.roll_deg) < 25.0
-            not_in_downdraft = (not self._mountain_downdraft_active) and (-280.0 <= st.vsi_fpm <= 220.0)
+            in_valid_vs_band = (not self._mountain_downdraft_active) and (-650.0 <= st.vsi_fpm <= 1150.0)
+            metar = sensors.fisb_metar
+            # Structural airframe icing requires visible moisture (clouds/precip); CAVOK clear dry skies
+            # reported via FIS-B METAR (vis >= 8 SM, ceiling >= 10,000 ft AGL) with unblocked pitot
+            # cannot accrete structural wing ice even in cold clear air or mountain lee waves.
+            clear_dry_vmc = (
+                metar is not None
+                and metar.visibility_sm >= 8.0
+                and metar.ceiling_agl_ft >= 10000.0
+                and (not self._pitot_blocked)
+            )
             if (
-                (not self._pitot_blocked)
-                and pitot_agrees_gps
+                ias_obs_valid
                 and healthy_power
                 and above_pattern_agl
                 and steady_wings
-                and not_in_downdraft
+                and in_valid_vs_band
             ):
-                raw_deficit_kt = max(0.0, v_clean_power_kt - self._ias_filt_kt)
-                self._drag_deficit_ema_kt += (dt / (1.5 + dt)) * (raw_deficit_kt - self._drag_deficit_ema_kt)
+                # Signed residual minus kinetic acceleration term (~14 kt per m/s^2) so gusts average to 0
+                raw_residual_kt = v_clean_power_kt - ias_meas_kt - 14.0 * st.ias_dot_mps2
+                raw_residual_kt = max(-14.0, min(32.0, raw_residual_kt))
+                self._drag_deficit_ema_kt = max(
+                    -3.5,
+                    self._drag_deficit_ema_kt
+                    + (dt / (5.0 + dt)) * (raw_residual_kt - self._drag_deficit_ema_kt),
+                )
             else:
                 self._drag_deficit_ema_kt *= math.exp(-dt / 3.0)
 
             if not self._airframe_icing_suspected:
                 if (
-                    (not self._pitot_blocked)
-                    and pitot_agrees_gps
+                    ias_obs_valid
                     and healthy_power
                     and above_pattern_agl
                     and steady_wings
-                    and not_in_downdraft
+                    and in_valid_vs_band
+                    and (not clear_dry_vmc)
                     and (sensors.oat_c <= 2.5)
                     and (self._drag_deficit_ema_kt >= 6.5)
                 ):
                     self._airframe_ice_detect_s += dt
-                    if self._airframe_ice_detect_s >= 3.5:
+                    if self._airframe_ice_detect_s >= 4.0:
                         self._airframe_icing_suspected = True
                         self._airframe_ice_clear_s = 0.0
                 else:
                     self._airframe_ice_detect_s = max(0.0, self._airframe_ice_detect_s - 1.5 * dt)
             else:
-                if sensors.oat_c >= 2.5 and self._drag_deficit_ema_kt < 3.5:
+                if sensors.oat_c >= 2.5 and self._drag_deficit_ema_kt < 3.0:
                     self._airframe_ice_clear_s += dt
-                    if self._airframe_ice_clear_s >= 5.0:
+                    if self._airframe_ice_clear_s >= 4.5:
                         self._airframe_icing_suspected = False
                         self._airframe_ice_detect_s = 0.0
                         self._airframe_ice_clear_s = 0.0
@@ -1304,14 +1350,14 @@ class StateEstimator:
                     self._airframe_icing_suspected = False
 
         st.airframe_icing_suspected = self._airframe_icing_suspected
-        st.estimated_drag_penalty_kt = self._drag_deficit_ema_kt
+        st.estimated_drag_penalty_kt = max(0.0, self._drag_deficit_ema_kt)
 
         # 8. Phase 10 Zero-Cheat Severe Mountain Lee-Wave Downdraft Voter
         if (not sensors.weight_on_wheels) and self._airborne_s >= 4.0:
             high_power = sensors.engine_audible_firing and st.rpm >= 2200.0
-            severe_sink = (
-                (high_power and st.vsi_fpm < -380.0 and st.pitch_deg >= 2.5 and st.wind_speed_kt >= 14.0)
-                or (high_power and st.rpm >= 2320.0 and st.vsi_fpm < -520.0 and st.pitch_deg >= 2.0)
+            severe_sink = (not self._airframe_icing_suspected) and (
+                (high_power and st.vsi_fpm < -380.0 and st.pitch_deg >= 0.5 and st.wind_speed_kt >= 14.0)
+                or (high_power and st.rpm >= 2320.0 and st.vsi_fpm < -480.0 and st.pitch_deg >= 0.5)
             )
             if not self._mountain_downdraft_active:
                 if severe_sink:

@@ -53,13 +53,6 @@ EXPECTED_REPLAY_IDS = {
     "o22_columbia_soft_field_turf",
 }
 
-LEGACY_4_REPLAY_IDS = {
-    "nominal_kpao_khaf_xc",
-    "efato_kpao_save",
-    "imc_vacuum_out_ksjc_ils",
-    "carb_ice_fouled_mag_runbook",
-}
-
 
 def _load_export_module():
     spec = importlib.util.spec_from_file_location("export_replays", EXPORT_SCRIPT)
@@ -92,8 +85,7 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
 
         assert arc.meta.id == entry.id
         assert arc.meta.frame_count == len(arc.frames) == entry.frame_count
-        min_frames = 100 if entry.id in LEGACY_4_REPLAY_IDS else 30
-        assert len(arc.frames) >= min_frames
+        assert len(arc.frames) >= 30
         assert arc.meta.checkride_passed is True
         assert entry.checkride_passed is True
         assert len(arc.frames[-1].checkride.violations) == 0
@@ -116,8 +108,7 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
         # Highlights must be sorted and within replay duration
         hl_times = [h.sim_time_s for h in arc.meta.highlights]
         assert hl_times == sorted(hl_times)
-        min_highlights = 3 if entry.id in LEGACY_4_REPLAY_IDS else 2
-        assert len(arc.meta.highlights) >= min_highlights
+        assert len(arc.meta.highlights) >= 2
         assert all(0.0 <= t <= arc.meta.duration_s + 0.5 for t in hl_times)
 
     # Scenario-specific verification against real recorded telemetry

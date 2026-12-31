@@ -1754,6 +1754,7 @@ class SimulationSession:
                 wet_runway=spec.wet_runway,
                 wind_east_mps=wind_east_mps,
                 wind_north_mps=wind_north_mps,
+                mission_timeout_s=3000.0,
             )
 
             if spec.start_airborne:
@@ -2142,11 +2143,11 @@ class SimulationSession:
                 self.pilot.radio.state.bravo_cleared_icaos.discard("KSFO")
                 self.server_events.append("CHAOS_INJECTED_DENY_BRAVO_TRANSITION")
             elif key == "airframe_ice":
-                f.force_airframe_icing_rate = 0.015
-                self.sim.airframe_ice_fraction = max(self.sim.airframe_ice_fraction, 0.22)
+                f.force_airframe_icing_rate = 0.0015
+                self.sim.airframe_ice_fraction = max(self.sim.airframe_ice_fraction, 0.20)
                 alt_k = self.sim.truth.alt_msl_ft / 1000.0
-                # Ensure freezing cloud cell at aircraft altitude while warmer air exists lower
-                sl_oat = max(2.0, alt_k * 1.98 - 5.0)
+                # Ensure freezing cloud cell at aircraft altitude while warm air (+2.5..+6 C) exists ~1,500 ft lower
+                sl_oat = max(6.5, alt_k * 1.98 - 2.5)
                 self.world.weather_cells = [
                     c for c in self.world.weather_cells if c.name != "ChaosFreezingCloud"
                 ]
@@ -2159,12 +2160,14 @@ class SimulationSession:
                         wind=self.world.wind,
                         oat_sl_c=sl_oat,
                         dewpoint_sl_c=sl_oat - 0.3,
-                        cloud_base_msl_ft=max(800.0, self.sim.truth.alt_msl_ft - 1200.0),
+                        cloud_base_msl_ft=max(1200.0, self.sim.truth.alt_msl_ft - 1200.0),
                         cloud_top_msl_ft=self.sim.truth.alt_msl_ft + 3000.0,
                         visibility_sm=1.5,
                         precipitation=True,
                     )
                 )
+                self.sim._metar_cached = None
+                self.sim._metar_cache_t = -10.0
                 self.examiner.emergency_mode = True
                 self.server_events.append("CHAOS_INJECTED_AIRFRAME_ICE")
             elif key == "fuel_leak_left":

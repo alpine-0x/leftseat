@@ -226,7 +226,11 @@ class C172PSimulation:
             # FAA AC 91-74B LWC scaling: precipitating supercooled clouds accrete ~3.5x faster than thin dry stratus
             lwc_rate = 0.0043 if env.precipitation else 0.0012
             accretion += lwc_rate * f_slw
-        if self.faults.force_airframe_icing_rate > 0.0 and (not self.truth.weight_on_wheels):
+        if (
+            self.faults.force_airframe_icing_rate > 0.0
+            and (not self.truth.weight_on_wheels)
+            and (env.oat_c <= 0.5)
+        ):
             accretion += self.faults.force_airframe_icing_rate
 
         melt = 0.0

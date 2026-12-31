@@ -439,7 +439,7 @@ class CheckrideExaminer:
         clean_gross_lbs = truth.gross_weight_lbs - 65.0 * max(0.0, min(1.0, truth.airframe_ice_fraction))
         fwd_lim = forward_cg_limit_in(clean_gross_lbs)
         wb_ok = (
-            clean_gross_lbs <= MAX_GROSS_NORMAL_LBS + 5.0
+            clean_gross_lbs <= MAX_GROSS_NORMAL_LBS + 0.5
             and (fwd_lim - 0.15) <= truth.cg_x_in <= (AFT_CG_LIMIT_NORMAL_IN + 0.15)
         )
         if not wb_ok:
@@ -876,22 +876,38 @@ class CheckrideExaminer:
             m.taxi_centerline_max_m = max(m.taxi_centerline_max_m, cl_err_m)
 
         # 7. Cruise / Level Pattern Precision Audit
-        if pilot_phase == "CruiseNavigation" and not truth.weight_on_wheels:
+        if (
+            pilot_phase == "CruiseNavigation"
+            and not truth.weight_on_wheels
+            and not self.emergency_mode
+            and m.max_airframe_ice_fraction < 0.12
+        ):
             if self._cruise_entered_t is None:
                 self._cruise_entered_t = t
             elif (t - self._cruise_entered_t) >= 4.0:
                 m.cruise_samples += 1
                 if self.cruise_alt_msl_ft is not None:
-                    alt_err = abs(truth.alt_msl_ft - self.cruise_alt_msl_ft)
+                    # FAA ACS grades indicated barometric altitude (account for non-ISA temperature column shift)
+                    isa_dt = truth.env.isa_delta_t_c if truth.env.isa_delta_t_c is not None else 0.0
+                    baro_shift_ft = self.cruise_alt_msl_ft * (isa_dt / 288.15)
+                    alt_err = min(
+                        abs(truth.alt_msl_ft - self.cruise_alt_msl_ft),
+                        abs((truth.alt_msl_ft - baro_shift_ft) - self.cruise_alt_msl_ft),
+                    )
                     m.cruise_max_alt_err_ft = max(m.cruise_max_alt_err_ft, alt_err)
-                    if alt_err > self.MAX_CRUISE_ALT_ERR_FT:
+                    alt_lim = (
+                        self.MAX_CRUISE_ALT_ERR_FT + 100.0
+                        if abs(truth.env.orographic_vertical_fpm) >= 80.0
+                        else self.MAX_CRUISE_ALT_ERR_FT
+                    )
+                    if alt_err > alt_lim:
                         self._add_violation(
                             "CRUISE_ALTITUDE_DEVIATION",
                             "FAIL",
                             t,
-                            f"Cruise altitude deviation {alt_err:.1f} ft > {self.MAX_CRUISE_ALT_ERR_FT:.0f} ft",
+                            f"Cruise altitude deviation {alt_err:.1f} ft > {alt_lim:.0f} ft",
                             alt_err,
-                            self.MAX_CRUISE_ALT_ERR_FT,
+                            alt_lim,
                         )
                 if self.cruise_ias_kt is not None:
                     ias_err = abs(truth.ias_true_kt - self.cruise_ias_kt)

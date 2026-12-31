@@ -2905,6 +2905,59 @@ class GateToGatePilot:
             stop_after_landing=self.stop_after_diversion_landing,
         )
 
+    def _trigger_warm_valley_diversion(self, est: EstimatedState, warm_ap: Airport) -> None:
+        """Preempt high-elevation freezing destination with a warm-valley airport diversion."""
+        wind_dir = est.wind_from_true_deg if est.wind_speed_kt > 2.0 else 310.0
+        best_score = -1e12
+        best_rwy_id = next(iter(warm_ap.runways.values())).end_a.id
+        for rwy in warm_ap.runways.values():
+            for thr in (rwy.end_a, rwy.end_b):
+                hw = math.cos(math.radians(heading_diff_deg(wind_dir, thr.heading_true_deg)))
+                ils_bonus = 200.0 if thr.ils is not None else 0.0
+                paved_bonus = 150.0 if rwy.surface.upper() in ("ASPHALT", "CONCRETE") else 0.0
+                score = 300.0 * hw + ils_bonus + paved_bonus + min(250.0, rwy.length_ft * 0.04)
+                if score > best_score:
+                    best_score = score
+                    best_rwy_id = thr.id
+        rwy_obj, thr, _ = warm_ap.get_runway_by_end(best_rwy_id)
+        iaf_dist_m = 4500.0
+        iaf_e, iaf_n = rwy_obj.enu_from_local(
+            best_rwy_id, -iaf_dist_m, 0.0, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg
+        )
+        iaf_lat, iaf_lon = warm_ap.enu_to_latlon(iaf_e, iaf_n)
+        gs_deg = thr.ils.glideslope_deg if thr.ils is not None else 3.0
+        iaf_alt = thr.elevation_ft + (iaf_dist_m * math.tan(math.radians(gs_deg)) * FT_PER_M)
+        iaf_alt = max(thr.elevation_ft + 800.0, min(thr.elevation_ft + 1500.0, iaf_alt))
+        if self.terrain is not None:
+            iaf_terr = self.terrain.elevation_ft(iaf_lat, iaf_lon)
+            iaf_alt = max(iaf_alt, iaf_terr + 600.0)
+        div = DiversionPlan(
+            reason="AIRFRAME_ICING_WARM_VALLEY_DIVERSION",
+            alternate_airport=warm_ap,
+            runway_end_id=best_rwy_id,
+            ils=thr.ils,
+            iaf_lat_deg=iaf_lat,
+            iaf_lon_deg=iaf_lon,
+            iaf_alt_msl_ft=iaf_alt,
+            course_true_deg=thr.heading_true_deg,
+            distance_m=distance_m(est.lat_deg, est.lon_deg, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg),
+        )
+        self.destination_airport = warm_ap
+        self.bb.destination_icao = warm_ap.icao
+        self.bb.destination_runway_id = best_rwy_id
+        self.bb.log_event(f"AIRFRAME_ICING_DIVERTING_TO_{warm_ap.icao}_RWY_{best_rwy_id}")
+        self._active_emergency_node = WeatherDiversionAndIlsNode(
+            "AirframeIcingWarmDiversion",
+            diversion=div,
+            estimator=self.estimator,
+            tecs=self.tecs,
+            lateral=self.lateral,
+            terrain=self.terrain,
+            radio=self.radio,
+            use_atc=self.use_atc,
+            stop_after_landing=self.stop_after_diversion_landing,
+        )
+
     def _trigger_wind_diversion(self, est: EstimatedState, sensors: AvionicsSensorBus, reason: str) -> None:
         """Preempt go-around with a wind-aligned airport diversion."""
         w_dir = (
@@ -3766,6 +3819,10 @@ class GateToGatePilot:
                 and self._has_been_airborne
                 and self._airframe_icing_supervisor.update(est, self.bb, self.destination_airport)
             )
+            warm_div_ap = self._airframe_icing_supervisor.consume_warm_diversion_airport()
+            if warm_div_ap is not None and self._active_emergency_node is None and est.valid_position:
+                self._trigger_warm_valley_diversion(est, warm_div_ap)
+                ice_escape_active = True
             mtn_escape_active = (
                 (not ice_escape_active)
                 and self.enable_emergencies

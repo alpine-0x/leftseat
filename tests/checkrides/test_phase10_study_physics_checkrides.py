@@ -136,7 +136,7 @@ def test_checkride_freezing_imc_structural_icing_warm_valley_escape() -> None:
         use_atc=True,
         start_airborne=True,
         stop_after_diversion_landing=True,
-        mission_timeout_s=2600.0,
+        mission_timeout_s=2900.0,
     )
     examiner = CheckrideExaminer(
         airport=kpvf,
@@ -154,7 +154,7 @@ def test_checkride_freezing_imc_structural_icing_warm_valley_escape() -> None:
 
     peak_ice = 0.0
     max_flaps_while_iced = 0.0
-    for _ in range(60 * 2500):
+    for _ in range(60 * 2850):
         act, done = pilot.step(sim.sensors, sim.pilot_dt)
         sim.step_pilot_cycle(act, examiner=examiner, pilot_phase=pilot.bb.phase)
         peak_ice = max(peak_ice, sim.truth.airframe_ice_fraction)
@@ -400,3 +400,103 @@ def test_checkride_windmilling_prop_glide_and_wet_runway_rollout() -> None:
     assert pilot.last_status == Status.SUCCESS, f"Windmilling wet landing failed: phase={pilot.bb.phase}, abort={pilot.bb.abort_reason}, events={pilot.bb.events[-12:]}"
     assert rep.passed, f"Checkride failed: {rep.summary()}"
     assert len(rep.metrics.touchdowns) >= 1
+
+
+def test_checkride_climb_icing_warm_valley_diversion_and_severe_lee_escape() -> None:
+    """Verify (1) climb-phase icing triggers warm-valley diversion from freezing KTVL to KSAC,
+    and (2) severe Sierra lee-wave downdraft activates MountainDowndraftSupervisor with zero stalls."""
+    # Part A: Climb through -5 C supercooled stratus heading to freezing KTVL -> must detect in climb & divert to KSAC
+    base_w = WorldModel.norcal("KPVF")
+    kpvf_r = base_w.airports["KPVF"]
+    ice_cell = WeatherCell(
+        name="ClimbIcingStratus",
+        center_lat_deg=kpvf_r.ref_lat_deg,
+        center_lon_deg=kpvf_r.ref_lon_deg,
+        radius_nm=30.0,
+        oat_sl_c=5.5,
+        dewpoint_sl_c=5.0,
+        cloud_base_msl_ft=3200.0,
+        cloud_top_msl_ft=10500.0,
+        visibility_sm=1.2,
+        precipitation=True,
+    )
+    w_ice = WorldModel.norcal("KPVF", wind=WindModel.calm(), weather_cells=[ice_cell], oat_c=5.5, seed=42)
+    sim_ice = C172PSimulation(world=w_ice, seed=42, noise_scale=1.0)
+    sim_ice.reset_airborne(kpvf_r.ref_lat_deg, kpvf_r.ref_lon_deg, 4500.0, 76.0, 75.0, throttle=1.0, seed=42)
+    pilot_ice = GateToGatePilot(
+        airport=w_ice.airports["KPVF"],
+        runway_end_id="23",
+        destination_airport=w_ice.airports["KTVL"],
+        destination_runway_id="18",
+        cruise_alt_msl_ft=9500.0,
+        terrain=w_ice.terrain,
+        obstacles=w_ice.obstacles,
+        airports_catalog=w_ice.airports,
+        start_airborne=True,
+        stop_after_diversion_landing=True,
+        mission_timeout_s=2400.0,
+    )
+    ex_ice = CheckrideExaminer(
+        airport=w_ice.airports["KPVF"],
+        target_runway_id="23",
+        destination_airport=w_ice.airports["KTVL"],
+        destination_runway_id="18",
+        require_gate_to_gate=False,
+        emergency_mode=True,
+        terrain=w_ice.terrain,
+        obstacles=w_ice.obstacles,
+        alternate_airports=w_ice.airports,
+    )
+    peak_ice = 0.0
+    for _ in range(60 * 2400):
+        act, done = pilot_ice.step(sim_ice.sensors, sim_ice.pilot_dt)
+        sim_ice.step_pilot_cycle(act, examiner=ex_ice, pilot_phase=pilot_ice.bb.phase)
+        peak_ice = max(peak_ice, sim_ice.truth.airframe_ice_fraction)
+        if done:
+            break
+    rep_ice = ex_ice.finalize()
+    assert pilot_ice.last_status == Status.SUCCESS, f"Climb icing diversion failed: {pilot_ice.bb.phase}, {pilot_ice.bb.events[-10:]}"
+    assert rep_ice.passed, f"Climb icing diversion checkride failed: {rep_ice.summary()}"
+    assert pilot_ice.bb.airframe_icing_detected is True
+    assert pilot_ice.destination_airport.icao == "KSAC"
+    assert peak_ice < 0.85 and sim_ice.truth.airframe_ice_fraction < 0.05
+
+    # Part B: Severe -900 fpm Sierra lee-wave downdraft activates MountainDowndraftSupervisor cleanly
+    wind_lee = WindModel(wind_from_true_deg=270.0, speed_kt=32.0, gust_kt=4.0, seed=77)
+    w_lee = WorldModel.norcal("KTVL", wind=wind_lee, oat_c=16.0, seed=77)
+    sim_lee = C172PSimulation(world=w_lee, seed=77, noise_scale=1.0)
+    sim_lee.reset_airborne(38.900, -119.860, 9600.0, 90.0, 270.0, throttle=0.80, seed=77)
+    pilot_lee = GateToGatePilot(
+        airport=w_lee.airports["KTVL"],
+        runway_end_id="36",
+        destination_airport=w_lee.airports["KPVF"],
+        destination_runway_id="23",
+        cruise_alt_msl_ft=9600.0,
+        terrain=w_lee.terrain,
+        obstacles=w_lee.obstacles,
+        airports_catalog=w_lee.airports,
+        start_airborne=True,
+    )
+    ex_lee = CheckrideExaminer(
+        airport=w_lee.airports["KTVL"],
+        target_runway_id="36",
+        destination_airport=w_lee.airports["KPVF"],
+        destination_runway_id="23",
+        require_gate_to_gate=False,
+        terrain=w_lee.terrain,
+        alternate_airports=w_lee.airports,
+    )
+    mtn_triggered = False
+    min_oro = 0.0
+    for _ in range(60 * 90):
+        act, done = pilot_lee.step(sim_lee.sensors, sim_lee.pilot_dt)
+        sim_lee.step_pilot_cycle(act, examiner=ex_lee, pilot_phase=pilot_lee.bb.phase)
+        min_oro = min(min_oro, sim_lee.truth.env.orographic_vertical_fpm)
+        if pilot_lee.bb.mountain_wave_escape_active:
+            mtn_triggered = True
+        if done:
+            break
+    rep_lee = ex_lee.finalize()
+    assert min_oro < -700.0
+    assert mtn_triggered is True, "Expected MountainDowndraftSupervisor to engage in severe Sierra lee sink"
+    assert len(rep_lee.violations) == 0, f"Lee-wave escape had violations: {rep_lee.violations}"

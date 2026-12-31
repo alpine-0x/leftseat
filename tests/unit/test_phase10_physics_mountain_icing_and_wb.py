@@ -24,10 +24,16 @@ from leftseat.core.weight_balance import (
     forward_cg_limit_in,
 )
 from leftseat.pilot.control.lateral import L1LateralController
-from leftseat.pilot.estimator import StateEstimator, c172p_power_polar_ias_kt
+from leftseat.pilot.estimator import (
+    StateEstimator,
+    c172p_clean_icing_polar_ias_kt,
+    c172p_power_polar_ias_kt,
+)
+from leftseat.pilot.executive.blackboard import PilotBlackboard
+from leftseat.pilot.executive.emergencies import FuelBalanceSupervisor
 from leftseat.pilot.executive.flight_mission import GateToGatePilot
 from leftseat.pilot.planner import GlideFootprintSolver, build_flight_plan, plan_xc_route_3d
-from leftseat.server.session import build_world_data
+from leftseat.server.session import SimulationSession, build_world_data
 from leftseat.sim.engine_o320 import LycomingO320Engine
 from leftseat.sim.examiner import CheckrideExaminer
 from leftseat.sim.simulation import C172PSimulation
@@ -301,12 +307,101 @@ def test_zero_cheat_airframe_icing_voter_no_false_positives() -> None:
     )
     est_heavy = StateEstimator(kpao, weight_balance=wb_heavy)
     s_w = wb_heavy.evaluate(18.0, 18.0).speed_scale_factor
-    expected_heavy_ias = c172p_power_polar_ias_kt(2400.0, 0.0, 6500.0, -5.0, weight_scale_factor=s_w)
-    for k in range(60 * 10):
+    sigma_6500 = StateEstimator._air_density_ratio(6500.0, -5.0)
+    expected_heavy_ias = c172p_clean_icing_polar_ias_kt(
+        2400.0, 0.0, 0.0, sigma_6500, weight_scale_factor=s_w
+    )
+    for k in range(60 * 12):
         s = _make_cruise_sensors(oat_c=-5.0, ias_kt=expected_heavy_ias - 1.5, rpm=2400.0)
         s.sim_time_s = k / 60.0
         st_heavy = est_heavy.update(s, 1.0 / 60.0)
+    assert st_heavy.pitot_blocked is False
     assert st_heavy.airframe_icing_suspected is False
+
+    # Case 5: Structural icing during sustained CLIMB (+400 fpm) and DESCENT (-450 fpm) MUST detect
+    est_climb = StateEstimator(kpao)
+    for k in range(60 * 15):
+        # Full power 2520 RPM climbing only +400 fpm at 74 kt -> large energy deficit in -5C
+        s = _make_cruise_sensors(oat_c=-5.0, ias_kt=74.0, rpm=2520.0, vsi_fpm=400.0)
+        s.sim_time_s = k / 60.0
+        st_climb = est_climb.update(s, 1.0 / 60.0)
+    assert st_climb.airframe_icing_suspected is True
+
+    est_desc = StateEstimator(kpao)
+    for k in range(60 * 15):
+        # High power 2150 RPM yet descending -450 fpm at 82 kt -> large drag deficit in -5C
+        s = _make_cruise_sensors(oat_c=-5.0, ias_kt=82.0, rpm=2150.0, vsi_fpm=-450.0)
+        s.sim_time_s = k / 60.0
+        st_desc = est_desc.update(s, 1.0 / 60.0)
+    assert st_desc.airframe_icing_suspected is True
+
+    # Case 6: Compound pitot_blocked + structural icing MUST still detect via GPS-wind IAS
+    est_pitot_ice = StateEstimator(kpao)
+    for k in range(60 * 18):
+        # Pitot frozen at 115 kt while true GPS-minus-wind IAS has sagged to 72 kt at 2420 RPM
+        s = _make_cruise_sensors(
+            oat_c=-5.0, ias_kt=115.0, rpm=2420.0, vsi_fpm=0.0, gps_gs_kt=72.0 * 1.10
+        )
+        s.sim_time_s = k / 60.0
+        st_pi = est_pitot_ice.update(s, 1.0 / 60.0)
+    assert st_pi.pitot_blocked is True
+    assert st_pi.airframe_icing_suspected is True
+
+
+def test_fuel_balance_supervisor_single_tank_leak_isolation_and_chaos_ice_warm_melt() -> None:
+    kpao = load_airport("KPAO")
+    sup = FuelBalanceSupervisor()
+    bb = PilotBlackboard(
+        destination_icao="KPAO",
+        destination_runway_id="31",
+    )
+    bb.phase = "CruiseNavigation"
+    bb.actuators.fuel_selector = FuelSelector.BOTH
+
+    est = StateEstimator(kpao).state
+    est.weight_on_wheels = False
+    est.engine_audible_firing = True
+    est.avionics_powered = True
+    est.radar_alt_valid = True
+    est.wheel_agl_ft = 1800.0
+    est.fuel_left_gal = 1.1
+    est.fuel_right_gal = 14.5
+
+    # Left tank critically low (< 1.5 gal) while right is healthy -> isolate RIGHT tank
+    assert sup.update(est, bb) is True
+    assert bb.actuators.fuel_selector == FuelSelector.RIGHT
+    assert bb.fuel_balance_active is True
+    assert "FUEL_LEAK_ISOLATED_RIGHT" in bb.events
+
+    # Must preserve single-tank isolation even below 600 ft AGL / on ApproachAndLanding
+    bb.phase = "ApproachAndLanding"
+    est.wheel_agl_ft = 320.0
+    assert sup.update(est, bb) is True
+    assert bb.actuators.fuel_selector == FuelSelector.RIGHT
+
+    # If BOTH tanks become critically low (< 1.5 gal), restore BOTH to use every remaining drop
+    est.fuel_right_gal = 1.2
+    assert sup.update(est, bb) is False
+    assert bb.actuators.fuel_selector == FuelSelector.BOTH
+
+    # Chaos airframe_ice must accrete in freezing air and MELT once in warm air (not stay pinned)
+    sess = SimulationSession("airborne_bay_cruise")
+    sess.sim.reset_airborne(37.48, -122.20, 4500.0, 95.0, 270.0, throttle=0.72, seed=42)
+    sess.pilot._has_been_airborne = True
+    sess.pilot.bb.phase = "CruiseNavigation"
+    sess.inject_chaos("airframe_ice")
+    peak_ice = 0.0
+    for _ in range(60 * 220):
+        act, done = sess.pilot.step(sess.sim.sensors, sess.sim.pilot_dt)
+        sess.sim.step_pilot_cycle(act, examiner=sess.examiner, pilot_phase=sess.pilot.bb.phase)
+        peak_ice = max(peak_ice, sess.sim.truth.airframe_ice_fraction)
+        if done:
+            break
+    rep = sess.examiner.finalize()
+    assert sess.pilot.bb.airframe_icing_detected is True
+    assert peak_ice < 0.85, f"Chaos airframe_ice should be escaped before 85%, peaked at {peak_ice:.3f}"
+    assert sess.sim.truth.airframe_ice_fraction < peak_ice - 0.15, "Chaos wing ice must melt in warm air"
+    assert len(rep.violations) == 0, f"Unexpected violations during Chaos airframe_ice escape: {rep.violations}"
 
 
 def test_weight_and_balance_envelope_matches_jsbsim_and_preflight_gate() -> None:

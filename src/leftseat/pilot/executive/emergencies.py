@@ -908,12 +908,37 @@ class FuelBalanceSupervisor:
         fr = est.fuel_right_gal
         diff = fl - fr  # >0 => LEFT heavier, <0 => RIGHT heavier
 
-        # Do not override a manually mis-selected tank or switch off BOTH after an engine restart
-        # or when one tank is dry (C172P gravity-fed BOTH safely feeds from the remaining tank).
-        if act.fuel_selector != self._active_side or bb.engine_restarted or min(fl, fr) < self.CRITICAL_LOW_GAL:
-            if self._active_side != FuelSelector.BOTH and min(fl, fr) < self.CRITICAL_LOW_GAL:
+        # Do not override a manually mis-selected tank or switch off BOTH right after an engine restart
+        if act.fuel_selector != self._active_side or bb.engine_restarted:
+            bb.fuel_balance_active = False
+            return False
+
+        # Single-tank isolation when one tank is critically low (< 1.5 gal, e.g. wing fuel leak)
+        # while the opposite tank is healthy (>= 2.5 gal): isolate healthy tank even below 600 ft AGL
+        # so uncoordinated slips cannot unport/starve fuel from the dry side.
+        if fl < self.CRITICAL_LOW_GAL and fr >= self.START_IMBALANCE_GAL:
+            if self._active_side != FuelSelector.RIGHT or not self._isolated_leak:
+                self._active_side = FuelSelector.RIGHT
+                self._isolated_leak = True
+                bb.log_event("FUEL_LEAK_ISOLATED_RIGHT")
+            act.fuel_selector = FuelSelector.RIGHT
+            bb.fuel_balance_active = True
+            return True
+        if fr < self.CRITICAL_LOW_GAL and fl >= self.START_IMBALANCE_GAL:
+            if self._active_side != FuelSelector.LEFT or not self._isolated_leak:
+                self._active_side = FuelSelector.LEFT
+                self._isolated_leak = True
+                bb.log_event("FUEL_LEAK_ISOLATED_LEFT")
+            act.fuel_selector = FuelSelector.LEFT
+            bb.fuel_balance_active = True
+            return True
+        if min(fl, fr) < self.CRITICAL_LOW_GAL:
+            # Both tanks critically low -> BOTH to extract every remaining drop
+            if self._active_side != FuelSelector.BOTH:
                 self._active_side = FuelSelector.BOTH
-                act.fuel_selector = FuelSelector.BOTH
+                bb.log_event("FUEL_BALANCE_RESTORED_BOTH_LOW_FUEL")
+            self._isolated_leak = False
+            act.fuel_selector = FuelSelector.BOTH
             bb.fuel_balance_active = False
             return False
 
@@ -984,11 +1009,19 @@ class AirframeIcingSupervisor:
         self._active = False
         self._warm_target_airport: Airport | None = None
         self._escape_hdg_true_deg: float | None = None
+        self._pending_warm_diversion: Airport | None = None
 
     def reset(self) -> None:
         self._active = False
         self._warm_target_airport = None
         self._escape_hdg_true_deg = None
+        self._pending_warm_diversion = None
+
+    def consume_warm_diversion_airport(self) -> Airport | None:
+        """Return and clear warm-valley diversion airport when original destination is too high/cold."""
+        ap = self._pending_warm_diversion
+        self._pending_warm_diversion = None
+        return ap
 
     @property
     def active(self) -> bool:
@@ -1067,6 +1100,8 @@ class AirframeIcingSupervisor:
                 if bb.icing_ceiling_msl_ft is not None
                 else safe_warm_cap
             )
+            if tgt_ap_done.icao.upper() != destination.icao.upper():
+                self._pending_warm_diversion = tgt_ap_done
             bb.phase = "CruiseNavigation"
             bb.log_event("AIRFRAME_ICING_ESCAPED_WARM_AIR")
             return False
@@ -1074,13 +1109,15 @@ class AirframeIcingSupervisor:
         tgt_ap = self._warm_target_airport or destination
         d_ap_m = distance_m(est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg)
         if d_ap_m <= 8500.0 and est.oat_c >= 2.0:
-            # Close to warm valley destination -> hand cleanly back to pattern/approach
+            # Close to warm valley destination -> hand cleanly back to pattern/approach or warm diversion
             self._active = False
             bb.icing_escape_active = False
             bb.icing_ceiling_msl_ft = min(
                 bb.icing_ceiling_msl_ft or 1e9,
                 max(tgt_ap.elevation_ft + 1200.0, est.alt_msl_ft + 150.0),
             )
+            if tgt_ap.icao.upper() != destination.icao.upper():
+                self._pending_warm_diversion = tgt_ap
             bb.phase = "CruiseNavigation"
             return False
 
@@ -1136,11 +1173,11 @@ class AirframeIcingSupervisor:
             dt=bb.dt,
             target_ias_kt=target_ias,
             target_alt_ft=cmd_alt_ft,
-            min_vs_fpm=-1050.0,
+            min_vs_fpm=-1200.0,
             max_vs_fpm=500.0,
-            min_pitch_deg=-8.5,
+            min_pitch_deg=-9.5,
             max_pitch_deg=8.0,
-            min_throttle=0.15,
+            min_throttle=0.08,
             max_throttle=1.0,
             speed_priority=(est.ias_kt < 75.0 or est.stall_warning),
         )
