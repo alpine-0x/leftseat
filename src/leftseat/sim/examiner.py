@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from leftseat.core.airspace import AirspaceCatalog, AirspaceClass
 from leftseat.core.airport import Airport
 from leftseat.core.bus import CockpitActuatorBus, MagnetoPosition
 from leftseat.core.geo import (
@@ -21,6 +22,7 @@ from leftseat.core.geo import (
 )
 from leftseat.core.obstacles import ObstacleCatalog, VerticalObstacle
 from leftseat.core.terrain import TerrainGrid
+from leftseat.sim.atc_traffic import AtcEngine
 from leftseat.sim.truth import SimTruthState
 
 
@@ -77,6 +79,8 @@ class CheckrideMetrics:
     min_flight_mixture: float = 1.0
     min_enroute_agl_ft: float = 99999.0
     min_obstacle_clearance_ft: float = 99999.0
+    airspace_bust_count: int = 0
+    min_restricted_clearance_m: float = 999999.0
 
     # Ground taxi metrics
     taxi_max_straight_kt: float = 0.0
@@ -177,6 +181,9 @@ class CheckrideExaminer:
         terrain: TerrainGrid | None = None,
         obstacles: ObstacleCatalog | tuple[VerticalObstacle, ...] | None = None,
         ignore_initial_stall_s: float = 0.0,
+        airspace: AirspaceCatalog | None = None,
+        atc: AtcEngine | None = None,
+        enforce_airspace: bool = False,
     ) -> None:
         self.airport = airport
         self.dest_airport = destination_airport or airport
@@ -202,6 +209,9 @@ class CheckrideExaminer:
         else:
             self._obstacle_catalog = None
         self.ignore_initial_stall_s = max(0.0, float(ignore_initial_stall_s))
+        self.airspace = airspace
+        self.atc = atc
+        self.enforce_airspace = bool(enforce_airspace)
 
         self.metrics = CheckrideMetrics()
         self._violations: list[CheckrideViolation] = []
@@ -524,6 +534,76 @@ class CheckrideExaminer:
                         truth.alt_agl_ft,
                         1.0,
                     )
+
+        # 3d. Phase 9: 3D Airspace Compliance Audit (FAR 91.130 / 91.131 / 91.133)
+        if self.airspace is not None and (not truth.weight_on_wheels) and truth.alt_agl_ft >= 50.0:
+            d_rest_m = self.airspace.min_distance_to_class_m(
+                truth.lat_deg, truth.lon_deg, truth.alt_msl_ft, AirspaceClass.RESTRICTED
+            )
+            if d_rest_m < m.min_restricted_clearance_m:
+                m.min_restricted_clearance_m = d_rest_m
+
+            active_shelves = self.airspace.shelves_at(
+                truth.lat_deg, truth.lon_deg, truth.alt_msl_ft
+            )
+            exempt_icaos = {
+                self.airport.icao.upper(),
+                self.dest_airport.icao.upper(),
+            }
+            for shelf in active_shelves:
+                if shelf.airspace_class == AirspaceClass.RESTRICTED:
+                    if "RESTRICTED_AIRSPACE_BUST" not in self._recorded_codes:
+                        m.airspace_bust_count += 1
+                    self._add_violation(
+                        "RESTRICTED_AIRSPACE_BUST",
+                        "FAIL",
+                        t,
+                        f"Entered active Restricted airspace {shelf.id} ({shelf.name}) at {truth.alt_msl_ft:.0f} ft MSL",
+                        truth.alt_msl_ft,
+                        shelf.ceiling_msl_ft,
+                    )
+                elif (
+                    shelf.airspace_class == AirspaceClass.B
+                    and (not self.emergency_mode)
+                    and (self.atc is not None or self.enforce_airspace)
+                    and t >= 1.0
+                ):
+                    prim = (shelf.primary_icao or "").upper()
+                    cleared = (prim in exempt_icaos) or (
+                        self.atc is not None and self.atc.has_bravo_clearance(prim)
+                    )
+                    if not cleared:
+                        if "CLASS_B_AIRSPACE_BUST" not in self._recorded_codes:
+                            m.airspace_bust_count += 1
+                        self._add_violation(
+                            "CLASS_B_AIRSPACE_BUST",
+                            "FAIL",
+                            t,
+                            f"Entered Class B shelf {shelf.id} ({prim}) without ATC Bravo clearance at {truth.alt_msl_ft:.0f} ft MSL",
+                            truth.alt_msl_ft,
+                            shelf.floor_msl_ft,
+                        )
+                elif (
+                    shelf.airspace_class == AirspaceClass.C
+                    and (not self.emergency_mode)
+                    and (self.atc is not None or self.enforce_airspace)
+                    and t >= 1.0
+                ):
+                    prim = (shelf.primary_icao or "").upper()
+                    cleared = (prim in exempt_icaos) or (
+                        self.atc is not None and self.atc.has_charlie_comms(prim)
+                    )
+                    if not cleared:
+                        if "CLASS_C_AIRSPACE_BUST" not in self._recorded_codes:
+                            m.airspace_bust_count += 1
+                        self._add_violation(
+                            "CLASS_C_AIRSPACE_BUST",
+                            "FAIL",
+                            t,
+                            f"Entered Class C shelf {shelf.id} ({prim}) without two-way ATC comms at {truth.alt_msl_ft:.0f} ft MSL",
+                            truth.alt_msl_ft,
+                            shelf.floor_msl_ft,
+                        )
 
         # 4. Destination runway local coordinates (fast precomputed projection)
         ac_e, ac_n = self.dest_airport.latlon_to_enu(truth.lat_deg, truth.lon_deg)

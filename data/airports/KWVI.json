@@ -36,7 +36,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       },
       "end_b": {
         "id": "02",
@@ -53,7 +54,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       }
     }
   ],

@@ -7,11 +7,15 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from leftseat.core.airspace import AirspaceCatalog, build_norcal_airspace
 from leftseat.core.airport import Airport, build_kpao_airport, load_norcal_airports
 from leftseat.core.bus import FisbMetar
 from leftseat.core.geo import (
     KT_TO_FPS,
+    M_PER_FT,
+    bearing_deg,
     distance_m,
+    heading_diff_deg,
     wind_from_to_ne_fps,
     wind_ne_fps_to_from_kt,
     wrap_360,
@@ -29,6 +33,7 @@ from leftseat.core.nav import (
     compute_vor_reading,
 )
 from leftseat.core.obstacles import ObstacleCatalog, build_norcal_obstacles
+from leftseat.core.procedures import ProcedureCatalog, build_norcal_procedures
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
 from leftseat.sim.truth import EnvironmentState
 
@@ -250,6 +255,8 @@ class WorldModel:
         obstacles: ObstacleCatalog | None = None,
         weather_cells: list[WeatherCell] | None = None,
         vors: tuple[VorBeacon, ...] = NORCAL_VORS,
+        airspace: AirspaceCatalog | None = None,
+        procedures: ProcedureCatalog | None = None,
         turbulence_intensity: float = 0.0,
         seed: int = 42,
     ) -> None:
@@ -270,6 +277,14 @@ class WorldModel:
         self.wind = wind or WindModel.calm()
         self.weather_cells: list[WeatherCell] = list(weather_cells) if weather_cells else []
         self.vors = tuple(vors)
+        self.airspace: AirspaceCatalog = (
+            airspace if airspace is not None else build_norcal_airspace(self.airports)
+        )
+        self.procedures: ProcedureCatalog = (
+            procedures
+            if procedures is not None
+            else build_norcal_procedures(self.airports, self.vors, self.terrain, self.obstacles)
+        )
         self.turbulence_intensity = turbulence_intensity
         self._dryden = DrydenTurbulence(seed=seed + 777)
 
@@ -585,6 +600,60 @@ class WorldModel:
         lhs = (p_station_inhg / 29.92126) ** a + (elev_ft / 145366.45)
         qnh = 29.92126 * (max(0.1, lhs) ** (1.0 / a))
         return max(28.00, min(31.00, qnh))
+
+    def compute_runway_in_sight(
+        self,
+        lat_deg: float,
+        lon_deg: float,
+        alt_msl_ft: float,
+        heading_true_deg: float,
+        env: EnvironmentState,
+        weight_on_wheels: bool = False,
+    ) -> bool:
+        """Compute physical pilot out-the-window visual runway acquisition cue (Zero-Cheat).
+
+        Returns True when below cloud ceiling and within slant visibility (<= 5.5 nm) in the
+        forward hemisphere of a registered airport runway threshold.
+        """
+        if weight_on_wheels:
+            return env.visibility_sm >= 0.2
+        max_vis_m = min(5.5 * M_PER_NM, max(0.0, env.visibility_sm) * 1609.34)
+        if max_vis_m < 80.0:
+            return False
+
+        # Find nearest airport within 6.5 nm
+        nearest_ap: Airport | None = None
+        best_ap_d = 6.5 * M_PER_NM
+        for ap in self.airports.values():
+            d = distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg)
+            if d < best_ap_d:
+                best_ap_d = d
+                nearest_ap = ap
+        if nearest_ap is None:
+            return False
+
+        # Check cloud ceiling over the airport threshold
+        agl_ap_ft = max(0.0, alt_msl_ft - nearest_ap.elevation_ft)
+        if env.ceiling_agl_ft < 8500.0 and agl_ap_ft >= max(0.0, env.ceiling_agl_ft - 12.0):
+            return False
+        if env.visible_moisture and env.visibility_sm < 1.0:
+            return False
+
+        for rwy in nearest_ap.runways.values():
+            for thr in (rwy.end_a, rwy.end_b):
+                d_horiz_m = distance_m(lat_deg, lon_deg, thr.lat_deg, thr.lon_deg)
+                if d_horiz_m > max_vis_m:
+                    continue
+                dh_m = max(0.0, alt_msl_ft - thr.elevation_ft) * M_PER_FT
+                slant_m = math.hypot(d_horiz_m, dh_m)
+                if slant_m > max_vis_m:
+                    continue
+                if d_horiz_m < 120.0:
+                    return True
+                brg = bearing_deg(lat_deg, lon_deg, thr.lat_deg, thr.lon_deg)
+                if abs(heading_diff_deg(brg, heading_true_deg)) <= 85.0:
+                    return True
+        return False
 
     def sample_nav_aids(
         self,

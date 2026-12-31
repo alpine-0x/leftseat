@@ -5,7 +5,9 @@
 
 import type {
   AirportData,
+  AirspaceShelfData,
   CameraMode,
+  HoldingPatternData,
   TerrainPatchData,
   VerticalObstacleData,
 } from "../types/telemetry";
@@ -325,4 +327,143 @@ export function computeGlideRingElevFt(
 ): number {
   const minRingFt = localGroundElevFt + 65;
   return Math.max(minRingFt, Math.min(localGroundElevFt + 280, aircraftAltMslFt - 120));
+}
+
+export interface AirspaceShelfGeometryXZ {
+  /** Closed outer boundary loop `[x, z][]` (last point equals first point). */
+  outerLoop: [number, number][];
+  /** Optional closed inner cutout loop `[x, z][]` for full-360° annular rings. */
+  innerLoop: [number, number][] | null;
+}
+
+/**
+ * Build scene-space `[x=East, z=-North]` horizontal perimeter rings for a 3D charted airspace shelf
+ * (geodetic polygon, full cylinder/annulus, or azimuth wedge sector with 0°/360° wraparound).
+ */
+export function buildAirspaceShelfGeometryXZ(
+  shelf: AirspaceShelfData,
+  origin: GeoOrigin,
+  arcSteps: number = 48
+): AirspaceShelfGeometryXZ {
+  if (shelf.polygon_latlon && shelf.polygon_latlon.length >= 3) {
+    const pts: [number, number][] = shelf.polygon_latlon.map(([lat, lon]) => {
+      const [x, , z] = geoToScenePos(lat, lon, 0, origin);
+      return [x, z];
+    });
+    pts.push([pts[0][0], pts[0][1]]);
+    return { outerLoop: pts, innerLoop: null };
+  }
+
+  const [cx, , cz] = geoToScenePos(shelf.center_lat_deg, shelf.center_lon_deg, 0, origin);
+  const rOutM = Math.max(100, shelf.outer_radius_nm * M_PER_NM);
+  const rInM = Math.max(0, shelf.inner_radius_nm * M_PER_NM);
+
+  const hasAz =
+    shelf.azimuth_start_deg !== null &&
+    shelf.azimuth_start_deg !== undefined &&
+    shelf.azimuth_end_deg !== null &&
+    shelf.azimuth_end_deg !== undefined;
+
+  if (!hasAz) {
+    // Full 360° cylinder or concentric annular ring
+    const steps = Math.max(16, arcSteps);
+    const outerLoop: [number, number][] = [];
+    for (let i = 0; i <= steps; i++) {
+      const brg = degToRad((i / steps) * 360.0);
+      outerLoop.push([cx + Math.sin(brg) * rOutM, cz - Math.cos(brg) * rOutM]);
+    }
+    let innerLoop: [number, number][] | null = null;
+    if (rInM > 50.0) {
+      innerLoop = [];
+      for (let i = 0; i <= steps; i++) {
+        const brg = degToRad((i / steps) * 360.0);
+        innerLoop.push([cx + Math.sin(brg) * rInM, cz - Math.cos(brg) * rInM]);
+      }
+    }
+    return { outerLoop, innerLoop };
+  }
+
+  // Azimuth sector wedge from azimuth_start_deg clockwise to azimuth_end_deg (handles wraparound)
+  const startDeg = ((shelf.azimuth_start_deg! % 360) + 360) % 360;
+  const endDeg = ((shelf.azimuth_end_deg! % 360) + 360) % 360;
+  let spanDeg = endDeg - startDeg;
+  if (spanDeg <= 0) spanDeg += 360.0;
+  const steps = Math.max(8, Math.round((spanDeg / 360.0) * Math.max(24, arcSteps)));
+
+  const loop: [number, number][] = [];
+  // Outer arc clockwise
+  for (let i = 0; i <= steps; i++) {
+    const brg = degToRad(startDeg + (i / steps) * spanDeg);
+    loop.push([cx + Math.sin(brg) * rOutM, cz - Math.cos(brg) * rOutM]);
+  }
+  if (rInM > 50.0) {
+    // Inner arc counter-clockwise back to start
+    for (let i = steps; i >= 0; i--) {
+      const brg = degToRad(startDeg + (i / steps) * spanDeg);
+      loop.push([cx + Math.sin(brg) * rInM, cz - Math.cos(brg) * rInM]);
+    }
+  } else {
+    loop.push([cx, cz]);
+  }
+  loop.push([loop[0][0], loop[0][1]]);
+  return { outerLoop: loop, innerLoop: null };
+}
+
+/**
+ * Build a closed 3D scene-space racetrack `[x, y, z][]` for a published FAA AIM 5-3-8
+ * standard (RIGHT) or non-standard (LEFT) holding pattern at `hold.min_alt_msl_ft`.
+ */
+export function buildHoldingRacetrackPoints(
+  hold: HoldingPatternData,
+  origin: GeoOrigin,
+  tasKt: number = 90.0
+): [number, number, number][] {
+  const [fx, fy, fz] = geoToScenePos(
+    hold.fix_lat_deg,
+    hold.fix_lon_deg,
+    hold.min_alt_msl_ft,
+    origin
+  );
+  const inRad = degToRad(hold.inbound_course_true_deg);
+  // Inbound unit vector in Three.js XZ (East=+X, North=-Z)
+  const inX = Math.sin(inRad);
+  const inZ = -Math.cos(inRad);
+  // Right-hand perpendicular to inbound course
+  const rightX = Math.cos(inRad);
+  const rightZ = Math.sin(inRad);
+  const turnSign = hold.turn_direction.toUpperCase() === "LEFT" ? -1.0 : 1.0;
+
+  const tasMps = Math.max(30.0, tasKt * 0.514444);
+  // Standard-rate 3 deg/s turn radius R = v / omega
+  const turnRadiusM = tasMps / degToRad(3.0);
+  const legLenM =
+    hold.leg_length_nm && hold.leg_length_nm > 0.2
+      ? hold.leg_length_nm * M_PER_NM
+      : Math.max(1500.0, tasMps * Math.max(30.0, hold.leg_time_s));
+
+  // Holding fix is at the end of the inbound leg; outbound turn center is offset perpendicular by R
+  const fixTurnCx = fx + turnSign * turnRadiusM * rightX;
+  const fixTurnCz = fz + turnSign * turnRadiusM * rightZ;
+  const farTurnCx = fixTurnCx - legLenM * inX;
+  const farTurnCz = fixTurnCz - legLenM * inZ;
+
+  const pts: [number, number, number][] = [];
+  const arcN = 18;
+  // 1. Outbound turn semicircle around fixTurnC (from fix side -> outbound side)
+  for (let i = 0; i <= arcN; i++) {
+    const th = (i / arcN) * Math.PI;
+    const dx = -turnSign * Math.cos(th) * turnRadiusM * rightX + Math.sin(th) * turnRadiusM * inX;
+    const dz = -turnSign * Math.cos(th) * turnRadiusM * rightZ + Math.sin(th) * turnRadiusM * inZ;
+    pts.push([fixTurnCx + dx, fy, fixTurnCz + dz]);
+  }
+  // 2. Inbound turn semicircle around farTurnC (from outbound side -> inbound side)
+  for (let i = 0; i <= arcN; i++) {
+    const th = (i / arcN) * Math.PI;
+    const dx = turnSign * Math.cos(th) * turnRadiusM * rightX - Math.sin(th) * turnRadiusM * inX;
+    const dz = turnSign * Math.cos(th) * turnRadiusM * rightZ - Math.sin(th) * turnRadiusM * inZ;
+    pts.push([farTurnCx + dx, fy, farTurnCz + dz]);
+  }
+  // Close racetrack back to holding fix
+  pts.push([pts[0][0], fy, pts[0][2]]);
+  return pts;
 }

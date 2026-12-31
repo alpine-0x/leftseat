@@ -26,11 +26,15 @@ from leftseat.core.geo import (
     KT_TO_MPS,
     M_PER_FT,
     MPS_TO_KT,
+    enu_to_latlon,
     heading_diff_deg,
     heading_to_unit_en,
     wind_from_to_ne_fps,
     wrap_360,
 )
+from leftseat.core.nav import M_PER_NM, NORCAL_VORS
+
+_NORCAL_VOR_BY_IDENT = {v.ident.upper(): v for v in NORCAL_VORS}
 
 
 def _flap_alpha_shift_deg(flaps_deg: float) -> float:
@@ -170,12 +174,22 @@ class EstimatedState:
     avionics_powered: bool = False
     turn_coord_powered: bool = False
 
-    # Radio nav cues (ILS)
+    # Radio nav cues (ILS, VOR/DME, WAAS GPS & Visual Breakout)
     ils_valid: bool = False
     ils_gs_valid: bool = False
     ils_ident: str = ""
     ils_loc_dots: float = 0.0
     ils_gs_dots: float = 0.0
+    vor_valid: bool = False
+    vor_ident: str = ""
+    vor_radial_deg: float = 0.0
+    vor_cdi_dots: float = 0.0
+    vor_to_from: str = "OFF"
+    dme_nm: float = 0.0
+    gps_valid: bool = False
+    gps_waas_lpv_valid: bool = True
+    runway_in_sight: bool = True
+    nav_position_source: str = "GPS"  # "GPS", "VOR_DME", "DR"
 
     # Fault-isolation voter flags (inferred strictly from AvionicsSensorBus)
     pitot_blocked: bool = False
@@ -401,6 +415,15 @@ class StateEstimator:
         st.ils_ident = sensors.ils_ident
         st.ils_loc_dots = sensors.ils_loc_dots
         st.ils_gs_dots = sensors.ils_gs_dots
+        st.vor_valid = sensors.vor_valid
+        st.vor_ident = sensors.vor_ident
+        st.vor_radial_deg = sensors.vor_radial_deg
+        st.vor_cdi_dots = sensors.vor_cdi_dots
+        st.vor_to_from = sensors.vor_to_from
+        st.dme_nm = sensors.dme_nm
+        st.gps_valid = sensors.gps_valid
+        st.gps_waas_lpv_valid = sensors.gps_waas_lpv_valid
+        st.runway_in_sight = sensors.runway_in_sight
 
         if not sensors.weight_on_wheels:
             self._airborne_s += dt
@@ -676,8 +699,9 @@ class StateEstimator:
 
             st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
             st.valid_position = True
+            st.nav_position_source = "GPS"
         else:
-            # Dead-reckon position cleanly if avionics/master switched off (electrical blackout or forced-landing flare)
+            # Dead-reckon position cleanly if GPS/avionics lost (GPS denial, electrical blackout, or flare)
             if self._pos_initialized:
                 sigma_dr = self._air_density_ratio(st.alt_msl_ft, st.oat_c)
                 ue, un = heading_to_unit_en(st.heading_true_deg)
@@ -702,7 +726,43 @@ class StateEstimator:
                 st.east_m += st.vel_east_mps * dt
                 st.north_m += st.vel_north_mps * dt
                 st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
-            st.valid_position = False
+
+            # Zero-Cheat VOR/DME Radio Position Fusion Fallback when GPS is failed but NAV1 VOR/DME is live
+            vor_fused = False
+            if sensors.vor_valid and sensors.dme_nm > 0.25 and sensors.vor_ident:
+                vor = _NORCAL_VOR_BY_IDENT.get(sensors.vor_ident.upper())
+                if vor is not None and vor.has_dme:
+                    slant_m = sensors.dme_nm * M_PER_NM
+                    dh_m = (st.alt_msl_ft - vor.elevation_ft) * M_PER_FT
+                    horiz_m = math.sqrt(max(0.0, slant_m * slant_m - dh_m * dh_m))
+                    true_brg_from = wrap_360(sensors.vor_radial_deg + vor.mag_variation_deg)
+                    ue_v, un_v = heading_to_unit_en(true_brg_from)
+                    vor_lat, vor_lon = enu_to_latlon(
+                        horiz_m * ue_v, horiz_m * un_v, vor.lat_deg, vor.lon_deg
+                    )
+                    vor_e, vor_n = self.airport.latlon_to_enu(vor_lat, vor_lon)
+                    if not self._pos_initialized:
+                        self._pos_initialized = True
+                        st.east_m = vor_e
+                        st.north_m = vor_n
+                        if not sensors.weight_on_wheels:
+                            sigma_v = self._air_density_ratio(st.alt_msl_ft, st.oat_c)
+                            v_v = max(25.0, st.ias_mps / math.sqrt(max(0.45, sigma_v)))
+                            ue_h, un_h = heading_to_unit_en(st.heading_true_deg)
+                            st.vel_east_mps = v_v * ue_h + self._wind_east_mps
+                            st.vel_north_mps = v_v * un_h + self._wind_north_mps
+                            st.groundspeed_mps = math.hypot(st.vel_east_mps, st.vel_north_mps)
+                            st.groundspeed_kt = st.groundspeed_mps * MPS_TO_KT
+                            st.track_true_deg = wrap_360(math.degrees(math.atan2(st.vel_east_mps, st.vel_north_mps)))
+                    else:
+                        gain_v = 0.025
+                        st.east_m += gain_v * (vor_e - st.east_m)
+                        st.north_m += gain_v * (vor_n - st.north_m)
+                    st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
+                    vor_fused = True
+
+            st.valid_position = vor_fused
+            st.nav_position_source = "VOR_DME" if vor_fused else "DR"
 
         # 3. Vacuum Gyro Failure Voter (Suction + Electric Turn Coordinator / DG Cross-Check)
         sigma = self._air_density_ratio(st.alt_msl_ft, st.oat_c)

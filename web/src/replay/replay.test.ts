@@ -450,5 +450,20 @@ describe("replayLoader", () => {
     expect(p8Decoded.world.terrain?.patches?.length).toBe(1);
     expect(p8Decoded.world.obstacles?.length).toBe(1);
     expect(p8Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");
+
+    // Phase 9 replay interpolation for RNAV LPV/LNAV CDI, VOR/DME, and airspace/procedure payload
+    const p9A = makeFrame(10, {
+      instruments: { ...makeFrame(10).instruments, vor_cdi_dots: -1.0, dme_nm: 4.0 },
+      pilot: { ...makeFrame(10).pilot, nav_cdi_source: "LPV", nav_cdi_dots: -0.8, nav_gp_dots: 0.4 },
+    });
+    const p9B = makeFrame(12, {
+      instruments: { ...makeFrame(12).instruments, vor_cdi_dots: 1.0, dme_nm: 2.0 },
+      pilot: { ...makeFrame(12).pilot, nav_cdi_source: "LPV", nav_cdi_dots: 0.8, nav_gp_dots: -0.4 },
+    });
+    const p9Mid = interpolateTelemetryFrame(p9A, p9B, 0.5);
+    expect(p9Mid.instruments.vor_cdi_dots).toBeCloseTo(0.0, 5);
+    expect(p9Mid.instruments.dme_nm).toBeCloseTo(3.0, 5);
+    expect(p9Mid.pilot.nav_cdi_dots).toBeCloseTo(0.0, 5);
+    expect(p9Mid.pilot.nav_gp_dots).toBeCloseTo(0.0, 5);
   });
 });

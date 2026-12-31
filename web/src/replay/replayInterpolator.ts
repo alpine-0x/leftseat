@@ -192,6 +192,8 @@ export function interpolateTelemetryFrame(
           : frameA.instruments.radar_alt_agl_ft,
       ils_loc_dots: lerp(frameA.instruments.ils_loc_dots, frameB.instruments.ils_loc_dots, alpha),
       ils_gs_dots: lerp(frameA.instruments.ils_gs_dots, frameB.instruments.ils_gs_dots, alpha),
+      vor_cdi_dots: lerp(frameA.instruments.vor_cdi_dots, frameB.instruments.vor_cdi_dots, alpha),
+      dme_nm: lerp(frameA.instruments.dme_nm, frameB.instruments.dme_nm, alpha),
     },
     actuators: {
       ...frameA.actuators,
@@ -206,6 +208,14 @@ export function interpolateTelemetryFrame(
     },
     pilot: {
       ...frameA.pilot,
+      nav_cdi_dots:
+        frameA.pilot.nav_cdi_dots !== undefined && frameB.pilot.nav_cdi_dots !== undefined
+          ? lerp(frameA.pilot.nav_cdi_dots, frameB.pilot.nav_cdi_dots, alpha)
+          : frameA.pilot.nav_cdi_dots,
+      nav_gp_dots:
+        frameA.pilot.nav_gp_dots !== undefined && frameB.pilot.nav_gp_dots !== undefined
+          ? lerp(frameA.pilot.nav_gp_dots, frameB.pilot.nav_gp_dots, alpha)
+          : frameA.pilot.nav_gp_dots,
       voter: {
         ...frameA.pilot.voter,
         raw_pitot_ias_kt: lerp(

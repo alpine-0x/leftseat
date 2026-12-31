@@ -36,7 +36,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "RIGHT"
       },
       "end_b": {
         "id": "13L",
@@ -53,7 +54,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       }
     },
     {
@@ -76,7 +78,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       },
       "end_b": {
         "id": "13R",
@@ -93,7 +96,8 @@
           "side": "LEFT",
           "along_m": 120.0
         },
-        "ils": null
+        "ils": null,
+        "traffic_pattern": "LEFT"
       }
     }
   ],

@@ -147,6 +147,7 @@ class InstrumentSuite:
         vor_to_from: str = "OFF",
         dme_nm: float = 0.0,
         radio_rx: tuple[RadioMessage, ...] = (),
+        runway_in_sight: bool = True,
     ) -> AvionicsSensorBus:
         # 1. Pitot-Static system & icing
         if elec.pitot_heat_active:
@@ -330,20 +331,26 @@ class InstrumentSuite:
         )
         ammeter_a = elec.battery_current_a + self._gauss(0.15 if bus_energized else 0.0)
 
-        # 6. Retrofit Avionics Suite (10 Hz WAAS GPS, Radar Alt, ILS, ADS-B, FIS-B)
+        # 6. Retrofit Avionics Suite (10 Hz WAAS GPS, Radar Alt, ILS, VOR/DME, ADS-B, FIS-B)
         avionics_ok = elec.avionics_powered
         self._gps_accum_s += dt
         if avionics_ok:
-            if (not self._gps_initialized) or self._gps_accum_s >= 0.10:
-                self._gps_accum_s = 0.0
-                self._gps_initialized = True
-                # ~1.5m horizontal noise (~1.35e-5 deg), ~2.5 ft vertical noise
-                self._gps_lat = truth.lat_deg + self._gauss(1.35e-5)
-                self._gps_lon = truth.lon_deg + self._gauss(1.6e-5)
-                self._gps_alt_ft = truth.alt_msl_ft + self._gauss(2.5)
-                self._gps_gs_kt = max(0.0, truth.groundspeed_kt + self._gauss(0.15))
-                self._gps_track_deg = _wrap_360(truth.track_true_deg + self._gauss(0.4))
-            gps_valid = True
+            if not faults.gps_failed:
+                if (not self._gps_initialized) or self._gps_accum_s >= 0.10:
+                    self._gps_accum_s = 0.0
+                    self._gps_initialized = True
+                    # ~1.5m horizontal noise (~1.35e-5 deg), ~2.5 ft vertical noise
+                    self._gps_lat = truth.lat_deg + self._gauss(1.35e-5)
+                    self._gps_lon = truth.lon_deg + self._gauss(1.6e-5)
+                    self._gps_alt_ft = truth.alt_msl_ft + self._gauss(2.5)
+                    self._gps_gs_kt = max(0.0, truth.groundspeed_kt + self._gauss(0.15))
+                    self._gps_track_deg = _wrap_360(truth.track_true_deg + self._gauss(0.4))
+                gps_valid = True
+                gps_waas_lpv_valid = not faults.waas_lpv_degraded
+            else:
+                self._gps_initialized = False
+                gps_valid = False
+                gps_waas_lpv_valid = False
             rad_alt_valid = truth.alt_agl_ft <= 2500.0
             rad_alt_ft = max(0.0, truth.alt_agl_ft + self._gauss(0.35)) if rad_alt_valid else 0.0
             out_adsb = adsb_targets
@@ -363,6 +370,7 @@ class InstrumentSuite:
         else:
             self._gps_initialized = False
             gps_valid = False
+            gps_waas_lpv_valid = False
             rad_alt_valid = False
             rad_alt_ft = 0.0
             out_adsb = ()
@@ -419,6 +427,7 @@ class InstrumentSuite:
             oat_c=env.oat_c + self._gauss(0.1),
             avionics_powered=avionics_ok,
             gps_valid=gps_valid,
+            gps_waas_lpv_valid=gps_waas_lpv_valid,
             gps_lat_deg=self._gps_lat if gps_valid else 0.0,
             gps_lon_deg=self._gps_lon if gps_valid else 0.0,
             gps_alt_msl_ft=self._gps_alt_ft if gps_valid else 0.0,
@@ -442,4 +451,5 @@ class InstrumentSuite:
             radio_rx=out_radio_rx,
             weight_on_wheels=truth.weight_on_wheels,
             stall_warning_horn=stall_horn,
+            runway_in_sight=runway_in_sight,
         )

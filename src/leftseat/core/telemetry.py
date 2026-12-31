@@ -36,6 +36,7 @@ class InstrumentsSnapshot(BaseModel):
     oat_c: float = 15.0
     avionics_powered: bool = False
     gps_valid: bool = False
+    gps_waas_lpv_valid: bool = True
     gps_groundspeed_kt: float = 0.0
     gps_track_deg: float = 0.0
     radar_alt_valid: bool = False
@@ -53,6 +54,7 @@ class InstrumentsSnapshot(BaseModel):
     dme_nm: float = 0.0
     stall_warning_horn: bool = False
     weight_on_wheels: bool = True
+    runway_in_sight: bool = True
 
 
 class ActuatorsSnapshot(BaseModel):
@@ -107,6 +109,7 @@ class SensorVoterSnapshot(BaseModel):
     wind_from_true_deg: float = 0.0
     wind_speed_kt: float = 0.0
     static_port_blocked: bool = False
+    nav_position_source: str = "GPS"
 
 
 class PilotMindSnapshot(BaseModel):
@@ -149,6 +152,17 @@ class PilotMindSnapshot(BaseModel):
     flaps_inoperable_detected: bool = False
     water_ditching_active: bool = False
     electrical_blackout_detected: bool = False
+    active_procedure_id: str | None = None
+    nav_cdi_source: str = "GPS"
+    nav_cdi_dots: float = 0.0
+    nav_gp_dots: float = 0.0
+    holding_active: bool = False
+    holding_fix: str = ""
+    holding_entry_type: str = ""
+    bravo_cleared: bool = False
+    airspace_reroute_active: bool = False
+    lpv_downgraded_to_lnav: bool = False
+    missed_approach_hold_active: bool = False
     voter: SensorVoterSnapshot = Field(default_factory=SensorVoterSnapshot)
 
 
@@ -238,6 +252,7 @@ class CheckrideSnapshot(BaseModel):
     runup_carb_heat_checked: bool = False
     carb_heat_used_on_approach: bool = False
     high_da_mixture_leaned: bool = False
+    airspace_bust_count: int = 0
     touchdowns: list[TouchdownSnapshot] = Field(default_factory=list)
     violations: list[CheckrideViolationSnapshot] = Field(default_factory=list)
 
@@ -258,6 +273,9 @@ class ActiveFaultsSnapshot(BaseModel):
     flaps_inoperable: bool = False
     microburst_active: bool = False
     crosswind_gale: bool = False
+    gps_failed: bool = False
+    waas_lpv_degraded: bool = False
+    deny_bravo_active: bool = False
 
 
 class FlightTelemetryFrame(BaseModel):

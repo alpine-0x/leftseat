@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import * as THREE from "three";
-import type { AirportData, TerrainPatchData, VerticalObstacleData } from "../types/telemetry";
+import type {
+  AirportData,
+  AirspaceShelfData,
+  HoldingPatternData,
+  TerrainPatchData,
+  VerticalObstacleData,
+} from "../types/telemetry";
 import {
   M_PER_FT,
+  M_PER_NM,
   attitudeToEulerYXZ,
+  buildAirspaceShelfGeometryXZ,
+  buildHoldingRacetrackPoints,
   computeGlideRingElevFt,
   geoToScenePos,
   groupObstaclesByKind,
@@ -255,5 +264,95 @@ describe("geo3d coordinate and attitude transforms", () => {
     expect(computeGlideRingElevFt(6225, 7600)).toBeCloseTo(6505, 3);
     // Low final at 6,350 ft over 6,268 ft KTVL -> clamped at localGround + 65 ft (6,333 ft)
     expect(computeGlideRingElevFt(6268, 6350)).toBeCloseTo(6333, 3);
+  });
+
+  it("builds closed 3D airspace perimeter rings for full annuli, wraparound sectors, and polygons", () => {
+    const annular: AirspaceShelfData = {
+      id: "SFO_B_4000_OUTER",
+      name: "SFO Outer",
+      airspace_class: "B",
+      floor_msl_ft: 4000,
+      ceiling_msl_ft: 10000,
+      center_lat_deg: origin.lat_deg,
+      center_lon_deg: origin.lon_deg,
+      inner_radius_nm: 15,
+      outer_radius_nm: 20,
+    };
+    const annGeo = buildAirspaceShelfGeometryXZ(annular, origin, 32);
+    expect(annGeo.outerLoop.length).toBe(33);
+    expect(annGeo.innerLoop?.length).toBe(33);
+    // First and last points match (closed loop) and sit at 20 nm / 15 nm radius
+    expect(Math.hypot(annGeo.outerLoop[0][0], annGeo.outerLoop[0][1])).toBeCloseTo(20 * M_PER_NM, 0);
+    expect(Math.hypot(annGeo.innerLoop![0][0], annGeo.innerLoop![0][1])).toBeCloseTo(15 * M_PER_NM, 0);
+    expect(annGeo.outerLoop[0][0]).toBeCloseTo(annGeo.outerLoop[annGeo.outerLoop.length - 1][0], 3);
+
+    const wrapSector: AirspaceShelfData = {
+      id: "SFO_B_1500_BAY_N",
+      name: "Bay North",
+      airspace_class: "B",
+      floor_msl_ft: 1500,
+      ceiling_msl_ft: 10000,
+      center_lat_deg: origin.lat_deg,
+      center_lon_deg: origin.lon_deg,
+      inner_radius_nm: 7,
+      outer_radius_nm: 10,
+      azimuth_start_deg: 270,
+      azimuth_end_deg: 115,
+    };
+    const secGeo = buildAirspaceShelfGeometryXZ(wrapSector, origin, 36);
+    expect(secGeo.innerLoop).toBeNull();
+    expect(secGeo.outerLoop.length).toBeGreaterThan(20);
+    expect(secGeo.outerLoop[0][0]).toBeCloseTo(secGeo.outerLoop[secGeo.outerLoop.length - 1][0], 3);
+
+    const poly: AirspaceShelfData = {
+      id: "R-2531",
+      name: "Restricted",
+      airspace_class: "RESTRICTED",
+      floor_msl_ft: 0,
+      ceiling_msl_ft: 6000,
+      center_lat_deg: 37.638,
+      center_lon_deg: -121.503,
+      inner_radius_nm: 0,
+      outer_radius_nm: 0,
+      polygon_latlon: [
+        [37.61, -121.54],
+        [37.67, -121.54],
+        [37.67, -121.46],
+        [37.61, -121.46],
+      ],
+    };
+    const polyGeo = buildAirspaceShelfGeometryXZ(poly, origin);
+    expect(polyGeo.outerLoop.length).toBe(5);
+    expect(polyGeo.outerLoop[0][0]).toBeCloseTo(polyGeo.outerLoop[4][0], 5);
+  });
+
+  it("builds symmetric RIGHT vs LEFT FAA holding pattern 3D racetracks at published holding altitude", () => {
+    const rightHold: HoldingPatternData = {
+      fix_name: "MAHAF",
+      fix_lat_deg: origin.lat_deg,
+      fix_lon_deg: origin.lon_deg,
+      inbound_course_true_deg: 360,
+      inbound_course_mag_deg: 347,
+      turn_direction: "RIGHT",
+      leg_time_s: 60,
+      min_alt_msl_ft: 3000,
+      nav_source: "GPS",
+    };
+    const leftHold: HoldingPatternData = { ...rightHold, turn_direction: "LEFT" };
+    const rPts = buildHoldingRacetrackPoints(rightHold, origin, 90);
+    const lPts = buildHoldingRacetrackPoints(leftHold, origin, 90);
+
+    expect(rPts.length).toBeGreaterThan(30);
+    // Closed loop at exact 3,000 ft MSL altitude
+    expect(rPts[0][1]).toBeCloseTo(3000 * M_PER_FT, 2);
+    expect(rPts[0][0]).toBeCloseTo(rPts[rPts.length - 1][0], 3);
+    expect(rPts[0][2]).toBeCloseTo(rPts[rPts.length - 1][2], 3);
+
+    // RIGHT hold on 360 inbound extends East (+X); LEFT hold extends West (-X)
+    const maxRightX = Math.max(...rPts.map((p) => p[0]));
+    const minLeftX = Math.min(...lPts.map((p) => p[0]));
+    expect(maxRightX).toBeGreaterThan(1000);
+    expect(minLeftX).toBeLessThan(-1000);
+    expect(maxRightX).toBeCloseTo(-minLeftX, 2);
   });
 });

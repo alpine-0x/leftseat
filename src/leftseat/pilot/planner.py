@@ -11,12 +11,14 @@ Plans:
 
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from leftseat.core.airport import Airport
+from leftseat.core.airspace import AirspaceCatalog
 from leftseat.core.bus import FisbMetar
 from leftseat.core.geo import (
     FT_PER_M,
@@ -29,17 +31,18 @@ from leftseat.core.geo import (
     enu_to_latlon,
     heading_diff_deg,
     heading_to_unit_en,
+    latlon_to_enu_m,
     wgs84_deg_to_m_scales,
     wrap_360,
 )
+from leftseat.core.nav import M_PER_NM, IlsApproach
+from leftseat.core.obstacles import ObstacleCatalog
+from leftseat.core.terrain import TerrainGrid
 
 _RING_AZ_DEG = tuple(idx * 10.0 for idx in range(36))
 _RING_AZ_RAD = np.deg2rad(np.arange(0.0, 360.0, 10.0, dtype=np.float64))
 _RING_UE_ARR = np.sin(_RING_AZ_RAD)
 _RING_UN_ARR = np.cos(_RING_AZ_RAD)
-from leftseat.core.nav import IlsApproach
-from leftseat.core.obstacles import ObstacleCatalog
-from leftseat.core.terrain import TerrainGrid
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +54,7 @@ class RouteWaypoint:
     lon_deg: float
     target_alt_msl_ft: float
     capture_radius_m: float = 450.0
+    is_shelf_step: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,16 +93,18 @@ def choose_best_runway_for_wind(airport: Airport, wind_from_true_deg: float) -> 
 def compute_pattern_entry_point(
     destination: Airport,
     runway_end_id: str,
-    downwind_offset_m: float = -1150.0,
+    downwind_offset_m: float | None = None,
     entry_along_m: float = 1250.0,
 ) -> tuple[float, float]:
-    """Compute a clean left-downwind entry point (lat, lon) aligned with the destination pattern.
+    """Compute a clean downwind entry point (lat, lon) aligned with the destination pattern.
 
-    Places the entry point slightly upwind of midfield on the left downwind corridor
-    (along=+1250 m, cross=-1150 m) so the aircraft rolls smoothly onto the downwind leg
-    with plenty of stabilization distance before abeam threshold.
+    Respects `thr.traffic_pattern` (`"LEFT"` -> `-1150 m`, `"RIGHT"` -> `+1150 m`) unless an
+    explicit `downwind_offset_m` is passed.
     """
-    rwy, _, _ = destination.get_runway_by_end(runway_end_id)
+    rwy, thr, _ = destination.get_runway_by_end(runway_end_id)
+    if downwind_offset_m is None:
+        s = 1.0 if thr.traffic_pattern == "RIGHT" else -1.0
+        downwind_offset_m = s * 1150.0
     e, n = rwy.enu_from_local(
         runway_end_id,
         entry_along_m,
@@ -107,6 +113,504 @@ def compute_pattern_entry_point(
         destination.ref_lon_deg,
     )
     return destination.enu_to_latlon(e, n)
+
+
+def compute_pattern_entry_waypoints(
+    destination: Airport,
+    runway_end_id: str,
+    approach_from_lat_deg: float,
+    approach_from_lon_deg: float,
+    pattern_entry_mode: str = "AUTO",
+) -> tuple[RouteWaypoint, ...]:
+    """Compute authentic FAA AIM 4-3-3 Left/Right traffic pattern entry waypoints.
+
+    Supports:
+    - `"45_DOWNWIND"`: True 45-degree midfield intercept (`(along=+2050 m, cross=s*2850 m)` ->
+      `(along=+350 m, cross=s*1150 m)` -> downwind alignment).
+    - `"OVERHEAD_TEARDROP"`: Crosses midfield overhead at `dest_pat_alt + 500 ft`, flies `1.75 nm`
+      into the active pattern side while descending to `dest_pat_alt`, and executes a 225-degree
+      teardrop onto the 45-degree midfield downwind entry.
+    - `"AUTO"`: Uses `"OVERHEAD_TEARDROP"` at non-towered CTAF airports when arriving from the
+      dead/non-pattern side, otherwise uses `"45_DOWNWIND"`.
+    """
+    rwy, thr, _ = destination.get_runway_by_end(runway_end_id)
+    s = 1.0 if thr.traffic_pattern == "RIGHT" else -1.0
+    pat_alt = destination.elevation_ft + destination.pattern_altitude_agl_ft
+    mid_along_m = 0.5 * rwy.length_m
+
+    def _rwy_latlon(along_m: float, cross_m: float) -> tuple[float, float]:
+        e, n = rwy.enu_from_local(
+            runway_end_id,
+            along_m,
+            cross_m,
+            destination.ref_lat_deg,
+            destination.ref_lon_deg,
+        )
+        return destination.enu_to_latlon(e, n)
+
+    mode_u = pattern_entry_mode.strip().upper()
+    if mode_u == "AUTO":
+        _, app_cross_m = rwy.local_frame(
+            runway_end_id,
+            approach_from_lat_deg,
+            approach_from_lon_deg,
+            destination.ref_lat_deg,
+            destination.ref_lon_deg,
+        )
+        from_dead_side = (app_cross_m * s) < -600.0
+        use_teardrop = (not destination.frequencies.towered) and from_dead_side
+    else:
+        use_teardrop = mode_u == "OVERHEAD_TEARDROP"
+
+    # Standard 45-degree midfield intercept point:
+    # From (along=+2050, cross=s*2850) to (along=+350, cross=s*1150) has delta_along=-1700,
+    # delta_cross=-s*1700 -> exact 45.0 deg intercept onto midfield downwind!
+    e45_lat, e45_lon = _rwy_latlon(2050.0, s * 2850.0)
+    # Upwind downwind-corridor alignment point for crisp roll-out onto downwind leg
+    dw_lat, dw_lon = _rwy_latlon(1150.0, s * 1150.0)
+
+    wps: list[RouteWaypoint] = []
+    if use_teardrop:
+        ovh_lat, ovh_lon = _rwy_latlon(mid_along_m, 0.0)
+        # 1.75 nm (~3241 m) out into the active pattern side, slightly upwind for smooth 225-deg teardrop
+        td_out_m = 1.75 * M_PER_NM
+        td_lat, td_lon = _rwy_latlon(mid_along_m + 350.0, s * td_out_m)
+        # Teardrop turn apex slightly upwind before rolling onto the 45-deg intercept
+        td_turn_lat, td_turn_lon = _rwy_latlon(mid_along_m + 1850.0, s * (td_out_m + 450.0))
+        wps.extend(
+            [
+                RouteWaypoint(
+                    name=f"OVERHEAD_{destination.icao}",
+                    lat_deg=ovh_lat,
+                    lon_deg=ovh_lon,
+                    target_alt_msl_ft=pat_alt + 500.0,
+                    capture_radius_m=480.0,
+                    is_shelf_step=True,
+                ),
+                RouteWaypoint(
+                    name=f"TEARDROP_OUT_{destination.icao}",
+                    lat_deg=td_lat,
+                    lon_deg=td_lon,
+                    target_alt_msl_ft=pat_alt + 200.0,
+                    capture_radius_m=520.0,
+                    is_shelf_step=True,
+                ),
+                RouteWaypoint(
+                    name=f"TEARDROP_TURN_{destination.icao}",
+                    lat_deg=td_turn_lat,
+                    lon_deg=td_turn_lon,
+                    target_alt_msl_ft=pat_alt,
+                    capture_radius_m=550.0,
+                    is_shelf_step=True,
+                ),
+            ]
+        )
+
+    wps.append(
+        RouteWaypoint(
+            name=f"ENTRY45_{destination.icao}",
+            lat_deg=e45_lat,
+            lon_deg=e45_lon,
+            target_alt_msl_ft=pat_alt,
+            capture_radius_m=550.0,
+            is_shelf_step=True,
+        )
+    )
+    wps.append(
+        RouteWaypoint(
+            name=f"DOWNWIND_{destination.icao}_{runway_end_id}",
+            lat_deg=dw_lat,
+            lon_deg=dw_lon,
+            target_alt_msl_ft=pat_alt,
+            capture_radius_m=480.0,
+            is_shelf_step=True,
+        )
+    )
+    return tuple(wps)
+
+
+def _dilate_3x3_max(arr: np.ndarray) -> np.ndarray:
+    """Fast vectorized 3x3 maximum filter without scipy dependency."""
+    padded = np.pad(arr, 1, mode="edge")
+    out = arr.copy()
+    for di in range(3):
+        for dj in range(3):
+            sl = padded[di : di + arr.shape[0], dj : dj + arr.shape[1]]
+            np.maximum(out, sl, out=out)
+    return out
+
+
+def plan_xc_route_3d(
+    start_lat_deg: float,
+    start_lon_deg: float,
+    start_alt_msl_ft: float,
+    goal_lat_deg: float,
+    goal_lon_deg: float,
+    goal_alt_msl_ft: float,
+    preferred_cruise_alt_ft: float,
+    *,
+    terrain: TerrainGrid | None = None,
+    obstacles: ObstacleCatalog | None = None,
+    airspace: AirspaceCatalog | None = None,
+    avoid_class_b: bool = False,
+    avoid_class_c: bool = False,
+    cleared_icaos: set[str] | frozenset[str] | tuple[str, ...] = (),
+    min_terrain_clearance_ft: float = 1000.0,
+    max_ceiling_ft: float = 11500.0,
+    cell_size_m: float = 2500.0,
+    lateral_pad_m: float = 650.0,
+) -> tuple[RouteWaypoint, ...]:
+    """3D terrain-pass & airspace-aware A* cross-country route planner.
+
+    - Fast direct-corridor gate (< 0.2 ms) skips search when direct flight neither penetrates
+      forbidden airspace nor crosses high mountain barriers (> 6,500 ft MSL).
+    - Otherwise solves 3D A* over a vectorized corridor DEM + obstacle + `AirspaceCatalog` grid
+      to thread mountain passes (Echo Summit, Donner Pass), bypass Restricted areas (`R-2531`),
+      and duck under or around denied Class B / Class C shelves, followed by 3D string-pulling.
+    """
+    total_dist_m = distance_m(start_lat_deg, start_lon_deg, goal_lat_deg, goal_lon_deg)
+    if total_dist_m < 6000.0:
+        return ()
+
+    obs_cat = obstacles if obstacles is not None else (terrain.obstacle_catalog if terrain is not None else None)
+    pref_alt = max(1500.0, min(max_ceiling_ft, preferred_cruise_alt_ft))
+
+    # 1. Fast direct-corridor gate (< 0.2 ms)
+    direct_airspace_hits = (
+        airspace.segment_penetrations(
+            start_lat_deg,
+            start_lon_deg,
+            pref_alt,
+            goal_lat_deg,
+            goal_lon_deg,
+            pref_alt,
+            avoid_class_b=avoid_class_b,
+            avoid_class_c=avoid_class_c,
+            cleared_icaos=cleared_icaos,
+            samples=max(20, int(total_dist_m / 2000.0)),
+            lateral_pad_m=lateral_pad_m,
+            vertical_pad_ft=150.0,
+        )
+        if airspace is not None
+        else []
+    )
+    direct_max_terr_ft = (
+        terrain.max_elevation_along_segment_ft(
+            start_lat_deg,
+            start_lon_deg,
+            goal_lat_deg,
+            goal_lon_deg,
+            samples=max(24, int(total_dist_m / 2500.0)),
+            corridor_half_width_deg=0.012,
+            obstacle_catalog=obs_cat,
+        )
+        if terrain is not None
+        else 0.0
+    )
+    mountain_barrier = direct_max_terr_ft > 6500.0 or (direct_max_terr_ft + min_terrain_clearance_ft > pref_alt)
+    if not direct_airspace_hits and not mountain_barrier:
+        return ()
+
+    # 2. Construct corridor-aligned local ENU 2D grid + candidate altitude shelves
+    crs_true = bearing_deg(start_lat_deg, start_lon_deg, goal_lat_deg, goal_lon_deg)
+    ue, un = heading_to_unit_en(crs_true)
+    re, rn = un, -ue  # +v = right of start->goal
+
+    u_pad = min(14000.0, max(6000.0, 0.12 * total_dist_m))
+    v_half = max(24000.0, min(46000.0, 0.48 * total_dist_m))
+    u_min = -u_pad
+    u_max = total_dist_m + u_pad
+    v_min = -v_half
+    v_max = v_half
+
+    # Keep grid compact (~<= 2600 horiz cells) while resolving ~1.8 km mountain passes in < 25 ms
+    target_cell_m = min(cell_size_m, 1800.0) if mountain_barrier else cell_size_m
+    eff_cell_m = max(target_cell_m, math.sqrt(((u_max - u_min) * (v_max - v_min)) / 2600.0))
+    nu = max(9, int(round((u_max - u_min) / eff_cell_m)) + 1)
+    nv = max(9, int(round((v_max - v_min) / eff_cell_m)) + 1)
+    if nv % 2 == 0:
+        nv += 1
+
+    u_vals = np.linspace(u_min, u_max, nu)
+    v_vals = np.linspace(v_min, v_max, nv)
+    du_m = float(u_vals[1] - u_vals[0])
+    dv_m = float(v_vals[1] - v_vals[0])
+    VV, UU = np.meshgrid(v_vals, u_vals)  # shape (nu, nv)
+
+    east_grid = UU * ue + VV * re
+    north_grid = UU * un + VV * rn
+
+    # Fast local tangent-plane inverse to geodetic grid
+    from leftseat.core.geo import _wgs84_radii
+
+    m_rad, n_rad = _wgs84_radii(start_lat_deg)
+    m_per_lat = math.radians(1.0) * m_rad
+    m_per_lon = math.radians(1.0) * n_rad * math.cos(math.radians(start_lat_deg))
+    lat_grid = start_lat_deg + north_grid / m_per_lat
+    lon_grid = start_lon_deg + east_grid / m_per_lon
+
+    if terrain is not None:
+        terr_grid = terrain._elevation_ft_vec(lat_grid, lon_grid)
+        terr_dilated = _dilate_3x3_max(terr_grid)
+    else:
+        terr_grid = np.zeros((nu, nv), dtype=np.float64)
+        terr_dilated = terr_grid
+
+    # Build candidate altitude shelves (4..6 layers)
+    alt_candidates: set[float] = {round(pref_alt, -1)}
+    if avoid_class_b or avoid_class_c or direct_airspace_hits:
+        for shelf_alt in (1800.0, 2200.0, 2800.0, 3500.0, 4500.0, 5500.0):
+            if shelf_alt <= max_ceiling_ft:
+                alt_candidates.add(shelf_alt)
+    if mountain_barrier or max(start_alt_msl_ft, goal_alt_msl_ft) > 4000.0:
+        for mtn_alt in (7500.0, 8500.0, 9500.0, 10500.0, 11500.0):
+            if mtn_alt <= max_ceiling_ft:
+                alt_candidates.add(mtn_alt)
+    alt_candidates.add(min(max_ceiling_ft, max(1500.0, round(start_alt_msl_ft / 500.0) * 500.0)))
+    alt_candidates.add(min(max_ceiling_ft, max(1500.0, round(goal_alt_msl_ft / 500.0) * 500.0)))
+    alts_ft = sorted(alt_candidates)
+    # Trim to at most 7 layers keeping lowest, preferred, and highest
+    if len(alts_ft) > 7:
+        keep_idx = sorted(
+            {0, len(alts_ft) - 1}
+            | {min(range(len(alts_ft)), key=lambda k: abs(alts_ft[k] - pref_alt))}
+            | set(int(round(i * (len(alts_ft) - 1) / 6.0)) for i in range(7))
+        )
+        alts_ft = [alts_ft[i] for i in keep_idx]
+    nk = len(alts_ft)
+
+    # Precompute vectorized forbidden mask (airspace + terrain clearance) per altitude layer
+    forb = np.zeros((nk, nu, nv), dtype=bool)
+    for k, alt_k in enumerate(alts_ft):
+        if airspace is not None:
+            forb[k] |= airspace.mask_forbidden_grid(
+                lat_grid,
+                lon_grid,
+                alt_k,
+                avoid_class_b=avoid_class_b,
+                avoid_class_c=avoid_class_c,
+                cleared_icaos=cleared_icaos,
+                lateral_pad_m=lateral_pad_m,
+                vertical_pad_ft=150.0,
+            )
+        # Hard terrain clearance floor (relax slightly above 8,500 ft for narrow mountain saddles)
+        eff_clr = min_terrain_clearance_ft if alt_k <= 8000.0 else min(min_terrain_clearance_ft, 800.0)
+        forb[k] |= (terr_grid + eff_clr) > alt_k
+
+    # Locate start & goal grid indices
+    si = int(np.argmin(np.abs(u_vals - 0.0)))
+    sj = int(np.argmin(np.abs(v_vals - 0.0)))
+    gi = int(np.argmin(np.abs(u_vals - total_dist_m)))
+    gj = sj
+
+    # Pick feasible start/goal altitude layers (unblock immediate start/goal cells so search always connects)
+    sk = min(
+        range(nk),
+        key=lambda k: (1e6 if forb[k, si, sj] else 0.0) + abs(alts_ft[k] - pref_alt),
+    )
+    gk = min(
+        range(nk),
+        key=lambda k: (1e6 if forb[k, gi, gj] else 0.0) + abs(alts_ft[k] - max(goal_alt_msl_ft, pref_alt)),
+    )
+    forb[sk, si, sj] = False
+    forb[gk, gi, gj] = False
+
+    # 3. Run 3D A* over (k, i, j)
+    # 8-connected horizontal moves + optional +-1 altitude shelf transition
+    horiz_dirs = (
+        (-1, 0, du_m),
+        (1, 0, du_m),
+        (0, -1, dv_m),
+        (0, 1, dv_m),
+        (-1, -1, math.hypot(du_m, dv_m)),
+        (-1, 1, math.hypot(du_m, dv_m)),
+        (1, -1, math.hypot(du_m, dv_m)),
+        (1, 1, math.hypot(du_m, dv_m)),
+    )
+    goal_u = float(u_vals[gi])
+    goal_v = float(v_vals[gj])
+
+    start_node = (sk, si, sj)
+    g_score: dict[tuple[int, int, int], float] = {start_node: 0.0}
+    came_from: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+    heap: list[tuple[float, float, int, int, int]] = [
+        (math.hypot(goal_u - float(u_vals[si]), goal_v - float(v_vals[sj])), 0.0, sk, si, sj)
+    ]
+
+    best_goal: tuple[int, int, int] | None = None
+    while heap:
+        _, cur_g, ck, ci, cj = heapq.heappop(heap)
+        if cur_g > g_score.get((ck, ci, cj), float("inf")) + 1e-6:
+            continue
+        if ci == gi and cj == gj:
+            best_goal = (ck, ci, cj)
+            break
+
+        cur_alt = alts_ft[ck]
+        # Candidate altitude layers reachable in one cell step
+        k_choices = [ck]
+        if ck > 0:
+            k_choices.append(ck - 1)
+        if ck + 1 < nk:
+            k_choices.append(ck + 1)
+
+        for di, dj, step_m in horiz_dirs:
+            ni = ci + di
+            nj = cj + dj
+            if ni < 0 or ni >= nu or nj < 0 or nj >= nv:
+                continue
+            z_dil = float(terr_dilated[ni, nj])
+            z_cell = float(terr_grid[ni, nj])
+            for nk_idx in k_choices:
+                if forb[nk_idx, ni, nj]:
+                    continue
+                nxt_alt = alts_ft[nk_idx]
+                dh_ft = abs(nxt_alt - cur_alt)
+                # Ensure climb gradient is physically achievable by C172P (~650 fpm at 76 kt ~ 300 ft/km)
+                if nxt_alt > cur_alt and dh_ft > max(1200.0, step_m * 0.42):
+                    continue
+                # Step cost J = d_horiz + w_alt*|dh| + w_ceil*max(0, h-h_pref) + w_ridge*phi_ridge
+                ridge_pen = 0.0
+                if mountain_barrier:
+                    # Guide 3D A* through shortest low-energy Sierra saddles (Echo Summit ~7,415 ft, Donner Pass ~7,120 ft)
+                    ridge_pen = (
+                        max(0.0, z_cell - 7100.0) * 8.0
+                        + max(0.0, z_dil - 8100.0) * 1.5
+                    )
+                clr_margin = nxt_alt - z_cell
+                if clr_margin < min_terrain_clearance_ft + 400.0:
+                    ridge_pen += (min_terrain_clearance_ft + 400.0 - clr_margin) * 2.0
+                ceil_pen = max(0.0, nxt_alt - pref_alt) * 4.0
+                alt_chg_pen = dh_ft * 1.8
+                step_cost = step_m + alt_chg_pen + ceil_pen + ridge_pen
+
+                ng = cur_g + step_cost
+                nxt = (nk_idx, ni, nj)
+                if ng < g_score.get(nxt, float("inf")):
+                    g_score[nxt] = ng
+                    came_from[nxt] = (ck, ci, cj)
+                    h_val = math.hypot(goal_u - float(u_vals[ni]), goal_v - float(v_vals[nj]))
+                    heapq.heappush(heap, (ng + h_val, ng, nk_idx, ni, nj))
+
+    if best_goal is None:
+        return ()
+
+    # Reconstruct raw 3D grid path
+    raw_nodes: list[tuple[int, int, int]] = []
+    cur: tuple[int, int, int] | None = best_goal
+    while cur is not None:
+        raw_nodes.append(cur)
+        cur = came_from.get(cur)
+    raw_nodes.reverse()
+    if len(raw_nodes) <= 2:
+        return ()
+
+    # Convert to (lat, lon, alt_ft)
+    raw_pts: list[tuple[float, float, float]] = [
+        (float(lat_grid[i, j]), float(lon_grid[i, j]), float(alts_ft[k]))
+        for (k, i, j) in raw_nodes
+    ]
+    raw_pts[0] = (start_lat_deg, start_lon_deg, raw_pts[0][2])
+    raw_pts[-1] = (goal_lat_deg, goal_lon_deg, raw_pts[-1][2])
+
+    # Peak terrain along raw A* path so string-pulling never shortcuts back over a mountain ridge
+    raw_peak_terr_ft = (
+        max(float(terr_grid[i, j]) for (_, i, j) in raw_nodes)
+        if mountain_barrier
+        else 0.0
+    )
+
+    # 4. 3D Line-of-Sight String-Pulling preserving airspace & mountain-pass clearances
+    def _seg_clear(a: tuple[float, float, float], b: tuple[float, float, float]) -> bool:
+        d_ab = distance_m(a[0], a[1], b[0], b[1])
+        n_samp = max(14, int(d_ab / 1000.0))
+        if airspace is not None:
+            hits = airspace.segment_penetrations(
+                a[0],
+                a[1],
+                a[2],
+                b[0],
+                b[1],
+                b[2],
+                avoid_class_b=avoid_class_b,
+                avoid_class_c=avoid_class_c,
+                cleared_icaos=cleared_icaos,
+                samples=n_samp,
+                lateral_pad_m=lateral_pad_m * 0.9,
+                vertical_pad_ft=120.0,
+            )
+            if hits:
+                return False
+        if terrain is not None:
+            seg_corridor = 0.004 if mountain_barrier else 0.010
+            seg_max_z = terrain.max_elevation_along_segment_ft(
+                a[0],
+                a[1],
+                b[0],
+                b[1],
+                samples=n_samp,
+                corridor_half_width_deg=seg_corridor,
+                obstacle_catalog=obs_cat,
+            )
+            min_seg_alt = min(a[2], b[2])
+            eff_clr = min_terrain_clearance_ft if min_seg_alt <= 8000.0 else min(min_terrain_clearance_ft, 800.0)
+            if seg_max_z + eff_clr > min_seg_alt:
+                return False
+            # Do not cut across a higher ridge when threading a Sierra pass
+            if mountain_barrier:
+                if seg_max_z > max(raw_peak_terr_ft + 200.0, 7700.0):
+                    return False
+        return True
+
+    pulled: list[tuple[float, float, float]] = [raw_pts[0]]
+    idx = 0
+    while idx < len(raw_pts) - 1:
+        far = len(raw_pts) - 1
+        while far > idx + 1:
+            if abs(raw_pts[far][2] - raw_pts[idx][2]) <= 1.0 and _seg_clear(raw_pts[idx], raw_pts[far]):
+                break
+            far -= 1
+        pulled.append(raw_pts[far])
+        idx = far
+
+    # Emit intermediate waypoints (exclude start and goal, enforce >= 4.0 km spacing unless shelf step)
+    out_wps: list[RouteWaypoint] = []
+    prev_lat, prev_lon, prev_alt = pulled[0]
+    for k_wp, (wlat, wlon, walt) in enumerate(pulled[1:-1], start=1):
+        d_prev = distance_m(prev_lat, prev_lon, wlat, wlon)
+        d_goal = distance_m(wlat, wlon, goal_lat_deg, goal_lon_deg)
+        alt_changed = abs(walt - prev_alt) > 150.0
+        if (d_prev < 4000.0 and not alt_changed) or d_goal < 3500.0:
+            continue
+        is_shelf = (walt < pref_alt - 250.0) or alt_changed
+        label = f"PASS_{k_wp}" if (mountain_barrier and not direct_airspace_hits) else f"ASTAR_{k_wp}"
+        out_wps.append(
+            RouteWaypoint(
+                name=label,
+                lat_deg=wlat,
+                lon_deg=wlon,
+                target_alt_msl_ft=walt,
+                capture_radius_m=950.0,
+                is_shelf_step=is_shelf,
+            )
+        )
+        prev_lat, prev_lon, prev_alt = wlat, wlon, walt
+
+    # If the entire route stayed at a lower under-shelf altitude with 1 straight leg, emit a midpoint shelf step
+    if not out_wps and direct_airspace_hits and pulled[0][2] < pref_alt - 250.0:
+        mid_lat = 0.5 * (start_lat_deg + goal_lat_deg)
+        mid_lon = 0.5 * (start_lon_deg + goal_lon_deg)
+        out_wps.append(
+            RouteWaypoint(
+                name="SHELF_MID",
+                lat_deg=mid_lat,
+                lon_deg=mid_lon,
+                target_alt_msl_ft=pulled[0][2],
+                capture_radius_m=950.0,
+                is_shelf_step=True,
+            )
+        )
+    return tuple(out_wps)
 
 
 def build_flight_plan(
@@ -122,8 +626,13 @@ def build_flight_plan(
     obstacles: ObstacleCatalog | None = None,
     wind_from_true_deg: float = 310.0,
     min_terrain_clearance_ft: float = 1200.0,
+    airspace: AirspaceCatalog | None = None,
+    avoid_class_b: bool = False,
+    avoid_class_c: bool = False,
+    cleared_icaos: set[str] | frozenset[str] | tuple[str, ...] = (),
+    pattern_entry_mode: str = "AUTO",
 ) -> FlightPlan:
-    """Build a terrain-cleared cross-country or local-pattern `FlightPlan`."""
+    """Build a terrain-, obstacle-, and 3D-airspace-cleared cross-country or local-pattern `FlightPlan`."""
     dest = destination or departure
     is_xc = dest.icao.upper() != departure.icao.upper()
 
@@ -152,13 +661,49 @@ def build_flight_plan(
             top_of_descent_dist_m=0.0,
         )
 
-    entry_lat, entry_lon = compute_pattern_entry_point(dest, dst_rwy, downwind_offset_m=-1150.0, entry_along_m=1250.0)
-    # Upwind downwind-corridor lead-in point so aircraft aligns smoothly onto destination left downwind
     dst_rwy_obj, dst_thr, _ = dest.get_runway_by_end(dst_rwy)
-    lead_e, lead_n = dst_rwy_obj.enu_from_local(
-        dst_rwy, 2800.0, -1150.0, dest.ref_lat_deg, dest.ref_lon_deg
+    pat_side = 1.0 if dst_thr.traffic_pattern == "RIGHT" else -1.0
+    dest_pat_alt = dest.elevation_ft + dest.pattern_altitude_agl_ft
+
+    # Choose pattern entry waypoint sequence (Right/Left traffic, 45-deg or Overhead Teardrop)
+    use_advanced_entry = (
+        pattern_entry_mode.strip().upper() in ("45_DOWNWIND", "OVERHEAD_TEARDROP")
+        or dst_thr.traffic_pattern == "RIGHT"
     )
-    lead_lat, lead_lon = dest.enu_to_latlon(lead_e, lead_n)
+    if use_advanced_entry:
+        entry_wps = compute_pattern_entry_waypoints(
+            destination=dest,
+            runway_end_id=dst_rwy,
+            approach_from_lat_deg=departure.ref_lat_deg,
+            approach_from_lon_deg=departure.ref_lon_deg,
+            pattern_entry_mode=pattern_entry_mode,
+        )
+        lead_lat, lead_lon = entry_wps[0].lat_deg, entry_wps[0].lon_deg
+        entry_lat, entry_lon = entry_wps[-1].lat_deg, entry_wps[-1].lon_deg
+    else:
+        entry_lat, entry_lon = compute_pattern_entry_point(
+            dest, dst_rwy, downwind_offset_m=pat_side * 1150.0, entry_along_m=1250.0
+        )
+        lead_e, lead_n = dst_rwy_obj.enu_from_local(
+            dst_rwy, 2800.0, pat_side * 1150.0, dest.ref_lat_deg, dest.ref_lon_deg
+        )
+        lead_lat, lead_lon = dest.enu_to_latlon(lead_e, lead_n)
+        entry_wps = (
+            RouteWaypoint(
+                name=f"ENTRY45_{dest.icao}",
+                lat_deg=lead_lat,
+                lon_deg=lead_lon,
+                target_alt_msl_ft=dest_pat_alt,
+                capture_radius_m=550.0,
+            ),
+            RouteWaypoint(
+                name=f"DOWNWIND_{dest.icao}_{dst_rwy}",
+                lat_deg=entry_lat,
+                lon_deg=entry_lon,
+                target_alt_msl_ft=dest_pat_alt,
+                capture_radius_m=450.0,
+            ),
+        )
 
     # Sample terrain + charted obstacle tops along direct corridor for safe VFR clearance
     obs_cat = obstacles if obstacles is not None else (terrain.obstacle_catalog if terrain is not None else None)
@@ -182,65 +727,99 @@ def build_flight_plan(
             if obs.top_msl_ft > max_terr:
                 max_terr = obs.top_msl_ft
 
-    # Choose VFR hemispherical cruise altitude (odd+500 eastbound, even+500 westbound)
-    # clearing max terrain by at least `min_terrain_clearance_ft`
-    dest_pat_alt = dest.elevation_ft + dest.pattern_altitude_agl_ft
-    min_safe_alt = max(
-        departure.elevation_ft + 1500.0,
-        dest_pat_alt + 1000.0,
-        max_terr + min_terrain_clearance_ft,
-    )
+    # Departure climbout waypoint (along departure runway heading)
+    _, dep_thr, _ = departure.get_runway_by_end(dep_rwy)
+    ue, un = heading_to_unit_en(dep_thr.heading_true_deg)
+    dep_wp_lat, dep_wp_lon = enu_to_latlon(2000.0 * ue, 2000.0 * un, dep_thr.lat_deg, dep_thr.lon_deg)
+
+    # Determine preferred cruise altitude
     if cruise_alt_msl_ft is not None:
-        chosen_alt = max(cruise_alt_msl_ft, max_terr + 900.0)
+        pref_alt = float(cruise_alt_msl_ft)
     else:
+        min_safe_alt = max(
+            departure.elevation_ft + 1500.0,
+            dest_pat_alt + 1000.0,
+            max_terr + min_terrain_clearance_ft,
+        )
         crs_true = bearing_deg(departure.ref_lat_deg, departure.ref_lon_deg, dest.ref_lat_deg, dest.ref_lon_deg)
         crs_mag = wrap_360(crs_true - departure.mag_variation_deg)
         eastbound = 0.0 <= crs_mag < 180.0
-        # Round up to next VFR cruising altitude per FAR 91.159 (odd+500 eastbound mag, even+500 westbound mag)
         base_k = int(math.ceil((min_safe_alt - 500.0) / 1000.0))
         if eastbound and (base_k % 2 == 0):
             base_k += 1
         elif (not eastbound) and (base_k % 2 == 1):
             base_k += 1
-        chosen_alt = max(3500.0, base_k * 1000.0 + 500.0)
+        pref_alt = max(3500.0, min(11500.0, base_k * 1000.0 + 500.0))
+
+    # Run 3D terrain-pass & airspace-aware A* planner when airspace or mountain barriers exist
+    astar_wps: tuple[RouteWaypoint, ...] = ()
+    if airspace is not None or (terrain is not None and max_terr > 6500.0):
+        astar_wps = plan_xc_route_3d(
+            start_lat_deg=dep_wp_lat,
+            start_lon_deg=dep_wp_lon,
+            start_alt_msl_ft=departure.elevation_ft + 1000.0,
+            goal_lat_deg=lead_lat,
+            goal_lon_deg=lead_lon,
+            goal_alt_msl_ft=dest_pat_alt,
+            preferred_cruise_alt_ft=pref_alt,
+            terrain=terrain,
+            obstacles=obs_cat,
+            airspace=airspace,
+            avoid_class_b=avoid_class_b,
+            avoid_class_c=avoid_class_c,
+            cleared_icaos=cleared_icaos,
+            min_terrain_clearance_ft=min(min_terrain_clearance_ft, 1000.0),
+        )
+
+    # Recompute route max terrain along the actual planned legs (may be much lower through a Sierra pass!)
+    if astar_wps and terrain is not None:
+        leg_pts = (
+            [(dep_wp_lat, dep_wp_lon)]
+            + [(w.lat_deg, w.lon_deg) for w in astar_wps]
+            + [(lead_lat, lead_lon)]
+        )
+        route_max_terr = max(departure.elevation_ft, dest.elevation_ft)
+        for p1, p2 in zip(leg_pts[:-1], leg_pts[1:]):
+            route_max_terr = max(
+                route_max_terr,
+                terrain.max_elevation_along_segment_ft(
+                    p1[0], p1[1], p2[0], p2[1], samples=28, obstacle_catalog=obs_cat
+                ),
+            )
+        max_terr = route_max_terr
+        chosen_alt = (
+            max(pref_alt, max_terr + 900.0)
+            if cruise_alt_msl_ft is not None
+            else max(pref_alt, min(11500.0, max_terr + min_terrain_clearance_ft))
+        )
+    elif cruise_alt_msl_ft is not None:
+        chosen_alt = max(cruise_alt_msl_ft, max_terr + 900.0)
+    else:
+        chosen_alt = pref_alt
+
+    # If A* selected an under-shelf start altitude (avoid_class_b), match departure waypoint to it
+    dep_wp_alt = astar_wps[0].target_alt_msl_ft if (astar_wps and astar_wps[0].is_shelf_step) else chosen_alt
+    dep_wp_is_shelf = bool(astar_wps and astar_wps[0].is_shelf_step)
 
     # Top-of-descent distance: gentle ~2.8 deg descent (~450-500 fpm at 95 kt) from cruise to dest pattern alt
     alt_to_lose_ft = max(0.0, chosen_alt - dest_pat_alt)
-    # Add 2,200 m buffer so aircraft arrives leveled at pattern altitude prior to pattern entry
     nominal_tod_m = (alt_to_lose_ft * M_PER_FT) / math.tan(math.radians(2.8)) + 2200.0
     min_phys_tod_m = (alt_to_lose_ft * M_PER_FT) / math.tan(math.radians(4.8)) + 1600.0
     total_dist_m = distance_m(departure.ref_lat_deg, departure.ref_lon_deg, entry_lat, entry_lon)
-    # Preserve cruise segment on normal hops, while avoiding impossible >5 deg dives on high short hops
     tod_cap_m = max(4500.0, total_dist_m * 0.42, min(total_dist_m * 0.78, min_phys_tod_m))
     tod_dist_m = min(nominal_tod_m, tod_cap_m)
-
-    # Departure climbout waypoint (1.5 nm along departure runway heading, turning smoothly on course)
-    _, dep_thr, _ = departure.get_runway_by_end(dep_rwy)
-    ue, un = heading_to_unit_en(dep_thr.heading_true_deg)
-    dep_wp_lat, dep_wp_lon = enu_to_latlon(2000.0 * ue, 2000.0 * un, dep_thr.lat_deg, dep_thr.lon_deg)
 
     waypoints = (
         RouteWaypoint(
             name=f"DEP_{departure.icao}",
             lat_deg=dep_wp_lat,
             lon_deg=dep_wp_lon,
-            target_alt_msl_ft=chosen_alt,
+            target_alt_msl_ft=dep_wp_alt,
             capture_radius_m=600.0,
+            is_shelf_step=dep_wp_is_shelf,
         ),
-        RouteWaypoint(
-            name=f"ENTRY45_{dest.icao}",
-            lat_deg=lead_lat,
-            lon_deg=lead_lon,
-            target_alt_msl_ft=dest_pat_alt,
-            capture_radius_m=550.0,
-        ),
-        RouteWaypoint(
-            name=f"DOWNWIND_{dest.icao}_{dst_rwy}",
-            lat_deg=entry_lat,
-            lon_deg=entry_lon,
-            target_alt_msl_ft=dest_pat_alt,
-            capture_radius_m=450.0,
-        ),
+        *astar_wps,
+        *entry_wps,
     )
 
     return FlightPlan(

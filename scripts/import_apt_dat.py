@@ -936,6 +936,8 @@ def _build_runway_from_center(
     along_offset_m: float = 0.0,
     ils_a: tuple[str, float] | None = None,
     ils_b: tuple[str, float] | None = None,
+    traffic_pattern_a: str = "LEFT",
+    traffic_pattern_b: str = "LEFT",
 ) -> Runway:
     """Create a Runway centered at `(ref_lat, ref_lon)` (+ optional parallel runway offset)."""
     rwy_len_m = length_ft * M_PER_FT
@@ -961,6 +963,7 @@ def _build_runway_from_center(
         heading_true_deg=hdg_a_true_deg,
         heading_mag_deg=wrap_360(hdg_a_true_deg - mag_var_deg),
         papi=PapiLights(lat_deg=papi_a_lat, lon_deg=papi_a_lon, glidepath_deg=3.0, side="LEFT", along_m=120.0),
+        traffic_pattern=traffic_pattern_a,
     )
     thr_b = RunwayThreshold(
         id=end_b_id,
@@ -970,6 +973,7 @@ def _build_runway_from_center(
         heading_true_deg=hdg_b_true_deg,
         heading_mag_deg=wrap_360(hdg_b_true_deg - mag_var_deg),
         papi=PapiLights(lat_deg=papi_b_lat, lon_deg=papi_b_lon, glidepath_deg=3.0, side="LEFT", along_m=120.0),
+        traffic_pattern=traffic_pattern_b,
     )
     if ils_a is not None:
         thr_a = RunwayThreshold(
@@ -981,6 +985,7 @@ def _build_runway_from_center(
             heading_mag_deg=thr_a.heading_mag_deg,
             papi=thr_a.papi,
             ils=_make_ils_for_threshold(ils_a[0], ils_a[1], thr_a, thr_b, rwy_len_m),
+            traffic_pattern=thr_a.traffic_pattern,
         )
     if ils_b is not None:
         thr_b = RunwayThreshold(
@@ -992,6 +997,7 @@ def _build_runway_from_center(
             heading_mag_deg=thr_b.heading_mag_deg,
             papi=thr_b.papi,
             ils=_make_ils_for_threshold(ils_b[0], ils_b[1], thr_b, thr_a, rwy_len_m),
+            traffic_pattern=thr_b.traffic_pattern,
         )
     return Runway(
         id=f"{end_a_id}/{end_b_id}",
@@ -1010,9 +1016,10 @@ def build_norcal_airports() -> dict[str, Airport]:
     # 1. KPAO — Palo Alto Airport (preserves exact Phase 2 geometry)
     airports["KPAO"] = build_kpao_airport()
 
-    # 2. KSQL — San Carlos Airport (Towered Class D GA hub)
+    # 2. KSQL — San Carlos Airport (Towered Class D GA hub; authentic FAA right traffic RWY 30 over Bay)
     rwy_sql = _build_runway_from_center(
-        37.5119, -122.2495, 5.0, 13.0, "30", "12", 2621.0, 75.0, 317.0
+        37.5119, -122.2495, 5.0, 13.0, "30", "12", 2621.0, 75.0, 317.0,
+        traffic_pattern_a="RIGHT",
     )
     nodes_sql, edges_sql = _synthesize_parallel_taxi_graph(37.5119, -122.2495, rwy_sql, ramp_side=-1.0)
     airports["KSQL"] = Airport(
@@ -1037,9 +1044,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_sql.id: rwy_sql},
     )
 
-    # 3. KHAF — Half Moon Bay Airport (Non-towered CTAF coastal strip)
+    # 3. KHAF — Half Moon Bay Airport (Non-towered CTAF coastal strip; right traffic RWY 12 offshore)
     rwy_haf = _build_runway_from_center(
-        37.5134, -122.5012, 66.0, 13.0, "30", "12", 5000.0, 150.0, 315.0, surface="CONCRETE"
+        37.5134, -122.5012, 66.0, 13.0, "30", "12", 5000.0, 150.0, 315.0, surface="CONCRETE",
+        traffic_pattern_b="RIGHT",
     )
     nodes_haf, edges_haf = _synthesize_parallel_taxi_graph(37.5134, -122.5012, rwy_haf, ramp_side=1.0)
     airports["KHAF"] = Airport(
@@ -1130,10 +1138,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_lvk_r.id: rwy_lvk_r, rwy_lvk_l.id: rwy_lvk_l},
     )
 
-    # 6. KMRY — Monterey Regional (Coastal ILS 10R cross-country destination)
+    # 6. KMRY — Monterey Regional (Coastal ILS 10R cross-country destination; right traffic RWY 28L)
     rwy_mry = _build_runway_from_center(
         36.5870, -121.8430, 257.0, 13.0, "10R", "28L", 7175.0, 150.0, 112.0,
-        surface="ASPHALT", ils_a=("IMRY", 110.70),
+        surface="ASPHALT", ils_a=("IMRY", 110.70), traffic_pattern_b="RIGHT",
     )
     nodes_mry, edges_mry = _synthesize_parallel_taxi_graph(36.5870, -121.8430, rwy_mry, ramp_side=-1.0)
     airports["KMRY"] = Airport(
@@ -1158,10 +1166,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_mry.id: rwy_mry},
     )
 
-    # 7. KTVL — Lake Tahoe Airport (6,268 ft MSL high-density-altitude mountain test, CTAF)
+    # 7. KTVL — Lake Tahoe Airport (6,268 ft MSL high-density-altitude mountain test, CTAF; right traffic RWY 36)
     rwy_tvl = _build_runway_from_center(
         38.8939, -119.9953, 6268.0, 13.0, "18", "36", 8541.0, 150.0, 191.0,
-        surface="ASPHALT",
+        surface="ASPHALT", traffic_pattern_b="RIGHT",
     )
     nodes_tvl, edges_tvl = _synthesize_parallel_taxi_graph(38.8939, -119.9953, rwy_tvl, ramp_side=-1.0)
     airports["KTVL"] = Airport(
@@ -1194,6 +1202,7 @@ def build_norcal_airports() -> dict[str, Airport]:
     rwy_sfo_r = _build_runway_from_center(
         37.6188, -122.3754, 13.0, 13.0, "28R", "10L", 11870.0, 200.0, 298.0,
         surface="ASPHALT", cross_offset_m=228.0, ils_a=("IGWQ", 111.70),
+        traffic_pattern_a="RIGHT",
     )
     nodes_sfo, edges_sfo = _synthesize_parallel_taxi_graph(37.6188, -122.3754, rwy_sfo_l, ramp_side=-1.0)
     _attach_secondary_parallel_runway(nodes_sfo, edges_sfo, rwy_sfo_l, rwy_sfo_r, ramp_side=-1.0)
@@ -1219,10 +1228,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_sfo_l.id: rwy_sfo_l, rwy_sfo_r.id: rwy_sfo_r},
     )
 
-    # 9. KRHV — Reid-Hillview of Santa Clara County (Class D parallel 31R/13L & 31L/13R)
+    # 9. KRHV — Reid-Hillview of Santa Clara County (Class D parallel 31R/13L & 31L/13R; right traffic 31R)
     rwy_rhv_r = _build_runway_from_center(
         37.3329, -121.8198, 135.0, 13.0, "31R", "13L", 3100.0, 75.0, 324.0,
-        surface="ASPHALT",
+        surface="ASPHALT", traffic_pattern_a="RIGHT",
     )
     rwy_rhv_l = _build_runway_from_center(
         37.3329, -121.8198, 135.0, 13.0, "31L", "13R", 3099.0, 75.0, 324.0,
@@ -1288,6 +1297,7 @@ def build_norcal_airports() -> dict[str, Airport]:
     rwy_oak_28r = _build_runway_from_center(
         37.7213, -122.2207, 9.0, 13.0, "28R", "10L", 6213.0, 150.0, 309.0,
         surface="ASPHALT", cross_offset_m=260.0, ils_a=("INB", 111.90),
+        traffic_pattern_a="RIGHT",
     )
     nodes_oak, edges_oak = _synthesize_parallel_taxi_graph(37.7213, -122.2207, rwy_oak_30, ramp_side=-1.0)
     _attach_secondary_parallel_runway(nodes_oak, edges_oak, rwy_oak_30, rwy_oak_28r, ramp_side=-1.0)
@@ -1369,10 +1379,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_ccr.id: rwy_ccr},
     )
 
-    # 14. KDVO — Gnoss Field / Marin County (North Bay CTAF 31/13)
+    # 14. KDVO — Gnoss Field / Marin County (North Bay CTAF 31/13; right traffic RWY 31 away from Mt. Burdell)
     rwy_dvo = _build_runway_from_center(
         38.1436, -122.5567, 2.0, 13.0, "31", "13", 3300.0, 75.0, 325.0,
-        surface="ASPHALT",
+        surface="ASPHALT", traffic_pattern_a="RIGHT",
     )
     nodes_dvo, edges_dvo = _synthesize_parallel_taxi_graph(38.1436, -122.5567, rwy_dvo, ramp_side=1.0)
     airports["KDVO"] = Airport(
@@ -1537,10 +1547,10 @@ def build_norcal_airports() -> dict[str, Airport]:
         runways={rwy_mod.id: rwy_mod},
     )
 
-    # 20. KPVF — Placerville Airport (Sierra Foothill Mesa 2,585 ft CTAF 23/05)
+    # 20. KPVF — Placerville Airport (Sierra Foothill Mesa 2,585 ft CTAF 23/05; right traffic RWY 05)
     rwy_pvf = _build_runway_from_center(
         38.7242, -120.7533, 2585.0, 13.0, "23", "05", 3910.0, 75.0, 244.0,
-        surface="ASPHALT",
+        surface="ASPHALT", traffic_pattern_b="RIGHT",
     )
     nodes_pvf, edges_pvf = _synthesize_parallel_taxi_graph(38.7242, -120.7533, rwy_pvf, ramp_side=1.0)
     airports["KPVF"] = Airport(
@@ -1628,7 +1638,7 @@ def build_norcal_airports() -> dict[str, Airport]:
     )
     rwy_rno_l = _build_runway_from_center(
         39.4991, -119.7681, 4415.0, 13.0, "17L", "35R", 9000.0, 150.0, 180.0,
-        surface="CONCRETE", cross_offset_m=-220.0,
+        surface="CONCRETE", cross_offset_m=-220.0, traffic_pattern_a="RIGHT",
     )
     nodes_rno, edges_rno = _synthesize_parallel_taxi_graph(39.4991, -119.7681, rwy_rno_r, ramp_side=1.0)
     _attach_secondary_parallel_runway(nodes_rno, edges_rno, rwy_rno_r, rwy_rno_l, ramp_side=1.0)

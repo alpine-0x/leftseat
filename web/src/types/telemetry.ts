@@ -27,6 +27,8 @@ export interface InstrumentsSnapshot {
   oat_c: number;
   avionics_powered: boolean;
   gps_valid: boolean;
+  gps_waas_lpv_valid?: boolean;
+  runway_in_sight?: boolean;
   gps_groundspeed_kt: number;
   gps_track_deg: number;
   radar_alt_valid: boolean;
@@ -94,6 +96,7 @@ export interface SensorVoterSnapshot {
   wind_from_true_deg: number;
   wind_speed_kt: number;
   static_port_blocked?: boolean;
+  nav_position_source?: string;
 }
 
 export interface PilotMindSnapshot {
@@ -134,6 +137,17 @@ export interface PilotMindSnapshot {
   flaps_inoperable_detected?: boolean;
   water_ditching_active?: boolean;
   electrical_blackout_detected?: boolean;
+  active_procedure_id?: string | null;
+  nav_cdi_source?: string;
+  nav_cdi_dots?: number;
+  nav_gp_dots?: number;
+  holding_active?: boolean;
+  holding_fix?: string | null;
+  holding_entry_type?: string | null;
+  lpv_downgraded_to_lnav?: boolean;
+  airspace_reroute_active?: boolean;
+  bravo_cleared?: boolean;
+  missed_approach_hold_active?: boolean;
   voter: SensorVoterSnapshot;
 }
 
@@ -211,6 +225,8 @@ export interface CheckrideSnapshot {
   runup_carb_heat_checked: boolean;
   carb_heat_used_on_approach: boolean;
   high_da_mixture_leaned: boolean;
+  airspace_bust_count?: number;
+  min_restricted_clearance_m?: number;
   touchdowns: TouchdownSnapshot[];
   violations: CheckrideViolationSnapshot[];
 }
@@ -229,6 +245,9 @@ export interface ActiveFaultsSnapshot {
   flaps_inoperable?: boolean;
   microburst_active?: boolean;
   crosswind_gale?: boolean;
+  gps_failed?: boolean;
+  waas_lpv_degraded?: boolean;
+  bravo_denied?: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -316,6 +335,7 @@ export interface RunwayThresholdData {
   elevation_ft: number;
   heading_true_deg: number;
   heading_mag_deg: number;
+  traffic_pattern?: string;
   papi?: { lat_deg: number; lon_deg: number; glidepath_deg: number } | null;
   ils?: {
     ident: string;
@@ -399,6 +419,68 @@ export interface WorldTerrainData {
   patches?: TerrainPatchData[];
 }
 
+export interface AirspaceShelfData {
+  id: string;
+  name: string;
+  airspace_class: "B" | "C" | "D" | "RESTRICTED" | string;
+  primary_icao?: string | null;
+  floor_msl_ft: number;
+  ceiling_msl_ft: number;
+  floor_is_surface?: boolean;
+  center_lat_deg: number;
+  center_lon_deg: number;
+  inner_radius_nm: number;
+  outer_radius_nm: number;
+  azimuth_start_deg?: number | null;
+  azimuth_end_deg?: number | null;
+  polygon_latlon?: [number, number][];
+}
+
+export interface ApproachFixData {
+  name: string;
+  lat_deg: number;
+  lon_deg: number;
+  role: string;
+  min_alt_msl_ft: number;
+  dme_nm?: number | null;
+}
+
+export interface HoldingPatternData {
+  fix_name: string;
+  fix_lat_deg: number;
+  fix_lon_deg: number;
+  inbound_course_true_deg: number;
+  inbound_course_mag_deg: number;
+  turn_direction: "RIGHT" | "LEFT" | string;
+  leg_time_s: number;
+  leg_length_nm?: number | null;
+  min_alt_msl_ft: number;
+  nav_source: string;
+  vor_ident?: string | null;
+  vor_freq_mhz?: number | null;
+}
+
+export interface ProcedureData {
+  id: string;
+  airport_icao: string;
+  runway_end_id: string;
+  approach_type: "RNAV_LPV" | "RNAV_LNAV" | "VOR_DME" | string;
+  title: string;
+  iaf_fixes: ApproachFixData[];
+  final_legs: ApproachFixData[];
+  final_course_true_deg: number;
+  final_course_mag_deg: number;
+  glidepath_deg: number;
+  da_msl_ft?: number | null;
+  mda_msl_ft?: number | null;
+  min_vis_sm: number;
+  vor_ident?: string | null;
+  vor_freq_mhz?: number | null;
+  vor_to_from_final?: string;
+  iaf_hold?: HoldingPatternData | null;
+  missed_hold?: HoldingPatternData | null;
+}
+
 export interface WorldData {
   scenario_id: string;
   origin: {
@@ -410,6 +492,8 @@ export interface WorldData {
   airports: AirportData[];
   terrain: WorldTerrainData | null;
   obstacles?: VerticalObstacleData[];
+  airspace?: AirspaceShelfData[];
+  procedure?: ProcedureData | null;
   flight_plan: {
     departure_icao: string;
     destination_icao: string;
@@ -435,4 +519,7 @@ export type ChaosType =
   | "microburst"
   | "crosswind_gale"
   | "runway_incursion"
+  | "fail_gps"
+  | "degrade_waas"
+  | "deny_bravo"
   | "clear_faults";

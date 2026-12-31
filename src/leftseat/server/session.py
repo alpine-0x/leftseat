@@ -68,6 +68,12 @@ class ScenarioSpec:
     airborne_preset: dict[str, Any] | None = None
     timed_trigger: dict[str, Any] | None = None
     emergency_mode: bool = False
+    approach_procedure_id: str | None = None
+    avoid_class_b: bool = False
+    deny_bravo_transition: bool = False
+    pattern_entry_mode: str = "AUTO"
+    hold_at_iaf_circuits: int = 0
+    enforce_airspace: bool = False
 
 
 SCENARIOS: dict[str, ScenarioSpec] = {
@@ -590,6 +596,139 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             "ias_kt": 88.0,
         },
     ),
+    # Phase 9: Complex Navigation, 3D Airspace, RNAV LPV/LNAV, VOR/DME & Holding Patterns
+    "echo_summit_pass_astar_xc": ScenarioSpec(
+        id="echo_summit_pass_astar_xc",
+        name="Echo Summit 3D A* Pass & Right-Traffic Teardrop (KPVF → KTVL 36)",
+        description="3D A* terrain-pass routing from Placerville through Echo Summit Pass (~7,415 ft) into South Lake Tahoe RWY 36 with +500 ft midfield overhead teardrop right-traffic entry.",
+        departure_icao="KPVF",
+        destination_icao="KTVL",
+        departure_runway="23",
+        destination_runway="36",
+        start_airborne=True,
+        cruise_alt_msl_ft=9000.0,
+        crosswind_kt=4.0,
+        gust_kt=1.0,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=901,
+        category="Phase 9 / Nav & IFR",
+        pattern_entry_mode="OVERHEAD_TEARDROP",
+        airborne_preset={
+            "lat_deg": 38.745,
+            "lon_deg": -120.66,
+            "alt_msl_ft": 8800.0,
+            "ias_kt": 90.0,
+            "heading_true_deg": 72.0,
+        },
+    ),
+    "bravo_denied_and_restricted_astar": ScenarioSpec(
+        id="bravo_denied_and_restricted_astar",
+        name="SF Class B Denied & R-2531 3D A* Avoidance (KPAO → KDVO)",
+        description="ATC denies San Francisco Class B transition; LeftSeat dynamically re-plans 3D A* legs around/under the KSFO wedding-cake shelves with zero airspace violations.",
+        departure_icao="KPAO",
+        destination_icao="KDVO",
+        departure_runway="31",
+        destination_runway="31",
+        start_airborne=True,
+        cruise_alt_msl_ft=4500.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=15.0,
+        spawn_pattern_traffic=False,
+        seed=902,
+        category="Phase 9 / Nav & IFR",
+        deny_bravo_transition=True,
+        enforce_airspace=True,
+        airborne_preset={
+            "lat_deg": 37.465,
+            "lon_deg": -122.120,
+            "alt_msl_ft": 2400.0,
+            "ias_kt": 90.0,
+            "heading_true_deg": 325.0,
+        },
+    ),
+    "ktvl_rnav_lpv_18_mountain_imc": ScenarioSpec(
+        id="ktvl_rnav_lpv_18_mountain_imc",
+        name="Lake Tahoe RNAV (GPS) RWY 18 WAAS LPV (Mountain IMC)",
+        description="WAAS GPS LPV approach over Lake Tahoe into KTVL RWY 18 in 450 ft mountain IMC; click Degrade WAAS in Chaos Panel to trigger live LPV → LNAV downgrade.",
+        departure_icao="KTVL",
+        destination_icao="KTVL",
+        departure_runway="18",
+        destination_runway="18",
+        start_airborne=True,
+        cruise_alt_msl_ft=8800.0,
+        crosswind_kt=5.0,
+        gust_kt=1.5,
+        oat_c=10.0,
+        spawn_pattern_traffic=False,
+        seed=903,
+        category="Phase 9 / Nav & IFR",
+        weather_profile="ktvl_mountain_imc",
+        approach_procedure_id="KTVL_RNAV_18",
+        airborne_preset={
+            "airport": "KTVL",
+            "runway": "18",
+            "along_m": -14500.0,
+            "cross_m": 200.0,
+            "alt_msl_ft": 8700.0,
+            "ias_kt": 86.0,
+        },
+    ),
+    "kccr_vor_dme_19r_gps_denied": ScenarioSpec(
+        id="kccr_vor_dme_19r_gps_denied",
+        name="GPS-Denied VOR/DME RWY 19R IMC (KCCR · CCR 117.00)",
+        description="Complete WAAS GPS failure in IMC approaching Concord; flies raw NAV1 CCR 117.00 radial, cone-of-confusion passage, and DME stepdowns to MDA and landing.",
+        departure_icao="KCCR",
+        destination_icao="KCCR",
+        departure_runway="19R",
+        destination_runway="19R",
+        start_airborne=True,
+        cruise_alt_msl_ft=2400.0,
+        crosswind_kt=5.0,
+        gust_kt=1.0,
+        oat_c=14.0,
+        spawn_pattern_traffic=False,
+        seed=904,
+        category="Phase 9 / Nav & IFR",
+        initial_faults={"gps_failed": True},
+        weather_profile="kccr_vor_imc",
+        approach_procedure_id="KCCR_VOR_DME_19R",
+        airborne_preset={
+            "lat_deg": 38.128,
+            "lon_deg": -122.032,
+            "alt_msl_ft": 2100.0,
+            "ias_kt": 84.0,
+            "heading_true_deg": 187.4,
+        },
+    ),
+    "khaf_rnav_missed_approach_hold": ScenarioSpec(
+        id="khaf_rnav_missed_approach_hold",
+        name="Half Moon Bay RNAV 30 Below-Minimums Missed Approach → Hold",
+        description="Dense 100 ft / 0.25 SM coastal fog at KHAF; reaches DA with runway not in sight, executes published missed approach climb, and enters wind-corrected AIM 5-3-8 hold.",
+        departure_icao="KHAF",
+        destination_icao="KHAF",
+        departure_runway="30",
+        destination_runway="30",
+        start_airborne=True,
+        cruise_alt_msl_ft=2400.0,
+        crosswind_kt=6.0,
+        gust_kt=1.5,
+        oat_c=12.0,
+        spawn_pattern_traffic=False,
+        seed=905,
+        category="Phase 9 / Nav & IFR",
+        weather_profile="khaf_below_minimums_fog",
+        approach_procedure_id="KHAF_RNAV_30",
+        airborne_preset={
+            "airport": "KHAF",
+            "runway": "30",
+            "along_m": -12500.0,
+            "cross_m": 150.0,
+            "alt_msl_ft": 2100.0,
+            "ias_kt": 85.0,
+        },
+    ),
 }
 
 
@@ -624,6 +763,9 @@ def _build_active_faults_snapshot(
         flaps_inoperable=bool(getattr(f, "flaps_inoperable", False)),
         microburst_active=bool(chaos_microburst_active or has_microburst_cell),
         crosswind_gale=bool(chaos_crosswind_gale_active),
+        gps_failed=bool(getattr(f, "gps_failed", False)),
+        waas_lpv_degraded=bool(getattr(f, "waas_lpv_degraded", False)),
+        deny_bravo_active=bool(atc is not None and getattr(atc, "deny_bravo_transition", False)),
     )
 
 
@@ -684,6 +826,7 @@ def build_telemetry_frame(
         oat_c=round(s.oat_c, 1),
         avionics_powered=bool(s.avionics_powered),
         gps_valid=bool(s.gps_valid),
+        gps_waas_lpv_valid=bool(getattr(s, "gps_waas_lpv_valid", True)),
         gps_groundspeed_kt=round(s.gps_groundspeed_kt, 1),
         gps_track_deg=round(s.gps_track_deg, 1),
         radar_alt_valid=bool(s.radar_alt_valid),
@@ -701,6 +844,7 @@ def build_telemetry_frame(
         dme_nm=round(s.dme_nm, 2),
         stall_warning_horn=bool(s.stall_warning_horn),
         weight_on_wheels=bool(s.weight_on_wheels),
+        runway_in_sight=bool(getattr(s, "runway_in_sight", True)),
     )
 
     actuators_snap = ActuatorsSnapshot(
@@ -751,6 +895,7 @@ def build_telemetry_frame(
         wind_from_true_deg=round(est.wind_from_true_deg, 1),
         wind_speed_kt=round(est.wind_speed_kt, 1),
         static_port_blocked=bool(getattr(est, "static_port_blocked", False)),
+        nav_position_source=str(getattr(est, "nav_position_source", "GPS")),
     )
 
     pilot_snap = PilotMindSnapshot(
@@ -791,6 +936,17 @@ def build_telemetry_frame(
         flaps_inoperable_detected=bool(getattr(bb, "flaps_inoperable_detected", False)),
         water_ditching_active=bool(getattr(bb, "water_ditching_active", False)),
         electrical_blackout_detected=bool(getattr(bb, "electrical_blackout_detected", False)),
+        active_procedure_id=getattr(bb, "active_procedure_id", None),
+        nav_cdi_source=str(getattr(bb, "nav_cdi_source", "GPS")),
+        nav_cdi_dots=round(float(getattr(bb, "nav_cdi_dots", 0.0)), 3),
+        nav_gp_dots=round(float(getattr(bb, "nav_gp_dots", 0.0)), 3),
+        holding_active=bool(getattr(bb, "holding_active", False)),
+        holding_fix=str(getattr(bb, "holding_fix", "")),
+        holding_entry_type=str(getattr(bb, "holding_entry_type", "")),
+        bravo_cleared=bool(getattr(bb, "bravo_cleared", False)),
+        airspace_reroute_active=bool(getattr(bb, "airspace_reroute_active", False)),
+        lpv_downgraded_to_lnav=bool(getattr(bb, "lpv_downgraded_to_lnav", False)),
+        missed_approach_hold_active=bool(getattr(bb, "missed_approach_hold_active", False)),
         voter=voter,
     )
 
@@ -861,6 +1017,7 @@ def build_telemetry_frame(
         runup_carb_heat_checked=bool(m.runup_carb_heat_checked),
         carb_heat_used_on_approach=bool(m.carb_heat_used_on_approach),
         high_da_mixture_leaned=bool(m.high_da_mixture_leaned),
+        airspace_bust_count=int(getattr(m, "airspace_bust_count", 0)),
         touchdowns=[
             TouchdownSnapshot(
                 sim_time_s=round(td.sim_time_s, 1),
@@ -1000,6 +1157,7 @@ def build_world_data(
     world: WorldModel,
     flight_plan: Any,
     scenario_id: str,
+    procedure: Any | None = None,
 ) -> dict[str, Any]:
     """Serialize Dual-LOD real DEM terrain patches, 23 airports, 3D obstacles & flight plan."""
     ref_ap = world.airport
@@ -1116,6 +1274,8 @@ def build_world_data(
         "airports": airports_payload,
         "terrain": terrain_payload,
         "obstacles": obstacles_payload,
+        "airspace": world.airspace.to_list(),
+        "procedure": procedure.to_dict() if procedure is not None else None,
         "flight_plan": {
             "departure_icao": flight_plan.departure.icao,
             "destination_icao": flight_plan.destination.icao,
@@ -1271,6 +1431,51 @@ class SimulationSession:
                         downdraft_fpm=1050.0,
                     )
                 )
+            elif spec.weather_profile == "ktvl_mountain_imc":
+                weather_cells.append(
+                    WeatherCell(
+                        name="TahoeMountainImc",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=18.0,
+                        wind=wind,
+                        oat_sl_c=spec.oat_c + 12.0,
+                        dewpoint_sl_c=spec.oat_c + 11.2,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 460.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 4200.0,
+                        visibility_sm=1.6,
+                    )
+                )
+            elif spec.weather_profile == "kccr_vor_imc":
+                weather_cells.append(
+                    WeatherCell(
+                        name="ConcordStratusImc",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=18.0,
+                        wind=wind,
+                        oat_sl_c=spec.oat_c,
+                        dewpoint_sl_c=spec.oat_c - 0.6,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 680.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 3800.0,
+                        visibility_sm=1.8,
+                    )
+                )
+            elif spec.weather_profile == "khaf_below_minimums_fog":
+                weather_cells.append(
+                    WeatherCell(
+                        name="HalfMoonBayDenseFog",
+                        center_lat_deg=dst_ap.ref_lat_deg,
+                        center_lon_deg=dst_ap.ref_lon_deg,
+                        radius_nm=14.0,
+                        wind=wind,
+                        oat_sl_c=12.0,
+                        dewpoint_sl_c=11.9,
+                        cloud_base_msl_ft=dst_ap.elevation_ft + 100.0,
+                        cloud_top_msl_ft=dst_ap.elevation_ft + 2800.0,
+                        visibility_sm=0.25,
+                    )
+                )
             elif spec.force_ils_approach or spec.weather_profile == "san_jose_imc":
                 weather_cells.append(
                     WeatherCell(
@@ -1323,7 +1528,13 @@ class SimulationSession:
                     )
 
             init_faults = FaultConfig(**spec.initial_faults) if spec.initial_faults else FaultConfig()
-            self.atc = AtcEngine(world=self.world, traffic=traffic, player_callsign="N172LS")
+            self.atc = AtcEngine(
+                world=self.world,
+                traffic=traffic,
+                player_callsign="N172LS",
+                deny_bravo_transition=spec.deny_bravo_transition,
+                hold_next_arrival_circuits=spec.hold_at_iaf_circuits,
+            )
             self.sim = C172PSimulation(
                 world=self.world,
                 parking_node_id="PARK_1",
@@ -1342,6 +1553,12 @@ class SimulationSession:
                 cruise_alt_msl_ft=spec.cruise_alt_msl_ft,
                 terrain=self.world.terrain,
                 obstacles=self.world.obstacles,
+                airspace=self.world.airspace,
+                procedures=self.world.procedures,
+                approach_procedure_id=spec.approach_procedure_id,
+                avoid_class_b=spec.avoid_class_b,
+                pattern_entry_mode=spec.pattern_entry_mode,
+                hold_at_iaf_circuits=spec.hold_at_iaf_circuits,
                 use_atc=True,
                 callsign="N172LS",
                 airports_catalog=self.world.airports,
@@ -1454,6 +1671,9 @@ class SimulationSession:
                 emergency_mode=spec.emergency_mode,
                 ignore_initial_stall_s=ignore_stall_s,
                 alternate_airports=self.world.airports,
+                airspace=self.world.airspace,
+                atc=self.atc,
+                enforce_airspace=spec.enforce_airspace,
             )
             self.examiner.update(self.sim.truth, self.sim.actuators, 0.0, pilot_phase=self.pilot.bb.phase)
             self._world_cache = None
@@ -1717,6 +1937,18 @@ class SimulationSession:
                 self._chaos_crosswind_gale_active = True
                 self.examiner.emergency_mode = True
                 self.server_events.append(f"CHAOS_INJECTED_CROSSWIND_GALE_{dst_ap.icao}_RWY{dst_rwy}")
+            elif key == "fail_gps":
+                f.gps_failed = True
+                self.server_events.append("CHAOS_INJECTED_GPS_FAILED")
+            elif key == "degrade_waas":
+                f.waas_lpv_degraded = True
+                self.server_events.append("CHAOS_INJECTED_WAAS_LPV_DEGRADED")
+            elif key == "deny_bravo":
+                self.atc.deny_bravo_transition = True
+                self.atc.bravo_cleared_icaos.discard("KSFO")
+                self.pilot.radio.state.bravo_denied_icaos.add("KSFO")
+                self.pilot.radio.state.bravo_cleared_icaos.discard("KSFO")
+                self.server_events.append("CHAOS_INJECTED_DENY_BRAVO_TRANSITION")
             elif key == "clear_faults":
                 f.pitot_blocked = False
                 f.static_port_blocked = False
@@ -1728,7 +1960,10 @@ class SimulationSession:
                 f.flaps_inoperable = False
                 f.elevator_trim_stuck = False
                 f.stuck_elevator_trim_value = None
+                f.gps_failed = False
+                f.waas_lpv_degraded = False
                 f.force_carb_icing_rate = 0.0
+                self.atc.deny_bravo_transition = False
                 self.sim.engine.carb_ice_fraction = 0.0
                 self.world.weather_cells = [
                     c
@@ -1853,5 +2088,6 @@ class SimulationSession:
                 world=self.world,
                 flight_plan=self.pilot.flight_plan,
                 scenario_id=self.scenario_id,
+                procedure=self.pilot.approach_procedure,
             )
             return self._world_cache
