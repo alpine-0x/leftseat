@@ -76,8 +76,6 @@ void fcc_actuators_apply(
     uint8_t flaps_req = 0u;
 
     float dt_safe;
-    float ias_fps;
-    float q_psf;
     float q_scale;
     float max_step;
 
@@ -159,14 +157,14 @@ void fcc_actuators_apply(
         }
     }
 
-    /* 2. Dynamic-pressure (qbar) servo rate limiter */
+    /* 2. Dynamic-pressure (qbar) servo rate limiter:
+     *    sqrt(q0 / qbar) == V_q0 / IAS for q0 = 15.0 psf (V_q0 = 66.563011 KIAS).
+     *    Closed-form quotient avoids sqrtf() and intermediate float squaring overflow.
+     */
     dt_safe = act_finite_clamped(dt, 1e-4f, 0.1f, 1.0f / 60.0f);
-    ias_fps = ias_safe * 1.68780985f;
-    q_psf = 0.5f * 0.0023769f * ias_fps * ias_fps;
     {
-        float q0 = 15.0f;
-        float q_den = (q_psf > q0) ? q_psf : q0;
-        q_scale = act_clampf(sqrtf(q0 / q_den), 0.35f, 1.0f);
+        const float v_q0_kt = 66.563011f;
+        q_scale = (ias_safe > v_q0_kt) ? act_clampf(v_q0_kt / ias_safe, 0.35f, 1.0f) : 1.0f;
     }
     max_step = 4.0f * q_scale * dt_safe;
 

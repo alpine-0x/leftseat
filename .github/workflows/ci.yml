@@ -25,7 +25,7 @@ jobs:
           cmake --build build-release --parallel
 
       - name: Run Release CTest (Formal Proofs, Boundaries, Unit & Checkride Suites)
-        run: ctest --test-dir build-release --output-on-failure
+        run: ctest --test-dir build-release --output-on-failure --parallel
 
       - name: Configure and build ASan/UBSan suite
         run: |
@@ -36,7 +36,7 @@ jobs:
 
       - name: Run ASan/UBSan CTest
         run: |
-          ctest --test-dir build-asan --output-on-failure \
+          ctest --test-dir build-asan --output-on-failure --parallel \
             -R "test_zero_|verify_z3_theorems|test_chart_world|test_sim_physics|test_triplex_fcc_dal_a|test_lsrb_binary_protocol"
 
   wasm-and-web-console:
