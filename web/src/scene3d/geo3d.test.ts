@@ -7,6 +7,7 @@ import type {
   TerrainPatchData,
   VerticalObstacleData,
 } from "../types/telemetry";
+import { buildAirportsBatchData } from "./AirportsLayer";
 import {
   M_PER_FT,
   M_PER_NM,
@@ -354,5 +355,89 @@ describe("geo3d coordinate and attitude transforms", () => {
     expect(maxRightX).toBeGreaterThan(1000);
     expect(minLeftX).toBeLessThan(-1000);
     expect(maxRightX).toBeCloseTo(-minLeftX, 2);
+  });
+
+  it("reads binary LSWB flat Int16Array terrain & MSB-first bitmask and batches 25 airports into <= 5 draw calls", () => {
+    const flatPatch: TerrainPatchData = {
+      id: "binary_ktvl",
+      lod: "local",
+      lat_min_deg: 38.8,
+      lat_max_deg: 39.2,
+      lon_min_deg: -120.2,
+      lon_max_deg: -119.8,
+      n_lat: 2,
+      n_lon: 2,
+      elev_ft: [],
+      elev_ft_flat: new Int16Array([-15, 6225, 3500, 9200]),
+      water_mask_bits: new Uint8Array([0b01000000]),
+    };
+    expect(isPatchCellWater(flatPatch, 0, 0)).toBe(false);
+    expect(isPatchCellWater(flatPatch, 0, 1)).toBe(true);
+    expect(samplePatchElevationFt(flatPatch, 39.0, -120.0)).toBeCloseTo(4727.5, 2);
+
+    const syntheticAirports: AirportData[] = Array.from({ length: 25 }, (_, idx) => ({
+      icao: `AP${String(idx).padStart(2, "0")}`,
+      name: `Airport ${idx}`,
+      ref_lat_deg: 37.4 + idx * 0.05,
+      ref_lon_deg: -122.1,
+      elevation_ft: 10,
+      nodes: [
+        { id: "N1", node_type: "TAXIWAY", lat_deg: 37.4, lon_deg: -122.1, heading_deg: null, name: "A", runway_id: null },
+        { id: "N2", node_type: "TAXIWAY", lat_deg: 37.401, lon_deg: -122.101, heading_deg: null, name: "A", runway_id: null },
+      ],
+      edges: [{ u: "N1", v: "N2", name: "A", width_m: 12, is_runway: false }],
+      runways: [
+        {
+          id: "13/31",
+          length_ft: 2500,
+          width_ft: 70,
+          surface: idx % 3 === 0 ? "TURF" : "ASPHALT",
+          end_a: {
+            id: "13",
+            lat_deg: 37.402,
+            lon_deg: -122.102,
+            elevation_ft: 10,
+            heading_true_deg: 143,
+            heading_mag_deg: 130,
+            papi: { lat_deg: 37.4018, lon_deg: -122.1018, glidepath_deg: 3.0 },
+          },
+          end_b: {
+            id: "31",
+            lat_deg: 37.398,
+            lon_deg: -122.098,
+            elevation_ft: 10,
+            heading_true_deg: 323,
+            heading_mag_deg: 310,
+            ils: { ident: "IPAO", freq_mhz: 110.9, course_true_deg: 323, glideslope_deg: 3.0 },
+          },
+        },
+      ],
+    }));
+
+    const batch = buildAirportsBatchData(
+      syntheticAirports,
+      [
+        {
+          id: "EF1",
+          name: "Field 1",
+          lat_deg: 37.5,
+          lon_deg: -122.2,
+          elevation_ft: 5,
+          heading_true_deg: 310,
+          length_ft: 2000,
+          width_ft: 100,
+          surface: "TURF",
+        },
+      ],
+      origin,
+      "AP00",
+      "AP01",
+      null
+    );
+
+    expect(batch.drawCallCount).toBe(5);
+    expect(batch.runways.length).toBe(25);
+    expect(batch.lights.length).toBeGreaterThan(100);
+    expect(batch.linePositions.length).toBeGreaterThan(0);
   });
 });

@@ -39,6 +39,9 @@ export function ReplayInfoPanel({
   if (activeFaults.airframe_ice_active) activeFaultBadges.push("WING ICE");
   if (activeFaults.fuel_leak_active) activeFaultBadges.push("FUEL LEAK");
   if (activeFaults.wet_runway_active) activeFaultBadges.push("WET RUNWAY");
+  if (activeFaults.fault_fcc_lane_a) activeFaultBadges.push("FCC LANE A FAULT");
+  if (activeFaults.fault_fcc_lane_b) activeFaultBadges.push("FCC LANE B FAULT");
+  if (activeFaults.fault_fcc_lane_c) activeFaultBadges.push("FCC LANE C FAULT");
 
   return (
     <div className="panel-card">
@@ -115,7 +118,7 @@ export function ReplayInfoPanel({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".gz,.json,.flightreplay.json.gz"
+          accept=".gz,.bin,.flightreplay.bin.gz"
           style={{ display: "none" }}
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -128,7 +131,7 @@ export function ReplayInfoPanel({
           className="clear-faults-btn"
           onClick={() => fileInputRef.current?.click()}
         >
-          📂 LOAD LOCAL .flightreplay.json.gz
+          📂 LOAD LOCAL .flightreplay.bin.gz
         </button>
       </div>
     </div>

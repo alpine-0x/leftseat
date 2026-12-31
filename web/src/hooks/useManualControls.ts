@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { LSCB_OP_MANUAL_INPUT, type LscbCommandInput } from "../protocol/binaryCodec";
+import { S, sharedTelemetryStore } from "../store/telemetryStore";
 
 export interface ManualAxesState {
   aileron: number;
@@ -19,7 +21,7 @@ export function applyDeadzone(value: number, dz = 0.06): number {
 
 /**
  * Keyboard + HTML5 Gamepad manual flight controller.
- * Active when `enabled` (MANUAL mode), streaming smooth yoke/rudder/throttle/brakes at 30 Hz.
+ * Active when `enabled` (MANUAL mode), streaming smooth 64-byte LSCB yoke/rudder/throttle/brakes at 30 Hz.
  * Keyboard bindings:
  *   W / ArrowUp   : Pitch down (-elevator)
  *   S / ArrowDown : Pitch up   (+elevator)
@@ -33,7 +35,7 @@ export function applyDeadzone(value: number, dz = 0.06): number {
 export function useManualControls(
   enabled: boolean,
   currentThrottle: number,
-  onSendManual: (payload: Record<string, unknown>) => void
+  onSendLscb: (cmd: LscbCommandInput) => void
 ): ManualAxesState {
   const keysRef = useRef<Set<string>>(new Set());
   const throttleRef = useRef<number>(currentThrottle);
@@ -41,6 +43,15 @@ export function useManualControls(
     aileron: 0,
     elevator: 0,
     rudder: 0,
+  });
+  const cmdScratchRef = useRef<LscbCommandInput>({
+    cmd_opcode: LSCB_OP_MANUAL_INPUT,
+    aileron: 0,
+    elevator: 0,
+    rudder: 0,
+    left_brake: 0,
+    right_brake: 0,
+    throttle: undefined,
   });
 
   const [state, setState] = useState<ManualAxesState>({
@@ -54,7 +65,7 @@ export function useManualControls(
     gamepadName: "",
   });
 
-  // Keep throttle synced with server/SwitchPanel slider whenever keyboard R/F is not actively held
+  // Keep throttle synced with live telemetry whenever keyboard R/F is not actively held
   useEffect(() => {
     if (!keysRef.current.has("KeyR") && !keysRef.current.has("KeyF")) {
       throttleRef.current = currentThrottle;
@@ -89,10 +100,10 @@ export function useManualControls(
       keysRef.current.add(code);
 
       if (!enabled) return;
-      if (code === "Digit1") onSendManual({ flaps_detent_deg: 0 });
-      if (code === "Digit2") onSendManual({ flaps_detent_deg: 10 });
-      if (code === "Digit3") onSendManual({ flaps_detent_deg: 20 });
-      if (code === "Digit4") onSendManual({ flaps_detent_deg: 30 });
+      if (code === "Digit1") onSendLscb({ cmd_opcode: LSCB_OP_MANUAL_INPUT, flaps_detent_deg: 0 });
+      if (code === "Digit2") onSendLscb({ cmd_opcode: LSCB_OP_MANUAL_INPUT, flaps_detent_deg: 10 });
+      if (code === "Digit3") onSendLscb({ cmd_opcode: LSCB_OP_MANUAL_INPUT, flaps_detent_deg: 20 });
+      if (code === "Digit4") onSendLscb({ cmd_opcode: LSCB_OP_MANUAL_INPUT, flaps_detent_deg: 30 });
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -111,7 +122,7 @@ export function useManualControls(
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [enabled, onSendManual]);
+  }, [enabled, onSendLscb]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -125,10 +136,14 @@ export function useManualControls(
       let brake = keys.has("KeyB") ? 0.85 : 0;
       let throttleCommanded = false;
 
+      if (!keys.has("KeyR") && !keys.has("KeyF") && sharedTelemetryStore.hasFrame) {
+        throttleRef.current = sharedTelemetryStore.scalars[S.ACT_THROTTLE];
+      }
+
       if (keys.has("KeyA") || keys.has("ArrowLeft")) targetAil -= 0.72;
       if (keys.has("KeyD") || keys.has("ArrowRight")) targetAil += 0.72;
-      if (keys.has("KeyW") || keys.has("ArrowUp")) targetEle -= 0.65; // push nose down
-      if (keys.has("KeyS") || keys.has("ArrowDown")) targetEle += 0.65; // pull nose up
+      if (keys.has("KeyW") || keys.has("ArrowUp")) targetEle -= 0.65;
+      if (keys.has("KeyS") || keys.has("ArrowDown")) targetEle += 0.65;
       if (keys.has("KeyQ")) targetRud -= 0.7;
       if (keys.has("KeyE")) targetRud += 0.7;
       if (keys.has("KeyR")) {
@@ -140,7 +155,6 @@ export function useManualControls(
         throttleCommanded = true;
       }
 
-      // Poll HTML5 Gamepad API if connected
       let gpConnected = false;
       let gpName = "";
       const pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -152,7 +166,7 @@ export function useManualControls(
         const gy = applyDeadzone(pad.axes[1] ?? 0);
         const gr = applyDeadzone(pad.axes[2] ?? 0);
         if (Math.abs(gx) > 0.01) targetAil = gx;
-        if (Math.abs(gy) > 0.01) targetEle = gy; // stick pull (+y) -> +elevator nose up
+        if (Math.abs(gy) > 0.01) targetEle = gy;
         if (Math.abs(gr) > 0.01) targetRud = gr;
         if (pad.axes.length > 3) {
           const thrAxis = pad.axes[3] ?? 0;
@@ -164,39 +178,47 @@ export function useManualControls(
         if (pad.buttons[0]?.pressed) brake = 0.85;
       }
 
-      // Smooth spring return for keyboard yoke feel
       const alpha = gpConnected ? 0.55 : 0.35;
       axesRef.current.aileron += (targetAil - axesRef.current.aileron) * alpha;
       axesRef.current.elevator += (targetEle - axesRef.current.elevator) * alpha;
       axesRef.current.rudder += (targetRud - axesRef.current.rudder) * alpha;
 
-      const payload: Record<string, unknown> = {
-        aileron: Number(axesRef.current.aileron.toFixed(3)),
-        elevator: Number(axesRef.current.elevator.toFixed(3)),
-        rudder: Number(axesRef.current.rudder.toFixed(3)),
-        left_brake: brake,
-        right_brake: brake,
-      };
-      // Only include throttle when actively adjusted by keyboard R/F or Gamepad so SwitchPanel slider never fights
-      if (throttleCommanded) {
-        payload.throttle = Number(throttleRef.current.toFixed(3));
-      }
-      onSendManual(payload);
+      const cmd = cmdScratchRef.current;
+      cmd.aileron = axesRef.current.aileron;
+      cmd.elevator = axesRef.current.elevator;
+      cmd.rudder = axesRef.current.rudder;
+      cmd.left_brake = brake;
+      cmd.right_brake = brake;
+      cmd.throttle = throttleCommanded ? throttleRef.current : undefined;
+      onSendLscb(cmd);
 
-      setState({
-        aileron: Number(axesRef.current.aileron.toFixed(3)),
-        elevator: Number(axesRef.current.elevator.toFixed(3)),
-        rudder: Number(axesRef.current.rudder.toFixed(3)),
-        throttle: Number(throttleRef.current.toFixed(3)),
-        left_brake: brake,
-        right_brake: brake,
-        gamepadConnected: gpConnected,
-        gamepadName: gpName,
+      setState((prev) => {
+        if (
+          prev.gamepadConnected === gpConnected &&
+          prev.gamepadName === gpName &&
+          Math.abs(prev.aileron - axesRef.current.aileron) < 0.01 &&
+          Math.abs(prev.elevator - axesRef.current.elevator) < 0.01 &&
+          Math.abs(prev.rudder - axesRef.current.rudder) < 0.01 &&
+          Math.abs(prev.throttle - throttleRef.current) < 0.01 &&
+          prev.left_brake === brake
+        ) {
+          return prev;
+        }
+        return {
+          aileron: Number(axesRef.current.aileron.toFixed(3)),
+          elevator: Number(axesRef.current.elevator.toFixed(3)),
+          rudder: Number(axesRef.current.rudder.toFixed(3)),
+          throttle: Number(throttleRef.current.toFixed(3)),
+          left_brake: brake,
+          right_brake: brake,
+          gamepadConnected: gpConnected,
+          gamepadName: gpName,
+        };
       });
     }, 33);
 
     return () => window.clearInterval(timer);
-  }, [enabled, onSendManual]);
+  }, [enabled, onSendLscb]);
 
   return state;
 }

@@ -9,6 +9,7 @@ import {
   fetchReplayArchive,
   fetchReplayManifest,
 } from "../replay/replayLoader";
+import { MAX_TRAIL_POINTS, sharedTelemetryStore } from "../store/telemetryStore";
 import type { FlightReplayArchive, ReplayManifestEntry } from "../types/replay";
 import type { FlightTelemetryFrame, WorldData } from "../types/telemetry";
 
@@ -37,10 +38,28 @@ export interface ReplayPlayerState {
   restart: () => void;
 }
 
+const TIMELINE_UI_INTERVAL_MS = 80; // ~12.5 Hz React timeline updates while 3D/Six-Pack run at 60/120 FPS
+
 function getInitialReplayParam(): string | null {
   if (typeof window === "undefined") return null;
   const params = new URLSearchParams(window.location.search);
   return params.get("replay");
+}
+
+function syncStoreTrail(frames: readonly FlightTelemetryFrame[], simTimeS: number): [number, number, number][] {
+  const trail = buildTrailUpToTime(frames, simTimeS, MAX_TRAIL_POINTS);
+  const store = sharedTelemetryStore;
+  const count = Math.min(MAX_TRAIL_POINTS, trail.length);
+  store.trailHead = 0;
+  store.trailCount = count;
+  for (let i = 0; i < count; i++) {
+    const pt = trail[i];
+    store.trailRing[i * 3] = pt[0];
+    store.trailRing[i * 3 + 1] = pt[1];
+    store.trailRing[i * 3 + 2] = pt[2];
+  }
+  store.trailVersion++;
+  return trail;
 }
 
 export function useReplayPlayer(active: boolean): ReplayPlayerState {
@@ -55,13 +74,17 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
 
   const cacheRef = useRef<Map<string, FlightReplayArchive>>(new Map());
   const manifestRef = useRef<ReplayManifestEntry[]>([]);
+  const archiveRef = useRef<FlightReplayArchive | null>(null);
   const durationRef = useRef<number>(0);
   const currentTimeRef = useRef<number>(0);
   const pausedRef = useRef<boolean>(false);
   const speedRef = useRef<number>(2);
   const loadTokenRef = useRef<number>(0);
+  const lastUiSyncMsRef = useRef<number>(0);
+  const lastTrailIndexRef = useRef<number>(-1);
 
   manifestRef.current = manifest;
+  archiveRef.current = archive;
   pausedRef.current = paused;
   speedRef.current = playbackSpeed;
 
@@ -76,16 +99,41 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
   }, [archive]);
   durationRef.current = durationS;
 
-  const activateArchive = useCallback((arc: FlightReplayArchive) => {
-    const startT = arc.frames[0]?.sim_time_s ?? 0;
-    setArchive(arc);
-    setActiveReplayId(arc.meta.id);
-    currentTimeRef.current = startT;
-    setCurrentTimeS(startT);
-    pausedRef.current = false;
-    setPaused(false);
-    setError(null);
+  const pushSampleToStore = useCallback((arc: FlightReplayArchive, tS: number, nowMs: number) => {
+    if (arc.frames.length === 0) return;
+    const br = findFrameBracket(arc.frames, tS);
+    const interp = interpolateTelemetryFrame(
+      arc.frames[br.indexA],
+      arc.frames[br.indexB],
+      br.alpha
+    );
+    interp.paused = pausedRef.current;
+    interp.time_warp = speedRef.current;
+    if (br.indexA !== lastTrailIndexRef.current) {
+      lastTrailIndexRef.current = br.indexA;
+      syncStoreTrail(arc.frames, arc.frames[br.indexA].sim_time_s);
+    }
+    sharedTelemetryStore.ingestFrameObject(interp, nowMs);
   }, []);
+
+  const activateArchive = useCallback(
+    (arc: FlightReplayArchive) => {
+      const startT = arc.frames[0]?.sim_time_s ?? 0;
+      archiveRef.current = arc;
+      lastTrailIndexRef.current = -1;
+      setArchive(arc);
+      setActiveReplayId(arc.meta.id);
+      currentTimeRef.current = startT;
+      setCurrentTimeS(startT);
+      pausedRef.current = false;
+      setPaused(false);
+      setError(null);
+      sharedTelemetryStore.resetSessionData();
+      sharedTelemetryStore.setWorld(arc.world);
+      pushSampleToStore(arc, startT, performance.now());
+    },
+    [pushSampleToStore]
+  );
 
   const clearError = useCallback(() => {
     setError(null);
@@ -169,10 +217,15 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     [activateArchive]
   );
 
-  // Load manifest on first activation of Replay Mode
+  // Load manifest on first activation of Replay Mode (or re-push world to store on mode switch)
   useEffect(() => {
     if (!active) return;
-    if (manifestRef.current.length > 0 && archive) return;
+    if (manifestRef.current.length > 0 && archiveRef.current) {
+      sharedTelemetryStore.setWorld(archiveRef.current.world);
+      lastTrailIndexRef.current = -1;
+      pushSampleToStore(archiveRef.current, currentTimeRef.current, performance.now());
+      return;
+    }
 
     let cancelled = false;
     const token = ++loadTokenRef.current;
@@ -208,9 +261,9 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     return () => {
       cancelled = true;
     };
-  }, [active, archive, activateArchive]);
+  }, [active, activateArchive, pushSampleToStore]);
 
-  // Smooth 60 FPS playback loop
+  // Zero-GC 60/120 FPS playback loop feeding sharedTelemetryStore; throttled React UI timeline updates
   useEffect(() => {
     if (!active || !archive) return;
     let rafId = 0;
@@ -221,14 +274,22 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
       lastMs = nowMs;
 
       if (!pausedRef.current && durationRef.current > 0) {
-        const nextT = currentTimeRef.current + dtS * speedRef.current;
+        let nextT = currentTimeRef.current + dtS * speedRef.current;
+        let hitEnd = false;
         if (nextT >= durationRef.current) {
-          currentTimeRef.current = durationRef.current;
-          setCurrentTimeS(durationRef.current);
-          setPaused(true);
-        } else {
-          currentTimeRef.current = nextT;
+          nextT = durationRef.current;
+          hitEnd = true;
+        }
+        currentTimeRef.current = nextT;
+        pushSampleToStore(archive, nextT, nowMs);
+
+        if (hitEnd || nowMs - lastUiSyncMsRef.current >= TIMELINE_UI_INTERVAL_MS) {
+          lastUiSyncMsRef.current = nowMs;
           setCurrentTimeS(nextT);
+          if (hitEnd) {
+            pausedRef.current = true;
+            setPaused(true);
+          }
         }
       }
       rafId = window.requestAnimationFrame(tick);
@@ -238,17 +299,22 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [active, archive]);
+  }, [active, archive, pushSampleToStore]);
 
   const seek = useCallback(
     (simTimeS: number) => {
-      const minT = archive?.frames[0]?.sim_time_s ?? 0;
+      const arc = archiveRef.current;
+      const minT = arc?.frames[0]?.sim_time_s ?? 0;
       const maxT = durationRef.current;
       const clamped = Math.max(minT, Math.min(maxT, simTimeS));
       currentTimeRef.current = clamped;
+      lastTrailIndexRef.current = -1;
       setCurrentTimeS(clamped);
+      if (arc) {
+        pushSampleToStore(arc, clamped, performance.now());
+      }
     },
-    [archive]
+    [pushSampleToStore]
   );
 
   const stepSeconds = useCallback(
@@ -261,25 +327,34 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
   const togglePaused = useCallback(() => {
     const wasPaused = pausedRef.current;
     if (wasPaused && currentTimeRef.current >= durationRef.current - 0.05 && durationRef.current > 0) {
-      const startT = archive?.frames[0]?.sim_time_s ?? 0;
+      const startT = archiveRef.current?.frames[0]?.sim_time_s ?? 0;
       currentTimeRef.current = startT;
+      lastTrailIndexRef.current = -1;
       setCurrentTimeS(startT);
     }
     const nextPaused = !wasPaused;
     pausedRef.current = nextPaused;
     setPaused(nextPaused);
-  }, [archive]);
+    if (archiveRef.current) {
+      pushSampleToStore(archiveRef.current, currentTimeRef.current, performance.now());
+    }
+  }, [pushSampleToStore]);
 
   const setPlaybackSpeed = useCallback((speed: number) => {
     setPlaybackSpeedState(Math.max(0.25, Math.min(20, speed)));
   }, []);
 
   const restart = useCallback(() => {
-    const startT = archive?.frames[0]?.sim_time_s ?? 0;
+    const startT = archiveRef.current?.frames[0]?.sim_time_s ?? 0;
     currentTimeRef.current = startT;
+    lastTrailIndexRef.current = -1;
+    pausedRef.current = false;
     setCurrentTimeS(startT);
     setPaused(false);
-  }, [archive]);
+    if (archiveRef.current) {
+      pushSampleToStore(archiveRef.current, startT, performance.now());
+    }
+  }, [pushSampleToStore]);
 
   // Replay keyboard shortcuts: Space (play/pause), Left/Right (±5s, Shift ±15s)
   useEffect(() => {
@@ -329,12 +404,11 @@ export function useReplayPlayer(active: boolean): ReplayPlayerState {
     };
   }, [archive, bracket, paused, playbackSpeed]);
 
-  // Update 3D trail at keyframe cadence (~1.5-4 Hz) instead of 60 Hz to avoid per-frame GPU geometry churn
   const trailKeyIndex = bracket?.indexA ?? -1;
   const trail = useMemo(() => {
     if (!archive || archive.frames.length === 0 || trailKeyIndex < 0) return [];
     const anchorTime = archive.frames[trailKeyIndex].sim_time_s;
-    return buildTrailUpToTime(archive.frames, anchorTime, 1200);
+    return buildTrailUpToTime(archive.frames, anchorTime, MAX_TRAIL_POINTS);
   }, [archive, trailKeyIndex]);
 
   return {

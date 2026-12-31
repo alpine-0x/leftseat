@@ -2,12 +2,13 @@ import type { ReplayManifestEntry } from "../types/replay";
 import type { CameraMode, FlightTelemetryFrame, ScenarioSummary } from "../types/telemetry";
 import { formatClock } from "./ReplayTimelineBar";
 
-export type AppMode = "live" | "replay";
+export type AppMode = "live-wasm" | "live-server" | "replay";
 
 interface TopBarProps {
   mode: AppMode;
-  staticReplayOnly: boolean;
+  hostingPages: boolean;
   connected: boolean;
+  fallbackFromServer?: boolean;
   frame: FlightTelemetryFrame | null;
   scenarios: ScenarioSummary[];
   replays: ReplayManifestEntry[];
@@ -27,8 +28,9 @@ const WARP_PRESETS = [1, 2, 5, 10, 20];
 
 export function TopBar({
   mode,
-  staticReplayOnly,
+  hostingPages,
   connected,
+  fallbackFromServer = false,
   frame,
   scenarios,
   replays,
@@ -57,35 +59,50 @@ export function TopBar({
         />
         <span className="brand-title">LEFTSEAT</span>
         <span className="brand-sub">
-          {staticReplayOnly
-            ? "C172P 3D REPLAY SHOWCASE"
-            : isReplay
-              ? "3D FLIGHT REPLAY PLAYER"
-              : "C172P AUTONOMY CONSOLE"}
+          {isReplay
+            ? "3D FLIGHT REPLAYS (LSRB v4)"
+            : mode === "live-wasm" || fallbackFromServer
+              ? "WASM C++20/DAL-A LIVE SIM"
+              : "NATIVE SERVER LIVE SIM"}
         </span>
 
-        {!staticReplayOnly && (
-          <div className="mode-switch-group" role="tablist" aria-label="Console Source Mode">
+        <div className="mode-switch-group" role="tablist" aria-label="Console Source Mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "live-wasm" || (mode === "live-server" && fallbackFromServer)}
+            className={`warp-btn ${
+              mode === "live-wasm" || (mode === "live-server" && fallbackFromServer)
+                ? "warp-active"
+                : ""
+            }`}
+            onClick={() => onModeChange("live-wasm")}
+          >
+            LIVE (WASM)
+          </button>
+          {!hostingPages && (
             <button
               type="button"
               role="tab"
-              aria-selected={mode === "live"}
-              className={`warp-btn ${mode === "live" ? "warp-active" : ""}`}
-              onClick={() => onModeChange("live")}
+              aria-selected={mode === "live-server" && !fallbackFromServer}
+              className={`warp-btn ${
+                mode === "live-server" && !fallbackFromServer ? "warp-active" : ""
+              }`}
+              onClick={() => onModeChange("live-server")}
             >
-              LIVE SIM
+              LIVE (SERVER)
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "replay"}
-              className={`warp-btn ${mode === "replay" ? "warp-active" : ""}`}
-              onClick={() => onModeChange("replay")}
-            >
-              3D REPLAYS
-            </button>
-          </div>
-        )}
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "replay"}
+            className={`warp-btn ${mode === "replay" ? "warp-active" : ""}`}
+            onClick={() => onModeChange("replay")}
+          >
+            3D REPLAYS
+          </button>
+        </div>
       </div>
 
       <div className="topbar-controls">
@@ -105,7 +122,7 @@ export function TopBar({
         ) : (
           <select
             className="scenario-select"
-            value={frame?.scenario_id ?? "airborne_bay_cruise"}
+            value={frame?.scenario_id ?? scenarios[0]?.id ?? "airborne_bay_cruise"}
             onChange={(e) => onLoadScenario(e.target.value)}
             aria-label="Select Flight Scenario"
           >

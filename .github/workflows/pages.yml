@@ -1,4 +1,4 @@
-name: Deploy 3D Replay Showcase to GitHub Pages
+name: Deploy WASM Cockpit & 3D Replay Showcase to GitHub Pages
 
 on:
   push:
@@ -16,31 +16,38 @@ concurrency:
 
 jobs:
   build:
-    name: Export Curated Replays & Build Static 3D Showcase
-    runs-on: ubuntu-latest
+    name: Export LSRB v4 Replays, Build WASM & Bundle Pages Console
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install LeftSeat
+      - name: Install CMake, Ninja, and zlib
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zlib1g-dev
 
-      - name: Verify Zero-Cheat Hardware Boundary
-        run: pytest tests/unit/test_architecture_boundary.py
+      - name: Build native leftseat_export
+        run: |
+          cmake -S . -B build-export -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLEFTSEAT_BUILD_TESTS=OFF -DLEFTSEAT_ENABLE_FORMAL=OFF
+          cmake --build build-export --target leftseat_export --parallel
 
-      - name: Generate curated .flightreplay.json.gz recordings from headless simulator
-        run: python scripts/export_replays.py --output-dir web/public/replays
+      - name: Generate and verify all 30 LSRB v4 .flightreplay.bin.gz recordings
+        run: ./build-export/cpp/apps/leftseat_export --output-dir web/public/replays --verify
 
-      - name: Validate exported replay archives
-        run: pytest tests/unit/test_phase6_replays.py
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.69"
+
+      - name: Build leftseat_wasm (Emscripten Worker)
+        run: |
+          emcmake cmake -S . -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wasm --target leftseat_wasm --parallel
+          test -f web/public/wasm/leftseat_wasm.js
+          test -f web/public/wasm/leftseat_wasm.wasm
+          test ! -f web/public/wasm/leftseat_wasm.data
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
@@ -55,10 +62,10 @@ jobs:
           npm ci
           npm test
 
-      - name: Build static GitHub Pages Replay Showcase
+      - name: Build GitHub Pages bundle (LIVE WASM + 3D REPLAYS)
         working-directory: web
         env:
-          VITE_STATIC_REPLAY: "true"
+          VITE_HOSTING_MODE: "pages"
           VITE_BASE_PATH: "./"
         run: npm run build:pages
 

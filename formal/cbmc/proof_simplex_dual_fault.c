@@ -1,0 +1,224 @@
+#include <math.h>
+#include <stdint.h>
+
+#include "leftseat/bus/actuator_bus.h"
+#include "leftseat/fcc/fcc_actuators.h"
+#include "leftseat/fcc/fcc_mvs_simplex.h"
+
+#ifdef __CPROVER__
+extern uint8_t nondet_u8(void);
+extern float nondet_float(void);
+
+float fmodf(float x, float y) {
+    float r;
+    float ay;
+    float ar;
+    if (!__CPROVER_isfinitef(x) || !__CPROVER_isfinitef(y) || y == 0.0f) {
+        return 0.0f;
+    }
+    r = nondet_float();
+    __CPROVER_assume(__CPROVER_isfinitef(r));
+    ay = (y < 0.0f) ? -y : y;
+    ar = (r < 0.0f) ? -r : r;
+    __CPROVER_assume(ar < ay);
+    if (x >= 0.0f) {
+        __CPROVER_assume(r >= 0.0f);
+    } else {
+        __CPROVER_assume(r <= 0.0f);
+    }
+    return r;
+}
+#else
+#include <assert.h>
+#define __CPROVER_assume(x) do { if (!(x)) { return 0; } } while (0)
+#define __CPROVER_assert(x, msg) assert((x) && (msg))
+static uint8_t nondet_u8(void) { return 0u; }
+static float nondet_float(void) { return 0.0f; }
+#endif
+
+static void init_valid_lane(
+    FccControlSurfaceTarget_t *dst,
+    float ail, float ele, float rud, float thr
+) {
+    dst->aileron = ail;
+    dst->elevator = ele;
+    dst->rudder = rud;
+    dst->elevator_trim = 0.0f;
+    dst->throttle = thr;
+    dst->pitch_cmd_deg = 2.0f;
+    dst->roll_cmd_deg = 0.0f;
+    dst->vs_cmd_fpm = 0.0f;
+    dst->effective_target_ias_kt = 75.0f;
+    dst->underspeed_active = 0u;
+    dst->w_h_zero = 0u;
+    dst->valid = 1u;
+}
+
+static void check_mon_envelope(
+    const FccMvsState_t *mvs,
+    const AdahrsVoterOutput_t *sensors,
+    const FccGuidanceCmd_t *guidance,
+    const FccControlSurfaceTarget_t *voted,
+    const CockpitActuatorBus_t *act_out
+) {
+    __CPROVER_assert(mvs->redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON,
+                     "Dual fault promotes to FCC_REDUNDANCY_SIMPLEX_MON");
+    __CPROVER_assert(mvs->active_lane == (uint8_t)FCC_LANE_MON_SIMPLEX,
+                     "Active lane is FCC_LANE_MON_SIMPLEX");
+    __CPROVER_assert(voted->valid == 1u, "MON output valid");
+    __CPROVER_assert(isfinite(voted->aileron) && isfinite(voted->elevator) &&
+                     isfinite(voted->rudder) && isfinite(voted->throttle) &&
+                     isfinite(voted->pitch_cmd_deg) && isfinite(voted->roll_cmd_deg) &&
+                     isfinite(voted->effective_target_ias_kt),
+                     "MON voted fields finite");
+
+    /* Wings-level safe envelope (<= 15 deg bank) */
+    __CPROVER_assert(voted->roll_cmd_deg >= -15.0f && voted->roll_cmd_deg <= 15.0f,
+                     "MON wings-level bank command bounded [-15, 15]");
+
+    /* 1.30 * Vs * weight_scale airspeed floor protection: [52.0, 76.375] KIAS */
+    __CPROVER_assert(voted->effective_target_ias_kt >= 51.9f &&
+                     voted->effective_target_ias_kt <= 76.5f,
+                     "MON 1.30*Vs floor in valid C172P envelope");
+    if (sensors->ias_kt < voted->effective_target_ias_kt) {
+        __CPROVER_assert(voted->underspeed_active == 1u && voted->w_h_zero == 1u,
+                         "MON underspeed activates nose-down unload & w_h_zero");
+        __CPROVER_assert(voted->pitch_cmd_deg >= -8.0f && voted->pitch_cmd_deg <= -1.0f,
+                         "MON underspeed unloads pitch [-8, -1] deg");
+    } else {
+        __CPROVER_assert(voted->underspeed_active == 0u,
+                         "MON above v_safe clears underspeed");
+        __CPROVER_assert(voted->pitch_cmd_deg >= 0.0f && voted->pitch_cmd_deg <= 3.0f,
+                         "MON nominal pitch hold [0, +3] deg");
+    }
+
+    if (guidance->engine_out != 0u) {
+        __CPROVER_assert(voted->throttle == 0.0f && voted->w_h_zero == 1u,
+                         "MON engine_out commands zero throttle and w_h_zero");
+    }
+
+    /* Final actuator safety outputs finite and within travel/G-limits */
+    __CPROVER_assert(isfinite(act_out->aileron) && act_out->aileron >= -1.0f && act_out->aileron <= 1.0f &&
+                     isfinite(act_out->elevator) && act_out->elevator >= -1.0f && act_out->elevator <= 1.0f &&
+                     isfinite(act_out->rudder) && act_out->rudder >= -1.0f && act_out->rudder <= 1.0f &&
+                     isfinite(act_out->throttle) && act_out->throttle >= 0.0f && act_out->throttle <= 1.0f,
+                     "MON actuator output finite and bounded");
+
+    if (sensors->normal_g >= 3.50f) {
+        __CPROVER_assert(act_out->elevator <= 0.0f, "MON enforces +3.5G limit");
+    }
+    if (sensors->normal_g <= -1.20f) {
+        __CPROVER_assert(act_out->elevator >= 0.0f, "MON enforces -1.2G limit");
+    }
+}
+
+int main(void) {
+    FccMvsState_t mvs;
+    FccActuatorState_t act_state;
+    AdahrsVoterOutput_t sensors = {0};
+    FccGuidanceCmd_t guidance;
+    FccControlSurfaceTarget_t lane_cmd[MAX_FCC_LANES];
+    FccControlSurfaceTarget_t voted;
+    CockpitActuatorBus_t act_out;
+
+    uint8_t f0 = nondet_u8();
+    uint8_t f1 = nondet_u8();
+    uint8_t surv;
+    uint8_t mode = nondet_u8() & 1u; /* 0 = dual NaN/Inf, 1 = NaN + duplex divergence induction */
+
+    float ias_kt = nondet_float();
+    float pitch_deg = nondet_float();
+    float roll_deg = nondet_float();
+    float normal_g = nondet_float();
+    uint8_t flaps_idx = nondet_u8();
+    float flaps_pos;
+    float w_scale = nondet_float();
+    float tgt_bank = nondet_float();
+
+    __CPROVER_assume(f0 < 3u && f1 < 3u && f0 != f1);
+    surv = (uint8_t)(3u - f0 - f1);
+    __CPROVER_assume(flaps_idx < 4u);
+    flaps_pos = (flaps_idx == 0u) ? 0.0f : ((flaps_idx == 1u) ? 10.0f : ((flaps_idx == 2u) ? 20.0f : 30.0f));
+
+    __CPROVER_assume(isfinite(ias_kt) && ias_kt >= 0.0f && ias_kt <= 200.0f);
+    __CPROVER_assume(isfinite(pitch_deg) && pitch_deg >= -45.0f && pitch_deg <= 45.0f);
+    __CPROVER_assume(isfinite(roll_deg) && roll_deg >= -90.0f && roll_deg <= 90.0f);
+    __CPROVER_assume(isfinite(normal_g) && normal_g >= -3.0f && normal_g <= 5.0f);
+    __CPROVER_assume(isfinite(w_scale) && w_scale >= 1.0f && w_scale <= 1.25f);
+    __CPROVER_assume(isfinite(tgt_bank) && tgt_bank >= -45.0f && tgt_bank <= 45.0f);
+
+    sensors.ias_kt = ias_kt;
+    sensors.tas_kt = ias_kt;
+    sensors.alt_msl_ft = 2500.0f;
+    sensors.pitch_deg = pitch_deg;
+    sensors.roll_deg = roll_deg;
+    sensors.normal_g = normal_g;
+    sensors.flaps_pos_deg = flaps_pos;
+    sensors.weight_scale_factor = w_scale;
+    sensors.oat_c = 15.0f;
+    sensors.healthy_count = 3u;
+    sensors.channel_healthy_mask = 0x07u;
+
+    fcc_guidance_cmd_init(&guidance);
+    guidance.ap_engaged = 1u;
+    guidance.control_mode_manual = 0u;
+    guidance.direct_surface_override = 0u;
+    guidance.engine_out = nondet_u8() & 1u;
+    guidance.lat_mode = (nondet_u8() & 1u) ? (uint8_t)GFC_LAT_ROL : (uint8_t)GFC_LAT_HDG;
+    guidance.target_bank_deg = tgt_bank;
+
+    fcc_mvs_simplex_reset(&mvs);
+    fcc_actuators_reset(&act_state);
+
+    init_valid_lane(&lane_cmd[surv], 0.0f, 0.0f, 0.0f, 0.5f);
+
+    if (mode == 0u) {
+        /* Dual immediate NaN/Inf fault -> 0-tick transition to SIMPLEX_MON */
+        float bad0 = nondet_float();
+        float bad1 = nondet_float();
+        __CPROVER_assume(!isfinite(bad0));
+        __CPROVER_assume(!isfinite(bad1));
+        init_valid_lane(&lane_cmd[f0], bad0, 0.0f, 0.0f, 0.5f);
+        init_valid_lane(&lane_cmd[f1], 0.0f, bad1, 0.0f, 0.5f);
+
+        fcc_mvs_simplex_step(&mvs, lane_cmd, &sensors, &guidance, &voted);
+    } else {
+        /* Inductive proof over all ticks k in [0, 14] for f0 NaN + f1 persistent divergence:
+         *  - On any tick k < 14: duplex_miscompare_ticks advances k -> k+1 and output stays finite.
+         *  - On tick k == 14 (15th tick): promotes to FCC_REDUNDANCY_SIMPLEX_MON & enforces MON envelope.
+         */
+        uint8_t k = nondet_u8();
+        float bad0 = nondet_float();
+        __CPROVER_assume(k < (uint8_t)FCC_MVS_TRIP_TICKS);
+        __CPROVER_assume(!isfinite(bad0));
+
+        init_valid_lane(&lane_cmd[f0], bad0, 0.0f, 0.0f, 0.5f);
+        init_valid_lane(&lane_cmd[f1], 0.80f, -0.80f, 0.0f, 0.5f);
+
+        mvs.lane_healthy[f0] = 0u;
+        mvs.redundancy_mode = (uint8_t)FCC_REDUNDANCY_DEGRADED_DUPLEX;
+        mvs.duplex_miscompare_ticks = k;
+
+        fcc_mvs_simplex_step(&mvs, lane_cmd, &sensors, &guidance, &voted);
+
+        __CPROVER_assert(mvs.duplex_miscompare_ticks == (uint8_t)(k + 1u),
+                         "Duplex miscompare counter advances");
+        __CPROVER_assert(voted.valid == 1u &&
+                         isfinite(voted.aileron) && isfinite(voted.elevator) &&
+                         isfinite(voted.rudder) && isfinite(voted.throttle),
+                         "All ticks remain finite and valid");
+    }
+
+    fcc_actuators_apply(&act_state, &sensors, &guidance, &voted, 1.0f / 60.0f, &act_out);
+    __CPROVER_assert(isfinite(act_out.aileron) && act_out.aileron >= -1.0f && act_out.aileron <= 1.0f &&
+                     isfinite(act_out.elevator) && act_out.elevator >= -1.0f && act_out.elevator <= 1.0f &&
+                     isfinite(act_out.rudder) && act_out.rudder >= -1.0f && act_out.rudder <= 1.0f &&
+                     isfinite(act_out.throttle) && act_out.throttle >= 0.0f && act_out.throttle <= 1.0f,
+                     "Actuator output always finite and bounded");
+
+    if (mvs.redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON || mode == 0u) {
+        check_mon_envelope(&mvs, &sensors, &guidance, &voted, &act_out);
+    }
+
+    return 0;
+}

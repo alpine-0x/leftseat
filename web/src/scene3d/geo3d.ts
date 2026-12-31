@@ -41,6 +41,23 @@ export function geoToScenePos(
   return [eastM, upM, -northM];
 }
 
+/** Zero-GC variant writing [x, y, z] into a Float32Array at `offset`. */
+export function geoToScenePosInto(
+  latDeg: number,
+  lonDeg: number,
+  altMslFt: number,
+  origin: GeoOrigin,
+  out: Float32Array,
+  offset: number
+): void {
+  const dLat = degToRad(latDeg - origin.lat_deg);
+  const dLon = degToRad(lonDeg - origin.lon_deg);
+  const cosLat = Math.cos(degToRad(origin.lat_deg));
+  out[offset] = dLon * EARTH_RADIUS_M * cosLat;
+  out[offset + 1] = altMslFt * M_PER_FT;
+  out[offset + 2] = -(dLat * EARTH_RADIUS_M);
+}
+
 /**
  * Convert aircraft aviation attitude (true heading, pitch, roll in degrees)
  * to Three.js Euler angles [rx, ry, rz] with rotation order "YXZ" for a model
@@ -54,17 +71,34 @@ export function attitudeToEulerYXZ(
   return [degToRad(pitchDeg), -degToRad(headingTrueDeg), -degToRad(rollDeg)];
 }
 
+/** Read elevation (ft MSL) for `(row, col)` of a `TerrainPatchData` (supports flat Int16Array & nested arrays). */
+export function getPatchCellElevationFt(
+  patch: TerrainPatchData,
+  row: number,
+  col: number
+): number {
+  if (patch.elev_ft_flat && patch.elev_ft_flat.length > 0) {
+    return patch.elev_ft_flat[row * patch.n_lon + col] ?? 0;
+  }
+  return patch.elev_ft[row]?.[col] ?? 0;
+}
+
 /** Decode water occupancy for `(row, col)` of a `TerrainPatchData`. */
 export function isPatchCellWater(
   patch: TerrainPatchData,
   row: number,
   col: number
 ): boolean {
+  if (patch.water_mask_bits && patch.water_mask_bits.length > 0) {
+    const idx = row * patch.n_lon + col;
+    const byteVal = patch.water_mask_bits[idx >>> 3] ?? 0;
+    return (byteVal & (0x80 >>> (idx & 7))) !== 0;
+  }
   const maskRow = patch.water_mask_rows?.[row];
   if (maskRow && col < maskRow.length) {
     return maskRow.charCodeAt(col) === 49; // '1'
   }
-  const elev = patch.elev_ft[row]?.[col] ?? 0;
+  const elev = getPatchCellElevationFt(patch, row, col);
   return elev <= 0.5;
 }
 
@@ -77,7 +111,7 @@ export function samplePatchElevationFt(
   const nLat = patch.n_lat;
   const nLon = patch.n_lon;
   if (nLat < 2 || nLon < 2) {
-    return patch.elev_ft[0]?.[0] ?? 0;
+    return getPatchCellElevationFt(patch, 0, 0);
   }
   const latSpan = patch.lat_max_deg - patch.lat_min_deg;
   const lonSpan = patch.lon_max_deg - patch.lon_min_deg;
@@ -95,10 +129,10 @@ export function samplePatchElevationFt(
   const j1 = Math.min(nLon - 1, j0 + 1);
   const fu = u - i0;
   const fv = v - j0;
-  const z00 = patch.elev_ft[i0]?.[j0] ?? 0;
-  const z01 = patch.elev_ft[i0]?.[j1] ?? 0;
-  const z10 = patch.elev_ft[i1]?.[j0] ?? 0;
-  const z11 = patch.elev_ft[i1]?.[j1] ?? 0;
+  const z00 = getPatchCellElevationFt(patch, i0, j0);
+  const z01 = getPatchCellElevationFt(patch, i0, j1);
+  const z10 = getPatchCellElevationFt(patch, i1, j0);
+  const z11 = getPatchCellElevationFt(patch, i1, j1);
   return (
     z00 * (1 - fu) * (1 - fv) +
     z01 * (1 - fu) * fv +

@@ -5,6 +5,7 @@ interface SwitchPanelProps {
   isManual: boolean;
   readOnly?: boolean;
   onSendManual: (payload: Record<string, unknown>) => void;
+  onToggleEsp?: (enabled: boolean) => void;
 }
 
 const MAG_POSITIONS = ["OFF", "RIGHT", "LEFT", "BOTH", "START"] as const;
@@ -16,11 +17,15 @@ export function SwitchPanel({
   isManual,
   readOnly = false,
   onSendManual,
+  onToggleEsp,
 }: SwitchPanelProps) {
   const send = (payload: Record<string, unknown>) => {
     if (readOnly) return;
     onSendManual({ takeover: !isManual, ...payload });
   };
+
+  const espEnabled = actuators.esp_enabled ?? true;
+  const starterLockout = actuators.starter_crank_lockout ?? false;
 
   const toggleBtn = (label: string, key: keyof ActuatorsSnapshot, active: boolean, accent = "on") => (
     <button
@@ -46,17 +51,24 @@ export function SwitchPanel({
     <div className="panel-card">
       <div className="panel-header">
         <span>C172P SWITCHES & ENGINE LEVERS</span>
-        <span className="subtle-tag">
-          XPDR {String(actuators.squawk_code).padStart(4, "0")} ·{" "}
-          {readOnly
-            ? "RECORDED REPLAY"
-            : isManual
-              ? "INTERACTIVE (MANUAL)"
-              : "DRIVEN BY LEFTSEAT"}
+        <span className="badge-row">
+          {starterLockout && (
+            <span className="annun annun-amber" title="Starter crank active — avionics bus isolated">
+              AVIONICS LOCKOUT
+            </span>
+          )}
+          <span className="subtle-tag">
+            XPDR {String(actuators.squawk_code).padStart(4, "0")} ·{" "}
+            {readOnly
+              ? "RECORDED REPLAY"
+              : isManual
+                ? "INTERACTIVE (MANUAL)"
+                : "DRIVEN BY LEFTSEAT"}
+          </span>
         </span>
       </div>
 
-      {/* Electrical & Lighting rocker switches */}
+      {/* Electrical, Lighting & Garmin ESP switches */}
       <div className="switch-grid">
         {toggleBtn("BAT", "master_bat", actuators.master_bat, "red")}
         {toggleBtn("ALT", "master_alt", actuators.master_alt, "red")}
@@ -69,6 +81,23 @@ export function SwitchPanel({
         {toggleBtn("TAXI", "taxi_light", actuators.taxi_light, "on")}
         {toggleBtn("LAND", "landing_light", actuators.landing_light, "on")}
         {toggleBtn("PRK BRK", "parking_brake", actuators.parking_brake, "amber")}
+        <button
+          type="button"
+          className={`cockpit-toggle ${espEnabled ? "toggle-cyan" : ""}`}
+          disabled={readOnly}
+          onClick={() => {
+            if (readOnly) return;
+            if (onToggleEsp) {
+              onToggleEsp(!espEnabled);
+            } else {
+              onSendManual({ esp_enabled: !espEnabled });
+            }
+          }}
+          title="Garmin Electronic Stability & Protection (Manual Mode Envelope Guard)"
+        >
+          <span className="toggle-led" />
+          <span>ESP</span>
+        </button>
       </div>
 
       {/* Analog levers: Throttle, Mixture, Flaps */}
