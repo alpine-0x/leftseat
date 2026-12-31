@@ -224,11 +224,17 @@ EXPECTED_24_SCENARIOS = {
     "o22_columbia_soft_field_turf_gate_to_gate",
     "heavy_gross_weight_short_field_fuel_balance",
     "windmilling_vs_seized_wet_runway_landing",
+    # Phase 11 (5)
+    "tracon_multi_sector_vectors_ils_ksjc",
+    "enroute_far91113_headon_and_crossing_xc",
+    "explicit_taxi_clearance_and_ground_yield_ksjc",
+    "untowered_ctaf_overtake_and_ground_khaf",
+    "sierra_zoa_center_handoff_to_reno_krno",
 }
 
 
 def test_all_24_scenarios_load_step_and_serialize_cleanly() -> None:
-    """Every one of the 29 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
+    """Every one of the 34 SCENARIOS loads, steps 60 cycles, and serializes FlightTelemetryFrame cleanly."""
     assert set(SCENARIOS.keys()) == EXPECTED_24_SCENARIOS
 
     app = create_app(initial_scenario="airborne_bay_cruise", auto_run=False)
@@ -274,8 +280,11 @@ def test_all_12_chaos_triggers_and_clear_faults_restore_state() -> None:
         ("airframe_ice", lambda f: f.active_faults.airframe_ice_active is True and f.airframe_ice_fraction >= 0.20),
         ("fuel_leak_left", lambda f: f.active_faults.fuel_leak_active is True),
         ("wet_runway", lambda f: f.active_faults.wet_runway_active is True and f.surface_wet is True),
+        ("enroute_traffic_conflict", lambda f: f.active_faults.enroute_traffic_conflict is True and any(t.icao_hex == "A88888" for t in f.adsb_targets)),
+        ("atc_radar_vector", lambda f: f.active_faults.atc_radar_vector_active is True and f.pilot.vector_heading_mag_deg is not None),
+        ("ground_taxi_conflict", lambda f: f.active_faults.ground_taxi_conflict is True and any(t.icao_hex == "A77777" for t in f.adsb_targets)),
     ]
-    assert len(chaos_assertions) == 15
+    assert len(chaos_assertions) == 18
 
     for chaos_key, predicate in chaos_assertions:
         sess.load_scenario("airborne_bay_cruise")
@@ -306,8 +315,11 @@ def test_all_12_chaos_triggers_and_clear_faults_restore_state() -> None:
         assert not f_clr.active_faults.airframe_ice_active
         assert not f_clr.active_faults.fuel_leak_active
         assert not f_clr.active_faults.wet_runway_active
+        assert not f_clr.active_faults.enroute_traffic_conflict
+        assert not f_clr.active_faults.atc_radar_vector_active
+        assert not f_clr.active_faults.ground_taxi_conflict
         assert not any(c.name in ("ChaosCoastalFog", "ChaosMicroburst", "ChaosFreezingCloud") for c in sess.world.weather_cells)
-        assert not any(t.icao_hex == "A99999" for t in f_clr.adsb_targets)
+        assert not any(t.icao_hex in ("A99999", "A88888", "A77777") for t in f_clr.adsb_targets)
         assert sess.world.wind.wind_from_true_deg == pytest.approx(base_wind_dir)
         assert sess.world.wind.speed_kt == pytest.approx(base_wind_spd)
 

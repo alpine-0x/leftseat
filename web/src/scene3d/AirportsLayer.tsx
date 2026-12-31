@@ -18,6 +18,8 @@ interface AirportsLayerProps {
   activeDestinationIcao: string;
   diversionIcao: string | null;
   cameraMode: CameraMode;
+  activeTaxiRoute: string[];
+  isTaxiPhase: boolean;
 }
 
 interface StaticAirportsGeometryProps {
@@ -254,6 +256,8 @@ export function AirportsLayer({
   activeDestinationIcao,
   diversionIcao,
   cameraMode,
+  activeTaxiRoute,
+  isTaxiPhase,
 }: AirportsLayerProps) {
   const airportCenters = useMemo(() => {
     return airports.map((ap) => ({
@@ -261,6 +265,44 @@ export function AirportsLayer({
       apCenter: geoToScenePos(ap.ref_lat_deg, ap.ref_lon_deg, ap.elevation_ft, origin),
     }));
   }, [airports, origin]);
+
+  // Phase 11: Glowing cyan 3D cleared taxiway ribbon over the airport the aircraft is currently on
+  const clearedTaxiRibbonPts = useMemo(() => {
+    if (!isTaxiPhase || activeTaxiRoute.length < 2) return null;
+    // Order airports by proximity to aircraftPos so XC arrival / diversion TaxiToParking
+    // never matches the departure airport (all 25 airports share standard node IDs like A_2, PARK_1).
+    let nearestIcao = "";
+    let nearestD2 = Infinity;
+    for (const { icao, apCenter } of airportCenters) {
+      const dx = apCenter[0] - aircraftPos[0];
+      const dz = apCenter[2] - aircraftPos[2];
+      const d2 = dx * dx + dz * dz;
+      if (d2 < nearestD2) {
+        nearestD2 = d2;
+        nearestIcao = icao;
+      }
+    }
+    const candidateIcaos = [
+      nearestIcao,
+      diversionIcao,
+      activeDestinationIcao,
+      departureIcao,
+    ].filter((v, idx, arr): v is string => Boolean(v) && arr.indexOf(v) === idx);
+    for (const icao of candidateIcaos) {
+      const ap = airports.find((a) => a.icao === icao);
+      if (!ap) continue;
+      const nodeMap = new Map(ap.nodes.map((n) => [n.id, n]));
+      const pts: [number, number, number][] = [];
+      for (const nid of activeTaxiRoute) {
+        const node = nodeMap.get(nid);
+        if (!node) continue;
+        const p = geoToScenePos(node.lat_deg, node.lon_deg, ap.elevation_ft, origin);
+        pts.push([p[0], p[1] + 0.55, p[2]]);
+      }
+      if (pts.length >= 2) return pts;
+    }
+    return null;
+  }, [isTaxiPhase, activeTaxiRoute, airportCenters, aircraftPos, airports, departureIcao, activeDestinationIcao, diversionIcao, origin]);
 
   return (
     <group>
@@ -272,6 +314,16 @@ export function AirportsLayer({
         activeDestinationIcao={activeDestinationIcao}
         diversionIcao={diversionIcao}
       />
+
+      {clearedTaxiRibbonPts && (
+        <Line
+          points={clearedTaxiRibbonPts}
+          color="#22d3ee"
+          lineWidth={4.0}
+          transparent
+          opacity={0.95}
+        />
+      )}
 
       {/* Lightweight distance-culled screen-space airport ICAO badges (no runaway distanceFactor scaling) */}
       {airportCenters.map(({ icao, apCenter }) => {

@@ -88,6 +88,7 @@ class ActuatorsSnapshot(BaseModel):
     com_freq_mhz: float = 118.60
     nav_freq_mhz: float = 114.10
     obs_deg: float = 0.0
+    squawk_code: int = 1200
 
 
 class SensorVoterSnapshot(BaseModel):
@@ -169,6 +170,18 @@ class PilotMindSnapshot(BaseModel):
     fuel_balance_active: bool = False
     field_ops_mode: str = "NORMAL"
     wb_within_envelope: bool = True
+    active_tracon_sector: str = ""
+    radar_vectors_active: bool = False
+    vector_heading_mag_deg: float | None = None
+    vector_alt_msl_ft: float | None = None
+    assigned_taxi_route: list[str] = Field(default_factory=list)
+    active_taxi_route: list[str] = Field(default_factory=list)
+    traffic_alert_level: str = "NONE"
+    traffic_threat_callsign: str = ""
+    traffic_cpa_nm: float | None = None
+    traffic_cpa_time_s: float | None = None
+    traffic_avoidance_active: bool = False
+    ground_traffic_yield_active: bool = False
     voter: SensorVoterSnapshot = Field(default_factory=SensorVoterSnapshot)
 
 
@@ -184,6 +197,7 @@ class AdsbTargetSnapshot(BaseModel):
     track_deg: float
     vertical_rate_fpm: float
     on_ground: bool = False
+    threat_level: str = "NONE"
 
 
 class RadioLogSnapshot(BaseModel):
@@ -259,6 +273,9 @@ class CheckrideSnapshot(BaseModel):
     carb_heat_used_on_approach: bool = False
     high_da_mixture_leaned: bool = False
     airspace_bust_count: int = 0
+    min_airborne_traffic_sep_nm: float = 999.0
+    min_ground_traffic_sep_m: float = 9999.0
+    atc_handoffs_completed: int = 0
     touchdowns: list[TouchdownSnapshot] = Field(default_factory=list)
     violations: list[CheckrideViolationSnapshot] = Field(default_factory=list)
 
@@ -285,6 +302,9 @@ class ActiveFaultsSnapshot(BaseModel):
     airframe_ice_active: bool = False
     fuel_leak_active: bool = False
     wet_runway_active: bool = False
+    enroute_traffic_conflict: bool = False
+    atc_radar_vector_active: bool = False
+    ground_taxi_conflict: bool = False
 
 
 class FlightTelemetryFrame(BaseModel):

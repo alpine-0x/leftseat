@@ -131,6 +131,7 @@ function makeFrame(
       com_freq_mhz: 118.6,
       nav_freq_mhz: 114.1,
       obs_deg: 310,
+      squawk_code: 1200,
     },
     pilot: {
       control_mode: "AUTONOMOUS",
@@ -187,6 +188,18 @@ function makeFrame(
       fuel_balance_active: false,
       field_ops_mode: "NORMAL",
       wb_within_envelope: true,
+      active_tracon_sector: "",
+      radar_vectors_active: false,
+      vector_heading_mag_deg: null,
+      vector_alt_msl_ft: null,
+      assigned_taxi_route: [],
+      active_taxi_route: [],
+      traffic_alert_level: "NONE",
+      traffic_threat_callsign: "",
+      traffic_cpa_nm: null,
+      traffic_cpa_time_s: null,
+      traffic_avoidance_active: false,
+      ground_traffic_yield_active: false,
       voter: {
         pitot_blocked: false,
         pitot_heat_recommended: false,
@@ -218,6 +231,7 @@ function makeFrame(
         track_deg: 355,
         vertical_rate_fpm: 0,
         on_ground: false,
+        threat_level: "NONE",
       },
     ],
     glide_footprint_ring: [],
@@ -246,6 +260,9 @@ function makeFrame(
       carb_heat_used_on_approach: false,
       high_da_mixture_leaned: false,
       airspace_bust_count: 0,
+      min_airborne_traffic_sep_nm: 999.0,
+      min_ground_traffic_sep_m: 9999.0,
+      atc_handoffs_completed: 0,
       touchdowns: [],
       violations: [],
     },
@@ -269,6 +286,9 @@ function makeFrame(
       airframe_ice_active: false,
       fuel_leak_active: false,
       wet_runway_active: false,
+      enroute_traffic_conflict: false,
+      atc_radar_vector_active: false,
+      ground_taxi_conflict: false,
     },
     ...overrides,
   };
@@ -326,6 +346,7 @@ describe("replayInterpolator", () => {
           track_deg: 5,
           vertical_rate_fpm: 200,
           on_ground: false,
+          threat_level: "PROXIMITY",
         },
       ],
     });
@@ -375,7 +396,7 @@ describe("replayLoader", () => {
 
   it("decodes both plain JSON and real gzipped .flightreplay.json.gz archives", async () => {
     const sample = {
-      format_version: "2.0",
+      format_version: "3.0",
       meta: {
         id: "plain_test",
         title: "Plain Test",
@@ -395,7 +416,7 @@ describe("replayLoader", () => {
         checkride_score: 100,
         highlights: [],
       },
-      world: { scenario_id: "plain_test", origin: { icao: "KPAO", lat_deg: 37.46, lon_deg: -122.11, elevation_ft: 4 }, airports: [], terrain: null, flight_plan: { departure_icao: "KPAO", destination_icao: "KHAF", departure_runway_id: "31", destination_runway_id: "30", cruise_alt_msl_ft: 4500, waypoints: [] } },
+      world: { scenario_id: "plain_test", origin: { icao: "KPAO", lat_deg: 37.46, lon_deg: -122.11, elevation_ft: 4 }, airports: [], terrain: null, obstacles: [], airspace: [], tracon_sectors: [], procedure: null, flight_plan: { departure_icao: "KPAO", destination_icao: "KHAF", departure_runway_id: "31", destination_runway_id: "30", cruise_alt_msl_ft: 4500, waypoints: [] } },
       frames: [makeFrame(0)],
     };
 
@@ -481,7 +502,7 @@ describe("replayLoader", () => {
     };
     const v2Bytes = new TextEncoder().encode(JSON.stringify(v2Sample));
     const v2Decoded = await decodeReplayArrayBuffer(v2Bytes.buffer);
-    expect(v2Decoded.format_version).toBe("2.0");
+    expect(v2Decoded.format_version).toBe("3.0");
     expect(v2Decoded.world.terrain?.patches.length).toBe(1);
     expect(v2Decoded.world.obstacles?.length).toBe(1);
     expect(v2Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");

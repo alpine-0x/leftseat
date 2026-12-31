@@ -51,6 +51,10 @@ EXPECTED_REPLAY_IDS = {
     "sierra_lee_wave_and_ridge_lift",
     "freezing_imc_structural_icing_escape",
     "o22_columbia_soft_field_turf",
+    # Phase 11 (3)
+    "tracon_multi_sector_vectors_ksjc_ils",
+    "far91113_enroute_cpa_collision_avoidance",
+    "ground_taxi_clearance_and_traffic_yield",
 }
 
 
@@ -68,7 +72,7 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
     assert manifest_path.is_file(), f"Missing replay manifest at {manifest_path}"
 
     manifest = ReplayManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-    assert manifest.format_version == "2.0"
+    assert manifest.format_version == "3.0"
     found_ids = {entry.id for entry in manifest.replays}
     assert found_ids == EXPECTED_REPLAY_IDS
 
@@ -95,8 +99,9 @@ def test_committed_curated_replays_manifest_and_archives_valid() -> None:
         assert all(times[i] <= times[i + 1] for i in range(len(times) - 1))
         assert arc.meta.duration_s == pytest.approx(times[-1], abs=0.05)
 
-        # Embedded static world must use clean v2.0 schema: 25 NorCal airports, Dual-LOD terrain patches & 3D obstacles
-        assert arc.format_version == "2.0"
+        # Embedded static world must use clean v3.0 schema: 25 NorCal airports, Dual-LOD terrain, 8 TRACON sectors & 3D obstacles
+        assert arc.format_version == "3.0"
+        assert len(arc.world.get("tracon_sectors", [])) == 8
         assert len(arc.world["airports"]) == 25
         assert arc.world["terrain"] is not None
         assert "grid_size" not in arc.world["terrain"]

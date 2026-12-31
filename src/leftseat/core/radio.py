@@ -16,6 +16,7 @@ class RadioFacility(str, Enum):
     GROUND = "GROUND"
     TOWER = "TOWER"
     APPROACH = "APPROACH"
+    CENTER = "CENTER"
     CTAF = "CTAF"
     TRAFFIC = "TRAFFIC"
 
@@ -24,6 +25,9 @@ class RadioIntent(str, Enum):
     # Pilot -> ATC / CTAF requests & reports
     REQ_TAXI = "REQ_TAXI"
     REQ_TAKEOFF = "REQ_TAKEOFF"
+    REQ_FLIGHT_FOLLOWING = "REQ_FLIGHT_FOLLOWING"
+    SECTOR_CHECK_IN = "SECTOR_CHECK_IN"
+    UNABLE_VECTOR = "UNABLE_VECTOR"
     REQ_AIRSPACE_TRANSITION = "REQ_AIRSPACE_TRANSITION"
     REQ_APPROACH = "REQ_APPROACH"
     REPORT_INBOUND = "REPORT_INBOUND"
@@ -39,9 +43,15 @@ class RadioIntent(str, Enum):
 
     # ATC -> Pilot clearances & directives
     TAXI_CLEARANCE = "TAXI_CLEARANCE"
+    CONTINUE_TAXI = "CONTINUE_TAXI"
     HOLD_SHORT = "HOLD_SHORT"
     LINE_UP_AND_WAIT = "LINE_UP_AND_WAIT"
     CLEARED_FOR_TAKEOFF = "CLEARED_FOR_TAKEOFF"
+    RADAR_CONTACT = "RADAR_CONTACT"
+    CONTACT_FREQUENCY = "CONTACT_FREQUENCY"
+    FREQ_CHANGE_APPROVED = "FREQ_CHANGE_APPROVED"
+    RADAR_VECTOR = "RADAR_VECTOR"
+    RESUME_OWN_NAVIGATION = "RESUME_OWN_NAVIGATION"
     CLEARED_BRAVO_TRANSITION = "CLEARED_BRAVO_TRANSITION"
     BRAVO_TRANSITION_DENIED = "BRAVO_TRANSITION_DENIED"
     AIRSPACE_TRANSITION_ACK = "AIRSPACE_TRANSITION_ACK"
@@ -75,3 +85,9 @@ class RadioMessage:
     msg_id: int = 0
     fix_name: str = ""
     procedure_id: str = ""
+    taxi_route: tuple[str, ...] = ()
+    hold_short_of: str = ""
+    handoff_freq_mhz: float | None = None
+    handoff_facility: str = ""
+    sector_id: str = ""
+    squawk_code: int | None = None

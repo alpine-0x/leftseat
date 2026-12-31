@@ -14,6 +14,7 @@ import queue
 import re
 import threading
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -31,6 +32,17 @@ def format_default_phraseology(msg: RadioMessage) -> str:
         return f"{msg.airport_icao} Ground, {msg.sender}, at GA ramp, ready to taxi {rwy}."
     if msg.intent == RadioIntent.REQ_TAKEOFF:
         return f"{msg.airport_icao} Tower, {msg.sender}, holding short {rwy}, ready for departure."
+    if msg.intent == RadioIntent.REQ_FLIGHT_FOLLOWING:
+        dest_txt = f" to {msg.airport_icao}" if msg.airport_icao else ""
+        alt_txt = f" at {msg.altitude_ft:.0f}" if msg.altitude_ft else ""
+        return f"NorCal Approach, {msg.sender}, Cessna 172{alt_txt}, request VFR flight following{dest_txt}."
+    if msg.intent == RadioIntent.SECTOR_CHECK_IN:
+        alt_txt = f" level {msg.altitude_ft:.0f}" if msg.altitude_ft else ""
+        return f"{msg.recipient.title()}, {msg.sender}{alt_txt}."
+    if msg.intent == RadioIntent.UNABLE_VECTOR:
+        return f"{msg.recipient.title()}, {msg.sender}, unable assigned altitude due to terrain."
+    if msg.intent == RadioIntent.READBACK:
+        return f"{msg.sender}, roger."
     if msg.intent == RadioIntent.REQ_AIRSPACE_TRANSITION:
         return f"NorCal Approach, {msg.sender}, request {msg.airport_icao} airspace transition."
     if msg.intent == RadioIntent.REQ_APPROACH:
@@ -84,8 +96,20 @@ def parse_phraseology_intent(text: str) -> RadioIntent | None:
         return RadioIntent.ENTER_PATTERN
     if "taxi to parking" in t:
         return RadioIntent.TAXI_TO_PARKING
+    if "continue taxi" in t:
+        return RadioIntent.CONTINUE_TAXI
     if "taxi via" in t:
         return RadioIntent.TAXI_CLEARANCE
+    if "resume own navigation" in t:
+        return RadioIntent.RESUME_OWN_NAVIGATION
+    if "fly heading" in t or "turn heading" in t:
+        return RadioIntent.RADAR_VECTOR
+    if "frequency change" in t and "approved" in t:
+        return RadioIntent.FREQ_CHANGE_APPROVED
+    if "contact " in t and " on " in t:
+        return RadioIntent.CONTACT_FREQUENCY
+    if "radar contact" in t or "squawk " in t:
+        return RadioIntent.RADAR_CONTACT
     return None
 
 
@@ -275,6 +299,24 @@ class AtcClearanceState:
     hold_fix: str = ""
     approach_cleared_ids: set[str] = field(default_factory=set)
 
+    # Phase 11: Multi-sector TRACON, discrete squawk, radar vectors & explicit taxi routes
+    assigned_taxi_routes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    assigned_hold_short: dict[str, str] = field(default_factory=dict)
+    continue_taxi_received: bool = False
+    assigned_squawk: int = 1200
+    radar_contact_active: bool = False
+    active_sector_id: str = ""
+    active_sector_freq_mhz: float = 0.0
+    pending_handoff_freq_mhz: float | None = None
+    pending_handoff_facility: str = ""
+    pending_handoff_sector_id: str = ""
+    pending_handoff_airport_icao: str = ""
+    freq_change_approved: bool = False
+    radar_vector_active: bool = False
+    vector_heading_mag_deg: float | None = None
+    vector_alt_msl_ft: float | None = None
+    vector_cleared_approach: bool = False
+
 
 class RadioClient:
     """Zero-cheat cockpit COM1 transceiver & structured ATC clearance tracker."""
@@ -292,6 +334,8 @@ class RadioClient:
         self._seen_rx_ids: set[int] = set()
         self._last_tx_key: tuple[str, str, str] | None = None
         self._last_tx_time_s: float = -100.0
+        self._pending_tx_queue: deque[tuple[float, RadioMessage]] = deque()
+        self._last_queue_flush_t: float = -100.0
 
     def reset(self) -> None:
         self.state = AtcClearanceState()
@@ -299,6 +343,8 @@ class RadioClient:
         self._seen_rx_ids.clear()
         self._last_tx_key = None
         self._last_tx_time_s = -100.0
+        self._pending_tx_queue.clear()
+        self._last_queue_flush_t = -100.0
 
     def tune(self, actuators: CockpitActuatorBus, freq_mhz: float) -> None:
         actuators.com_freq_mhz = round(freq_mhz, 3)
@@ -392,6 +438,132 @@ class RadioClient:
             self.llm_adapter.submit_async(entry_idx, msg)
         return msg
 
+    def transmit_on_freq(
+        self,
+        actuators: CockpitActuatorBus,
+        sim_time_s: float,
+        freq_mhz: float,
+        recipient: str,
+        intent: RadioIntent,
+        airport_icao: str = "",
+        runway_id: str = "",
+        phraseology: str = "",
+        altitude_ft: float | None = None,
+        sector_id: str = "",
+        squawk_code: int | None = None,
+        min_repeat_s: float = 4.0,
+        enqueue_if_busy: bool = False,
+    ) -> RadioMessage | None:
+        """Tune COM1 to an explicit VHF frequency and transmit (or queue) a structured packet."""
+        freq = round(float(freq_mhz), 3)
+        tx_key = (f"{freq:.3f}", intent.value, airport_icao or sector_id or recipient)
+        if min_repeat_s > 0.0 and tx_key == self._last_tx_key and (sim_time_s - self._last_tx_time_s) < min_repeat_s:
+            return None
+
+        self._msg_seq += 1
+        draft = RadioMessage(
+            sim_time_s=sim_time_s,
+            freq_mhz=freq,
+            sender=self.callsign,
+            recipient=recipient,
+            facility=RadioFacility.AIRCRAFT,
+            intent=intent,
+            airport_icao=airport_icao,
+            runway_id=runway_id,
+            altitude_ft=altitude_ft,
+            phraseology=phraseology,
+            msg_id=self._msg_seq,
+            sector_id=sector_id,
+            squawk_code=squawk_code,
+        )
+        rendered = format_default_phraseology(draft)
+        msg = RadioMessage(
+            sim_time_s=draft.sim_time_s,
+            freq_mhz=draft.freq_mhz,
+            sender=draft.sender,
+            recipient=draft.recipient,
+            facility=draft.facility,
+            intent=draft.intent,
+            airport_icao=draft.airport_icao,
+            runway_id=draft.runway_id,
+            altitude_ft=draft.altitude_ft,
+            phraseology=rendered,
+            msg_id=draft.msg_id,
+            sector_id=draft.sector_id,
+            squawk_code=draft.squawk_code,
+        )
+
+        if enqueue_if_busy:
+            self._pending_tx_queue.append((freq, msg))
+            return msg
+
+        self._last_tx_key = tx_key
+        self._last_tx_time_s = sim_time_s
+        self.tune(actuators, freq)
+        actuators.radio_tx = msg
+        entry_idx = len(self.log)
+        self.log.append(
+            RadioLogEntry(
+                sim_time_s=sim_time_s,
+                direction="TX",
+                freq_mhz=freq,
+                sender=msg.sender,
+                recipient=msg.recipient,
+                intent=msg.intent,
+                phraseology=rendered,
+            )
+        )
+        if self.llm_adapter is not None and self.llm_adapter.enabled:
+            self.llm_adapter.submit_async(entry_idx, msg)
+        return msg
+
+    def flush_pending_tx(
+        self,
+        actuators: CockpitActuatorBus,
+        sim_time_s: float,
+        min_gap_s: float = 0.25,
+    ) -> RadioMessage | None:
+        """Pop and transmit one queued radio packet if spacing allows (1 packet per 60 Hz cycle)."""
+        if not self._pending_tx_queue:
+            return None
+        if (sim_time_s - self._last_queue_flush_t) < min_gap_s:
+            return None
+        freq, msg = self._pending_tx_queue.popleft()
+        self._last_queue_flush_t = sim_time_s
+        self._last_tx_time_s = sim_time_s
+        self.tune(actuators, freq)
+        msg_now = RadioMessage(
+            sim_time_s=sim_time_s,
+            freq_mhz=freq,
+            sender=msg.sender,
+            recipient=msg.recipient,
+            facility=msg.facility,
+            intent=msg.intent,
+            airport_icao=msg.airport_icao,
+            runway_id=msg.runway_id,
+            altitude_ft=msg.altitude_ft,
+            phraseology=msg.phraseology,
+            msg_id=msg.msg_id,
+            sector_id=msg.sector_id,
+            squawk_code=msg.squawk_code,
+        )
+        actuators.radio_tx = msg_now
+        entry_idx = len(self.log)
+        self.log.append(
+            RadioLogEntry(
+                sim_time_s=sim_time_s,
+                direction="TX",
+                freq_mhz=freq,
+                sender=msg_now.sender,
+                recipient=msg_now.recipient,
+                intent=msg_now.intent,
+                phraseology=msg_now.phraseology,
+            )
+        )
+        if self.llm_adapter is not None and self.llm_adapter.enabled:
+            self.llm_adapter.submit_async(entry_idx, msg_now)
+        return msg_now
+
     def update(self, sensors: AvionicsSensorBus) -> list[RadioMessage]:
         """Process incoming COM1 `radio_rx` messages and poll non-blocking LLM enrichments."""
         if self.llm_adapter is not None and self.llm_adapter.enabled:
@@ -434,6 +606,15 @@ class RadioClient:
             rwy = msg.runway_id.upper()
             if msg.intent == RadioIntent.TAXI_CLEARANCE:
                 st.taxi_cleared_airports.add(icao)
+                if msg.taxi_route:
+                    st.assigned_taxi_routes[icao] = msg.taxi_route
+                if msg.hold_short_of:
+                    st.assigned_hold_short[icao] = msg.hold_short_of
+                st.continue_taxi_received = False
+            elif msg.intent == RadioIntent.CONTINUE_TAXI:
+                st.continue_taxi_received = True
+                if icao in st.assigned_hold_short:
+                    st.assigned_hold_short.pop(icao, None)
             elif msg.intent == RadioIntent.HOLD_SHORT:
                 st.hold_short_active = True
             elif msg.intent == RadioIntent.CLEARED_FOR_TAKEOFF:
@@ -441,6 +622,11 @@ class RadioClient:
                 st.takeoff_cleared_keys.add((icao, rwy))
             elif msg.intent in (RadioIntent.ENTER_PATTERN, RadioIntent.CLEARED_ILS):
                 st.pattern_entry_airports.add(icao)
+                if msg.intent == RadioIntent.CLEARED_ILS and msg.heading_deg is not None:
+                    st.radar_vector_active = True
+                    st.vector_heading_mag_deg = msg.heading_deg
+                    st.vector_alt_msl_ft = msg.altitude_ft
+                    st.vector_cleared_approach = True
             elif msg.intent == RadioIntent.EXTEND_DOWNWIND:
                 st.extend_downwind_active = True
             elif msg.intent == RadioIntent.CLEARED_TO_LAND:
@@ -452,6 +638,8 @@ class RadioClient:
                 st.landing_cleared_keys.discard((icao, rwy))
             elif msg.intent == RadioIntent.TAXI_TO_PARKING:
                 st.taxi_to_parking_airports.add(icao)
+                if msg.taxi_route:
+                    st.assigned_taxi_routes[icao] = msg.taxi_route
             elif msg.intent == RadioIntent.CLEARED_BRAVO_TRANSITION:
                 st.bravo_cleared_icaos.add(icao)
                 st.bravo_denied_icaos.discard(icao)
@@ -469,6 +657,51 @@ class RadioClient:
                 if msg.procedure_id:
                     st.approach_cleared_ids.add(msg.procedure_id.upper())
                 st.pattern_entry_airports.add(icao)
+                if msg.heading_deg is not None:
+                    st.radar_vector_active = True
+                    st.vector_heading_mag_deg = msg.heading_deg
+                    st.vector_alt_msl_ft = msg.altitude_ft
+                    st.vector_cleared_approach = True
+            elif msg.intent == RadioIntent.RADAR_CONTACT:
+                st.radar_contact_active = True
+                st.freq_change_approved = False
+                if msg.sector_id:
+                    st.active_sector_id = msg.sector_id
+                st.active_sector_freq_mhz = msg.freq_mhz
+                if msg.squawk_code is not None:
+                    st.assigned_squawk = int(msg.squawk_code)
+            elif msg.intent == RadioIntent.CONTACT_FREQUENCY:
+                if msg.handoff_freq_mhz is not None:
+                    st.pending_handoff_freq_mhz = float(msg.handoff_freq_mhz)
+                    st.pending_handoff_facility = msg.handoff_facility or msg.sender
+                    st.pending_handoff_sector_id = msg.sector_id
+                    st.pending_handoff_airport_icao = icao
+            elif msg.intent == RadioIntent.FREQ_CHANGE_APPROVED:
+                st.freq_change_approved = True
+                st.radar_contact_active = False
+                st.radar_vector_active = False
+                st.vector_heading_mag_deg = None
+                st.vector_alt_msl_ft = None
+                st.vector_cleared_approach = False
+                st.assigned_squawk = int(msg.squawk_code) if msg.squawk_code is not None else 1200
+                if msg.handoff_freq_mhz is not None:
+                    st.pending_handoff_freq_mhz = float(msg.handoff_freq_mhz)
+                    st.pending_handoff_facility = msg.handoff_facility or "CTAF"
+                    st.pending_handoff_sector_id = ""
+                    st.pending_handoff_airport_icao = icao
+            elif msg.intent == RadioIntent.RADAR_VECTOR:
+                st.radar_vector_active = True
+                if msg.heading_deg is not None:
+                    st.vector_heading_mag_deg = float(msg.heading_deg)
+                if msg.altitude_ft is not None:
+                    st.vector_alt_msl_ft = float(msg.altitude_ft)
+                if msg.sector_id:
+                    st.active_sector_id = msg.sector_id
+            elif msg.intent == RadioIntent.RESUME_OWN_NAVIGATION:
+                st.radar_vector_active = False
+                st.vector_heading_mag_deg = None
+                st.vector_alt_msl_ft = None
+                st.vector_cleared_approach = False
 
         return received
 

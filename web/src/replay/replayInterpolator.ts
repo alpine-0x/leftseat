@@ -218,6 +218,14 @@ export function interpolateTelemetryFrame(
       ...frameA.pilot,
       nav_cdi_dots: lerp(frameA.pilot.nav_cdi_dots, frameB.pilot.nav_cdi_dots, alpha),
       nav_gp_dots: lerp(frameA.pilot.nav_gp_dots, frameB.pilot.nav_gp_dots, alpha),
+      traffic_cpa_nm:
+        frameA.pilot.traffic_cpa_nm !== null && frameB.pilot.traffic_cpa_nm !== null
+          ? lerp(frameA.pilot.traffic_cpa_nm, frameB.pilot.traffic_cpa_nm, alpha)
+          : frameA.pilot.traffic_cpa_nm,
+      traffic_cpa_time_s:
+        frameA.pilot.traffic_cpa_time_s !== null && frameB.pilot.traffic_cpa_time_s !== null
+          ? lerp(frameA.pilot.traffic_cpa_time_s, frameB.pilot.traffic_cpa_time_s, alpha)
+          : frameA.pilot.traffic_cpa_time_s,
       voter: {
         ...frameA.pilot.voter,
         raw_pitot_ias_kt: lerp(

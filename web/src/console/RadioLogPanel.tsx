@@ -2,15 +2,25 @@ import type { RadioLogSnapshot } from "../types/telemetry";
 
 interface RadioLogPanelProps {
   comFreqMhz: number;
+  squawkCode: number;
+  activeTraconSector: string;
   entries: RadioLogSnapshot[];
 }
 
-export function RadioLogPanel({ comFreqMhz, entries }: RadioLogPanelProps) {
+export function RadioLogPanel({
+  comFreqMhz,
+  squawkCode,
+  activeTraconSector,
+  entries,
+}: RadioLogPanelProps) {
   return (
     <div className="panel-card">
       <div className="panel-header">
         <span>ATC / CTAF RADIO LOG</span>
-        <span className="subtle-tag">COM1 {comFreqMhz.toFixed(3)} MHz</span>
+        <span className="subtle-tag">
+          COM1 {comFreqMhz.toFixed(3)} · XPDR {String(squawkCode).padStart(4, "0")}
+          {activeTraconSector ? ` · ${activeTraconSector}` : ""}
+        </span>
       </div>
       <div className="radio-list">
         {entries.length === 0 ? (
