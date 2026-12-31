@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, Sky } from "@react-three/drei";
 import * as THREE from "three";
+import { S, sharedTelemetryStore } from "../store/telemetryStore";
 import type {
   AirportData,
   CameraMode,
@@ -19,6 +20,7 @@ import { WeatherAndTraffic } from "./WeatherAndTraffic";
 import {
   degToRad,
   geoToScenePos,
+  geoToScenePosInto,
   selectNearestTowerEyePos,
   type GeoOrigin,
 } from "./geo3d";
@@ -26,37 +28,56 @@ import {
 interface WorldSceneProps {
   frame: FlightTelemetryFrame | null;
   world: WorldData | null;
-  trail: [number, number, number][];
+  trail?: [number, number, number][];
   cameraMode: CameraMode;
 }
 
+const camAcScratch = new Float32Array(3);
+
 function CameraRig({
-  aircraftPos,
-  headingTrueDeg,
-  pitchDeg,
-  rollDeg,
   cameraMode,
   originElevationFt,
   airports,
   obstacles,
   origin,
+  aircraftPosFallback,
 }: {
-  aircraftPos: [number, number, number];
-  headingTrueDeg: number;
-  pitchDeg: number;
-  rollDeg: number;
   cameraMode: CameraMode;
   originElevationFt: number;
   airports: AirportData[];
   obstacles: VerticalObstacleData[];
   origin: GeoOrigin;
+  aircraftPosFallback: [number, number, number];
 }) {
   const { camera } = useThree();
   const targetVec = useRef(new THREE.Vector3());
   const desiredPos = useRef(new THREE.Vector3());
+  const towerTupleRef = useRef<[number, number, number]>([0, 0, 0]);
+  const cockpitEuler = useRef(new THREE.Euler(0, 0, 0, "YXZ"));
+  const eyeOffset = useRef(new THREE.Vector3());
+  const lookAhead = useRef(new THREE.Vector3());
+  const cockpitUp = useRef(new THREE.Vector3());
 
   useFrame((_, delta) => {
-    const [ax, ay, az] = aircraftPos;
+    const store = sharedTelemetryStore;
+    let ax = aircraftPosFallback[0];
+    let ay = aircraftPosFallback[1];
+    let az = aircraftPosFallback[2];
+    let headingTrueDeg = 310;
+    let pitchDeg = 0;
+    let rollDeg = 0;
+
+    if (store.hasFrame) {
+      const sc = store.scalars;
+      geoToScenePosInto(sc[S.LAT_DEG], sc[S.LON_DEG], sc[S.ALT_MSL_FT], origin, camAcScratch, 0);
+      ax = camAcScratch[0];
+      ay = camAcScratch[1];
+      az = camAcScratch[2];
+      headingTrueDeg = sc[S.HEADING_TRUE_DEG];
+      pitchDeg = sc[S.PITCH_DEG];
+      rollDeg = sc[S.ROLL_DEG];
+    }
+
     targetVec.current.set(ax, ay + 0.8, az);
 
     if (cameraMode === "orbit") {
@@ -69,7 +90,6 @@ function CameraRig({
     const cosH = Math.cos(hdgRad);
 
     if (cameraMode === "chase") {
-      // Smooth trailing chase camera behind & slightly above tail
       camera.up.set(0, 1, 0);
       const backM = 20.0;
       const upM = 6.2;
@@ -82,24 +102,20 @@ function CameraRig({
       }
       camera.lookAt(targetVec.current);
     } else if (cameraMode === "cockpit") {
-      // Pilot left-seat eye view looking out over engine cowling with true bank/roll horizon
-      const euler = new THREE.Euler(
-        degToRad(pitchDeg),
-        -hdgRad,
-        -degToRad(rollDeg),
-        "YXZ"
-      );
-      const eyeOffset = new THREE.Vector3(-0.24, 0.56, -0.85).applyEuler(euler);
-      const lookAhead = new THREE.Vector3(0, 0.35, -60).applyEuler(euler);
-      const cockpitUp = new THREE.Vector3(0, 1, 0).applyEuler(euler);
-      camera.position.set(ax + eyeOffset.x, ay + eyeOffset.y, az + eyeOffset.z);
-      camera.up.copy(cockpitUp);
-      camera.lookAt(ax + lookAhead.x, ay + lookAhead.y, az + lookAhead.z);
+      cockpitEuler.current.set(degToRad(pitchDeg), -hdgRad, -degToRad(rollDeg), "YXZ");
+      eyeOffset.current.set(-0.24, 0.56, -0.85).applyEuler(cockpitEuler.current);
+      lookAhead.current.set(0, 0.35, -60).applyEuler(cockpitEuler.current);
+      cockpitUp.current.set(0, 1, 0).applyEuler(cockpitEuler.current);
+      camera.position.set(ax + eyeOffset.current.x, ay + eyeOffset.current.y, az + eyeOffset.current.z);
+      camera.up.copy(cockpitUp.current);
+      camera.lookAt(ax + lookAhead.current.x, ay + lookAhead.current.y, az + lookAhead.current.z);
     } else if (cameraMode === "tower") {
-      // Dynamic tower view from the nearest airport's 3D Control Tower cab (or CTAF pattern view)
       camera.up.set(0, 1, 0);
+      towerTupleRef.current[0] = ax;
+      towerTupleRef.current[1] = ay;
+      towerTupleRef.current[2] = az;
       const [tx, ty, tz] = selectNearestTowerEyePos(
-        aircraftPos,
+        towerTupleRef.current,
         airports,
         obstacles,
         origin,
@@ -111,11 +127,11 @@ function CameraRig({
   });
 
   return cameraMode === "orbit" ? (
-    <OrbitControls target={aircraftPos} maxDistance={160000} minDistance={8} enableDamping />
+    <OrbitControls target={aircraftPosFallback} maxDistance={160000} minDistance={8} enableDamping />
   ) : null;
 }
 
-export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps) {
+export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
   const [showAirspace, setShowAirspace] = useState(true);
   const origin: GeoOrigin = useMemo(
     () =>
@@ -187,58 +203,31 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
           <AirspaceLayer shelves={world.airspace} origin={origin} visible={showAirspace} />
         )}
 
-        {frame && (
-          <C172AircraftModel
-            position={aircraftPos}
-            headingTrueDeg={frame.heading_true_deg}
-            pitchDeg={frame.pitch_deg}
-            rollDeg={frame.roll_deg}
-            rpm={frame.rpm}
-            flapsDeg={frame.instruments.flaps_position_deg}
-            actuators={frame.actuators}
-            airframeIceFraction={frame.airframe_ice_fraction}
-          />
-        )}
+        <C172AircraftModel origin={origin} />
 
         <TrajectoryAndGlide
           origin={origin}
-          localGroundElevFt={
-            frame ? Math.max(0, frame.alt_msl_ft - frame.alt_agl_ft) : (world?.origin.elevation_ft ?? 0)
-          }
-          trail={trail}
           waypoints={world?.flight_plan.waypoints ?? []}
-          glideRingLatLon={frame?.glide_footprint_ring ?? []}
-          aircraftPos={aircraftPos}
-          aircraftAltMslFt={frame?.alt_msl_ft ?? 0}
-          aircraftAltAglFt={frame?.alt_agl_ft ?? 0}
-          engineOut={Boolean(frame?.pilot.engine_failure_detected || frame?.active_faults.engine_seized)}
           procedure={world?.procedure ?? null}
           holdingActive={Boolean(frame?.pilot.holding_active)}
           missedHoldActive={Boolean(frame?.pilot.missed_approach_hold_active)}
-          radarVectorsActive={Boolean(frame?.pilot.radar_vectors_active)}
-          vectorHeadingMagDeg={frame?.pilot.vector_heading_mag_deg ?? null}
-          vectorAltMslFt={frame?.pilot.vector_alt_msl_ft ?? null}
         />
 
         <WeatherAndTraffic
           origin={origin}
           aircraftPos={aircraftPos}
-          clouds={frame?.weather_clouds ?? []}
           adsbTargets={frame?.adsb_targets ?? []}
           trafficCpaNm={frame?.pilot.traffic_cpa_nm ?? null}
           trafficThreatCallsign={frame?.pilot.traffic_threat_callsign ?? ""}
         />
 
         <CameraRig
-          aircraftPos={aircraftPos}
-          headingTrueDeg={frame?.heading_true_deg ?? 310}
-          pitchDeg={frame?.pitch_deg ?? 0}
-          rollDeg={frame?.roll_deg ?? 0}
           cameraMode={cameraMode}
           originElevationFt={world?.origin.elevation_ft ?? 0}
           airports={world?.airports ?? []}
           obstacles={world?.obstacles ?? []}
           origin={origin}
+          aircraftPosFallback={aircraftPos}
         />
       </Canvas>
 

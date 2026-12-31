@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { GfcScoreboard } from "./cockpit/GfcScoreboard";
 import { SixPackPanel } from "./cockpit/SixPackPanel";
 import { SwitchPanel } from "./cockpit/SwitchPanel";
 import { ChaosPanel } from "./console/ChaosPanel";
@@ -8,23 +9,30 @@ import { RadioLogPanel } from "./console/RadioLogPanel";
 import { ReplayInfoPanel } from "./console/ReplayInfoPanel";
 import { ReplayTimelineBar } from "./console/ReplayTimelineBar";
 import { TopBar, type AppMode } from "./console/TopBar";
+import { useLiveTransport, type LiveTransportKind } from "./hooks/useLiveTransport";
 import { useManualControls } from "./hooks/useManualControls";
 import { useReplayPlayer } from "./hooks/useReplayPlayer";
-import { useTelemetrySocket } from "./hooks/useTelemetrySocket";
 import { WorldScene } from "./scene3d/WorldScene";
 import type { CameraMode } from "./types/telemetry";
 
-const STATIC_REPLAY_ONLY = import.meta.env.VITE_STATIC_REPLAY === "true";
+const HOSTING_PAGES =
+  import.meta.env.VITE_HOSTING_MODE === "pages" ||
+  import.meta.env.VITE_STATIC_REPLAY === "true";
 
 function getInitialMode(): AppMode {
-  if (STATIC_REPLAY_ONLY) return "replay";
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     if (params.get("mode") === "replay" || params.has("replay")) {
       return "replay";
     }
+    if (!HOSTING_PAGES && params.get("mode") === "server") {
+      return "live-server";
+    }
+    if (params.get("mode") === "wasm") {
+      return "live-wasm";
+    }
   }
-  return "live";
+  return HOSTING_PAGES ? "live-wasm" : "live-server";
 }
 
 export function App() {
@@ -32,27 +40,40 @@ export function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>("chase");
 
   const isReplay = mode === "replay";
-  const live = useTelemetrySocket(!isReplay);
+  const requestedTransport: LiveTransportKind =
+    mode === "live-server" && !HOSTING_PAGES ? "server" : "wasm";
+
+  const live = useLiveTransport(!isReplay, requestedTransport);
   const replay = useReplayPlayer(isReplay);
 
   const frame = isReplay ? replay.frame : live.frame;
   const world = isReplay ? replay.world : live.world;
-  const trail = isReplay ? replay.trail : live.trail;
   const isManual = !isReplay && frame?.pilot.control_mode === "MANUAL";
 
   const manualAxes = useManualControls(
     isManual,
     frame?.actuators.throttle ?? 0.65,
-    live.sendManualInput
+    live.sendLscb
   );
 
   const handleModeChange = useCallback((nextMode: AppMode) => {
-    if (STATIC_REPLAY_ONLY) return;
+    if (HOSTING_PAGES && nextMode === "live-server") {
+      setMode("live-wasm");
+      return;
+    }
     setMode(nextMode);
-    if (nextMode === "live" && typeof window !== "undefined") {
+    if (typeof window !== "undefined") {
       const url = new URL(window.location.href);
-      url.searchParams.delete("mode");
-      url.searchParams.delete("replay");
+      if (nextMode === "replay") {
+        url.searchParams.set("mode", "replay");
+      } else {
+        url.searchParams.delete("replay");
+        if (nextMode === "live-wasm") {
+          url.searchParams.set("mode", "wasm");
+        } else {
+          url.searchParams.delete("mode");
+        }
+      }
       window.history.replaceState(null, "", url.toString());
     }
   }, []);
@@ -63,9 +84,7 @@ export function App() {
       if (typeof window !== "undefined") {
         const url = new URL(window.location.href);
         url.searchParams.set("replay", replayId);
-        if (!STATIC_REPLAY_ONLY) {
-          url.searchParams.set("mode", "replay");
-        }
+        url.searchParams.set("mode", "replay");
         window.history.replaceState(null, "", url.toString());
       }
     },
@@ -97,8 +116,9 @@ export function App() {
     <div className="app-shell">
       <TopBar
         mode={mode}
-        staticReplayOnly={STATIC_REPLAY_ONLY}
+        hostingPages={HOSTING_PAGES}
         connected={live.connected}
+        fallbackFromServer={live.fallbackFromServer}
         frame={frame}
         scenarios={live.scenarios}
         replays={replay.manifest}
@@ -167,7 +187,6 @@ export function App() {
             <WorldScene
               frame={frame}
               world={world}
-              trail={trail}
               cameraMode={cameraMode}
             />
           </div>
@@ -185,6 +204,7 @@ export function App() {
                   isManual={isManual}
                   readOnly={isReplay}
                   onSendManual={live.sendManualInput}
+                  onToggleEsp={(enabled) => void live.setEspEnabled(enabled)}
                 />
               </>
             ) : (
@@ -193,17 +213,23 @@ export function App() {
                   replay.error ? (
                     <span className="replay-error-text">Replay Error: {replay.error}</span>
                   ) : (
-                    <span>Decompressing .flightreplay.json.gz telemetry archive...</span>
+                    <span>Decompressing LSRB v4 .flightreplay.bin.gz archive...</span>
                   )
                 ) : (
                   <div className="offline-prompt">
-                    <span>Connecting to LeftSeat 60 Hz Telemetry WebSocket...</span>
+                    <span>
+                      {live.workerError
+                        ? `WASM Worker unavailable (${live.workerError})`
+                        : live.activeTransport === "wasm"
+                          ? "Initializing in-browser C++20 / JSBSim WASM worker..."
+                          : "Connecting to LeftSeat Binary WebSocket (/ws/telemetry)..."}
+                    </span>
                     <button
                       type="button"
                       className="ctrl-btn"
-                      onClick={() => setMode("replay")}
+                      onClick={() => handleModeChange("replay")}
                     >
-                      ▶ Watch Static 3D Flight Replays Instead
+                      ▶ Watch 3D Flight Replays Instead
                     </button>
                   </div>
                 )}
@@ -212,10 +238,11 @@ export function App() {
           </div>
         </section>
 
-        {/* Right telemetry sidebar: Mind View, Chaos / Replay Brief, Checkride Card, ATC Log */}
+        {/* Right telemetry sidebar: GFC/FCC Scoreboard, Mind View, Chaos / Replay Brief, Checkride Card, ATC Log */}
         <aside className="right-sidebar">
           {frame ? (
             <>
+              <GfcScoreboard fcc={frame.pilot.fcc} isManual={isManual} />
               <MindViewPanel
                 pilot={frame.pilot}
                 events={frame.events}
@@ -249,7 +276,7 @@ export function App() {
             <div className="panel-card loading-card">
               {isReplay
                 ? replay.loading
-                  ? "Loading static 3D flight replay..."
+                  ? "Loading LSRB v4 3D flight replay..."
                   : replay.error ?? "Select a flight replay above."
                 : "Awaiting live C172P telemetry..."}
             </div>

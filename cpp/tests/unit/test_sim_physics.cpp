@@ -1,0 +1,451 @@
+#include "test_harness.hpp"
+
+#include "leftseat/bus/actuator_bus.h"
+#include "leftseat/sim/electrical.hpp"
+#include "leftseat/sim/engine_o320.hpp"
+#include "leftseat/sim/instruments.hpp"
+#include "leftseat/sim/jsbsim_bridge.hpp"
+#include "leftseat/sim/simulation.hpp"
+#include "leftseat/sim/world.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace {
+
+using namespace leftseat;
+using namespace leftseat::sim;
+
+CockpitActuatorBus_t make_cruise_actuators() {
+    CockpitActuatorBus_t act{};
+    cockpit_actuator_bus_cold_and_dark(&act);
+    act.master_bat = 1;
+    act.master_alt = 1;
+    act.avionics_master = 1;
+    act.beacon_light = 1;
+    act.nav_lights = 1;
+    act.fuel_selector = FUEL_SEL_BOTH;
+    act.magneto_switch = MAG_BOTH;
+    act.throttle = 0.72f;
+    act.mixture = 0.88f;
+    act.primer_locked = 1;
+    act.kollsman_inhg = 29.92f;
+    return act;
+}
+
+LS_TEST(jsbsim_bridge_parked_and_airborne_flight_controls) {
+    JSBSimBridge bridge(1.0 / 120.0, leftseat::test::aircraft_dir());
+    EnvironmentState env{};
+    const auto parked = bridge.reset_parked(
+        37.4611, -122.1150, 4.0, 310.0, &env, 20.0, 20.0, 1.0, nullptr);
+    LS_CHECK(parked.weight_on_wheels);
+    LS_CHECK_NEAR(parked.tas_kt, 0.0, 2.0);
+    LS_CHECK_NEAR(parked.alt_msl_ft, 4.0, 10.0);
+
+    // Reset airborne in smooth cruise
+    const auto air0 = bridge.reset_airborne(
+        37.4611, -122.1150, 3500.0, 100.0, 270.0, 1.0, 0.0, 0.0, 0.70, 4.0, &env);
+    LS_CHECK(!air0.weight_on_wheels);
+    LS_CHECK_NEAR(air0.alt_msl_ft, 3500.0, 5.0);
+    LS_CHECK_NEAR(air0.tas_kt, 100.0, 15.0);
+
+    CockpitActuatorBus_t act = make_cruise_actuators();
+    ElectricalOutput elec{};
+    elec.bus_voltage_v = 28.0;
+    elec.avionics_powered = true;
+    elec.turn_coord_powered = true;
+    EngineOutput eng{};
+    eng.running = true;
+    eng.rpm = 2350.0;
+    eng.bhp = 110.0;
+    eng.thrust_lbs = 260.0;
+    eng.fuel_left_gal = 18.0;
+    eng.fuel_right_gal = 18.0;
+
+    // Positive right aileron command should bank right
+    act.aileron = 0.45f;
+    SimTruthState last = air0;
+    for (int i = 0; i < 60; ++i) {
+        if (auto t = bridge.step(act, elec, eng, env, i == 59)) {
+            last = *t;
+        }
+    }
+    LS_CHECK_MSG(last.roll_deg > 5.0, "Positive aileron should roll right");
+
+    // Negative elevator command (pull back -> negative or positive? check pitch delta vs positive)
+    const auto air_pull = bridge.reset_airborne(
+        37.4611, -122.1150, 3500.0, 100.0, 270.0, 0.0, 0.0, 0.0, 0.70, 4.0, &env);
+    act = make_cruise_actuators();
+    act.elevator = 0.40f;
+    SimTruthState t_pos = air_pull;
+    for (int i = 0; i < 60; ++i) {
+        if (auto t = bridge.step(act, elec, eng, env, i == 59)) {
+            t_pos = *t;
+        }
+    }
+    bridge.reset_airborne(
+        37.4611, -122.1150, 3500.0, 100.0, 270.0, 0.0, 0.0, 0.0, 0.70, 4.0, &env);
+    act.elevator = -0.40f;
+    SimTruthState t_neg = air_pull;
+    for (int i = 0; i < 60; ++i) {
+        if (auto t = bridge.step(act, elec, eng, env, i == 59)) {
+            t_neg = *t;
+        }
+    }
+    LS_CHECK(std::abs(t_pos.pitch_deg - t_neg.pitch_deg) > 4.0);
+}
+
+LS_TEST(o320_engine_start_carb_ice_fouling_oil_and_windmilling) {
+    EnvironmentState env{};
+    env.oat_c = 12.0;
+    env.relative_humidity = 0.90;
+    FaultConfig faults{};
+
+    // 1. Cold crank -> flooding vs primed start
+    LycomingO320Engine eng(20.0, 20.0, 12.0);
+    CockpitActuatorBus_t act{};
+    cockpit_actuator_bus_cold_and_dark(&act);
+    act.master_bat = 1;
+    act.fuel_selector = FUEL_SEL_BOTH;
+    act.throttle = 0.15f;
+    act.mixture = 1.0f;
+    act.magneto_switch = MAG_START;
+    act.primer_stroke_count = 6;  // excessive primer strokes should flood
+
+    ElectricalOutput elec{};
+    elec.bus_voltage_v = 22.0;
+    elec.starter_engaged = true;
+    elec.starter_power_factor = 1.0;
+
+    EngineOutput out = eng.step(0.1, act, elec, env, faults);
+    LS_CHECK_MSG(out.cylinders_flooded, "6 primer strokes + full rich mixture should flood");
+
+    // Nominal start with warm/moderate prime
+    eng.reset(20.0, 20.0, 20.0, nullptr, true);
+    act.primer_stroke_count = 1;
+    act.throttle = 0.20f;
+    act.mixture = 1.0f;
+    for (int i = 0; i < 40; ++i) {
+        out = eng.step(0.1, act, elec, env, faults);
+    }
+    LS_CHECK_MSG(out.running, "Engine should start with 1 prime & crank");
+    LS_CHECK(out.rpm > 600.0);
+    act.magneto_switch = MAG_BOTH;
+    elec.starter_engaged = false;
+    elec.starter_power_factor = 0.0;
+    for (int i = 0; i < 60; ++i) {
+        out = eng.step(0.1, act, elec, env, faults);
+    }
+    LS_CHECK(out.oil_pressure_psi > 40.0);
+
+    // 2. Carburetor icing & carb heat melt
+    eng.reset(20.0, 20.0, 8.0, nullptr, true);
+    eng.set_airborne_warm_state(0.70);
+    eng.set_carb_ice_fraction(0.65);
+    act.throttle = 0.70f;
+    act.mixture = 0.85f;
+    act.carb_heat = 0;
+    const auto iced_out = eng.step(0.1, act, elec, env, faults, 95.0);
+    act.carb_heat = 1;
+    const auto melt_start = eng.step(0.1, act, elec, env, faults, 95.0);
+    LS_CHECK_MSG(melt_start.roughness > 0.20, "Active carb ice melting causes engine roughness");
+    for (int i = 0; i < 600; ++i) {
+        out = eng.step(0.1, act, elec, env, faults, 95.0);
+    }
+    LS_CHECK_MSG(out.carb_ice_fraction < 0.05, "Carb heat melts ice over time");
+    LS_CHECK(out.rpm > iced_out.rpm);
+
+    // 3. Fouled spark plug burnoff at high RPM + leaned mixture
+    FaultConfig foul_faults{};
+    foul_faults.initial_fouling_left = 0.85;
+    foul_faults.initial_fouling_right = 0.85;
+    eng.reset(20.0, 20.0, 15.0, &foul_faults, true);
+    eng.set_airborne_warm_state(0.92);
+    act.carb_heat = 0;
+    act.throttle = 0.92f;
+    act.mixture = 0.78f;
+    for (int i = 0; i < 300; ++i) {
+        out = eng.step(0.1, act, elec, env, foul_faults, 110.0);
+    }
+    LS_CHECK_MSG(out.fouling_left < 0.40 && out.fouling_right < 0.40,
+                 "High-RPM lean burnoff must reduce spark plug fouling");
+
+    // 4. Oil pump failure -> oil pressure collapses below 25 psi
+    FaultConfig oil_faults{};
+    oil_faults.oil_pump_failed = true;
+    eng.reset(20.0, 20.0, 15.0, &oil_faults, true);
+    eng.set_airborne_warm_state(0.75);
+    act.throttle = 0.75f;
+    act.mixture = 0.88f;
+    for (int i = 0; i < 80; ++i) {
+        out = eng.step(0.1, act, elec, env, oil_faults, 100.0);
+    }
+    LS_CHECK_MSG(out.oil_pressure_psi < 10.0, "Oil pump failure drops oil pressure near zero");
+
+    // 5. Windmilling vs seized prop drag (higher drag when windmilling -> worse L/D)
+    eng.reset(20.0, 20.0, 15.0, nullptr, true);
+    eng.set_airborne_warm_state(0.0);
+    act.fuel_selector = FUEL_SEL_OFF;
+    act.throttle = 0.15f;
+    act.mixture = 0.0f;
+    for (int i = 0; i < 100; ++i) {
+        out = eng.step(0.1, act, elec, env, faults, 70.0);
+    }
+    LS_CHECK(!out.running);
+    LS_CHECK_MSG(out.prop_windmilling && out.prop_drag_lbs > 5.0,
+                 "Unseized dead prop at 70 KTAS must windmill with positive disc drag");
+
+    FaultConfig seized{};
+    seized.engine_seized = true;
+    for (int i = 0; i < 100; ++i) {
+        out = eng.step(0.1, act, elec, env, seized, 70.0);
+    }
+    LS_CHECK_MSG(!out.prop_windmilling && out.prop_drag_lbs == 0.0,
+                 "Seized prop stops windmilling and removes windmilling disc drag");
+}
+
+LS_TEST(electrical_bus_capacity_crank_sag_gating_and_overvoltage) {
+    LS_CHECK_NEAR(ElectricalSystem::BATTERY_CAPACITY_AH, 12.7, 1e-9);
+
+    ElectricalSystem elec(0.95, 0.0);
+    FaultConfig faults{};
+    CockpitActuatorBus_t act{};
+    cockpit_actuator_bus_cold_and_dark(&act);
+    act.master_bat = 1;
+    act.master_alt = 1;
+    act.avionics_master = 1;
+    act.pitot_heat = 1;
+
+    // 1. Starter crank sag & avionics-on-during-crank tracking
+    const auto idle_bat = elec.step(0.05, act, 0.0, faults);
+    LS_CHECK(idle_bat.bus_voltage_v > 23.0);
+    LS_CHECK(idle_bat.avionics_powered);
+    LS_CHECK(idle_bat.pitot_heat_active);
+    LS_CHECK(idle_bat.turn_coord_powered);
+
+    act.magneto_switch = MAG_START;
+    const auto crank = elec.step(0.05, act, 150.0, faults);
+    LS_CHECK(crank.starter_engaged);
+    LS_CHECK_MSG(crank.bus_voltage_v < idle_bat.bus_voltage_v - 3.0,
+                 "Starter crank must sag battery bus voltage");
+    LS_CHECK_EQ(crank.avionics_on_during_crank_events, 1);
+
+    // 2. Alternator regulated charging at >= 1500 RPM
+    act.magneto_switch = MAG_BOTH;
+    const auto alt_on = elec.step(0.1, act, 1800.0, faults);
+    LS_CHECK_NEAR(alt_on.bus_voltage_v, 28.0, 0.1);
+    LS_CHECK(!alt_on.low_volts_light);
+    LS_CHECK(alt_on.battery_current_a > 0.0);
+
+    // 3. Alternator overvoltage relay trip & reset by cycling master_alt
+    FaultConfig ov_faults{};
+    ov_faults.alternator_overvoltage = true;
+    const auto tripped = elec.step(0.1, act, 1800.0, ov_faults);
+    LS_CHECK(tripped.overvoltage_relay_tripped);
+    LS_CHECK(tripped.bus_voltage_v < 26.0);
+    act.master_alt = 0;
+    (void)elec.step(0.05, act, 1800.0, faults);
+    act.master_alt = 1;
+    const auto recovered = elec.step(0.05, act, 1800.0, faults);
+    LS_CHECK(!recovered.overvoltage_relay_tripped);
+    LS_CHECK_NEAR(recovered.bus_voltage_v, 28.0, 0.1);
+
+    // 4. Bus voltage gating thresholds: V >= 18 avionics, V >= 16 pitot/flaps, V >= 14 turn coord
+    auto test_at_soc = [](double soc) {
+        ElectricalSystem e(soc, 0.0);
+        CockpitActuatorBus_t a{};
+        cockpit_actuator_bus_cold_and_dark(&a);
+        a.master_bat = 1;
+        a.avionics_master = 1;
+        a.pitot_heat = 1;
+        a.flaps_detent_deg = 20;
+        FaultConfig f{};
+        f.alternator_failed = true;
+        return e.step(0.1, a, 0.0, f);
+    };
+    const auto mid_low = test_at_soc(0.032);  // OCV ~ 19.2 V -> load sags below 18 V or ~17 V
+    const auto very_low = test_at_soc(0.017); // OCV ~ 15.3 V -> < 14 V under load
+    LS_CHECK(mid_low.bus_voltage_v >= 14.0 && mid_low.bus_voltage_v < 18.0);
+    LS_CHECK(!mid_low.avionics_powered);
+    LS_CHECK(mid_low.turn_coord_powered);
+    LS_CHECK_EQ(mid_low.pitot_heat_active, (mid_low.bus_voltage_v >= 16.0));
+    LS_CHECK_EQ(mid_low.flaps_deg > 0.0, (mid_low.bus_voltage_v >= 16.0));
+
+    LS_CHECK(very_low.bus_voltage_v < 14.0);
+    LS_CHECK(!very_low.avionics_powered);
+    LS_CHECK(!very_low.pitot_heat_active);
+    LS_CHECK(!very_low.turn_coord_powered);
+    LS_CHECK_NEAR(very_low.flaps_deg, 0.0, 1e-9);
+}
+
+LS_TEST(instruments_vacuum_pitot_static_and_adahrs_flags) {
+    InstrumentSuite inst(77, 0.0);  // noise_scale = 0 for deterministic physics check
+    inst.reset(77, 300.0);
+
+    SimTruthState truth{};
+    truth.lat_deg = 37.5;
+    truth.lon_deg = -122.1;
+    truth.alt_msl_ft = 4000.0;
+    truth.heading_true_deg = 313.0;
+    truth.pitch_deg = 2.0;
+    truth.roll_deg = 0.0;
+    truth.static_pressure_psf = 1827.7;  // ~4000 ft
+    truth.dynamic_pressure_psf = 34.0;   // ~100 kt IAS
+
+    CockpitActuatorBus_t act = make_cruise_actuators();
+    ElectricalOutput elec{};
+    elec.bus_voltage_v = 28.0;
+    elec.avionics_powered = true;
+    elec.turn_coord_powered = true;
+    EngineOutput eng{};
+    eng.running = true;
+    eng.rpm = 2400.0;
+    EnvironmentState env{};
+    FaultConfig faults{};
+
+    InstrumentOutput out{};
+    for (int i = 0; i < 400; ++i) {
+        out = inst.step(0.1, truth, act, elec, eng, env, faults);
+    }
+    LS_CHECK(out.vacuum_inhg >= 4.5 && out.vacuum_inhg <= 5.2);
+    LS_CHECK(inst.gyro_spin_fraction() >= 0.90);
+    LS_CHECK_NEAR(out.attitude_pitch_deg, 2.0, 0.2);
+
+    // 1. Vacuum pump failure -> gyro spin drops -> attitude tumbles
+    FaultConfig vac_fail{};
+    vac_fail.vacuum_pump_failed = true;
+    for (int i = 0; i < 350; ++i) {
+        out = inst.step(0.1, truth, act, elec, eng, env, vac_fail);
+    }
+    LS_CHECK(out.vacuum_inhg < 0.5);
+    LS_CHECK(inst.gyro_spin_fraction() < 0.70);
+    LS_CHECK_MSG(std::abs(out.attitude_roll_deg) > 10.0,
+                 "Vacuum failure must spin down and tumble attitude gyro");
+
+    // 2. Pitot blockage freezes total pressure -> climb decreases IAS abnormally
+    inst.reset(77, 300.0);
+    inst.set_airborne_warm_state();
+    out = inst.step(0.1, truth, act, elec, eng, env, faults);
+    const double base_ias = out.ias_kt;
+    FaultConfig pitot_fail{};
+    pitot_fail.pitot_blocked = true;
+    out = inst.step(0.1, truth, act, elec, eng, env, pitot_fail);
+    truth.static_pressure_psf = 1700.0;  // climb ~1500 ft with constant dynamic pressure
+    const auto pitot_climbed = inst.step(0.1, truth, act, elec, eng, env, pitot_fail);
+    LS_CHECK_MSG(pitot_climbed.ias_kt > base_ias + 40.0,
+                 "Blocked pitot trapped pressure reads dangerously high IAS on climb");
+
+    // 3. Static port blockage freezes altimeter despite altitude change
+    truth.static_pressure_psf = 1827.7;
+    FaultConfig static_fail{};
+    static_fail.static_port_blocked = true;
+    const auto static_0 = inst.step(0.1, truth, act, elec, eng, env, static_fail);
+    truth.static_pressure_psf = 1600.0;
+    const auto static_1 = inst.step(0.1, truth, act, elec, eng, env, static_fail);
+    LS_CHECK_NEAR(static_1.altimeter_ft, static_0.altimeter_ft, 0.5);
+
+    // 4. Pitot icing in visible moisture + subzero OAT cleared by pitot heat
+    inst.reset(77, 300.0);
+    inst.set_airborne_warm_state();
+    EnvironmentState icy_env{};
+    icy_env.visible_moisture = true;
+    icy_env.oat_c = -6.0;
+    for (int i = 0; i < 300; ++i) {
+        inst.step(0.1, truth, act, elec, eng, icy_env, faults);
+    }
+    LS_CHECK(inst.pitot_ice_fraction() >= 0.85);
+    elec.pitot_heat_active = true;
+    for (int i = 0; i < 150; ++i) {
+        inst.step(0.1, truth, act, elec, eng, icy_env, faults);
+    }
+    LS_CHECK(inst.pitot_ice_fraction() < 0.05);
+}
+
+LS_TEST(mountain_wave_lee_135x_downdraft_in_norcal_world) {
+    WorldModel world = WorldModel::norcal(
+        "KPAO", WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, leftseat::test::data_dir());
+    LS_CHECK(world.terrain_ptr() != nullptr);
+
+    // Find a steep mountain slope in NorCal terrain (Santa Cruz Mtns / Diablo / Sierra grid)
+    double best_lat = 0.0;
+    double best_lon = 0.0;
+    double best_grad = 0.0;
+    double best_de = 0.0;
+    double best_dn = 0.0;
+    for (double lat = 37.10; lat <= 37.45; lat += 0.01) {
+        for (double lon = -122.35; lon <= -121.60; lon += 0.01) {
+            const auto [de, dn] = world.terrain_ptr()->gradient_en(lat, lon, 1000.0);
+            const double g = std::hypot(de, dn);
+            if (g > best_grad) {
+                best_grad = g;
+                best_lat = lat;
+                best_lon = lon;
+                best_de = de;
+                best_dn = dn;
+            }
+        }
+    }
+    LS_CHECK_MSG(best_grad >= 0.08, "Must locate steep NorCal terrain ridge for mountain wave test");
+
+    // Wind vector strictly aligned with terrain gradient (windward upslope: w0_fps > 0)
+    // Remember WindModel wind_from_true_deg is direction wind blows FROM; vector blowing TO has heading brg_to.
+    // chart::wind_from_to_ne_fps uses speed blowing TO vector: let's compute exact wind_from so (ve, vn) aligns with (best_de, best_dn).
+    const double brg_to_rad = std::atan2(best_de, best_dn);
+    const double brg_to_deg = chart::wrap_360(brg_to_rad * chart::RAD_TO_DEG);
+    const double wind_from_upslope_deg = chart::wrap_360(brg_to_deg + 180.0);
+    const double wind_from_lee_deg = brg_to_deg;  // blows directly downslope (w0_fps < 0)
+
+    const double terr_ft = world.terrain_elevation_ft(best_lat, best_lon);
+    const double test_msl_ft = terr_ft + 800.0;
+
+    world.wind = WindModel(wind_from_upslope_deg, 24.0, 0.0, 0.0, 0.0, 1);
+    const auto env_upslope = world.sample_env(0.0, 800.0, best_lat, best_lon, test_msl_ft, 100.0);
+
+    world.wind = WindModel(wind_from_lee_deg, 24.0, 0.0, 0.0, 0.0, 1);
+    const auto env_lee = world.sample_env(0.0, 800.0, best_lat, best_lon, test_msl_ft, 100.0);
+
+    LS_CHECK(env_upslope.orographic_vertical_fpm > 50.0);
+    LS_CHECK(env_lee.orographic_vertical_fpm < -50.0);
+    const double ratio =
+        std::abs(env_lee.orographic_vertical_fpm) / std::abs(env_upslope.orographic_vertical_fpm);
+    LS_CHECK_NEAR(ratio, 1.35, 0.02);
+}
+
+LS_TEST(structural_icing_airframe_ice_pointmass5_and_weight_cg_shift) {
+    EnvironmentState env{};
+    env.oat_c = -6.0;
+    env.visible_moisture = true;
+    FaultConfig faults{};
+    faults.force_airframe_icing_rate = 0.25;  // fast controlled accumulation (0.25/sec -> 1.0 in 4s)
+
+    C172PSimulation sim(
+        &env, &faults, 42, 0.0, true, 18.0, 18.0,
+        nullptr, "", 37.4611, -122.1150, 270.0, nullptr, nullptr, nullptr,
+        leftseat::test::aircraft_dir());
+
+    sim.reset_airborne(37.4611, -122.1150, 4500.0, 100.0, 270.0, 1.0, 0.0, 0.0, 0.72);
+    sim.env_mut() = env;
+    sim.faults_mut() = faults;
+
+    CockpitActuatorBus_t act = make_cruise_actuators();
+    sim.step_physics(&act, std::nullopt, false, false);  // sync JSBSim mass before measuring baseline w0
+    const double w0 = sim.truth().gross_weight_lbs;
+    const double cg0 = sim.truth().cg_x_in;
+
+    // Step 5 seconds -> airframe_ice_fraction saturates at 1.0 -> pointmass[5] adds 65.0 lbs
+    for (int i = 0; i < 600; ++i) {
+        sim.step_physics(&act, std::nullopt, false, i == 599);
+    }
+
+    LS_CHECK_NEAR(sim.truth().airframe_ice_fraction, 1.0, 0.01);
+    LS_CHECK_NEAR(sim.truth().gross_weight_lbs - w0, 65.0, 2.0);
+    LS_CHECK_MSG(std::abs(sim.truth().cg_x_in - cg0) > 0.005,
+                 "AirframeIce pointmass[5] must shift CG");
+}
+
+}  // namespace
+
+int main() {
+    return leftseat::test::run_all("test_sim_physics");
+}

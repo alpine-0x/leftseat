@@ -1,0 +1,1137 @@
+#include "leftseat/pilot/executive/emergencies.hpp"
+
+#include "leftseat/chart/geo.hpp"
+#include "leftseat/chart/radio.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace leftseat::pilot::executive {
+
+namespace {
+
+std::string upper_copy(std::string s) {
+    for (auto& ch : s) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+std::string fmt_fmt(const char* fmt, double val) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), fmt, val);
+    return std::string(buf);
+}
+
+}  // namespace
+
+EngineRestartChecklistNode::EngineRestartChecklistNode(std::string name_in)
+    : BTNode(std::move(name_in)) {}
+
+Status EngineRestartChecklistNode::tick(PilotBlackboard& bb) {
+    const double now = bb.sensors.sim_time_s;
+    auto& act = bb.actuators;
+    const auto& sen = bb.sensors;
+
+    if (stage_ == "INIT") {
+        t0_ = now;
+        ok_s_ = 0.0;
+        bb.engine_restart_attempted = true;
+        act.bus.fuel_selector = FUEL_SEL_BOTH;
+        act.bus.mixture = 1.0f;
+        act.bus.carb_heat = 1;
+        act.bus.primer_locked = 1;
+        act.bus.magneto_switch = MAG_BOTH;
+        act.bus.throttle = 0.30f;
+        bb.log_event("ENGINE_RESTART_CHECKLIST_STARTED");
+        stage_ = "WINDMILL_WAIT";
+        last_status = Status::RUNNING;
+        return Status::RUNNING;
+    }
+
+    const double elapsed = now - *t0_;
+
+    if (sen.engine_audible_firing && sen.tach_rpm >= 950.0) {
+        ok_s_ += bb.dt;
+        if (ok_s_ >= 1.2) {
+            act.bus.magneto_switch = MAG_BOTH;
+            act.bus.avionics_master = 1;
+            bb.engine_restarted = true;
+            bb.log_event("ENGINE_RESTART_SUCCESS");
+            reset();
+            last_status = Status::SUCCESS;
+            return Status::SUCCESS;
+        }
+    } else {
+        ok_s_ = 0.0;
+    }
+
+    if (stage_ == "WINDMILL_WAIT") {
+        act.bus.fuel_selector = FUEL_SEL_BOTH;
+        act.bus.mixture = 1.0f;
+        act.bus.carb_heat = 1;
+        act.bus.primer_locked = 1;
+        act.bus.magneto_switch = MAG_BOTH;
+        act.bus.throttle = 0.30f;
+        if (elapsed >= 2.2) {
+            if (sen.tach_rpm < 480.0 && act.bus.master_bat) {
+                act.bus.avionics_master = 0;
+                act.bus.magneto_switch = MAG_START;
+                act.bus.throttle = 0.25f;
+                t0_ = now;
+                stage_ = "CRANK";
+                bb.log_event("ENGINE_RESTART_STARTER_ENGAGED");
+            } else {
+                t0_ = now;
+                stage_ = "VERIFY";
+            }
+        }
+        last_status = Status::RUNNING;
+        return Status::RUNNING;
+    }
+
+    if (stage_ == "CRANK") {
+        act.bus.avionics_master = 0;
+        act.bus.fuel_selector = FUEL_SEL_BOTH;
+        act.bus.mixture = 1.0f;
+        act.bus.carb_heat = 1;
+        act.bus.primer_locked = 1;
+        act.bus.throttle = 0.25f;
+        act.bus.magneto_switch = MAG_START;
+        if (sen.tach_rpm >= 520.0 || elapsed >= 3.0) {
+            act.bus.magneto_switch = MAG_BOTH;
+            act.bus.avionics_master = 1;
+            t0_ = now;
+            stage_ = "VERIFY";
+        }
+        last_status = Status::RUNNING;
+        return Status::RUNNING;
+    }
+
+    act.bus.magneto_switch = MAG_BOTH;
+    act.bus.avionics_master = 1;
+    act.bus.throttle = 0.35f;
+    if (elapsed >= 2.0) {
+        if (sen.engine_audible_firing && sen.tach_rpm >= 950.0) {
+            bb.engine_restarted = true;
+            bb.log_event("ENGINE_RESTART_SUCCESS");
+            reset();
+            last_status = Status::SUCCESS;
+            return Status::SUCCESS;
+        }
+        act.bus.throttle = 0.0f;
+        bb.log_event("ENGINE_RESTART_FAILED_COMMITTING_DEAD_STICK");
+        reset();
+        last_status = Status::FAILURE;
+        return Status::FAILURE;
+    }
+
+    last_status = Status::RUNNING;
+    return Status::RUNNING;
+}
+
+void EngineRestartChecklistNode::reset() {
+    BTNode::reset();
+    stage_ = "INIT";
+    t0_.reset();
+    ok_s_ = 0.0;
+}
+
+EngineOutEmergencyNode::EngineOutEmergencyNode(
+    std::string name_in,
+    StateEstimator& estimator,
+    control::TECSController& tecs,
+    control::L1LateralController& lateral,
+    GlideFootprintSolver& glide_solver,
+    const std::map<std::string, chart::Airport>& airports,
+    RadioClient* radio,
+    bool use_atc)
+    : BTNode(std::move(name_in)),
+      estimator_(estimator),
+      tecs_(tecs),
+      lateral_(lateral),
+      glide_solver_(glide_solver),
+      airports_(airports),
+      radio_(radio),
+      use_atc_(use_atc) {}
+
+Status EngineOutEmergencyNode::tick(PilotBlackboard& bb) {
+    const auto& est = estimator_.state();
+    auto& act = bb.actuators;
+
+    if (!initialized_) {
+        initialized_ = true;
+        recovered_via_restart_ = false;
+        restart_node_.reset();
+        restart_done_ = false;
+        securing_flaps_done_ = false;
+        securing_fuel_mags_done_ = false;
+        securing_master_done_ = false;
+        mayday_sent_ = false;
+
+        const double init_agl =
+            est.radar_alt_valid
+                ? est.wheel_agl_ft
+                : std::max(0.0, est.alt_msl_ft - estimator_.airport().elevation_ft);
+        efato_mode_ = (init_agl < GlideFootprintSolver::EFATO_LOW_AGL_FT);
+        glide_ctrl_ = std::make_unique<control::DeadStickGlideController>(
+            tecs_, lateral_, init_agl, bb.wet_runway_active);
+        bb.engine_failure_detected = true;
+        bb.efato_triggered = efato_mode_;
+        bb.phase = efato_mode_ ? "EFATOForcedLanding" : "EngineOutGlide";
+        bb.active_checklist = efato_mode_ ? "EFATOEmergency" : "EngineOutEmergency";
+        bb.log_event(efato_mode_ ? "EFATO_ENGINE_FAILURE_DETECTED" : "ENGINE_OUT_GLIDE_INITIATED");
+
+        const auto& sol = glide_solver_.maybe_update(
+            est.sim_time_s,
+            est.lat_deg,
+            est.lon_deg,
+            est.alt_msl_ft,
+            est.heading_true_deg,
+            est.wind_east_mps,
+            est.wind_north_mps,
+            est.oat_c,
+            est.flaps_deg,
+            true,
+            est.prop_windmilling,
+            est.weight_scale_factor,
+            est.airframe_icing_suspected);
+        committed_target_ = sol.best_candidate;
+        bb.emergency_landing_site_id = sol.best_candidate.site_id;
+        bb.glide_footprint_ring.assign(
+            sol.footprint_ring_latlon.begin(), sol.footprint_ring_latlon.end());
+        if (sol.best_candidate.site_type == "WATER_DITCHING") {
+            bb.water_ditching_active = true;
+            bb.phase = "WaterDitching";
+            bb.active_checklist = "WaterDitchingEmergency";
+        }
+        if (efato_mode_ && !sol.turnback_viable) {
+            bb.efato_turnback_rejected = true;
+            bb.log_event("EFATO_TURNBACK_REJECTED_MARGIN_" + fmt_fmt("%+.0f", sol.turnback_margin_ft) + "FT");
+        }
+        bb.log_event("GLIDE_TARGET_SELECTED_" + sol.best_candidate.site_id);
+
+        if (sol.best_candidate.airport_icao.has_value()) {
+            if (const auto it = airports_.find(*sol.best_candidate.airport_icao); it != airports_.end()) {
+                estimator_.set_reference_airport(it->second);
+            }
+        }
+
+        if (use_atc_ && radio_ != nullptr && !mayday_sent_ && act.bus.avionics_master) {
+            mayday_sent_ = true;
+            const auto& ref_ap = estimator_.airport();
+            const std::string fac = ref_ap.frequencies.towered ? "TOWER" : "CTAF";
+            const std::string water_body =
+                (sol.best_candidate.elevation_ft > 100.0) ? "lake" : "ocean";
+            const std::string mayday_msg =
+                (sol.best_candidate.site_type == "WATER_DITCHING")
+                    ? ("Mayday, Mayday, Mayday, " + radio_->callsign() + " engine failure over " +
+                       water_body + ", executing emergency water ditching into wind.")
+                    : ("Mayday, Mayday, Mayday, " + radio_->callsign() + " engine failure, gliding to " +
+                       sol.best_candidate.name + ".");
+            radio_->transmit(
+                act,
+                est.sim_time_s,
+                ref_ap,
+                fac,
+                chart::RadioIntent::CTAF_ADVISORY,
+                sol.best_candidate.runway_end_id.value_or(""),
+                mayday_msg,
+                30.0);
+        }
+    }
+
+    double h_above_tgt_ft = std::max(0.0, est.alt_msl_ft - committed_target_->elevation_ft);
+    if (est.radar_alt_valid && est.wheel_agl_ft < 250.0) {
+        h_above_tgt_ft = est.wheel_agl_ft;
+    }
+
+    if (h_above_tgt_ft > 300.0 && (!efato_mode_) && (!glide_ctrl_->orbiting()) &&
+        est.valid_position && (!securing_fuel_mags_done_)) {
+        const auto& sol = glide_solver_.maybe_update(
+            est.sim_time_s,
+            est.lat_deg,
+            est.lon_deg,
+            est.alt_msl_ft,
+            est.heading_true_deg,
+            est.wind_east_mps,
+            est.wind_north_mps,
+            est.oat_c,
+            est.flaps_deg,
+            false,
+            est.prop_windmilling,
+            est.weight_scale_factor,
+            est.airframe_icing_suspected);
+        bb.glide_footprint_ring.assign(
+            sol.footprint_ring_latlon.begin(), sol.footprint_ring_latlon.end());
+
+        bool cur_still_ok = false;
+        for (const auto& cand : sol.candidates) {
+            if (cand.site_id == committed_target_->site_id) {
+                committed_target_ = cand;
+                cur_still_ok = cand.reachable && cand.height_margin_ft >= 20.0;
+                break;
+            }
+        }
+        if ((!cur_still_ok) &&
+            (committed_target_->site_type == "RUNWAY" ||
+             committed_target_->site_type == "EMERGENCY_FIELD")) {
+            const double d_cur_m = chart::distance_m(
+                est.lat_deg, est.lon_deg, committed_target_->lat_deg, committed_target_->lon_deg);
+            const double rwy_len_m = committed_target_->length_ft * 0.3048;
+            if (d_cur_m < std::max(4000.0, rwy_len_m + 1200.0) && h_above_tgt_ft > 150.0) {
+                cur_still_ok = true;
+            }
+        }
+        bool should_switch = !cur_still_ok;
+        if (cur_still_ok && committed_target_->site_type == "EMERGENCY_FIELD") {
+            should_switch = (sol.best_candidate.site_type == "RUNWAY") &&
+                            sol.best_candidate.reachable &&
+                            (sol.best_candidate.score > committed_target_->score + 120.0);
+        } else if (cur_still_ok && committed_target_->site_type != "RUNWAY") {
+            should_switch = (sol.best_candidate.score > committed_target_->score + 260.0);
+        }
+        if (should_switch) {
+            committed_target_ = sol.best_candidate;
+            bb.emergency_landing_site_id = sol.best_candidate.site_id;
+            if (sol.best_candidate.site_type == "WATER_DITCHING") {
+                bb.water_ditching_active = true;
+                bb.phase = "WaterDitching";
+                bb.active_checklist = "WaterDitchingEmergency";
+            } else {
+                bb.water_ditching_active = false;
+                bb.phase = efato_mode_ ? "EFATOForcedLanding" : "EngineOutGlide";
+            }
+            if (sol.best_candidate.airport_icao.has_value()) {
+                if (const auto it = airports_.find(*sol.best_candidate.airport_icao);
+                    it != airports_.end()) {
+                    estimator_.set_reference_airport(it->second);
+                }
+            }
+            bb.log_event("GLIDE_TARGET_UPDATED_" + sol.best_candidate.site_id);
+        }
+    }
+
+    const auto& target = *committed_target_;
+
+    const auto g_st = glide_ctrl_->step(
+        est,
+        act,
+        bb.dt,
+        target,
+        (!securing_master_done_) && (!est.flaps_inoperable) && (est.bus_voltage_v >= 16.0));
+    bb.forward_slip_used = bb.forward_slip_used || glide_ctrl_->forward_slip_used;
+
+    if ((!restart_done_) && (!g_st.touchdown_detected) && h_above_tgt_ft > 160.0) {
+        const Status rst = restart_node_.tick(bb);
+        if (rst == Status::SUCCESS) {
+            restart_done_ = true;
+            bb.log_event("ENGINE_RESTART_RECOVERY_COMPLETE");
+            reset();
+            recovered_via_restart_ = true;
+            last_status = Status::SUCCESS;
+            return Status::SUCCESS;
+        }
+        if (rst == Status::FAILURE) {
+            restart_done_ = true;
+        }
+    } else if ((!restart_done_) && h_above_tgt_ft <= 160.0) {
+        restart_done_ = true;
+        act.bus.magneto_switch = MAG_BOTH;
+        act.bus.avionics_master = 1;
+        restart_node_.reset();
+    }
+
+    const bool is_off_field = (target.site_type != "RUNWAY");
+    if (is_off_field) {
+        if ((!securing_flaps_done_) && h_above_tgt_ft <= 165.0 && est.ias_kt < 82.0 &&
+            (!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
+            securing_flaps_done_ = true;
+            act.bus.flaps_detent_deg = 30;
+            bb.log_event("FORCED_LANDING_FLAPS_30");
+        }
+
+        if ((!securing_fuel_mags_done_) && h_above_tgt_ft <= 95.0) {
+            securing_fuel_mags_done_ = true;
+            act.bus.throttle = 0.0f;
+            act.bus.mixture = 0.0f;
+            act.bus.fuel_selector = FUEL_SEL_OFF;
+            act.bus.magneto_switch = MAG_OFF;
+            bb.log_event("FORCED_LANDING_FUEL_MAGS_SECURED");
+        }
+
+        const bool flaps_ready_or_inop =
+            (est.flaps_deg >= 25.0) || est.flaps_inoperable || (est.bus_voltage_v < 16.0);
+        const double master_off_agl_ft = (target.site_type == "WATER_DITCHING") ? 4.0 : 3.5;
+        if ((!securing_master_done_) &&
+            ((h_above_tgt_ft <= master_off_agl_ft && flaps_ready_or_inop) || g_st.touchdown_detected)) {
+            securing_master_done_ = true;
+            act.bus.mixture = 0.0f;
+            act.bus.fuel_selector = FUEL_SEL_OFF;
+            act.bus.magneto_switch = MAG_OFF;
+            act.bus.master_bat = 0;
+            act.bus.master_alt = 0;
+            act.bus.avionics_master = 0;
+            act.bus.landing_light = 0;
+            act.bus.strobe_lights = 0;
+            act.bus.nav_lights = 0;
+            act.bus.beacon_light = 0;
+            act.bus.pitot_heat = 0;
+            bb.log_event("FORCED_LANDING_MASTER_OFF");
+        }
+    } else if (g_st.stopped) {
+        act.bus.throttle = 0.0f;
+        act.bus.mixture = 0.0f;
+        act.bus.fuel_selector = FUEL_SEL_OFF;
+        act.bus.magneto_switch = MAG_OFF;
+        act.bus.master_bat = 0;
+        act.bus.master_alt = 0;
+        act.bus.avionics_master = 0;
+        act.bus.landing_light = 0;
+        act.bus.strobe_lights = 0;
+        act.bus.nav_lights = 0;
+        act.bus.beacon_light = 0;
+        act.bus.pitot_heat = 0;
+        bb.log_event("DEAD_STICK_RUNWAY_SECURED");
+    }
+
+    if (g_st.stopped) {
+        if (target.site_type == "WATER_DITCHING") {
+            bb.outcome = "WATER_DITCHING_SAFE";
+            bb.flight_completed = true;
+            bb.log_event("WATER_DITCHING_TOUCHDOWN_SAFE");
+        } else {
+            bb.outcome = efato_mode_ ? "EFATO_LANDING_SAFE" : "DEAD_STICK_LANDING_SAFE";
+            bb.flight_completed = true;
+            bb.log_event("EMERGENCY_STOPPED_SAFE_" + target.site_id);
+        }
+        reset();
+        recovered_via_restart_ = false;
+        last_status = Status::SUCCESS;
+        return Status::SUCCESS;
+    }
+
+    last_status = Status::RUNNING;
+    return Status::RUNNING;
+}
+
+void EngineOutEmergencyNode::reset() {
+    BTNode::reset();
+    initialized_ = false;
+    efato_mode_ = false;
+    glide_ctrl_.reset();
+    restart_node_.reset();
+    restart_done_ = false;
+    committed_target_.reset();
+    securing_flaps_done_ = false;
+    securing_fuel_mags_done_ = false;
+    securing_master_done_ = false;
+    mayday_sent_ = false;
+    recovered_via_restart_ = false;
+}
+
+WeatherDiversionAndIlsNode::WeatherDiversionAndIlsNode(
+    std::string name_in,
+    DiversionPlan diversion_in,
+    StateEstimator& estimator,
+    control::TECSController& tecs,
+    control::L1LateralController& lateral,
+    const chart::TerrainGrid* terrain,
+    RadioClient* radio,
+    bool use_atc,
+    bool stop_after_landing)
+    : BTNode(std::move(name_in)),
+      diversion(std::move(diversion_in)),
+      estimator_(estimator),
+      tecs_(tecs),
+      lateral_(lateral),
+      terrain_(terrain),
+      radio_(radio),
+      use_atc_(use_atc),
+      stop_after_landing_(stop_after_landing) {}
+
+Status WeatherDiversionAndIlsNode::tick(PilotBlackboard& bb) {
+    const auto& ap = diversion.alternate_airport;
+    const std::string& rwy_id = diversion.runway_end_id;
+    const auto& ils = diversion.ils;
+
+    if (!initialized_) {
+        initialized_ = true;
+        approach_called_ = false;
+        final_called_ = false;
+        altimeter_synced_ = false;
+        stop_s_ = 0.0;
+
+        estimator_.set_reference_airport(ap);
+        bb.phase = (diversion.reason == "IMC_ILS_APPROACH") ? "InstrumentApproach" : "WeatherDiversion";
+        bb.active_checklist = "WeatherDiversionILS";
+        bb.weather_diversion_active = (diversion.reason != "IMC_ILS_APPROACH");
+        bb.diversion_airport_icao = ap.icao;
+        bb.diversion_runway_id = rwy_id;
+        bb.ils_approach_active = ils.has_value();
+        bb.log_event(
+            (diversion.reason == "IMC_ILS_APPROACH" ? "IMC_ILS_APPROACH_" : "DIVERTING_TO_") +
+            ap.icao + "_RWY_" + rwy_id + (ils.has_value() ? "_ILS" : ""));
+
+        if (ils.has_value()) {
+            bb.actuators.bus.nav_freq_mhz = static_cast<float>(ils->freq_mhz);
+            bb.actuators.bus.obs_deg = static_cast<float>(ils->course_mag_deg);
+        }
+        ils_ctrl_ = std::make_unique<control::IlsApproachController>(
+            ap,
+            rwy_id,
+            ils,
+            tecs_,
+            lateral_,
+            diversion.iaf_lat_deg,
+            diversion.iaf_lon_deg,
+            diversion.iaf_alt_msl_ft,
+            (ap.elevation_ft < 3000.0) ? 1.0 : bb.takeoff_mixture);
+    }
+
+    const auto& est = estimator_.state();
+    auto& act = bb.actuators;
+
+    if ((!altimeter_synced_) && bb.sensors.fisb_metar.has_value() &&
+        upper_copy(bb.sensors.fisb_metar->station_icao) == upper_copy(ap.icao)) {
+        altimeter_synced_ = true;
+        act.bus.kollsman_inhg = static_cast<float>(bb.sensors.fisb_metar->altimeter_inhg);
+        bb.log_event("DIVERSION_ALTIMETER_SET_" + fmt_fmt("%.2f", act.bus.kollsman_inhg));
+    }
+
+    const double dist_ap_m = chart::distance_m(est.lat_deg, est.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+    if (!approach_called_ && use_atc_ && radio_ != nullptr && dist_ap_m <= 46000.0) {
+        approach_called_ = true;
+        const std::string fac =
+            ap.frequencies.approach_mhz.has_value()
+                ? "APPROACH"
+                : (ap.frequencies.towered ? "TOWER" : "CTAF");
+        radio_->transmit(act, est.sim_time_s, ap, fac, chart::RadioIntent::REPORT_INBOUND, rwy_id);
+        bb.log_event("ATC_DIVERSION_INBOUND_" + ap.icao);
+    }
+
+    if (ils_ctrl_->subphase() == "IAF_ENROUTE" && terrain_ != nullptr) {
+        const double max_terr_ahead = terrain_->max_elevation_along_segment_ft(
+            est.lat_deg, est.lon_deg, diversion.iaf_lat_deg, diversion.iaf_lon_deg, 20);
+        ils_ctrl_->iaf_alt_msl_ft = std::max(diversion.iaf_alt_msl_ft, max_terr_ahead + 1000.0);
+    } else if (ils_ctrl_->subphase() != "IAF_ENROUTE") {
+        ils_ctrl_->iaf_alt_msl_ft = diversion.iaf_alt_msl_ft;
+    }
+
+    const std::string prev_sub = ils_ctrl_->subphase();
+    const bool atc_go_around = use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive();
+    const auto st =
+        ils_ctrl_->step(est, act, bb.dt, bb.sensors.adsb_targets, false, atc_go_around);
+    bb.ils_loc_captured = bb.ils_loc_captured || st.loc_captured;
+    bb.ils_gs_captured = bb.ils_gs_captured || st.gs_captured;
+
+    if (st.subphase != prev_sub) {
+        bb.log_event("ILS_STAGE_" + st.subphase);
+        if (st.subphase == "GO_AROUND") {
+            bb.go_around_count += 1;
+            if (st.approach_status.has_value() && st.approach_status->go_around_reason.has_value()) {
+                bb.last_go_around_reason = st.approach_status->go_around_reason;
+                if (*st.approach_status->go_around_reason == "WIND_SHEAR_ESCAPE") {
+                    bb.wind_shear_escape_triggered = true;
+                }
+            }
+        }
+        if (st.subphase == "ILS_TRACK" && !final_called_ && use_atc_ && radio_ != nullptr) {
+            final_called_ = true;
+            if (ap.frequencies.towered) {
+                radio_->transmit(
+                    act, est.sim_time_s, ap, "TOWER", chart::RadioIntent::REPORT_FINAL, rwy_id);
+            }
+        }
+    }
+
+    if (st.exit_ready) {
+        if (stop_after_landing_) {
+            act.guidance.direct_surface_override = 1;
+            act.bus.throttle = 0.0f;
+            act.bus.aileron = 0.0f;
+            act.bus.elevator = 0.05f;
+            const auto rwy_ref = ap.get_runway_by_end(rwy_id);
+            const double hdg_err =
+                chart::heading_diff_deg(rwy_ref.thr.heading_true_deg, est.heading_true_deg);
+            act.bus.rudder = static_cast<float>(
+                std::max(-0.65, std::min(0.65, 0.08 * hdg_err - 0.025 * est.yaw_rate_dps)));
+            act.bus.left_brake = 0.70f;
+            act.bus.right_brake = 0.70f;
+            if (est.groundspeed_kt <= 1.0) {
+                stop_s_ += bb.dt;
+                if (stop_s_ >= 1.0) {
+                    act.bus.parking_brake = 1;
+                    act.bus.left_brake = 0.0f;
+                    act.bus.right_brake = 0.0f;
+                    act.bus.rudder = 0.0f;
+                    bb.outcome = (diversion.reason == "IMC_ILS_APPROACH")
+                                     ? "FLIGHT_COMPLETE"
+                                     : "DIVERSION_LANDING_SAFE";
+                    bb.flight_completed = true;
+                    bb.log_event(
+                        (diversion.reason == "IMC_ILS_APPROACH" ? "IMC_ILS_COMPLETE_" : "DIVERSION_COMPLETE_") +
+                        ap.icao + "_RWY_" + rwy_id);
+                    reset();
+                    last_status = Status::SUCCESS;
+                    return Status::SUCCESS;
+                }
+            }
+            last_status = Status::RUNNING;
+            return Status::RUNNING;
+        }
+        bb.log_event("DIVERSION_TOUCHDOWN_EXIT_READY_" + ap.icao);
+        reset();
+        last_status = Status::SUCCESS;
+        return Status::SUCCESS;
+    }
+
+    if ((!est.partial_panel_active) && (!est.weight_on_wheels) &&
+        (ils_ctrl_->subphase() == "IAF_ENROUTE" || ils_ctrl_->subphase() == "LOC_CAPTURE" ||
+         ils_ctrl_->subphase() == "ILS_TRACK")) {
+        const bool steady = std::abs(est.roll_deg) < 2.0 && std::abs(est.yaw_rate_dps) < 1.0 &&
+                            std::abs(est.ias_dot_mps2) < 0.20 && std::abs(est.vsi_fpm) < 200.0;
+        if (steady) {
+            level_unaccel_s_ += bb.dt;
+        } else {
+            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 2.0 * bb.dt);
+        }
+        if (level_unaccel_s_ >= 2.5 && (est.sim_time_s - dg_sync_t_) >= 120.0) {
+            if (std::abs(chart::heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg)) <= 7.0) {
+                act.dg_sync_heading_deg = est.mag_compass_avg_deg;
+                dg_sync_t_ = est.sim_time_s;
+                bb.log_event("DIVERSION_DG_SYNCED");
+            } else {
+                act.dg_sync_heading_deg.reset();
+            }
+        } else {
+            act.dg_sync_heading_deg.reset();
+        }
+    } else {
+        act.dg_sync_heading_deg.reset();
+    }
+
+    last_status = Status::RUNNING;
+    return Status::RUNNING;
+}
+
+void WeatherDiversionAndIlsNode::reset() {
+    BTNode::reset();
+    initialized_ = false;
+    ils_ctrl_.reset();
+    approach_called_ = false;
+    final_called_ = false;
+    altimeter_synced_ = false;
+    stop_s_ = 0.0;
+    dg_sync_t_ = -1000.0;
+    level_unaccel_s_ = 0.0;
+}
+
+void AlternatorFailureSupervisor::reset() noexcept {
+    stage_ = "NORMAL";
+    fault_s_ = 0.0;
+    stage_t0_ = 0.0;
+    reset_attempted_ = false;
+}
+
+void AlternatorFailureSupervisor::apply_load_shed_mask(
+    const EstimatedState& est, PilotControlState& act) noexcept {
+    act.bus.master_alt = 0;
+    act.bus.landing_light = 0;
+    act.bus.taxi_light = 0;
+    act.bus.nav_lights = 0;
+    act.bus.strobe_lights = 0;
+    act.bus.beacon_light = 0;
+    if (!est.pitot_blocked) {
+        act.bus.pitot_heat = 0;
+    }
+}
+
+bool AlternatorFailureSupervisor::update(const EstimatedState& est, PilotBlackboard& bb) {
+    auto& act = bb.actuators;
+    const double now = est.sim_time_s;
+
+    if ((!act.bus.master_bat) || est.weight_on_wheels || (!est.engine_audible_firing) || est.rpm < 1000.0) {
+        if (stage_ == "LOAD_SHED") {
+            apply_load_shed_mask(est, act);
+            return true;
+        }
+        fault_s_ = 0.0;
+        return false;
+    }
+
+    const bool discharging =
+        est.low_volts_annunciator || (est.bus_voltage_v < LOW_VOLTS_V && est.ammeter_a < -1.0);
+
+    if (stage_ == "NORMAL") {
+        if (discharging) {
+            fault_s_ += bb.dt;
+            if (fault_s_ >= DETECT_S) {
+                bb.alternator_failed_detected = true;
+                if (!reset_attempted_) {
+                    reset_attempted_ = true;
+                    stage_ = "RESET_OFF";
+                    stage_t0_ = now;
+                    act.bus.master_alt = 0;
+                    bb.log_event("ALTERNATOR_LOW_VOLTS_RESET_ATTEMPT");
+                } else {
+                    stage_ = "LOAD_SHED";
+                    bb.electrical_load_shed_active = true;
+                    bb.log_event("ALTERNATOR_FAILED_LOAD_SHED_ACTIVE");
+                }
+            }
+        } else {
+            fault_s_ = std::max(0.0, fault_s_ - 2.0 * bb.dt);
+        }
+        return false;
+    }
+
+    if (stage_ == "RESET_OFF") {
+        act.bus.master_alt = 0;
+        if (now - stage_t0_ >= 1.0) {
+            act.bus.master_alt = 1;
+            stage_ = "RESET_ON";
+            stage_t0_ = now;
+        }
+        return false;
+    }
+
+    if (stage_ == "RESET_ON") {
+        act.bus.master_alt = 1;
+        if (now - stage_t0_ >= 2.0) {
+            if ((!discharging) && est.bus_voltage_v >= 26.5 && est.ammeter_a >= -0.5) {
+                stage_ = "NORMAL";
+                fault_s_ = 0.0;
+                bb.log_event("ALTERNATOR_RESET_RECOVERED");
+                return false;
+            }
+            stage_ = "LOAD_SHED";
+            bb.electrical_load_shed_active = true;
+            bb.log_event("ALTERNATOR_FAILED_LOAD_SHED_ACTIVE");
+            apply_load_shed_mask(est, act);
+            return true;
+        }
+        return false;
+    }
+
+    apply_load_shed_mask(est, act);
+    return true;
+}
+
+void AirborneCarbIceSupervisor::reset() noexcept {
+    suspect_s_ = 0.0;
+    heat_timer_s_ = 0.0;
+    cooldown_s_ = 0.0;
+    active_ = false;
+}
+
+bool AirborneCarbIceSupervisor::update(const EstimatedState& est, PilotBlackboard& bb) {
+    auto& act = bb.actuators;
+    const double dt = bb.dt;
+
+    if (est.weight_on_wheels || (!est.engine_audible_firing) || est.wheel_agl_ft < 220.0 ||
+        bb.engine_failure_detected) {
+        suspect_s_ = 0.0;
+        active_ = false;
+        return false;
+    }
+
+    if (active_) {
+        act.bus.carb_heat = 1;
+        heat_timer_s_ = std::max(0.0, heat_timer_s_ - dt);
+        if (est.engine_roughness_g > 0.10 && heat_timer_s_ < 4.0) {
+            heat_timer_s_ = 4.0;
+        }
+        if (heat_timer_s_ <= 0.0) {
+            active_ = false;
+            cooldown_s_ = 12.0;
+            act.bus.carb_heat = 0;
+            bb.log_event("INFLIGHT_CARB_ICE_CLEARED_HEAT_OFF");
+        }
+        return active_;
+    }
+
+    if (cooldown_s_ > 0.0) {
+        cooldown_s_ = std::max(0.0, cooldown_s_ - dt);
+        return false;
+    }
+
+    if (est.oat_c < 25.0 && est.ias_kt > 62.0 && !act.bus.carb_heat) {
+        const bool rpm_sag =
+            (act.bus.throttle >= 0.80f && est.rpm < 2110.0) ||
+            (act.bus.throttle >= 0.90f && est.rpm < 2190.0) ||
+            (act.bus.throttle >= 0.60f && est.rpm < 1850.0 && est.engine_roughness_g >= 0.08) ||
+            (est.engine_roughness_g >= 0.15 && est.rpm < 2250.0);
+        if (rpm_sag) {
+            suspect_s_ += dt;
+            if (suspect_s_ >= 1.8) {
+                active_ = true;
+                suspect_s_ = 0.0;
+                heat_timer_s_ = 24.0;
+                act.bus.carb_heat = 1;
+                bb.inflight_carb_ice_detected = true;
+                bb.log_event("INFLIGHT_CARB_ICE_DETECTED_HEAT_ON");
+                return true;
+            }
+        } else {
+            suspect_s_ = std::max(0.0, suspect_s_ - 2.0 * dt);
+        }
+    } else {
+        suspect_s_ = 0.0;
+    }
+
+    return false;
+}
+
+void FuelBalanceSupervisor::reset() noexcept {
+    active_side_ = FUEL_SEL_BOTH;
+    isolated_leak_ = false;
+}
+
+bool FuelBalanceSupervisor::update(const EstimatedState& est, PilotBlackboard& bb) {
+    auto& act = bb.actuators;
+    if (est.weight_on_wheels || (!est.engine_audible_firing) || (!est.avionics_powered) ||
+        bb.engine_failure_detected || act.bus.fuel_selector == FUEL_SEL_OFF) {
+        bb.fuel_balance_active = false;
+        return false;
+    }
+
+    const double fl = est.fuel_left_gal;
+    const double fr = est.fuel_right_gal;
+    const double diff = fl - fr;
+
+    if (act.bus.fuel_selector != active_side_ || bb.engine_restarted) {
+        bb.fuel_balance_active = false;
+        return false;
+    }
+
+    if (fl < CRITICAL_LOW_GAL && fr >= START_IMBALANCE_GAL) {
+        if (active_side_ != FUEL_SEL_RIGHT || !isolated_leak_) {
+            active_side_ = FUEL_SEL_RIGHT;
+            isolated_leak_ = true;
+            bb.log_event("FUEL_LEAK_ISOLATED_RIGHT");
+        }
+        act.bus.fuel_selector = FUEL_SEL_RIGHT;
+        bb.fuel_balance_active = true;
+        return true;
+    }
+    if (fr < CRITICAL_LOW_GAL && fl >= START_IMBALANCE_GAL) {
+        if (active_side_ != FUEL_SEL_LEFT || !isolated_leak_) {
+            active_side_ = FUEL_SEL_LEFT;
+            isolated_leak_ = true;
+            bb.log_event("FUEL_LEAK_ISOLATED_LEFT");
+        }
+        act.bus.fuel_selector = FUEL_SEL_LEFT;
+        bb.fuel_balance_active = true;
+        return true;
+    }
+    if (std::min(fl, fr) < CRITICAL_LOW_GAL) {
+        if (active_side_ != FUEL_SEL_BOTH) {
+            active_side_ = FUEL_SEL_BOTH;
+            bb.log_event("FUEL_BALANCE_RESTORED_BOTH_LOW_FUEL");
+        }
+        isolated_leak_ = false;
+        act.bus.fuel_selector = FUEL_SEL_BOTH;
+        bb.fuel_balance_active = false;
+        return false;
+    }
+
+    isolated_leak_ = false;
+
+    const bool critical_phase =
+        (bb.phase == "TakeoffRoll" || bb.phase == "ApproachAndLanding" ||
+         bb.phase == "PatternAndLanding" || bb.phase == "GoAround" ||
+         bb.phase == "IlsApproach" || bb.phase == "InstrumentApproach") ||
+        (est.radar_alt_valid && est.wheel_agl_ft < 600.0);
+    if (critical_phase) {
+        if (active_side_ != FUEL_SEL_BOTH) {
+            active_side_ = FUEL_SEL_BOTH;
+            bb.log_event("FUEL_BALANCE_RESTORED_BOTH_FOR_APPROACH");
+        }
+        act.bus.fuel_selector = FUEL_SEL_BOTH;
+        bb.fuel_balance_active = false;
+        return false;
+    }
+
+    if (active_side_ == FUEL_SEL_BOTH) {
+        if (diff >= START_IMBALANCE_GAL) {
+            active_side_ = FUEL_SEL_LEFT;
+            bb.log_event("FUEL_BALANCE_SELECTED_LEFT");
+        } else if (diff <= -START_IMBALANCE_GAL) {
+            active_side_ = FUEL_SEL_RIGHT;
+            bb.log_event("FUEL_BALANCE_SELECTED_RIGHT");
+        }
+    } else {
+        if (std::abs(diff) <= STOP_IMBALANCE_GAL) {
+            active_side_ = FUEL_SEL_BOTH;
+            bb.log_event("FUEL_BALANCE_RESTORED_BOTH");
+        } else if (active_side_ == FUEL_SEL_LEFT && diff <= -START_IMBALANCE_GAL) {
+            active_side_ = FUEL_SEL_RIGHT;
+            bb.log_event("FUEL_BALANCE_SELECTED_RIGHT");
+        } else if (active_side_ == FUEL_SEL_RIGHT && diff >= START_IMBALANCE_GAL) {
+            active_side_ = FUEL_SEL_LEFT;
+            bb.log_event("FUEL_BALANCE_SELECTED_LEFT");
+        }
+    }
+
+    act.bus.fuel_selector = active_side_;
+    bb.fuel_balance_active = (active_side_ != FUEL_SEL_BOTH);
+    return bb.fuel_balance_active;
+}
+
+AirframeIcingSupervisor::AirframeIcingSupervisor(
+    control::TECSController& tecs,
+    control::L1LateralController& lateral,
+    const std::map<std::string, chart::Airport>& airports,
+    const chart::TerrainGrid* terrain)
+    : tecs_(tecs), lateral_(lateral), airports_(airports), terrain_(terrain) {}
+
+void AirframeIcingSupervisor::reset() noexcept {
+    active_ = false;
+    warm_target_airport_.reset();
+    escape_hdg_true_deg_.reset();
+    pending_warm_diversion_.reset();
+}
+
+std::optional<chart::Airport> AirframeIcingSupervisor::consume_warm_diversion_airport() {
+    auto ap = pending_warm_diversion_;
+    pending_warm_diversion_.reset();
+    return ap;
+}
+
+chart::Airport AirframeIcingSupervisor::select_warm_valley_airport(
+    const EstimatedState& est, const chart::Airport& destination) const {
+    if (destination.elevation_ft <= 1200.0) {
+        return destination;
+    }
+    chart::Airport best_ap = destination;
+    double best_score = -1e12;
+    for (const auto& [icao, ap] : airports_) {
+        (void)icao;
+        const double d_m = chart::distance_m(est.lat_deg, est.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+        if (d_m > 140000.0) {
+            continue;
+        }
+        const double score = -ap.elevation_ft * 12.0 - d_m * 0.15;
+        if (score > best_score) {
+            best_score = score;
+            best_ap = ap;
+        }
+    }
+    return best_ap;
+}
+
+bool AirframeIcingSupervisor::update(
+    const EstimatedState& est, PilotBlackboard& bb, const chart::Airport& destination) {
+    auto& act = bb.actuators;
+    if (est.weight_on_wheels || bb.engine_failure_detected) {
+        active_ = false;
+        bb.icing_escape_active = false;
+        return false;
+    }
+
+    if (est.airframe_icing_suspected) {
+        bb.airframe_icing_detected = true;
+        act.bus.pitot_heat = 1;
+        if (act.bus.flaps_detent_deg > 10 && (!est.flaps_inoperable)) {
+            act.bus.flaps_detent_deg = 10;
+        }
+    }
+
+    if (!active_) {
+        const bool blocked_phase =
+            (bb.phase == "TakeoffRoll" || bb.phase == "InstrumentApproach" ||
+             bb.phase == "HoldingPattern" || bb.phase == "MissedApproach" ||
+             bb.phase == "ApproachAndLanding" || bb.phase == "PatternAndLanding" ||
+             bb.phase == "RolloutAndExit" || bb.phase == "TaxiToParking" ||
+             bb.phase == "ShutdownAndSecure");
+        if (est.airframe_icing_suspected && !blocked_phase) {
+            active_ = true;
+            bb.icing_escape_active = true;
+            warm_target_airport_ = select_warm_valley_airport(est, destination);
+            bb.log_event("STRUCTURAL_AIRFRAME_ICING_DETECTED");
+            bb.log_event("AIRFRAME_ICING_WARM_ESCAPE_" + warm_target_airport_->icao);
+        } else {
+            bb.icing_escape_active = false;
+            return false;
+        }
+    }
+
+    if ((!est.airframe_icing_suspected) && est.oat_c >= 2.5) {
+        active_ = false;
+        bb.icing_escape_active = false;
+        const chart::Airport& tgt_ap_done =
+            warm_target_airport_.has_value() ? *warm_target_airport_ : destination;
+        const double safe_warm_cap = std::max(tgt_ap_done.elevation_ft + 1500.0, est.alt_msl_ft + 150.0);
+        bb.icing_ceiling_msl_ft =
+            bb.icing_ceiling_msl_ft.has_value()
+                ? std::min(*bb.icing_ceiling_msl_ft, safe_warm_cap)
+                : safe_warm_cap;
+        if (upper_copy(tgt_ap_done.icao) != upper_copy(destination.icao)) {
+            pending_warm_diversion_ = tgt_ap_done;
+        }
+        bb.phase = "CruiseNavigation";
+        bb.log_event("AIRFRAME_ICING_ESCAPED_WARM_AIR");
+        return false;
+    }
+
+    const chart::Airport& tgt_ap =
+        warm_target_airport_.has_value() ? *warm_target_airport_ : destination;
+    const double d_ap_m = chart::distance_m(est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg);
+    if (d_ap_m <= 8500.0 && est.oat_c >= 2.0) {
+        active_ = false;
+        bb.icing_escape_active = false;
+        const double safe_cap = std::max(tgt_ap.elevation_ft + 1200.0, est.alt_msl_ft + 150.0);
+        bb.icing_ceiling_msl_ft =
+            std::min(bb.icing_ceiling_msl_ft.value_or(1e9), safe_cap);
+        if (upper_copy(tgt_ap.icao) != upper_copy(destination.icao)) {
+            pending_warm_diversion_ = tgt_ap;
+        }
+        bb.phase = "CruiseNavigation";
+        return false;
+    }
+
+    const double freezing_alt_ft = est.alt_msl_ft + (est.oat_c / 0.0019812);
+    const double warm_target_alt_ft = freezing_alt_ft - 2100.0;
+    const double warm_ceiling_ft = std::max(tgt_ap.elevation_ft + 1200.0, freezing_alt_ft - 1200.0);
+    bb.icing_ceiling_msl_ft =
+        bb.icing_ceiling_msl_ft.has_value()
+            ? std::min(*bb.icing_ceiling_msl_ft, warm_ceiling_ft)
+            : warm_ceiling_ft;
+    const double local_terr_ft =
+        (terrain_ != nullptr) ? terrain_->elevation_ft(est.lat_deg, est.lon_deg) : tgt_ap.elevation_ft;
+    double brg_warm = chart::bearing_deg(est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg);
+    double ahead_terr_ft = local_terr_ft;
+    if (terrain_ != nullptr) {
+        ahead_terr_ft = std::max(
+            local_terr_ft,
+            terrain_->max_elevation_along_segment_ft(
+                est.lat_deg, est.lon_deg, tgt_ap.ref_lat_deg, tgt_ap.ref_lon_deg, 16, 0.015));
+        if (local_terr_ft + 1100.0 > freezing_alt_ft) {
+            auto [dz_de, dz_dn] = terrain_->gradient_en(est.lat_deg, est.lon_deg, 1500.0);
+            if (std::hypot(dz_de, dz_dn) > 0.02) {
+                brg_warm = chart::wrap_360(std::atan2(-dz_de, -dz_dn) * chart::RAD_TO_DEG);
+            }
+        }
+    }
+
+    double safe_floor_ft = std::max(tgt_ap.elevation_ft + 1000.0, local_terr_ft + 1000.0);
+    if (d_ap_m > 12000.0) {
+        safe_floor_ft = std::max(safe_floor_ft, std::min(ahead_terr_ft + 900.0, est.alt_msl_ft));
+    }
+    const double cmd_alt_ft = std::max(safe_floor_ft, std::min(est.alt_msl_ft - 150.0, warm_target_alt_ft));
+
+    act.bus.pitot_heat = 1;
+    if (act.bus.flaps_detent_deg > 10 && (!est.flaps_inoperable)) {
+        act.bus.flaps_detent_deg = 10;
+    }
+    act.bus.mixture = std::max(0.85f, act.bus.mixture);
+    const double target_ias = std::max(86.0, 78.0 * std::max(1.0, est.weight_scale_factor) + 10.0);
+    (void)tecs_.step(
+        est,
+        act,
+        bb.dt,
+        target_ias,
+        cmd_alt_ft,
+        std::nullopt,
+        -1200.0,
+        500.0,
+        -9.5,
+        8.0,
+        0.08,
+        1.0,
+        false,
+        (est.ias_kt < 75.0 || est.stall_warning));
+    (void)lateral_.track_heading(est, act, bb.dt, brg_warm, true, 18.0);
+    bb.phase = "AirframeIcingEscape";
+    bb.active_checklist = "AirframeIcingEscape";
+    bb.icing_escape_active = true;
+    return true;
+}
+
+MountainDowndraftSupervisor::MountainDowndraftSupervisor(
+    control::TECSController& tecs,
+    control::L1LateralController& lateral,
+    const chart::TerrainGrid* terrain) noexcept
+    : tecs_(tecs), lateral_(lateral), terrain_(terrain) {}
+
+void MountainDowndraftSupervisor::reset() noexcept {
+    active_ = false;
+    escape_hdg_deg_.reset();
+}
+
+bool MountainDowndraftSupervisor::update(const EstimatedState& est, PilotBlackboard& bb) {
+    auto& act = bb.actuators;
+    const bool blocked_phase =
+        (bb.phase == "TakeoffRoll" || bb.phase == "InstrumentApproach" ||
+         bb.phase == "HoldingPattern" || bb.phase == "MissedApproach" ||
+         bb.phase == "ApproachAndLanding" || bb.phase == "PatternAndLanding" ||
+         bb.phase == "RolloutAndExit" || bb.phase == "TaxiToParking" ||
+         bb.phase == "ShutdownAndSecure");
+    if (est.weight_on_wheels || bb.engine_failure_detected || blocked_phase) {
+        active_ = false;
+        bb.mountain_wave_escape_active = false;
+        return false;
+    }
+
+    if (!active_) {
+        if (est.mountain_downdraft_active) {
+            active_ = true;
+            bb.mountain_wave_escape_active = true;
+            if (terrain_ != nullptr) {
+                auto [dz_de, dz_dn] = terrain_->gradient_en(est.lat_deg, est.lon_deg, 1500.0);
+                if (std::hypot(dz_de, dz_dn) > 0.02) {
+                    const double valley_hdg =
+                        chart::wrap_360(std::atan2(-dz_de, -dz_dn) * chart::RAD_TO_DEG);
+                    const double diff = chart::heading_diff_deg(valley_hdg, est.heading_true_deg);
+                    escape_hdg_deg_ =
+                        chart::wrap_360(est.heading_true_deg + std::max(-75.0, std::min(75.0, diff)));
+                } else {
+                    escape_hdg_deg_ = chart::wrap_360(est.heading_true_deg + 45.0);
+                }
+            } else {
+                escape_hdg_deg_ = chart::wrap_360(est.heading_true_deg + 45.0);
+            }
+            bb.log_event("MOUNTAIN_LEE_DOWNDRAFT_ESCAPE");
+        } else {
+            bb.mountain_wave_escape_active = false;
+            return false;
+        }
+    }
+
+    if (!est.mountain_downdraft_active) {
+        active_ = false;
+        escape_hdg_deg_.reset();
+        bb.mountain_wave_escape_active = false;
+        bb.log_event("MOUNTAIN_LEE_DOWNDRAFT_CLEARED");
+        return false;
+    }
+
+    act.bus.carb_heat = 0;
+    if (act.bus.flaps_detent_deg > 0 && (!est.flaps_inoperable)) {
+        act.bus.flaps_detent_deg = 0;
+    }
+    const double pen_ias = std::max(72.0, 72.0 * std::max(1.0, est.weight_scale_factor));
+    (void)tecs_.step(
+        est,
+        act,
+        bb.dt,
+        pen_ias,
+        est.alt_msl_ft + 1200.0,
+        std::nullopt,
+        50.0,
+        800.0,
+        -3.5,
+        9.5,
+        1.0,
+        1.0,
+        false,
+        true);
+    (void)lateral_.track_heading(
+        est, act, bb.dt, escape_hdg_deg_.value_or(est.heading_true_deg), true, 18.0);
+    bb.mountain_wave_escape_active = true;
+    return true;
+}
+
+}  // namespace leftseat::pilot::executive

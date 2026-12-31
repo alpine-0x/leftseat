@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",
-    "build:pages": "VITE_STATIC_REPLAY=true tsc --noEmit && VITE_STATIC_REPLAY=true vite build",
+    "build:pages": "VITE_HOSTING_MODE=pages tsc --noEmit && VITE_HOSTING_MODE=pages vite build",
     "preview": "vite preview --host",
     "test": "vitest run"
   },

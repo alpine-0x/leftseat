@@ -1,0 +1,633 @@
+import { describe, expect, it } from "vitest";
+import {
+  FCC_FAULT_HARDOVER_POS,
+  LSCB_ANALOG_UNCHANGED_I16,
+  LSCB_ANALOG_UNCHANGED_U16,
+  LSCB_CHAOS_CLEAR_FAULTS,
+  LSCB_OP_INJECT_FCC_FAULT,
+  LSCB_OP_MANUAL_INPUT,
+  LSCB_PACKET_BYTES,
+  LSCB_SW_AVIONICS,
+  LSCB_SW_MASTER_BAT,
+  LSFB_FLAG_KEYFRAME_FULL_TLV,
+  LSFB_HEADER_BYTES,
+  LSFB_TAG_ADSB,
+  LSFB_TAG_CHECKRIDE_FULL,
+  LSFB_TAG_CLOUDS,
+  LSFB_TAG_EVENTS,
+  LSFB_TAG_GLIDE_RING,
+  LSFB_TAG_PATHS_AND_STRINGS,
+  LSFB_TAG_RADIO,
+  LSMN_HEADER_BYTES,
+  LSRB_HEADER_BYTES,
+  LSRB_PROTOCOL_VERSION,
+  LSWB_HEADER_BYTES,
+  decodeLsfbFrame,
+  decodeLsmnManifest,
+  decodeLsrbArchive,
+  decodeLswbWorld,
+  encodeLscbCommand,
+} from "./binaryCodec";
+import { S, TelemetryStore, U } from "../store/telemetryStore";
+
+class BufBuilder {
+  private buf: number[] = [];
+
+  get length(): number {
+    return this.buf.length;
+  }
+
+  u8(v: number): void {
+    this.buf.push(v & 0xff);
+  }
+  u16(v: number): void {
+    const b = new ArrayBuffer(2);
+    new DataView(b).setUint16(0, v, true);
+    this.bytes(new Uint8Array(b));
+  }
+  i16(v: number): void {
+    const b = new ArrayBuffer(2);
+    new DataView(b).setInt16(0, v, true);
+    this.bytes(new Uint8Array(b));
+  }
+  u32(v: number): void {
+    const b = new ArrayBuffer(4);
+    new DataView(b).setUint32(0, v, true);
+    this.bytes(new Uint8Array(b));
+  }
+  u64(v: number): void {
+    const lo = v >>> 0;
+    const hi = Math.floor(v / 4294967296) >>> 0;
+    this.u32(lo);
+    this.u32(hi);
+  }
+  f32(v: number): void {
+    const b = new ArrayBuffer(4);
+    new DataView(b).setFloat32(0, v, true);
+    this.bytes(new Uint8Array(b));
+  }
+  f64(v: number): void {
+    const b = new ArrayBuffer(8);
+    new DataView(b).setFloat64(0, v, true);
+    this.bytes(new Uint8Array(b));
+  }
+  bytes(arr: Uint8Array): void {
+    for (let i = 0; i < arr.length; i++) this.buf.push(arr[i]);
+  }
+  fixedAscii(s: string, width: number): void {
+    const enc = new TextEncoder().encode(s);
+    for (let i = 0; i < width; i++) {
+      this.buf.push(i < enc.length ? enc[i] : 0);
+    }
+  }
+  str8(s: string): void {
+    const enc = new TextEncoder().encode(s);
+    this.u8(enc.length);
+    this.bytes(enc);
+  }
+  str16(s: string): void {
+    const enc = new TextEncoder().encode(s);
+    this.u16(enc.length);
+    this.bytes(enc);
+  }
+  patchU32(offset: number, v: number): void {
+    const b = new ArrayBuffer(4);
+    new DataView(b).setUint32(0, v, true);
+    const u = new Uint8Array(b);
+    for (let i = 0; i < 4; i++) this.buf[offset + i] = u[i];
+  }
+  toUint8Array(): Uint8Array {
+    return new Uint8Array(this.buf);
+  }
+}
+
+function buildSampleLsfbFrame(opts: {
+  simTimeS?: number;
+  keyframe?: boolean;
+  includeTlv?: boolean;
+} = {}): Uint8Array {
+  const hdr = new Uint8Array(LSFB_HEADER_BYTES);
+  const v = new DataView(hdr.buffer);
+  hdr[0] = 0x4c;
+  hdr[1] = 0x53;
+  hdr[2] = 0x46;
+  hdr[3] = 0x42; // "LSFB"
+  v.setUint16(0x004, LSRB_PROTOCOL_VERSION, true);
+  v.setUint16(0x006, opts.keyframe ? LSFB_FLAG_KEYFRAME_FULL_TLV : 0, true);
+
+  v.setFloat64(0x008, opts.simTimeS ?? 12.5, true);
+  v.setFloat64(0x010, 37.4611, true);
+  v.setFloat64(0x018, -122.115, true);
+  v.setFloat32(0x020, 3500, true);
+  v.setFloat32(0x024, 3496, true);
+  v.setFloat32(0x028, 310, true);
+  v.setFloat32(0x02c, 2.5, true);
+  v.setFloat32(0x030, -12.0, true);
+  v.setFloat32(0x038, 102.5, true);
+  v.setFloat32(0x090, 2.0, true); // time_warp
+  v.setFloat32(0x094, 98.5, true); // checkride_score
+  v.setFloat32(0x098, 4.2, true); // fd_pitch_deg
+  v.setFloat32(0x09c, -15.0, true); // fd_roll_deg
+
+  // truth_flags: bit7=passed, bit20=fd_active, phase=11 (CruiseNavigation)
+  v.setUint32(0x0a0, (1 << 7) | (1 << 20) | (11 << 21), true);
+  // active_faults_mask: bit21 = fault_fcc_lane_a
+  v.setUint32(0x0a4, 1 << 21, true);
+
+  v.setFloat32(0x0a8, 101.0, true); // inst_ias_kt
+  v.setFloat32(0x0ac, 3500.0, true); // inst_altimeter_ft
+  v.setFloat32(0x150, 29.94, true); // act_kollsman_inhg
+  v.setFloat32(0x154, 120.1, true); // act_com_freq_mhz
+  v.setUint16(0x160, 4210, true); // squawk
+  hdr[0x162] = 10; // flaps_detent_deg
+  // switch_bits: bat, alt, avionics, esp_enabled, crank_lockout, fuel=BOTH(2), mag=BOTH(3)
+  v.setUint32(
+    0x164,
+    (1 << 3) | (1 << 4) | (1 << 5) | (1 << 12) | (1 << 13) | (2 << 14) | (3 << 16),
+    true
+  );
+
+  // pilot_flags_hi: bit17 esp_intervening
+  v.setUint32(0x1ac, 1 << 17, true);
+
+  hdr[0x1b0] = 1; // DEGRADED_DUPLEX
+  hdr[0x1b1] = 1; // LANE B
+  hdr[0x1b2] = 0b1110; // B, C, MON healthy; A isolated
+  hdr[0x1b3] = 0b0111; // ADAHRS 1..3 healthy
+  hdr[0x1b4] = 2; // GFC_LAT_HDG
+  hdr[0x1b5] = 3; // GFC_VERT_ALT
+  hdr[0x1b6] = 3; // GFC_LAT_NAV armed
+  hdr[0x1b7] = 4; // GFC_VERT_ALTS armed
+
+  hdr.set(new TextEncoder().encode("KPAO"), 0x1c0);
+  hdr.set(new TextEncoder().encode("KHAF"), 0x1c4);
+  hdr[0x1d4] = 1; // NCT_PENINSULA
+  hdr[0x1d5] = 0 | (2 << 2) | (0 << 4); // ch0=NO, ch1=FT, ch2=NO
+
+  if (!opts.includeTlv) {
+    return hdr;
+  }
+
+  const tail = new BufBuilder();
+  const appendTlv = (tag: number, count: number, payload: Uint8Array) => {
+    tail.u16(tag);
+    tail.u16(count);
+    tail.u32(payload.length);
+    tail.bytes(payload);
+  };
+
+  // TAG_ADSB (48 B)
+  const adsb = new BufBuilder();
+  adsb.f64(37.5);
+  adsb.f64(-122.2);
+  adsb.f32(3600);
+  adsb.f32(110);
+  adsb.f32(180);
+  adsb.f32(-100);
+  adsb.fixedAscii("A12345", 6);
+  adsb.u8(0);
+  adsb.u8(2); // TA
+  adsb.fixedAscii("N123AB", 8);
+  appendTlv(LSFB_TAG_ADSB, 1, adsb.toUint8Array());
+  v.setUint16(0x1f8, 1, true);
+
+  // TAG_GLIDE_RING (3 * 8 B)
+  const glide = new BufBuilder();
+  for (let i = 0; i < 3; i++) {
+    glide.f32(37.4 + i * 0.01);
+    glide.f32(-122.1 - i * 0.01);
+  }
+  appendTlv(LSFB_TAG_GLIDE_RING, 3, glide.toUint8Array());
+  hdr[0x1fa] = 3;
+
+  // TAG_CLOUDS (44 B)
+  const cloud = new BufBuilder();
+  cloud.fixedAscii("STRATUS_1", 16);
+  cloud.f32(37.47);
+  cloud.f32(-122.4);
+  cloud.f32(2.5);
+  cloud.f32(400);
+  cloud.f32(1800);
+  cloud.f32(0.5);
+  cloud.u32(1);
+  appendTlv(LSFB_TAG_CLOUDS, 1, cloud.toUint8Array());
+  hdr[0x1fb] = 1;
+
+  // TAG_EVENTS
+  const ev = new BufBuilder();
+  ev.str16("LANE_A_ISOLATED");
+  appendTlv(LSFB_TAG_EVENTS, 1, ev.toUint8Array());
+  hdr[0x1fc] = 1;
+
+  // TAG_RADIO
+  const rad = new BufBuilder();
+  rad.f64(12.0);
+  rad.f32(135.65);
+  rad.u8(0); // TX
+  rad.u8(3); // SECTOR_CHECK_IN
+  const phrase = new TextEncoder().encode("NorCal Approach, Skyhawk N172SP level 3,500.");
+  rad.u16(phrase.length);
+  rad.fixedAscii("N172SP", 16);
+  rad.fixedAscii("NCT_PENINSULA", 16);
+  rad.bytes(phrase);
+  appendTlv(LSFB_TAG_RADIO, 1, rad.toUint8Array());
+  hdr[0x1fd] = 1;
+
+  // TAG_PATHS_AND_STRINGS
+  const ps = new BufBuilder();
+  ps.str16("triplex_fcc_single_lane_failover");
+  ps.str16("KHAF");
+  ps.str16("Cruise");
+  ps.str16("EnrouteNav");
+  ps.str16("IN_PROGRESS");
+  ps.str16("");
+  ps.str16("RNAV_30");
+  ps.str16("");
+  ps.str16("");
+  ps.str16("");
+  ps.str16("N123AB");
+  ps.u8(2);
+  ps.str16("Mission");
+  ps.str16("Cruise");
+  ps.u8(1);
+  ps.str16("A");
+  ps.u8(1);
+  ps.str16("A_1");
+  appendTlv(LSFB_TAG_PATHS_AND_STRINGS, 1, ps.toUint8Array());
+
+  // TAG_CHECKRIDE_FULL (1 touchdown 32B + 1 violation)
+  const chk = new BufBuilder();
+  chk.f64(9.5);
+  chk.f32(120);
+  chk.f32(-0.8);
+  chk.f32(115);
+  chk.f32(1.1);
+  chk.f32(54);
+  chk.fixedAscii("30", 4);
+  const vCode = new TextEncoder().encode("TEST_WARN");
+  const vMsg = new TextEncoder().encode("Sample warning");
+  chk.f64(10.0);
+  chk.f32(112);
+  chk.f32(110);
+  chk.u8(0);
+  chk.u8(vCode.length);
+  chk.u16(vMsg.length);
+  chk.bytes(vCode);
+  chk.bytes(vMsg);
+  appendTlv(LSFB_TAG_CHECKRIDE_FULL, 1, chk.toUint8Array());
+  hdr[0x1fe] = 1;
+  hdr[0x1ff] = 1;
+
+  const tailBytes = tail.toUint8Array();
+  v.setUint16(0x1d6, tailBytes.length, true);
+  const out = new Uint8Array(LSFB_HEADER_BYTES + tailBytes.length);
+  out.set(hdr, 0);
+  out.set(tailBytes, LSFB_HEADER_BYTES);
+  return out;
+}
+
+function buildSampleLswbWorld(): Uint8Array {
+  const w = new BufBuilder();
+  w.fixedAscii("LSWB", 4);
+  w.u16(LSRB_PROTOCOL_VERSION);
+  w.u16(7); // world_seq
+  w.f64(37.4611);
+  w.f64(-122.115);
+  w.f32(4.0);
+  w.fixedAscii("KPAO", 4);
+
+  const dirOff = LSWB_HEADER_BYTES;
+  for (let i = 0; i < 9; i++) {
+    w.u32(0);
+    w.u32(0);
+  }
+  const dir: { off: number; cnt: number }[] = [];
+  const begin = (cnt: number) => {
+    dir.push({ off: w.length, cnt });
+  };
+
+  // 0: airports (1)
+  begin(1);
+  w.fixedAscii("KPAO", 4);
+  w.str16("Palo Alto");
+  w.f64(37.4611);
+  w.f64(-122.115);
+  w.f32(4);
+  w.f32(13);
+  w.f32(800);
+  w.u8(1);
+  w.str8("D");
+  w.u8(0);
+  w.u8(0);
+  w.u8(0);
+  w.u8(0);
+  w.u8(0);
+  w.u16(1); // 1 runway
+  w.str8("13/31");
+  w.f32(2443);
+  w.f32(70);
+  w.str8("ASPHALT");
+  for (const [id, lat, lon, hdg] of [
+    ["13", 37.463, -122.117, 143],
+    ["31", 37.459, -122.113, 323],
+  ] as const) {
+    w.str8(id);
+    w.f64(lat);
+    w.f64(lon);
+    w.f32(4);
+    w.f32(hdg);
+    w.f32(hdg - 13);
+    w.f32(0);
+    w.u8(id === "31" ? 1 : 0);
+    w.u8(0); // papi
+    w.u8(0); // ils
+  }
+  w.u16(0); // nodes
+  w.u16(0); // edges
+
+  // 1: emergency_fields (1)
+  begin(1);
+  w.str8("EF_BAY");
+  w.str16("Baylands Strip");
+  w.f64(37.45);
+  w.f64(-122.1);
+  w.f32(2);
+  w.f32(310);
+  w.f32(1800);
+  w.f32(100);
+  w.str8("TURF");
+
+  // 2: terrain_patches (1: 2x2)
+  begin(1);
+  w.str8("local_kpao");
+  w.u8(1); // local
+  w.f64(37.4);
+  w.f64(37.5);
+  w.f64(-122.2);
+  w.f64(-122.0);
+  w.u16(2);
+  w.u16(2);
+  w.i16(-10);
+  w.i16(6225);
+  w.i16(100);
+  w.i16(500);
+  w.u32(1);
+  w.u8(0b01000000); // cell (0,1) is water (MSB-first)
+
+  // 3: obstacles (0)
+  begin(0);
+  // 4: airspace (0)
+  begin(0);
+  // 5: tracon_sectors (0)
+  begin(0);
+  // 6: procedure (0)
+  begin(0);
+
+  // 7: flight_plan (1)
+  begin(1);
+  w.fixedAscii("KPAO", 4);
+  w.fixedAscii("KHAF", 4);
+  w.str8("31");
+  w.str8("30");
+  w.f32(4500);
+  w.u16(1);
+  w.str8("WPT1");
+  w.f64(37.48);
+  w.f64(-122.25);
+  w.f32(4500);
+
+  // 8: scenario_catalog (1)
+  begin(1);
+  w.u16(39);
+  w.str16("triplex_fcc_single_lane_failover");
+  w.str16("Phase 12: FCC Lane-A Failover");
+  w.str8("DAL-A FCC");
+  w.fixedAscii("KPAO", 4);
+  w.fixedAscii("KHAF", 4);
+  w.str16("Single lane fault isolation");
+
+  for (let i = 0; i < 9; i++) {
+    w.patchU32(dirOff + i * 8, dir[i].off);
+    w.patchU32(dirOff + i * 8 + 4, dir[i].cnt);
+  }
+  return w.toUint8Array();
+}
+
+describe("binaryCodec", () => {
+  it("decodes 512 B LSFB header + all 7 TLV tags byte-for-byte into TelemetryStore", () => {
+    const store = new TelemetryStore();
+    const frameBytes = buildSampleLsfbFrame({ simTimeS: 12.5, keyframe: true, includeTlv: true });
+    const consumed = decodeLsfbFrame(frameBytes, store);
+    expect(consumed).toBe(frameBytes.length);
+
+    expect(store.scalars[S.SIM_TIME_S]).toBeCloseTo(12.5, 6);
+    expect(store.scalars[S.FD_PITCH_DEG]).toBeCloseTo(4.2, 4);
+    expect(store.scalars[S.FD_ROLL_DEG]).toBeCloseTo(-15.0, 4);
+    expect(store.uints[U.TRUTH_FLAGS] & (1 << 20)).not.toBe(0);
+    expect(store.liveFrame.fd_active).toBe(true);
+    expect(store.liveFrame.pilot.phase).toBe("CruiseNavigation");
+    expect(store.liveFrame.pilot.active_tracon_sector).toBe("NCT_PENINSULA");
+
+    // Phase 12 FCC & GFC fields
+    const fcc = store.liveFrame.pilot.fcc!;
+    expect(fcc.redundancy_mode).toBe("DEGRADED_DUPLEX");
+    expect(fcc.active_lane).toBe("B");
+    expect(fcc.lane_health_mask).toBe(0b1110);
+    expect(fcc.adahrs_ssm).toEqual(["NO", "FT", "NO"]);
+    expect(fcc.gfc_lat_mode).toBe("HDG");
+    expect(fcc.gfc_vert_mode).toBe("ALT");
+    expect(fcc.gfc_lat_armed).toBe("NAV");
+    expect(fcc.gfc_vert_armed).toBe("ALTS");
+    expect(fcc.esp_enabled).toBe(true);
+    expect(fcc.esp_intervening).toBe(true);
+    expect(store.liveFrame.actuators.starter_crank_lockout).toBe(true);
+    expect(store.liveFrame.active_faults.fault_fcc_lane_a).toBe(true);
+
+    // TLV tags 1..7
+    expect(store.liveFrame.adsb_targets.length).toBe(1);
+    expect(store.liveFrame.adsb_targets[0].callsign).toBe("N123AB");
+    expect(store.liveFrame.adsb_targets[0].threat_level).toBe("TA");
+    expect(store.liveFrame.glide_footprint_ring.length).toBe(3);
+    expect(store.liveFrame.weather_clouds[0].name).toBe("STRATUS_1");
+    expect(store.liveFrame.events).toEqual(["LANE_A_ISOLATED"]);
+    expect(store.liveFrame.radio_log[0].intent).toBe("SECTOR_CHECK_IN");
+    expect(store.liveFrame.pilot.bt_active_path).toEqual(["Mission", "Cruise"]);
+    expect(store.liveFrame.pilot.active_taxi_route).toEqual(["A_1"]);
+    expect(store.liveFrame.checkride.touchdowns[0].runway_end_id).toBe("30");
+    expect(store.liveFrame.checkride.violations[0].code).toBe("TEST_WARN");
+  });
+
+  it("decodes LSWB binary world including Dual-LOD flat terrain & scenario catalog", () => {
+    const lswb = buildSampleLswbWorld();
+    const world = decodeLswbWorld(lswb);
+    expect(world.world_seq).toBe(7);
+    expect(world.origin.icao).toBe("KPAO");
+    expect(world.airports.length).toBe(1);
+    expect(world.airports[0].runways[0].end_b.traffic_pattern).toBe("RIGHT");
+    expect(world.terrain?.emergency_fields.length).toBe(1);
+    expect(world.terrain?.patches[0].elev_ft_flat?.[1]).toBe(6225);
+    expect(world.terrain?.patches[0].water_mask_bits?.[0]).toBe(0b01000000);
+    expect(world.flight_plan.destination_icao).toBe("KHAF");
+    expect(world.scenario_catalog?.[0].index).toBe(39);
+    expect(world.scenario_catalog?.[0].id).toBe("triplex_fcc_single_lane_failover");
+  });
+
+  it("decodes gzipped LSRB v4 replay archive with keyframe carry-forward on delta frames", async () => {
+    const f0 = buildSampleLsfbFrame({ simTimeS: 0.0, keyframe: true, includeTlv: true });
+    const f1 = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });
+    const framesConcat = new Uint8Array(f0.length + f1.length);
+    framesConcat.set(f0, 0);
+    framesConcat.set(f1, f0.length);
+
+    const meta = new BufBuilder();
+    for (const s of [
+      "triplex_fcc_lane_a_fault_failover",
+      "FCC Lane-A Failover",
+      "KPAO -> KHAF",
+      "Test desc",
+      "DAL-A FCC",
+      "KPAO",
+      "KHAF",
+      "31",
+      "30",
+      "FLIGHT_COMPLETE",
+    ]) {
+      meta.str16(s);
+    }
+    const metaBytes = meta.toUint8Array();
+    const lswb = buildSampleLswbWorld();
+
+    const lsrb = new BufBuilder();
+    lsrb.fixedAscii("LSRB", 4);
+    lsrb.u16(LSRB_PROTOCOL_VERSION);
+    lsrb.u16(0);
+    lsrb.f64(1.0);
+    lsrb.f32(1.0);
+    lsrb.u32(2); // frame_count
+    lsrb.u32(42); // seed
+    lsrb.f32(100);
+    lsrb.u8(1); // passed
+    lsrb.u8(0);
+    lsrb.u8(0);
+    lsrb.u8(0);
+    lsrb.u16(metaBytes.length);
+    lsrb.u16(1); // 1 highlight
+    lsrb.u32(lswb.length);
+    lsrb.u32(framesConcat.length);
+    lsrb.bytes(metaBytes);
+    // 16B highlight header + label
+    const lbl = new TextEncoder().encode("Lane A Isolated");
+    lsrb.f64(0.5);
+    lsrb.u8(3); // recovery
+    lsrb.u8(0);
+    lsrb.u16(lbl.length);
+    lsrb.u32(0);
+    lsrb.bytes(lbl);
+    lsrb.bytes(lswb);
+    lsrb.bytes(framesConcat);
+    expect(LSRB_HEADER_BYTES).toBe(48);
+
+    const raw = lsrb.toUint8Array();
+    const ab = new ArrayBuffer(raw.byteLength);
+    new Uint8Array(ab).set(raw);
+    const gz = await new Response(
+      new Blob([ab]).stream().pipeThrough(new CompressionStream("gzip"))
+    ).arrayBuffer();
+    const archive = await decodeLsrbArchive(gz);
+
+    expect(archive.meta.id).toBe("triplex_fcc_lane_a_fault_failover");
+    expect(archive.meta.highlights[0].kind).toBe("recovery");
+    expect(archive.frames.length).toBe(2);
+    expect(archive.keyframeIndex?.[0]).toBe(0);
+    expect(archive.keyframeIndex?.[1]).toBe(0);
+    // Frame 1 (no TLV tail) carries forward bt_active_path, taxi_route, radio_log, touchdowns & violations!
+    expect(archive.frames[1].pilot.bt_active_path).toEqual(["Mission", "Cruise"]);
+    expect(archive.frames[1].radio_log.length).toBe(1);
+    expect(archive.frames[1].checkride.touchdowns.length).toBe(1);
+    expect(archive.frames[1].checkride.violations.length).toBe(1);
+  });
+
+  it("decodes LSMN manifest.bin", () => {
+    const m = new BufBuilder();
+    m.fixedAscii("LSMN", 4);
+    m.u16(LSRB_PROTOCOL_VERSION);
+    m.u16(1);
+    m.u64(1735689600);
+    m.str16("nominal_kpao_khaf_xc");
+    m.str16("Nominal Cross-Country");
+    m.str16("KPAO 31 -> KHAF 30");
+    m.str16("Desc");
+    m.str16("Nominal");
+    m.str16("nominal_kpao_khaf_xc.flightreplay.bin.gz");
+    m.u32(123456);
+    m.f32(420.5);
+    m.u32(630);
+    m.str16("KPAO");
+    m.str16("KHAF");
+    m.str16("FLIGHT_COMPLETE");
+    m.u8(1);
+    m.f32(100.0);
+
+    expect(LSMN_HEADER_BYTES).toBe(16);
+    const manifest = decodeLsmnManifest(m.toUint8Array());
+    expect(manifest.replays.length).toBe(1);
+    expect(manifest.replays[0].id).toBe("nominal_kpao_khaf_xc");
+    expect(manifest.replays[0].checkride_passed).toBe(true);
+    expect(manifest.replays[0].checkride_score).toBeCloseTo(100, 4);
+  });
+
+  it("encodes exact 64 B LSCB commands with sentinels, 12 analog channels, switches, and FCC faults", () => {
+    const unchanged = encodeLscbCommand({ cmd_opcode: LSCB_OP_MANUAL_INPUT });
+    expect(unchanged.byteLength).toBe(LSCB_PACKET_BYTES);
+    const uv = new DataView(unchanged.buffer);
+    expect(String.fromCharCode(unchanged[0], unchanged[1], unchanged[2], unchanged[3])).toBe("LSCB");
+    expect(uv.getInt16(0x10, true)).toBe(LSCB_ANALOG_UNCHANGED_I16);
+    expect(uv.getUint16(0x1c, true)).toBe(LSCB_ANALOG_UNCHANGED_U16);
+    expect(uv.getUint16(0x20, true)).toBe(LSCB_ANALOG_UNCHANGED_U16);
+
+    const buf = new Uint8Array(64);
+    encodeLscbCommand(
+      {
+        cmd_opcode: LSCB_OP_INJECT_FCC_FAULT,
+        control_mode: "MANUAL",
+        paused: false,
+        esp_enabled: true,
+        time_warp: 2.0,
+        scenario_index: 41,
+        aileron: 0.5,
+        elevator: -0.25,
+        throttle: 0.8,
+        kollsman_inhg: 30.12,
+        com_freq_mhz: 120.1,
+        obs_deg: 310.5,
+        switches: { master_bat: true, avionics_master: false },
+        chaos: "clear_faults",
+        fcc_fault_lane: 0,
+        fcc_fault_mode: FCC_FAULT_HARDOVER_POS,
+        fcc_fault_param: 1.0,
+        client_seq: 99,
+      },
+      buf
+    );
+    const dv = new DataView(buf.buffer);
+    expect(buf[0x04]).toBe(LSCB_OP_INJECT_FCC_FAULT);
+    expect(buf[0x05]).toBe(1);
+    expect(buf[0x06]).toBe(0);
+    expect(buf[0x07]).toBe(1);
+    expect(dv.getFloat32(0x08, true)).toBeCloseTo(2.0, 5);
+    expect(dv.getUint16(0x0e, true)).toBe(41);
+    expect(dv.getInt16(0x10, true)).toBe(5000);
+    expect(dv.getInt16(0x12, true)).toBe(-2500);
+    expect(dv.getUint16(0x1c, true)).toBe(8000);
+    expect(dv.getUint16(0x20, true)).toBe(3012);
+    expect(dv.getUint16(0x22, true)).toBe(12100);
+    expect(dv.getUint16(0x26, true)).toBe(3105);
+    expect(dv.getUint32(0x28, true)).toBe((1 << LSCB_SW_MASTER_BAT) | (1 << LSCB_SW_AVIONICS));
+    expect(dv.getUint32(0x2c, true)).toBe(1 << LSCB_SW_MASTER_BAT);
+    expect(buf[0x35]).toBe(LSCB_CHAOS_CLEAR_FAULTS);
+    expect(buf[0x36]).toBe(0);
+    expect(buf[0x37]).toBe(FCC_FAULT_HARDOVER_POS);
+    expect(dv.getFloat32(0x38, true)).toBeCloseTo(1.0, 5);
+    expect(dv.getUint32(0x3c, true)).toBe(99);
+  });
+});

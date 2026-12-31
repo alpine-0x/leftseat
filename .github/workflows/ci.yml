@@ -1,4 +1,4 @@
-name: Checkride CI
+name: LeftSeat C11/C++20, Formal & Web Console CI
 
 on:
   push:
@@ -7,39 +7,62 @@ on:
     branches: [main]
 
 jobs:
-  python-checkrides:
-    name: Python Unit & 100x Checkride Suite
-    runs-on: ubuntu-latest
+  cpp-formal-and-checkrides:
+    name: C11 DAL-A, Formal Proofs (CBMC + Z3), Checkrides & Sanitizers
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install LeftSeat and dev dependencies
+      - name: Install CMake, Ninja, CBMC, Z3, and zlib
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build cbmc z3 libz3-dev zlib1g-dev
 
-      - name: Verify Zero-Cheat Hardware Boundary
-        run: pytest tests/unit/test_architecture_boundary.py
+      - name: Configure and build Release suite
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release --parallel
 
-      - name: Run full unit and headless checkride suite
-        run: pytest tests/unit tests/checkrides
+      - name: Run Release CTest (Formal Proofs, Boundaries, Unit & Checkride Suites)
+        run: ctest --test-dir build-release --output-on-failure --parallel
 
-  web-console:
-    name: 3D Web Console Tests & Static Replay Build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
+      - name: Configure and build ASan/UBSan suite
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-asan --parallel
+
+      - name: Run ASan/UBSan CTest
+        run: |
+          ctest --test-dir build-asan --output-on-failure --parallel \
+            -R "test_zero_|verify_z3_theorems|test_chart_world|test_sim_physics|test_triplex_fcc_dal_a|test_lsrb_binary_protocol"
+
+  wasm-and-web-console:
+    name: Emscripten WASM & Zero-GC 3D Web Console
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.69"
+
+      - name: Build leftseat_wasm (Emscripten Worker)
+        run: |
+          emcmake cmake -S . -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wasm --target leftseat_wasm --parallel
+          test -f web/public/wasm/leftseat_wasm.js
+          test -f web/public/wasm/leftseat_wasm.wasm
+          test ! -f web/public/wasm/leftseat_wasm.data
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
@@ -49,13 +72,17 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install web dependencies
+        working-directory: web
         run: npm ci
 
       - name: Run Vitest suite
+        working-directory: web
         run: npm test
 
       - name: Typecheck & build Live Console bundle
+        working-directory: web
         run: npm run build
 
-      - name: Typecheck & build Static GitHub Pages Replay bundle
+      - name: Typecheck & build Static GitHub Pages bundle
+        working-directory: web
         run: npm run build:pages

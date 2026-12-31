@@ -31,6 +31,8 @@ export interface FlightReplayArchive {
   meta: ReplayMetadata;
   world: WorldData;
   frames: FlightTelemetryFrame[];
+  /** Keyframe carry-forward index mapping frame index -> latest frame index with TLV tail */
+  keyframeIndex?: Int32Array;
 }
 
 export interface ReplayManifestEntry {
@@ -53,5 +55,6 @@ export interface ReplayManifestEntry {
 export interface ReplayManifest {
   format_version: string;
   generated_at_utc: string;
+  generated_epoch_s?: number;
   replays: ReplayManifestEntry[];
 }

@@ -384,6 +384,104 @@ body,
   color: #fff;
 }
 
+.annun-magenta {
+  background: #a21caf;
+  color: #fae8ff;
+}
+
+/* GFC-500 Scoreboard & Triplex FCC */
+.gfc-fma-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.gfc-fma-cell {
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 5px;
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.gfc-fma-cell label {
+  font-size: 8.5px;
+  color: #64748b;
+  font-family: monospace;
+}
+
+.gfc-fma-cell strong {
+  font-size: 11px;
+  font-family: monospace;
+}
+
+.gfc-armed {
+  font-size: 8.5px;
+  color: #94a3b8;
+  font-family: monospace;
+}
+
+.gfc-fd-on {
+  font-size: 8.5px;
+  color: #e879f9;
+  font-weight: 700;
+  font-family: monospace;
+}
+
+.fcc-health-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.fcc-pill-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fcc-pills {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.fcc-pill {
+  font-size: 9px;
+  font-family: monospace;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid #334155;
+}
+
+.fcc-pill-ok {
+  background: rgba(22, 163, 74, 0.16);
+  color: #4ade80;
+  border-color: #166534;
+}
+
+.fcc-pill-active {
+  background: rgba(14, 165, 233, 0.24);
+  color: #38bdf8;
+  border-color: #0284c7;
+}
+
+.fcc-pill-warn {
+  background: rgba(217, 119, 6, 0.22);
+  color: #fbbf24;
+  border-color: #d97706;
+}
+
+.fcc-pill-fault {
+  background: rgba(220, 38, 38, 0.25);
+  color: #fca5a5;
+  border-color: #ef4444;
+}
+
 /* Switch Panel */
 .switch-grid {
   display: grid;

@@ -4,6 +4,7 @@ import type { TerrainPatchData, WorldTerrainData } from "../types/telemetry";
 import {
   M_PER_FT,
   geoToScenePos,
+  getPatchCellElevationFt,
   isPatchCellWater,
   isRegionalQuadCoveredByLocalPatches,
   samplePatchElevationFt,
@@ -42,13 +43,12 @@ function buildGeoreferencedPatchGeometry(
 
   for (let row = 0; row < nLat; row++) {
     const lat = patch.lat_min_deg + row * dLat;
-    const elevRow = patch.elev_ft[row];
-    const prevRow = patch.elev_ft[Math.max(0, row - 1)];
-    const nextRow = patch.elev_ft[Math.min(nLat - 1, row + 1)];
+    const prevRow = Math.max(0, row - 1);
+    const nextRow = Math.min(nLat - 1, row + 1);
 
     for (let col = 0; col < nLon; col++) {
       const lon = patch.lon_min_deg + col * dLon;
-      let elevFt = elevRow?.[col] ?? 0;
+      let elevFt = getPatchCellElevationFt(patch, row, col);
       const water = isPatchCellWater(patch, row, col);
 
       // For regional mesh vertices falling inside a high-res local patch, clamp to local DEM
@@ -88,10 +88,10 @@ function buildGeoreferencedPatchGeometry(
       positions[idx * 3 + 1] = yM;
       positions[idx * 3 + 2] = z;
 
-      const zN = nextRow?.[col] ?? elevFt;
-      const zS = prevRow?.[col] ?? elevFt;
-      const zE = elevRow?.[Math.min(nLon - 1, col + 1)] ?? elevFt;
-      const zW = elevRow?.[Math.max(0, col - 1)] ?? elevFt;
+      const zN = getPatchCellElevationFt(patch, nextRow, col);
+      const zS = getPatchCellElevationFt(patch, prevRow, col);
+      const zE = getPatchCellElevationFt(patch, row, Math.min(nLon - 1, col + 1));
+      const zW = getPatchCellElevationFt(patch, row, Math.max(0, col - 1));
       const dzDn = ((zN - zS) * M_PER_FT) / (2.0 * dyM);
       const dzDe = ((zE - zW) * M_PER_FT) / (2.0 * dxM);
       const slopeRad = Math.atan(Math.hypot(dzDn, dzDe));

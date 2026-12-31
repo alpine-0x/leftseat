@@ -127,6 +127,14 @@ export function interpolateTelemetryFrame(
       frameB.orographic_vertical_fpm,
       alpha
     ),
+    fd_pitch_deg:
+      frameA.fd_pitch_deg !== undefined && frameB.fd_pitch_deg !== undefined
+        ? lerp(frameA.fd_pitch_deg, frameB.fd_pitch_deg, alpha)
+        : frameA.fd_pitch_deg,
+    fd_roll_deg:
+      frameA.fd_roll_deg !== undefined && frameB.fd_roll_deg !== undefined
+        ? lerp(frameA.fd_roll_deg, frameB.fd_roll_deg, alpha)
+        : frameA.fd_roll_deg,
     instruments: {
       ...frameA.instruments,
       ias_kt: lerp(frameA.instruments.ias_kt, frameB.instruments.ias_kt, alpha),

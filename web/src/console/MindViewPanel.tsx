@@ -184,6 +184,34 @@ export function MindViewPanel({
               {Math.round(grossWeightLbs)} lb · {cgXIn.toFixed(1)}&quot;
             </strong>
           </div>
+          {pilot.fcc && (
+            <>
+              <div>
+                <label>DAL-A FCC</label>
+                <strong
+                  className={
+                    pilot.fcc.redundancy_mode === "SIMPLEX_MON"
+                      ? "txt-red"
+                      : pilot.fcc.redundancy_mode === "DEGRADED_DUPLEX"
+                        ? "txt-amber"
+                        : "txt-green"
+                  }
+                >
+                  {pilot.fcc.redundancy_mode} · LANE {pilot.fcc.active_lane}
+                </strong>
+              </div>
+              <div>
+                <label>ADAHRS 1/2/3</label>
+                <strong
+                  className={
+                    pilot.fcc.adahrs_health_mask !== 0x07 ? "txt-amber" : "txt-green"
+                  }
+                >
+                  {pilot.fcc.adahrs_ssm.join(" / ")}
+                </strong>
+              </div>
+            </>
+          )}
           {(pilot.traffic_alert_level !== "NONE" || pilot.active_tracon_sector) && (
             <>
               <div>

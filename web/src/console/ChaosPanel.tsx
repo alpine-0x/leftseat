@@ -145,6 +145,27 @@ const CHAOS_BUTTONS: {
     hint: "Spawns opposing surface traffic on Taxiway Alpha; triggers zero-cheat progressive braking yield & dynamic Delta reroute",
     isActive: (f) => f.ground_taxi_conflict,
   },
+  {
+    type: "fault_fcc_lane_a",
+    label: "Fault FCC Lane A",
+    hint: "Injects DAL-A FCC Lane-A hardover/freeze; MVS isolates Lane A within <=0.25s -> DEGRADED DUPLEX",
+    isActive: (f) => Boolean(f.fault_fcc_lane_a),
+    danger: true,
+  },
+  {
+    type: "fault_fcc_lane_b",
+    label: "Fault FCC Lane B",
+    hint: "Injects DAL-A FCC Lane-B fault; combined with Lane A trips MON SIMPLEX_SAFE_ENVELOPE",
+    isActive: (f) => Boolean(f.fault_fcc_lane_b),
+    danger: true,
+  },
+  {
+    type: "fault_fcc_lane_c",
+    label: "Fault FCC Lane C",
+    hint: "Injects DAL-A FCC Lane-C polarity/drift fault; MVS isolates faulted channel",
+    isActive: (f) => Boolean(f.fault_fcc_lane_c),
+    danger: true,
+  },
 ];
 
 export function ChaosPanel({ activeFaults, onInjectChaos }: ChaosPanelProps) {

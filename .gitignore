@@ -1,10 +1,18 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-.venv/
-dist/
+# CMake / C++ / Emscripten build artifacts
 build/
+build-*/
+cmake-build-*/
+_deps/
+*.o
+*.a
+*.obj
+*.wasm.map
+compile_commands.json
+
+# Web & Node artifacts
+dist/
 node_modules/
+
+# OS & local tooling
 .DS_Store
 .agents/

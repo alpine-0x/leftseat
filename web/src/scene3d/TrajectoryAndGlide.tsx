@@ -1,5 +1,14 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { useFrame } from "@react-three/fiber";
 import { Line } from "@react-three/drei";
+import * as THREE from "three";
+import {
+  MAX_GLIDE_RING_POINTS,
+  MAX_TRAIL_POINTS,
+  S,
+  U,
+  sharedTelemetryStore,
+} from "../store/telemetryStore";
 import type { ProcedureData } from "../types/telemetry";
 import {
   M_PER_FT,
@@ -8,63 +17,202 @@ import {
   computeGlideRingElevFt,
   degToRad,
   geoToScenePos,
+  geoToScenePosInto,
   type GeoOrigin,
 } from "./geo3d";
 
 interface TrajectoryAndGlideProps {
   origin: GeoOrigin;
-  localGroundElevFt: number;
-  trail: [number, number, number][];
   waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
-  glideRingLatLon: [number, number][];
-  aircraftPos: [number, number, number];
-  aircraftAltMslFt: number;
-  aircraftAltAglFt: number;
-  engineOut: boolean;
   procedure?: ProcedureData | null;
   holdingActive?: boolean;
   missedHoldActive?: boolean;
-  radarVectorsActive?: boolean;
-  vectorHeadingMagDeg?: number | null;
-  vectorAltMslFt?: number | null;
 }
 
 export function TrajectoryAndGlide({
   origin,
-  localGroundElevFt,
-  trail,
   waypoints,
-  glideRingLatLon,
-  aircraftPos,
-  aircraftAltMslFt,
-  aircraftAltAglFt,
-  engineOut,
   procedure,
   holdingActive = false,
   missedHoldActive = false,
-  radarVectorsActive = false,
-  vectorHeadingMagDeg = null,
-  vectorAltMslFt = null,
 }: TrajectoryAndGlideProps) {
-  const trailPoints = useMemo(() => {
-    if (trail.length < 2) return null;
-    return trail.map(([lat, lon, alt]) => geoToScenePos(lat, lon, alt, origin));
-  }, [trail, origin]);
+  const lastTrailVerRef = useRef(-1);
+  const lastGlideVerRef = useRef(-1);
+  const lastGlideElevRef = useRef(-99999);
+  const originRef = useRef(origin);
+  originRef.current = origin;
+
+  // Preallocated dynamic GPU buffers (ZERO per-frame geometry allocation!)
+  const dynamic = useMemo(() => {
+    const trailArr = new Float32Array(MAX_TRAIL_POINTS * 3);
+    const trailAttr = new THREE.BufferAttribute(trailArr, 3);
+    trailAttr.setUsage(THREE.DynamicDrawUsage);
+    const trailGeo = new THREE.BufferGeometry();
+    trailGeo.setAttribute("position", trailAttr);
+    trailGeo.setDrawRange(0, 0);
+    const trailMat = new THREE.LineBasicMaterial({
+      color: "#38bdf8",
+      transparent: true,
+      opacity: 0.9,
+    });
+    const trailLine = new THREE.Line(trailGeo, trailMat);
+    trailLine.frustumCulled = false;
+
+    const glideArr = new Float32Array((MAX_GLIDE_RING_POINTS + 1) * 3);
+    const glideAttr = new THREE.BufferAttribute(glideArr, 3);
+    glideAttr.setUsage(THREE.DynamicDrawUsage);
+    const glideGeo = new THREE.BufferGeometry();
+    glideGeo.setAttribute("position", glideAttr);
+    glideGeo.setDrawRange(0, 0);
+    const glideMat = new THREE.LineBasicMaterial({
+      color: "#10b981",
+      transparent: true,
+      opacity: 0.75,
+    });
+    const glideLine = new THREE.Line(glideGeo, glideMat);
+    glideLine.frustumCulled = false;
+
+    const vecArr = new Float32Array(2 * 3);
+    const vecAttr = new THREE.BufferAttribute(vecArr, 3);
+    vecAttr.setUsage(THREE.DynamicDrawUsage);
+    const vecGeo = new THREE.BufferGeometry();
+    vecGeo.setAttribute("position", vecAttr);
+    vecGeo.setDrawRange(0, 0);
+    const vecMat = new THREE.LineBasicMaterial({
+      color: "#10b981",
+      transparent: true,
+      opacity: 0.92,
+    });
+    const vecLine = new THREE.Line(vecGeo, vecMat);
+    vecLine.frustumCulled = false;
+
+    return {
+      trailArr,
+      trailAttr,
+      trailGeo,
+      trailMat,
+      trailLine,
+      glideArr,
+      glideAttr,
+      glideGeo,
+      glideMat,
+      glideLine,
+      vecArr,
+      vecAttr,
+      vecGeo,
+      vecMat,
+      vecLine,
+    };
+  }, []);
+
+  useEffect(() => {
+    lastTrailVerRef.current = -1;
+    lastGlideVerRef.current = -1;
+  }, [origin]);
+
+  useEffect(() => {
+    return () => {
+      dynamic.trailGeo.dispose();
+      dynamic.trailMat.dispose();
+      dynamic.glideGeo.dispose();
+      dynamic.glideMat.dispose();
+      dynamic.vecGeo.dispose();
+      dynamic.vecMat.dispose();
+    };
+  }, [dynamic]);
+
+  useFrame(() => {
+    const store = sharedTelemetryStore;
+    const orig = originRef.current;
+    const pLo = store.uints[U.PILOT_FLAGS_LO];
+    const pHi = store.uints[U.PILOT_FLAGS_HI];
+    const faultsMask = store.uints[U.ACTIVE_FAULTS_MASK];
+    const engineOut = (pLo & (1 << 8)) !== 0 || (faultsMask & (1 << 4)) !== 0;
+
+    // 1. Flown trajectory ribbon (preallocated ring -> Float32Array + setDrawRange)
+    if (store.trailVersion !== lastTrailVerRef.current) {
+      lastTrailVerRef.current = store.trailVersion;
+      const count = store.trailCount;
+      if (count >= 2) {
+        const ring = store.trailRing;
+        const head = store.trailHead;
+        const arr = dynamic.trailArr;
+        for (let i = 0; i < count; i++) {
+          const slot = (head + i) % MAX_TRAIL_POINTS;
+          const base = slot * 3;
+          geoToScenePosInto(ring[base], ring[base + 1], ring[base + 2], orig, arr, i * 3);
+        }
+        dynamic.trailAttr.needsUpdate = true;
+        dynamic.trailGeo.setDrawRange(0, count);
+      } else {
+        dynamic.trailGeo.setDrawRange(0, 0);
+      }
+    }
+    dynamic.trailMat.color.setHex(engineOut ? 0xf97316 : 0x38bdf8);
+
+    // 2. Reachable glide-footprint ring (preallocated Float32Array + setDrawRange)
+    const gCnt = store.glideRingCount;
+    const altMsl = store.scalars[S.ALT_MSL_FT];
+    const altAgl = store.scalars[S.ALT_AGL_FT];
+    const localGround = Math.max(0, altMsl - altAgl);
+    const showGlide = store.hasFrame && gCnt >= 3 && (engineOut || altAgl >= 25);
+
+    if (!showGlide) {
+      dynamic.glideGeo.setDrawRange(0, 0);
+    } else {
+      const baseElevFt = computeGlideRingElevFt(localGround, altMsl);
+      if (
+        store.glideRingVersion !== lastGlideVerRef.current ||
+        Math.abs(baseElevFt - lastGlideElevRef.current) > 10.0
+      ) {
+        lastGlideVerRef.current = store.glideRingVersion;
+        lastGlideElevRef.current = baseElevFt;
+        const gBuf = store.glideRingBuf;
+        const arr = dynamic.glideArr;
+        for (let i = 0; i < gCnt; i++) {
+          geoToScenePosInto(gBuf[i * 2], gBuf[i * 2 + 1], baseElevFt, orig, arr, i * 3);
+        }
+        // Close ring back to point 0
+        arr[gCnt * 3] = arr[0];
+        arr[gCnt * 3 + 1] = arr[1];
+        arr[gCnt * 3 + 2] = arr[2];
+        dynamic.glideAttr.needsUpdate = true;
+        dynamic.glideGeo.setDrawRange(0, gCnt + 1);
+      }
+      dynamic.glideMat.color.setHex(engineOut ? 0xef4444 : 0x10b981);
+      dynamic.glideMat.opacity = engineOut ? 0.95 : 0.7;
+    }
+
+    // 3. TRACON radar vector ray (2 vertices, preallocated)
+    const radarActive = (pHi & (1 << 1)) !== 0;
+    const vecHdg = store.scalars[S.VECTOR_HDG_MAG_DEG];
+    if (store.hasFrame && radarActive && vecHdg >= 0) {
+      const vecAlt = store.scalars[S.VECTOR_ALT_FT];
+      const yAlt = vecAlt >= 0 ? vecAlt * M_PER_FT : altMsl * M_PER_FT;
+      geoToScenePosInto(
+        store.scalars[S.LAT_DEG],
+        store.scalars[S.LON_DEG],
+        yAlt / M_PER_FT,
+        orig,
+        dynamic.vecArr,
+        0
+      );
+      const hdgTrueRad = degToRad((vecHdg + 13.0) % 360);
+      const rayLenM = 8.0 * M_PER_NM;
+      dynamic.vecArr[3] = dynamic.vecArr[0] + Math.sin(hdgTrueRad) * rayLenM;
+      dynamic.vecArr[4] = yAlt;
+      dynamic.vecArr[5] = dynamic.vecArr[2] - Math.cos(hdgTrueRad) * rayLenM;
+      dynamic.vecAttr.needsUpdate = true;
+      dynamic.vecGeo.setDrawRange(0, 2);
+    } else {
+      dynamic.vecGeo.setDrawRange(0, 0);
+    }
+  });
 
   const routePoints = useMemo(() => {
     if (waypoints.length < 2) return null;
     return waypoints.map((wp) => geoToScenePos(wp.lat_deg, wp.lon_deg, wp.alt_msl_ft, origin));
   }, [waypoints, origin]);
-
-  const glidePoints = useMemo(() => {
-    if (glideRingLatLon.length < 3) return null;
-    if (!engineOut && aircraftAltAglFt < 25) return null;
-    // Project glide footprint ring above local terrain beneath the aircraft (works from sea-level to 10,500 ft Sierra passes)
-    const baseElevFt = computeGlideRingElevFt(localGroundElevFt, aircraftAltMslFt);
-    const pts = glideRingLatLon.map(([lat, lon]) => geoToScenePos(lat, lon, baseElevFt, origin));
-    pts.push(pts[0]);
-    return pts;
-  }, [glideRingLatLon, aircraftAltMslFt, aircraftAltAglFt, localGroundElevFt, engineOut, origin]);
 
   const procFinalPoints = useMemo(() => {
     if (!procedure || procedure.final_legs.length < 2) return null;
@@ -126,33 +274,12 @@ export function TrajectoryAndGlide({
     ] as [number, number, number][];
   }, [procedure, origin]);
 
-  // Phase 11: 8 nm dashed TRACON assigned radar vector ray along vector_heading_mag_deg at vector_alt_msl_ft
-  const radarVectorRayPoints = useMemo(() => {
-    if (!radarVectorsActive || vectorHeadingMagDeg === null) return null;
-    const hdgTrueRad = degToRad((vectorHeadingMagDeg + 13.0) % 360);
-    const rayLenM = 8.0 * M_PER_NM;
-    const yAlt = vectorAltMslFt !== null ? vectorAltMslFt * M_PER_FT : aircraftPos[1];
-    const start: [number, number, number] = [aircraftPos[0], yAlt, aircraftPos[2]];
-    const end: [number, number, number] = [
-      aircraftPos[0] + Math.sin(hdgTrueRad) * rayLenM,
-      yAlt,
-      aircraftPos[2] - Math.cos(hdgTrueRad) * rayLenM,
-    ];
-    return [start, end] as [number, number, number][];
-  }, [radarVectorsActive, vectorHeadingMagDeg, vectorAltMslFt, aircraftPos]);
-
   return (
     <group>
-      {/* Glowing 3D flown trajectory ribbon */}
-      {trailPoints && (
-        <Line
-          points={trailPoints}
-          color={engineOut ? "#f97316" : "#38bdf8"}
-          lineWidth={3}
-          transparent
-          opacity={0.9}
-        />
-      )}
+      {/* Dynamic preallocated GPU lines (zero per-frame allocation) */}
+      <primitive object={dynamic.trailLine} />
+      <primitive object={dynamic.glideLine} />
+      <primitive object={dynamic.vecLine} />
 
       {/* Planned cross-country route line */}
       {routePoints && (
@@ -230,31 +357,6 @@ export function TrajectoryAndGlide({
           />
         </mesh>
       ))}
-
-      {/* Phase 11: 3D TRACON Assigned Radar Vector Heading Ray (8 nm) */}
-      {radarVectorRayPoints && (
-        <Line
-          points={radarVectorRayPoints}
-          color="#10b981"
-          lineWidth={3.0}
-          dashed
-          dashSize={260}
-          gapSize={140}
-          transparent
-          opacity={0.92}
-        />
-      )}
-
-      {/* 2 Hz Reachable Glide-Footprint Ring */}
-      {glidePoints && (
-        <Line
-          points={glidePoints}
-          color={engineOut ? "#ef4444" : "#10b981"}
-          lineWidth={engineOut ? 3.5 : 2.2}
-          transparent
-          opacity={engineOut ? 0.95 : 0.7}
-        />
-      )}
     </group>
   );
 }

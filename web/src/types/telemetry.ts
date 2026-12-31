@@ -1,3 +1,11 @@
+export type ArincSsm = "NO" | "NCD" | "FT" | "FW";
+
+export type FccRedundancyMode = "TRIPLEX" | "DEGRADED_DUPLEX" | "SIMPLEX_MON";
+export type FccActiveLane = "A" | "B" | "C" | "MON";
+
+export type GfcLateralMode = "NONE" | "ROL" | "HDG" | "NAV" | "LOC" | "BC" | "TOGA";
+export type GfcVerticalMode = "NONE" | "PIT" | "VS" | "ALT" | "ALTS" | "GS" | "GP" | "IAS" | "TOGA";
+
 export interface InstrumentsSnapshot {
   ias_kt: number;
   altimeter_ft: number;
@@ -73,6 +81,8 @@ export interface ActuatorsSnapshot {
   strobe_lights: boolean;
   taxi_light: boolean;
   landing_light: boolean;
+  esp_enabled?: boolean;
+  starter_crank_lockout?: boolean;
   kollsman_inhg: number;
   com_freq_mhz: number;
   nav_freq_mhz: number;
@@ -98,6 +108,23 @@ export interface SensorVoterSnapshot {
   wind_speed_kt: number;
   static_port_blocked: boolean;
   nav_position_source: string;
+}
+
+export interface FccStatusSnapshot {
+  redundancy_mode: FccRedundancyMode;
+  active_lane: FccActiveLane;
+  lane_health_mask: number; // bit0=A, bit1=B, bit2=C, bit3=MON
+  adahrs_health_mask: number; // bit0=ch0, bit1=ch1, bit2=ch2
+  adahrs_ssm: [ArincSsm, ArincSsm, ArincSsm];
+  gfc_lat_mode: GfcLateralMode;
+  gfc_vert_mode: GfcVerticalMode;
+  gfc_lat_armed: GfcLateralMode;
+  gfc_vert_armed: GfcVerticalMode;
+  fd_active: boolean;
+  fd_pitch_deg: number;
+  fd_roll_deg: number;
+  esp_enabled: boolean;
+  esp_intervening: boolean;
 }
 
 export interface PilotMindSnapshot {
@@ -168,6 +195,7 @@ export interface PilotMindSnapshot {
   traffic_avoidance_active: boolean;
   ground_traffic_yield_active: boolean;
   voter: SensorVoterSnapshot;
+  fcc?: FccStatusSnapshot;
 }
 
 export interface AdsbTargetSnapshot {
@@ -276,6 +304,9 @@ export interface ActiveFaultsSnapshot {
   enroute_traffic_conflict: boolean;
   atc_radar_vector_active: boolean;
   ground_taxi_conflict: boolean;
+  fault_fcc_lane_a?: boolean;
+  fault_fcc_lane_b?: boolean;
+  fault_fcc_lane_c?: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -314,8 +345,12 @@ export interface FlightTelemetryFrame {
   runway_surface: string;
   surface_wet: boolean;
   prop_windmilling: boolean;
+  fd_pitch_deg?: number;
+  fd_roll_deg?: number;
+  fd_active?: boolean;
   events: string[];
   scenario_id: string;
+  scenario_index?: number;
   time_warp: number;
   paused: boolean;
   instruments: InstrumentsSnapshot;
@@ -330,16 +365,17 @@ export interface FlightTelemetryFrame {
 }
 
 export interface ScenarioSummary {
+  index?: number;
   id: string;
   name: string;
   description: string;
   category?: string;
   departure_icao: string;
   destination_icao: string;
-  departure_runway: string;
-  destination_runway: string;
-  start_airborne: boolean;
-  crosswind_kt: number;
+  departure_runway?: string;
+  destination_runway?: string;
+  start_airborne?: boolean;
+  crosswind_kt?: number;
 }
 
 export interface AirportNodeData {
@@ -368,7 +404,13 @@ export interface RunwayThresholdData {
   heading_true_deg: number;
   heading_mag_deg: number;
   traffic_pattern?: string;
-  papi?: { lat_deg: number; lon_deg: number; glidepath_deg: number } | null;
+  papi?: {
+    lat_deg: number;
+    lon_deg: number;
+    glidepath_deg: number;
+    side?: string;
+    along_m?: number;
+  } | null;
   ils?: {
     ident: string;
     freq_mhz: number;
@@ -420,6 +462,8 @@ export interface TerrainPatchData {
   n_lon: number;
   elev_ft: number[][];
   water_mask_rows?: string[];
+  elev_ft_flat?: Int16Array;
+  water_mask_bits?: Uint8Array;
 }
 
 export interface VerticalObstacleData {
@@ -487,7 +531,7 @@ export interface ProcedureData {
   id: string;
   airport_icao: string;
   runway_end_id: string;
-  approach_type: "RNAV_LPV" | "RNAV_LNAV" | "VOR_DME" | string;
+  approach_type: "RNAV_LPV" | "RNAV_LNAV" | "VOR_DME" | "ILS" | string;
   title: string;
   iaf_fixes: ApproachFixData[];
   final_legs: ApproachFixData[];
@@ -520,6 +564,7 @@ export interface TraconSectorData {
 }
 
 export interface WorldData {
+  world_seq?: number;
   scenario_id: string;
   origin: {
     icao: string;
@@ -541,6 +586,7 @@ export interface WorldData {
     cruise_alt_msl_ft: number;
     waypoints: { name: string; lat_deg: number; lon_deg: number; alt_msl_ft: number }[];
   };
+  scenario_catalog?: ScenarioSummary[];
 }
 
 export type CameraMode = "chase" | "cockpit" | "orbit" | "tower";
@@ -548,16 +594,16 @@ export type CameraMode = "chase" | "cockpit" | "orbit" | "tower";
 export type ChaosType =
   | "carb_ice"
   | "block_pitot"
-  | "block_static"
   | "fail_vacuum"
   | "fail_alternator"
-  | "fail_oil_pump"
-  | "jam_flaps"
   | "kill_engine"
   | "coastal_fog"
+  | "runway_incursion"
+  | "block_static"
+  | "fail_oil_pump"
+  | "jam_flaps"
   | "microburst"
   | "crosswind_gale"
-  | "runway_incursion"
   | "fail_gps"
   | "degrade_waas"
   | "deny_bravo"
@@ -567,4 +613,7 @@ export type ChaosType =
   | "enroute_traffic_conflict"
   | "atc_radar_vector"
   | "ground_taxi_conflict"
+  | "fault_fcc_lane_a"
+  | "fault_fcc_lane_b"
+  | "fault_fcc_lane_c"
   | "clear_faults";

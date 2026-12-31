@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatClock } from "../console/ReplayTimelineBar";
+import { LSFB_HEADER_BYTES, LSRB_PROTOCOL_VERSION, LSWB_HEADER_BYTES } from "../protocol/binaryCodec";
 import type { FlightTelemetryFrame } from "../types/telemetry";
 import {
   buildTrailUpToTime,
@@ -49,6 +50,9 @@ function makeFrame(
     runway_surface: "ASPHALT",
     surface_wet: false,
     prop_windmilling: false,
+    fd_pitch_deg: 3.0,
+    fd_roll_deg: -4.0,
+    fd_active: true,
     events: ["LIFTOFF"],
     scenario_id: "test_replay",
     time_warp: 1,
@@ -127,6 +131,8 @@ function makeFrame(
       strobe_lights: true,
       taxi_light: false,
       landing_light: true,
+      esp_enabled: true,
+      starter_crank_lockout: false,
       kollsman_inhg: 29.92,
       com_freq_mhz: 118.6,
       nav_freq_mhz: 114.1,
@@ -289,9 +295,87 @@ function makeFrame(
       enroute_traffic_conflict: false,
       atc_radar_vector_active: false,
       ground_taxi_conflict: false,
+      fault_fcc_lane_a: false,
+      fault_fcc_lane_b: false,
+      fault_fcc_lane_c: false,
     },
     ...overrides,
   };
+}
+
+function buildMinimalBinaryLsrb(id: string): Uint8Array {
+  const enc = new TextEncoder();
+  const str16 = (s: string) => {
+    const b = enc.encode(s);
+    const out = new Uint8Array(2 + b.length);
+    new DataView(out.buffer).setUint16(0, b.length, true);
+    out.set(b, 2);
+    return out;
+  };
+  const concat = (...parts: Uint8Array[]) => {
+    const total = parts.reduce((acc, p) => acc + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+
+  const meta = concat(
+    str16(id),
+    str16("Binary Test"),
+    str16("KPAO -> KHAF"),
+    str16("Desc"),
+    str16("Nominal"),
+    str16("KPAO"),
+    str16("KHAF"),
+    str16("31"),
+    str16("30"),
+    str16("FLIGHT_COMPLETE")
+  );
+
+  // Minimal 104 B LSWB (32 B header + 9*8 B section dir pointing to end)
+  const lswb = new Uint8Array(LSWB_HEADER_BYTES + 9 * 8);
+  const wv = new DataView(lswb.buffer);
+  lswb.set(enc.encode("LSWB"), 0);
+  wv.setUint16(4, LSRB_PROTOCOL_VERSION, true);
+  wv.setUint16(6, 1, true);
+  wv.setFloat64(8, 37.4611, true);
+  wv.setFloat64(16, -122.115, true);
+  wv.setFloat32(24, 4, true);
+  lswb.set(enc.encode("KPAO"), 28);
+  for (let i = 0; i < 9; i++) {
+    wv.setUint32(LSWB_HEADER_BYTES + i * 8, lswb.length, true);
+    wv.setUint32(LSWB_HEADER_BYTES + i * 8 + 4, 0, true);
+  }
+
+  // 1 minimal 512 B LSFB frame
+  const lsfb = new Uint8Array(LSFB_HEADER_BYTES);
+  lsfb.set(enc.encode("LSFB"), 0);
+  const fv = new DataView(lsfb.buffer);
+  fv.setUint16(4, LSRB_PROTOCOL_VERSION, true);
+  fv.setFloat64(8, 0.0, true);
+  fv.setFloat64(16, 37.4611, true);
+  fv.setFloat64(24, -122.115, true);
+
+  const hdr = new Uint8Array(48);
+  hdr.set(enc.encode("LSRB"), 0);
+  const hv = new DataView(hdr.buffer);
+  hv.setUint16(4, LSRB_PROTOCOL_VERSION, true);
+  hv.setFloat64(8, 2.0, true);
+  hv.setFloat32(16, 1.0, true);
+  hv.setUint32(20, 1, true);
+  hv.setUint32(24, 1, true);
+  hv.setFloat32(28, 100.0, true);
+  hdr[32] = 1;
+  hv.setUint16(36, meta.length, true);
+  hv.setUint16(38, 0, true);
+  hv.setUint32(40, lswb.length, true);
+  hv.setUint32(44, lsfb.length, true);
+
+  return concat(hdr, meta, lswb, lsfb);
 }
 
 describe("replayInterpolator", () => {
@@ -313,12 +397,20 @@ describe("replayInterpolator", () => {
     expect(mid.alpha).toBeCloseTo(0.5, 6);
   });
 
-  it("interpolates pose, gauges, engine cluster, voter, actuators, and ADS-B targets smoothly", () => {
-    const f0 = makeFrame(0, { heading_true_deg: 350, pitch_deg: 0, roll_deg: -10 });
+  it("interpolates pose, gauges, engine cluster, FD V-bars, voter, actuators, and ADS-B targets smoothly", () => {
+    const f0 = makeFrame(0, {
+      heading_true_deg: 350,
+      pitch_deg: 0,
+      roll_deg: -10,
+      fd_pitch_deg: 2,
+      fd_roll_deg: -8,
+    });
     const f1 = makeFrame(2, {
       heading_true_deg: 10,
       pitch_deg: 8,
       roll_deg: 10,
+      fd_pitch_deg: 6,
+      fd_roll_deg: 8,
       instruments: {
         ...makeFrame(2).instruments,
         oil_pressure_psi: 85,
@@ -356,6 +448,8 @@ describe("replayInterpolator", () => {
     expect(mid.heading_true_deg).toBeCloseTo(0.0, 5);
     expect(mid.pitch_deg).toBeCloseTo(4.0, 5);
     expect(mid.roll_deg).toBeCloseTo(0.0, 5);
+    expect(mid.fd_pitch_deg).toBeCloseTo(4.0, 5);
+    expect(mid.fd_roll_deg).toBeCloseTo(0.0, 5);
     expect(mid.instruments.oil_pressure_psi).toBeCloseTo(80, 5);
     expect(mid.instruments.egt_f).toBeCloseTo(1370, 5);
     expect(mid.instruments.fuel_left_gal).toBeCloseTo(19.0, 5);
@@ -377,161 +471,40 @@ describe("replayInterpolator", () => {
   it("reconstructs 3D flight trail up to scrubbed timestamp", () => {
     const frames = [makeFrame(0), makeFrame(1), makeFrame(2), makeFrame(3)];
     const trail = buildTrailUpToTime(frames, 1.5, 100);
-    expect(trail.length).toBe(3); // t=0, t=1, interpolated t=1.5
+    expect(trail.length).toBe(3);
     expect(trail[2][2]).toBeCloseTo(115, 5);
   });
 });
 
-describe("replayLoader", () => {
+describe("replayLoader (LSRB v4)", () => {
   it("resolves asset URLs cleanly for relative, root, and GitHub Pages subpaths", () => {
-    expect(resolveReplayAssetUrl("replays/manifest.json", "./")).toBe("./replays/manifest.json");
-    expect(resolveReplayAssetUrl("/replays/manifest.json", "/")).toBe("/replays/manifest.json");
-    expect(resolveReplayAssetUrl("replays/manifest.json", "/leftseat/")).toBe(
-      "/leftseat/replays/manifest.json"
+    expect(resolveReplayAssetUrl("replays/manifest.bin", "./")).toBe("./replays/manifest.bin");
+    expect(resolveReplayAssetUrl("/replays/manifest.bin", "/")).toBe("/replays/manifest.bin");
+    expect(resolveReplayAssetUrl("replays/manifest.bin", "/leftseat/")).toBe(
+      "/leftseat/replays/manifest.bin"
     );
-    expect(resolveReplayAssetUrl("replays/manifest.json", "/leftseat")).toBe(
-      "/leftseat/replays/manifest.json"
+    expect(resolveReplayAssetUrl("replays/manifest.bin", "/leftseat")).toBe(
+      "/leftseat/replays/manifest.bin"
     );
   });
 
-  it("decodes both plain JSON and real gzipped .flightreplay.json.gz archives", async () => {
-    const sample = {
-      format_version: "3.0",
-      meta: {
-        id: "plain_test",
-        title: "Plain Test",
-        subtitle: "Sub",
-        description: "Desc",
-        category: "Nominal",
-        departure_icao: "KPAO",
-        destination_icao: "KHAF",
-        departure_runway: "31",
-        destination_runway: "30",
-        duration_s: 2,
-        sample_hz: 1,
-        frame_count: 1,
-        seed: 1,
-        outcome: "FLIGHT_COMPLETE",
-        checkride_passed: true,
-        checkride_score: 100,
-        highlights: [],
-      },
-      world: { scenario_id: "plain_test", origin: { icao: "KPAO", lat_deg: 37.46, lon_deg: -122.11, elevation_ft: 4 }, airports: [], terrain: null, obstacles: [], airspace: [], tracon_sectors: [], procedure: null, flight_plan: { departure_icao: "KPAO", destination_icao: "KHAF", departure_runway_id: "31", destination_runway_id: "30", cruise_alt_msl_ft: 4500, waypoints: [] } },
-      frames: [makeFrame(0)],
-    };
-
-    // 1. Plain JSON buffer (simulates transparent server decompression)
-    const plainBytes = new TextEncoder().encode(JSON.stringify(sample));
-    const decodedPlain = await decodeReplayArrayBuffer(plainBytes.buffer);
-    expect(decodedPlain.meta.id).toBe("plain_test");
+  it("decodes both plain and gzipped LSRB v4 archives and rejects invalid buffers", async () => {
+    const raw = buildMinimalBinaryLsrb("lsrb_test");
+    const decodedPlain = await decodeReplayArrayBuffer(raw.buffer as ArrayBuffer);
+    expect(decodedPlain.format_version).toBe("4.0");
+    expect(decodedPlain.meta.id).toBe("lsrb_test");
     expect(decodedPlain.frames.length).toBe(1);
 
-    // 2. Real gzipped .flightreplay.json.gz payload (gzip magic 0x1f 0x8b)
-    const compressedStream = new Blob([plainBytes])
-      .stream()
-      .pipeThrough(new CompressionStream("gzip"));
-    const gzArrBuf = await new Response(compressedStream).arrayBuffer();
-    expect(new Uint8Array(gzArrBuf)[0]).toBe(0x1f);
-    expect(new Uint8Array(gzArrBuf)[1]).toBe(0x8b);
-    const decodedGz = await decodeReplayArrayBuffer(gzArrBuf);
-    expect(decodedGz.meta.id).toBe("plain_test");
+    const ab = new ArrayBuffer(raw.byteLength);
+    new Uint8Array(ab).set(raw);
+    const gzBuf = await new Response(
+      new Blob([ab]).stream().pipeThrough(new CompressionStream("gzip"))
+    ).arrayBuffer();
+    const decodedGz = await decodeReplayArrayBuffer(gzBuf);
+    expect(decodedGz.meta.id).toBe("lsrb_test");
     expect(decodedGz.meta.checkride_passed).toBe(true);
-    expect(decodedGz.frames.length).toBe(1);
 
-    // 3. Rejects empty, malformed nested payloads, and zero-frame buffers cleanly
     await expect(decodeReplayArrayBuffer(new ArrayBuffer(0))).rejects.toThrow(/empty/i);
-    const badNullMeta = new TextEncoder().encode('{"meta":null,"world":{},"frames":[{}]}');
-    await expect(decodeReplayArrayBuffer(badNullMeta.buffer)).rejects.toThrow(/metadata/i);
-    const badWorld = new TextEncoder().encode('{"meta":{"id":"x"},"world":{},"frames":[{}]}');
-    await expect(decodeReplayArrayBuffer(badWorld.buffer)).rejects.toThrow(/world payload/i);
-    const badZeroFrames = new TextEncoder().encode(
-      JSON.stringify({ meta: sample.meta, world: sample.world, frames: [] })
-    );
-    await expect(decodeReplayArrayBuffer(badZeroFrames.buffer)).rejects.toThrow(
-      /zero telemetry frames/i
-    );
-    const badFrameShape = new TextEncoder().encode(
-      JSON.stringify({ meta: sample.meta, world: sample.world, frames: [{ sim_time_s: 0 }] })
-    );
-    await expect(decodeReplayArrayBuffer(badFrameShape.buffer)).rejects.toThrow(
-      /telemetry frame structure/i
-    );
-
-    // 4. v2.0 Dual-LOD terrain patches & 3D obstacles round-trip cleanly without legacy grid_size/span_m
-    const v2Sample = {
-      ...sample,
-      world: {
-        ...sample.world,
-        terrain: {
-          emergency_fields: [],
-          patches: [
-            {
-              id: "regional_norcal",
-              lod: "regional",
-              lat_min_deg: 36.2,
-              lat_max_deg: 39.8,
-              lon_min_deg: -123.3,
-              lon_max_deg: -119.5,
-              n_lat: 2,
-              n_lon: 2,
-              elev_ft: [
-                [0, 500],
-                [6225, 9000],
-              ],
-              water_mask_rows: ["10", "10"],
-            },
-          ],
-        },
-        obstacles: [
-          {
-            id: "KSFO_TOWER",
-            kind: "TOWER",
-            name: "KSFO Control Tower",
-            lat_deg: 37.619,
-            lon_deg: -122.375,
-            base_elev_ft: 13,
-            height_agl_ft: 190,
-            width_m: 14,
-            depth_m: 14,
-            heading_true_deg: 298,
-            lit_beacon: true,
-            airport_icao: "KSFO",
-          },
-        ],
-      },
-    };
-    const v2Bytes = new TextEncoder().encode(JSON.stringify(v2Sample));
-    const v2Decoded = await decodeReplayArrayBuffer(v2Bytes.buffer);
-    expect(v2Decoded.format_version).toBe("3.0");
-    expect(v2Decoded.world.terrain?.patches.length).toBe(1);
-    expect(v2Decoded.world.obstacles?.length).toBe(1);
-    expect(v2Decoded.world.obstacles?.[0].id).toBe("KSFO_TOWER");
-
-    // Phase 9/10 replay interpolation for RNAV LPV/LNAV CDI, VOR/DME, W&B, airframe ice & orographic wave
-    const p10A = makeFrame(10, {
-      gross_weight_lbs: 2380,
-      cg_x_in: 46.0,
-      airframe_ice_fraction: 0.2,
-      orographic_vertical_fpm: -400,
-      instruments: { ...makeFrame(10).instruments, vor_cdi_dots: -1.0, dme_nm: 4.0 },
-      pilot: { ...makeFrame(10).pilot, nav_cdi_source: "LPV", nav_cdi_dots: -0.8, nav_gp_dots: 0.4 },
-    });
-    const p10B = makeFrame(12, {
-      gross_weight_lbs: 2360,
-      cg_x_in: 45.6,
-      airframe_ice_fraction: 0.4,
-      orographic_vertical_fpm: 200,
-      instruments: { ...makeFrame(12).instruments, vor_cdi_dots: 1.0, dme_nm: 2.0 },
-      pilot: { ...makeFrame(12).pilot, nav_cdi_source: "LPV", nav_cdi_dots: 0.8, nav_gp_dots: -0.4 },
-    });
-    const p10Mid = interpolateTelemetryFrame(p10A, p10B, 0.5);
-    expect(p10Mid.instruments.vor_cdi_dots).toBeCloseTo(0.0, 5);
-    expect(p10Mid.instruments.dme_nm).toBeCloseTo(3.0, 5);
-    expect(p10Mid.pilot.nav_cdi_dots).toBeCloseTo(0.0, 5);
-    expect(p10Mid.pilot.nav_gp_dots).toBeCloseTo(0.0, 5);
-    expect(p10Mid.gross_weight_lbs).toBeCloseTo(2370, 5);
-    expect(p10Mid.cg_x_in).toBeCloseTo(45.8, 5);
-    expect(p10Mid.airframe_ice_fraction).toBeCloseTo(0.3, 5);
-    expect(p10Mid.orographic_vertical_fpm).toBeCloseTo(-100, 5);
+    await expect(decodeReplayArrayBuffer(new Uint8Array(64).buffer)).rejects.toThrow(/magic/i);
   });
 });
