@@ -439,22 +439,29 @@ class CheckrideExaminer:
 
         clean_gross_lbs = truth.gross_weight_lbs - 65.0 * max(0.0, min(1.0, truth.airframe_ice_fraction))
         fwd_lim = forward_cg_limit_in(clean_gross_lbs)
+        overweight = clean_gross_lbs > MAX_GROSS_NORMAL_LBS + 0.5
         baggage_exceeded = truth.baggage_lbs > MAX_BAGGAGE_LBS + 0.5
-        wb_ok = (
-            clean_gross_lbs <= MAX_GROSS_NORMAL_LBS + 0.5
-            and not baggage_exceeded
-            and (fwd_lim - 0.15) <= truth.cg_x_in <= (AFT_CG_LIMIT_NORMAL_IN + 0.15)
-        )
+        cg_aft_exceeded = truth.cg_x_in > (AFT_CG_LIMIT_NORMAL_IN + 0.15)
+        cg_fwd_exceeded = truth.cg_x_in < (fwd_lim - 0.15)
+        wb_ok = not (overweight or baggage_exceeded or cg_aft_exceeded or cg_fwd_exceeded)
         if not wb_ok:
             m.wb_within_envelope = False
             if (not truth.weight_on_wheels) or truth.groundspeed_kt > 15.0:
+                if overweight:
+                    wb_measured, wb_limit = clean_gross_lbs, MAX_GROSS_NORMAL_LBS
+                elif baggage_exceeded:
+                    wb_measured, wb_limit = truth.baggage_lbs, MAX_BAGGAGE_LBS
+                elif cg_aft_exceeded:
+                    wb_measured, wb_limit = truth.cg_x_in, AFT_CG_LIMIT_NORMAL_IN
+                else:
+                    wb_measured, wb_limit = truth.cg_x_in, fwd_lim
                 self._add_violation(
                     "WEIGHT_BALANCE_ENVELOPE_EXCEEDED",
                     "FAIL",
                     t,
                     f"Operated outside POH Section 6 W&B envelope (W={clean_gross_lbs:.0f} lbs, bag={truth.baggage_lbs:.0f} lbs, CG={truth.cg_x_in:.2f} in, limits=[{fwd_lim:.2f}, {AFT_CG_LIMIT_NORMAL_IN:.1f}])",
-                    truth.baggage_lbs if baggage_exceeded else clean_gross_lbs,
-                    MAX_BAGGAGE_LBS if baggage_exceeded else MAX_GROSS_NORMAL_LBS,
+                    wb_measured,
+                    wb_limit,
                 )
 
         # 3. Systems & Checklist Audit

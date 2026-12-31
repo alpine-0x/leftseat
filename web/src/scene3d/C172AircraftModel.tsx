@@ -56,7 +56,8 @@ export function C172AircraftModel({
   const elevatorAngle = degToRad(-actuators.elevator * 20);
   const rudderAngle = degToRad(actuators.rudder * 22);
   const propOpacity = Math.min(0.45, Math.max(0.0, (rpm - 300) / 2200));
-  const iceLevel = Math.max(0, Math.min(1, airframeIceFraction));
+  const rawIce = Number.isFinite(airframeIceFraction) ? airframeIceFraction : 0;
+  const iceLevel = Math.max(0, Math.min(1, rawIce));
   const hasVisibleIce = iceLevel > 0.08;
   const strutColor = hasVisibleIce ? "#bae6fd" : "#cbd5e1";
   const strutRadiusScale = 1 + 0.5 * iceLevel;

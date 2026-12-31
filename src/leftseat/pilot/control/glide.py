@@ -18,7 +18,6 @@ from leftseat.core.geo import (
     FT_PER_M,
     M_PER_FT,
     bearing_deg,
-    distance_m,
     enu_to_latlon,
     heading_diff_deg,
     heading_to_unit_en,

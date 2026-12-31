@@ -17,6 +17,7 @@ from leftseat.core.bus import AvionicsSensorBus, FuelSelector, MagnetoPosition
 from leftseat.core.telemetry import FlightTelemetryFrame
 from leftseat.core.terrain import TerrainGrid, load_norcal_terrain
 from leftseat.core.weight_balance import (
+    AFT_CG_LIMIT_NORMAL_IN,
     MAX_BAGGAGE_LBS,
     MAX_GROSS_NORMAL_LBS,
     WeightAndBalanceConfig,
@@ -516,6 +517,42 @@ def test_weight_and_balance_envelope_matches_jsbsim_and_preflight_gate() -> None
     assert len(bag_viols) == 1
     assert bag_viols[0].measured == pytest.approx(145.0)
     assert bag_viols[0].limit == pytest.approx(MAX_BAGGAGE_LBS)
+
+    # Simultaneous gross-weight + baggage excess reports primary gross-weight exceedance
+    sim_bag.truth.gross_weight_lbs = 2500.0
+    sim_bag.truth.baggage_lbs = 145.0
+    sim_bag.truth.cg_x_in = 43.0
+    examiner_both = CheckrideExaminer(airport=kpao, require_gate_to_gate=False)
+    examiner_both.update(sim_bag.truth, sim_bag.actuators, 1.0 / 60.0)
+    both_viols = [
+        v for v in examiner_both.finalize().violations if v.code == "WEIGHT_BALANCE_ENVELOPE_EXCEEDED"
+    ]
+    assert len(both_viols) == 1
+    assert both_viols[0].measured == pytest.approx(2500.0)
+    assert both_viols[0].limit == pytest.approx(MAX_GROSS_NORMAL_LBS)
+
+    # Pure aft-CG and pure forward-CG exceedances report CG vs breached CG limit
+    sim_bag.truth.gross_weight_lbs = 2100.0
+    sim_bag.truth.baggage_lbs = 60.0
+    sim_bag.truth.cg_x_in = 48.0
+    examiner_aft = CheckrideExaminer(airport=kpao, require_gate_to_gate=False)
+    examiner_aft.update(sim_bag.truth, sim_bag.actuators, 1.0 / 60.0)
+    aft_viols = [
+        v for v in examiner_aft.finalize().violations if v.code == "WEIGHT_BALANCE_ENVELOPE_EXCEEDED"
+    ]
+    assert len(aft_viols) == 1
+    assert aft_viols[0].measured == pytest.approx(48.0)
+    assert aft_viols[0].limit == pytest.approx(AFT_CG_LIMIT_NORMAL_IN)
+
+    sim_bag.truth.cg_x_in = 34.0
+    examiner_fwd = CheckrideExaminer(airport=kpao, require_gate_to_gate=False)
+    examiner_fwd.update(sim_bag.truth, sim_bag.actuators, 1.0 / 60.0)
+    fwd_viols = [
+        v for v in examiner_fwd.finalize().violations if v.code == "WEIGHT_BALANCE_ENVELOPE_EXCEEDED"
+    ]
+    assert len(fwd_viols) == 1
+    assert fwd_viols[0].measured == pytest.approx(34.0)
+    assert fwd_viols[0].limit == pytest.approx(forward_cg_limit_in(2100.0))
 
 
 def test_25_airports_o22_dual_runways_1c9_turf_and_surface_friction() -> None:
