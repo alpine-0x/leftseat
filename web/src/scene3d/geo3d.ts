@@ -265,3 +265,26 @@ export function groupObstaclesByKind(
   }
   return groups;
 }
+
+/**
+ * Decide whether to render an airport ICAO screen-space badge based on horizontal distance
+ * from the aircraft. Keeps nearby fields and approaching destination/diversion airports
+ * labeled while culling far-away non-active airports so mountain horizons stay unobstructed.
+ */
+export function shouldShowAirportBadge(
+  airportPos: [number, number, number],
+  aircraftPos: [number, number, number],
+  isDestination: boolean,
+  isDiversion: boolean,
+  nearbyRadiusM: number = 14000,
+  activeRadiusM: number = 45000
+): boolean {
+  const horizDistM = Math.hypot(
+    airportPos[0] - aircraftPos[0],
+    airportPos[2] - aircraftPos[2]
+  );
+  if (isDiversion || isDestination) {
+    return horizDistM <= activeRadiusM;
+  }
+  return horizDistM <= nearbyRadiusM;
+}

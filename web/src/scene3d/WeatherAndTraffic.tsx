@@ -68,7 +68,7 @@ export function WeatherAndTraffic({ origin, clouds, adsbTargets }: WeatherAndTra
                 <meshStandardMaterial color={bodyColor} />
               </mesh>
             </group>
-            <Html position={[0, 14, 0]} center distanceFactor={2600} zIndexRange={[15, 0]}>
+            <Html position={[0, 14, 0]} center zIndexRange={[15, 0]}>
               <div
                 style={{
                   background: isIntruder ? "rgba(185, 28, 28, 0.9)" : "rgba(15, 23, 42, 0.85)",

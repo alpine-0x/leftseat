@@ -10,6 +10,7 @@ import {
   isRegionalQuadCoveredByLocalPatches,
   samplePatchElevationFt,
   selectNearestTowerEyePos,
+  shouldShowAirportBadge,
   terrainVertexColor,
 } from "./geo3d";
 
@@ -204,5 +205,24 @@ describe("geo3d coordinate and attitude transforms", () => {
     expect(
       isRegionalQuadCoveredByLocalPatches(37.45, 37.48, -122.15, -122.10, [localKtvl], 2)
     ).toBe(false);
+  });
+
+  it("culls far-away non-active airport badges while keeping nearby and active destination/diversion badges visible", () => {
+    const acPos: [number, number, number] = [0, 1900, 0];
+
+    // Parked / close to local airport (< 14 km): visible
+    expect(shouldShowAirportBadge([150, 780, -80], acPos, false, false)).toBe(true);
+    expect(shouldShowAirportBadge([12000, 0, 0], acPos, false, false)).toBe(true);
+
+    // Distant non-active airports (e.g. KTRK ~35 km or KRNO ~55 km from Tahoe): culled cleanly
+    expect(shouldShowAirportBadge([0, 1800, -35000], acPos, false, false)).toBe(false);
+    expect(shouldShowAirportBadge([20000, 1345, -52000], acPos, false, false)).toBe(false);
+
+    // Approaching active destination or diversion within 45 km: visible
+    expect(shouldShowAirportBadge([0, 1910, -38000], acPos, true, false)).toBe(true);
+    expect(shouldShowAirportBadge([30000, 100, -25000], acPos, false, true)).toBe(true);
+
+    // Cross-state destination > 45 km away: culled until closer to keep horizon clean
+    expect(shouldShowAirportBadge([150000, 1910, -160000], acPos, true, false)).toBe(false);
   });
 });

@@ -1,12 +1,19 @@
 import { useMemo } from "react";
 import { Html, Line } from "@react-three/drei";
 import type { AirportData, EmergencyFieldData } from "../types/telemetry";
-import { M_PER_FT, degToRad, geoToScenePos, type GeoOrigin } from "./geo3d";
+import {
+  M_PER_FT,
+  degToRad,
+  geoToScenePos,
+  shouldShowAirportBadge,
+  type GeoOrigin,
+} from "./geo3d";
 
 interface AirportsLayerProps {
   airports: AirportData[];
   emergencyFields: EmergencyFieldData[];
   origin: GeoOrigin;
+  aircraftPos: [number, number, number];
   activeDestinationIcao: string;
   diversionIcao: string | null;
 }
@@ -15,6 +22,7 @@ export function AirportsLayer({
   airports,
   emergencyFields,
   origin,
+  aircraftPos,
   activeDestinationIcao,
   diversionIcao,
 }: AirportsLayerProps) {
@@ -114,6 +122,7 @@ export function AirportsLayer({
         const isDiversion = diversionIcao === ap.icao;
         const isDest = activeDestinationIcao === ap.icao;
         const badgeColor = isDiversion ? "#f59e0b" : isDest ? "#22d3ee" : "#94a3b8";
+        const showBadge = shouldShowAirportBadge(apCenter, aircraftPos, isDest, isDiversion);
 
         return (
           <group key={ap.icao}>
@@ -169,31 +178,35 @@ export function AirportsLayer({
               />
             ))}
 
-            {/* Airport ICAO marker floating above field */}
-            <Html
-              position={[apCenter[0], apCenter[1] + 85, apCenter[2]]}
-              center
-              distanceFactor={6500}
-              zIndexRange={[10, 0]}
-            >
-              <div
-                style={{
-                  background: "rgba(10, 15, 28, 0.82)",
-                  border: `1px solid ${badgeColor}`,
-                  color: badgeColor,
-                  padding: "2px 6px",
-                  borderRadius: 4,
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                  fontWeight: 700,
-                  whiteSpace: "nowrap",
-                  pointerEvents: "none",
-                }}
+            {/* Compact screen-space airport ICAO badge (culled beyond range, no runaway distanceFactor scaling) */}
+            {showBadge && (
+              <Html
+                position={[apCenter[0], apCenter[1] + 85, apCenter[2]]}
+                center
+                zIndexRange={[10, 0]}
               >
-                {ap.icao}
-                {isDiversion ? " (DIV)" : isDest ? " (DST)" : ""}
-              </div>
-            </Html>
+                <div
+                  style={{
+                    background: "rgba(10, 15, 28, 0.78)",
+                    border: `1px solid ${badgeColor}`,
+                    color: badgeColor,
+                    padding: "1px 5px",
+                    borderRadius: 4,
+                    fontSize: 10,
+                    lineHeight: "14px",
+                    fontFamily: "monospace",
+                    fontWeight: 700,
+                    whiteSpace: "nowrap",
+                    pointerEvents: "none",
+                    userSelect: "none",
+                    boxShadow: "0 1px 4px rgba(0, 0, 0, 0.45)",
+                  }}
+                >
+                  {ap.icao}
+                  {isDiversion ? " (DIV)" : isDest ? " (DST)" : ""}
+                </div>
+              </Html>
+            )}
           </group>
         );
       })}

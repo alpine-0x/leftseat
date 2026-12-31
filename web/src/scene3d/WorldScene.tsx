@@ -161,6 +161,7 @@ export function WorldScene({ frame, world, trail, cameraMode }: WorldSceneProps)
             airports={world.airports}
             emergencyFields={world.terrain?.emergency_fields ?? []}
             origin={origin}
+            aircraftPos={aircraftPos}
             activeDestinationIcao={frame?.pilot.destination_icao ?? world.flight_plan.destination_icao}
             diversionIcao={frame?.pilot.diversion_airport_icao ?? null}
           />
