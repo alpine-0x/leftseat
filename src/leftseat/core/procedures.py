@@ -413,13 +413,14 @@ def _build_terrain_safe_mahp(
     _, thr, opp = airport.get_runway_by_end(runway_end_id)
     base_elev = thr.elevation_ft
 
-    # Evaluate straight-ahead and gentle offset sectors to find the lowest-terrain safe holding basin
+    # Evaluate straight-ahead, offset, and climbing-turn-back sectors (e.g., KTVL RWY 18 turning
+    # back over flat Lake Tahoe instead of climbing into the 10,000+ ft Sierra Crest wall).
     best_score = float("inf")
     best_lat, best_lon = opp.lat_deg, opp.lon_deg
     best_hdg = final_course_true_deg
     best_peak_ft = base_elev
 
-    for off_deg in (0.0, -25.0, 25.0, -55.0, 55.0):
+    for off_deg in (0.0, -25.0, 25.0, -55.0, 55.0, -90.0, 90.0, -135.0, 135.0, 180.0):
         az = wrap_360(final_course_true_deg + off_deg)
         ue, un = heading_to_unit_en(az)
         dist_m = 5.5 * M_PER_NM
@@ -428,11 +429,25 @@ def _build_terrain_safe_mahp(
             opp.lat_deg, opp.lon_deg, cand_lat, cand_lon, terrain, obstacles, base_elev, samples=16
         )
         hold_peak = _sample_area_max_terrain_ft(
-            cand_lat, cand_lon, 3500.0, terrain, obstacles, base_elev
+            cand_lat, cand_lon, 4800.0, terrain, obstacles, base_elev
         )
+        # Also sample full RIGHT-turn holding racetrack footprint (4.5 km outbound + 4.2 km holding side)
+        in_true = wrap_360(az + 180.0)
+        ue_i, un_i = heading_to_unit_en(in_true)
+        re_i, rn_i = un_i, -ue_i
+        if terrain is not None:
+            for along in (-4800.0, -3000.0, -1500.0, 0.0, 1200.0):
+                for cross in (-1200.0, 0.0, 1800.0, 3400.0, 4600.0):
+                    rla, rlo = enu_to_latlon(
+                        along * ue_i + cross * re_i,
+                        along * un_i + cross * rn_i,
+                        cand_lat,
+                        cand_lon,
+                    )
+                    hold_peak = max(hold_peak, terrain.elevation_ft(rla, rlo))
         peak_ft = max(seg_peak, hold_peak)
         # Prefer straight ahead when terrain is benign, else strongly prefer lower basin/water
-        score = peak_ft + abs(off_deg) * 14.0
+        score = peak_ft + abs(off_deg) * 10.0
         if score < best_score:
             best_score = score
             best_lat, best_lon = cand_lat, cand_lon
@@ -440,8 +455,8 @@ def _build_terrain_safe_mahp(
             best_peak_ft = peak_ft
 
     min_hold_alt = _round_up_100(max(base_elev + 1600.0, best_peak_ft + 1000.0))
-    # Cap within practical C172P missed-approach climb ceiling while preserving >= 800 ft clearance
-    min_hold_alt = min(10500.0, max(min_hold_alt, best_peak_ft + 800.0))
+    # Never cap below best_peak_ft + 1000 ft so the holding racetrack always clears terrain safely
+    min_hold_alt = max(min_hold_alt, _round_up_100(best_peak_ft + 1000.0))
     inbound_true = wrap_360(best_hdg + 180.0)
     inbound_mag = wrap_360(inbound_true - airport.mag_variation_deg)
     fix_name = f"MA{airport.icao[1:]}"[:5].upper()

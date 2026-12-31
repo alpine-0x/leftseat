@@ -39,10 +39,12 @@ def select_hold_entry(
 ) -> str:
     """Select FAA AIM 5-3-8 holding pattern entry: `"DIRECT"`, `"PARALLEL"`, or `"TEARDROP"`.
 
-    For a standard RIGHT-turn hold:
-    - Teardrop (Sector 2, 70 deg): arrival track within `[0, +70]` deg right of outbound course
-    - Parallel (Sector 1, 110 deg): arrival track within `[-110, 0)` deg left of outbound course
-    - Direct (Sector 3, 180 deg): remaining 180-deg sector
+    For a standard RIGHT-turn hold (holding side to the RIGHT of inbound / LEFT of outbound):
+    - Teardrop (Sector 2, 70 deg): arrival track within `[-70, 0]` deg relative to outbound course
+      (aircraft crosses fix heading into the protected holding side)
+    - Parallel (Sector 1, 110 deg): arrival track within `(0, +110]` deg relative to outbound course
+      (aircraft crosses fix into the non-holding side and parallels outbound)
+    - Direct (Sector 3, 180 deg): remaining 180-deg sector (`> +110` or `< -70` deg)
 
     For a non-standard LEFT-turn hold, the Teardrop and Parallel sectors mirror cleanly.
     """
@@ -50,9 +52,9 @@ def select_hold_entry(
     rel = heading_diff_deg(track_true_deg, outbound_deg)
     signed_rel = rel if turn_direction.strip().upper() != "LEFT" else -rel
 
-    if 0.0 <= signed_rel <= 70.0:
+    if -70.0 <= signed_rel <= 0.0:
         return "TEARDROP"
-    if -110.0 <= signed_rel < 0.0:
+    if 0.0 < signed_rel <= 110.0:
         return "PARALLEL"
     return "DIRECT"
 

@@ -470,11 +470,16 @@ class ApproachAndLandingController:
 
         v_cross_cmd = max(-3.5, min(3.5, -0.44 * cross_m))
         v_cross_err = v_cross_cmd - cross_vel_mps
-        self._decrab_bank_int = max(
-            -4.2,
-            min(4.2, self._decrab_bank_int + 0.42 * v_cross_err * dt * max(0.35, blend)),
-        )
-        bank_cmd_deg = ff_bank_deg + 2.0 * v_cross_err + self._decrab_bank_int
+        if est.gps_valid:
+            self._decrab_bank_int = max(
+                -4.2,
+                min(4.2, self._decrab_bank_int + 0.42 * v_cross_err * dt * max(0.35, blend)),
+            )
+            bank_cmd_deg = ff_bank_deg + 2.0 * v_cross_err + self._decrab_bank_int
+        else:
+            # GPS-denied flare: hold calibrated feed-forward upwind wing-low bank without
+            # feeding unobservable DR sideslip velocity error back into bank.
+            bank_cmd_deg = ff_bank_deg
         bank_cmd_deg = max(-max_ss_bank, min(max_ss_bank, bank_cmd_deg))
 
         # 2. Rudder focuses 100% on aligning fuselage nose with runway heading (crab -> 0 deg)

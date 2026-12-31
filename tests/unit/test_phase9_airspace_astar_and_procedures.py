@@ -126,6 +126,21 @@ def test_3d_airspace_shelves_and_vectorized_mask(norcal_env) -> None:
     assert restored.contains_3d(37.50, -121.50, 2500.0)
     assert not restored.contains_3d(37.55, -121.50, 2500.0)
 
+    # Polygon lateral padding in vectorized mask_forbidden_grid (point 300 m outside edge)
+    poly_cat = AirspaceCatalog((restored,))
+    pad_lats = np.array([[37.5225, 37.5300]])  # ~278 m vs ~1,110 m north of 37.52 edge
+    pad_lons = np.array([[-121.50, -121.50]])
+    pad_mask_0 = poly_cat.mask_forbidden_grid(pad_lats, pad_lons, 2500.0, lateral_pad_m=0.0)
+    pad_mask_500 = poly_cat.mask_forbidden_grid(pad_lats, pad_lons, 2500.0, lateral_pad_m=500.0)
+    assert not pad_mask_0[0, 0]
+    assert pad_mask_500[0, 0]
+    assert not pad_mask_500[0, 1]
+
+    # Long segment crossing R-2531 catches penetration even with small explicit sample count
+    r2531 = airspace.get("R-2531")
+    assert r2531 is not None
+    assert r2531.segment_penetrates_3d(37.6380, -122.3, 3500.0, 37.6380, -120.7, 3500.0, samples=8)
+
     # Vectorized mask speed (< 5 ms for 60x60 grid)
     lats = np.linspace(37.2, 38.2, 60)
     lons = np.linspace(-122.6, -121.2, 60)
@@ -357,6 +372,32 @@ def test_3d_astar_restricted_bravo_and_echo_summit_pass(norcal_env) -> None:
     assert route_peak < direct_peak - 1200.0
     assert dt_pass_ms < 150.0
 
+    # 4. KGOO -> KTRK at capped 8,000 ft ceiling threads Donner Pass below direct ridge elevation
+    kgoo, ktrk = airports["KGOO"], airports["KTRK"]
+    direct_donner = terrain.max_elevation_along_segment_ft(
+        kgoo.ref_lat_deg, kgoo.ref_lon_deg, ktrk.ref_lat_deg, ktrk.ref_lon_deg,
+        samples=50, corridor_half_width_deg=0.004,
+    )
+    wps_donner = plan_xc_route_3d(
+        kgoo.ref_lat_deg, kgoo.ref_lon_deg, 3800.0,
+        ktrk.ref_lat_deg, ktrk.ref_lon_deg, 6900.0,
+        preferred_cruise_alt_ft=8000.0, terrain=terrain, obstacles=obstacles,
+        airspace=airspace, max_ceiling_ft=8500.0, min_terrain_clearance_ft=900.0,
+    )
+    assert len(wps_donner) >= 1, "Expected 3D A* Donner Pass waypoints at 8,000 ft cap"
+    pts_d = (
+        [(kgoo.ref_lat_deg, kgoo.ref_lon_deg)]
+        + [(w.lat_deg, w.lon_deg) for w in wps_donner]
+        + [(ktrk.ref_lat_deg, ktrk.ref_lon_deg)]
+    )
+    donner_peak = max(
+        terrain.max_elevation_along_segment_ft(
+            a[0], a[1], b[0], b[1], samples=30, corridor_half_width_deg=0.004
+        )
+        for a, b in zip(pts_d[:-1], pts_d[1:])
+    )
+    assert donner_peak < direct_donner - 250.0
+
 
 def test_procedure_database_rnav_and_vor_dme_terrain_clearance(norcal_env) -> None:
     airports, terrain, obstacles, _, procedures = norcal_env
@@ -389,10 +430,29 @@ def test_procedure_database_rnav_and_vor_dme_terrain_clearance(norcal_env) -> No
         )
         assert if_fix.min_alt_msl_ft > seg_if_faf + 200.0, f"{proc.id} IF->FAF terrain conflict"
 
-        # Missed-approach hold fix altitude clears local terrain
+        # Missed-approach hold fix AND full holding racetrack footprint clear SRTM DEM
         mahp = proc.missed_hold
         mahp_z = terrain.elevation_ft(mahp.fix_lat_deg, mahp.fix_lon_deg)
         assert mahp.min_alt_msl_ft > mahp_z + 500.0, f"{proc.id} MAHP terrain conflict"
+        from leftseat.core.geo import enu_to_latlon, heading_to_unit_en
+
+        ue_h, un_h = heading_to_unit_en(mahp.inbound_course_true_deg)
+        re_h, rn_h = un_h, -ue_h
+        hs = -1.0 if mahp.turn_direction == "LEFT" else 1.0
+        racetrack_peak_ft = mahp_z
+        for al_h in (-4500.0, -3000.0, -1500.0, 0.0, 1200.0):
+            for cr_h in (-1200.0, 0.0, hs * 1500.0, hs * 3000.0, hs * 4200.0):
+                la_h, lo_h = enu_to_latlon(
+                    al_h * ue_h + cr_h * re_h,
+                    al_h * un_h + cr_h * rn_h,
+                    mahp.fix_lat_deg,
+                    mahp.fix_lon_deg,
+                )
+                racetrack_peak_ft = max(racetrack_peak_ft, terrain.elevation_ft(la_h, lo_h))
+        assert mahp.min_alt_msl_ft >= racetrack_peak_ft + 950.0, (
+            f"{proc.id} MAHP racetrack conflict: hold={mahp.min_alt_msl_ft:.0f} ft, "
+            f"racetrack_peak={racetrack_peak_ft:.0f} ft"
+        )
 
     # Verify Garmin WAAS RNAV CDI & LPV glidepath sign & scaling on KTVL_RNAV_18
     ktvl_proc = procedures.get("KTVL_RNAV_18")
@@ -427,12 +487,21 @@ def test_aim_5_3_8_hold_entry_all_360_bearings_left_and_right() -> None:
     assert 109 <= counts_l["PARALLEL"] <= 111
     assert 179 <= counts_l["DIRECT"] <= 181
 
-    # Spot-check specific textbook bearings
+    # Spot-check exact FAA AIM 5-3-8 textbook arrival tracks (inbound=360, outbound=180):
+    # RIGHT-turn hold (protected side East): 110..180 = TEARDROP, 181..290 = PARALLEL, 291..109 = DIRECT
     assert select_hold_entry(0.0, 360.0, "RIGHT") == "DIRECT"
-    assert select_hold_entry(205.0, 360.0, "RIGHT") == "TEARDROP"
-    assert select_hold_entry(125.0, 360.0, "RIGHT") == "PARALLEL"
-    assert select_hold_entry(155.0, 360.0, "LEFT") == "TEARDROP"
-    assert select_hold_entry(235.0, 360.0, "LEFT") == "PARALLEL"
+    assert select_hold_entry(90.0, 360.0, "RIGHT") == "DIRECT"
+    assert select_hold_entry(125.0, 360.0, "RIGHT") == "TEARDROP"
+    assert select_hold_entry(150.0, 360.0, "RIGHT") == "TEARDROP"
+    assert select_hold_entry(205.0, 360.0, "RIGHT") == "PARALLEL"
+    assert select_hold_entry(270.0, 360.0, "RIGHT") == "PARALLEL"
+    # LEFT-turn hold (protected side West): mirrored cleanly
+    assert select_hold_entry(0.0, 360.0, "LEFT") == "DIRECT"
+    assert select_hold_entry(270.0, 360.0, "LEFT") == "DIRECT"
+    assert select_hold_entry(235.0, 360.0, "LEFT") == "TEARDROP"
+    assert select_hold_entry(210.0, 360.0, "LEFT") == "TEARDROP"
+    assert select_hold_entry(155.0, 360.0, "LEFT") == "PARALLEL"
+    assert select_hold_entry(90.0, 360.0, "LEFT") == "PARALLEL"
 
 
 def test_pattern_entry_45_downwind_and_overhead_teardrop_geometry(norcal_env) -> None:

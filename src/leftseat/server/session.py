@@ -609,7 +609,7 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         cruise_alt_msl_ft=9000.0,
         crosswind_kt=4.0,
         gust_kt=1.0,
-        oat_c=14.0,
+        oat_c=10.0,
         spawn_pattern_traffic=False,
         seed=901,
         category="Phase 9 / Nav & IFR",
@@ -1964,6 +1964,7 @@ class SimulationSession:
                 f.waas_lpv_degraded = False
                 f.force_carb_icing_rate = 0.0
                 self.atc.deny_bravo_transition = False
+                self.pilot.radio.state.bravo_denied_icaos.clear()
                 self.sim.engine.carb_ice_fraction = 0.0
                 self.world.weather_cells = [
                     c

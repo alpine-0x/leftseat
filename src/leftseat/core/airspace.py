@@ -17,6 +17,7 @@ import numpy as np
 from leftseat.core.airport import Airport
 from leftseat.core.geo import (
     _wgs84_radii,
+    distance_m,
     latlon_to_enu_m,
     point_to_segment_distance_m,
     wrap_360,
@@ -212,7 +213,9 @@ class AirspaceShelf:
             return False
         if (not self.floor_is_surface) and max_alt < (self.floor_msl_ft - vertical_pad_ft):
             return False
-        n = max(2, int(samples))
+        seg_len_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg)
+        # Ensure sampling step <= ~1.2 km so long segments cannot skip across 2.6 nm Restricted zones
+        n = max(2, int(samples), min(250, int(math.ceil(seg_len_m / 1200.0))))
         for k in range(n + 1):
             f = k / n
             la = lat1_deg + f * (lat2_deg - lat1_deg)
@@ -441,6 +444,19 @@ class AirspaceCatalog:
                     x_int = (ej - ei) * (n_arr - ni) / (nj - ni + 1e-12) + ei
                     inside ^= cond & (e_arr < x_int)
                     j = i
+                if lateral_pad_m > 0.0:
+                    pad2 = lateral_pad_m * lateral_pad_m
+                    for i in range(n_pts):
+                        e1, n1 = poly_en[i]
+                        e2, n2 = poly_en[(i + 1) % n_pts]
+                        de, dn = e2 - e1, n2 - n1
+                        seg_len2 = de * de + dn * dn
+                        if seg_len2 < 1e-9:
+                            d2 = (e_arr - e1) ** 2 + (n_arr - n1) ** 2
+                        else:
+                            t = np.clip(((e_arr - e1) * de + (n_arr - n1) * dn) / seg_len2, 0.0, 1.0)
+                            d2 = (e_arr - (e1 + t * de)) ** 2 + (n_arr - (n1 + t * dn)) ** 2
+                        inside |= d2 <= pad2
                 mask |= inside
                 continue
 

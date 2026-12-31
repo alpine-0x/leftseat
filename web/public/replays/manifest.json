@@ -1,6 +1,6 @@
 {
   "format_version": "1.0",
-  "generated_at_utc": "2026-12-31T05:53:48Z",
+  "generated_at_utc": "2026-12-31T06:17:23Z",
   "replays": [
     {
       "id": "nominal_kpao_khaf_xc",
@@ -281,14 +281,14 @@
       "description": "Vectorized 3D terrain-pass A* discovers the low-energy Echo Summit Sierra saddle purely from real SRTM DEM data, then executes a +500 ft midfield overhead teardrop into KTVL's FAA Right Traffic pattern onto Runway 36 keeping clear of Mt. Tallac.",
       "category": "IFR & Airspace",
       "file": "echo_summit_pass_right_teardrop.flightreplay.json.gz",
-      "size_bytes": 1343626,
-      "duration_s": 1739.98,
-      "frame_count": 3361,
+      "size_bytes": 1296542,
+      "duration_s": 1753.08,
+      "frame_count": 3241,
       "departure_icao": "KPVF",
       "destination_icao": "KTVL",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 99.8
+      "checkride_score": 99.7
     },
     {
       "id": "ktvl_rnav_lpv_to_lnav_downgrade",
@@ -297,7 +297,7 @@
       "description": "Full 120 Hz mountain IMC RNAV (GPS) RWY 18 approach over Lake Tahoe. Mid-approach WAAS vertical degradation forces an automatic LPV-to-LNAV downgrade, honoring published stepdown MDA until zero-cheat visual runway acquisition.",
       "category": "IFR & Airspace",
       "file": "ktvl_rnav_lpv_to_lnav_downgrade.flightreplay.json.gz",
-      "size_bytes": 652557,
+      "size_bytes": 652549,
       "duration_s": 784.55,
       "frame_count": 1574,
       "departure_icao": "KTVL",
@@ -313,14 +313,14 @@
       "description": "Total WAAS GPS failure in Diablo Valley IMC. LeftSeat's zero-cheat estimator fuses raw VHF CCR (117.00) VOR radial + DME slant range, tracks outbound radial through cone of confusion with DME stepdowns, breaks out at MDA, and lands on KCCR RWY 19R.",
       "category": "IFR & Airspace",
       "file": "kccr_gps_denied_vor_dme_19r.flightreplay.json.gz",
-      "size_bytes": 527804,
-      "duration_s": 529.87,
-      "frame_count": 1064,
+      "size_bytes": 527492,
+      "duration_s": 531.1,
+      "frame_count": 1067,
       "departure_icao": "KCCR",
       "destination_icao": "KCCR",
       "outcome": "FLIGHT_COMPLETE",
       "checkride_passed": true,
-      "checkride_score": 98.6
+      "checkride_score": 99.7
     },
     {
       "id": "khaf_rnav_missed_approach_hold",
@@ -329,9 +329,9 @@
       "description": "KHAF RNAV (GPS) RWY 30 flown into 100 ft / 0.25 SM zero-zero coastal fog with 12 kt wind. At Decision Altitude with runway not in sight, LeftSeat executes the published missed approach to MAHAF and flies a wind-corrected FAA AIM 5-3-8 holding circuit cleanly below KSFO Class B.",
       "category": "IFR & Airspace",
       "file": "khaf_rnav_missed_approach_hold.flightreplay.json.gz",
-      "size_bytes": 763350,
-      "duration_s": 754.85,
-      "frame_count": 1512,
+      "size_bytes": 762280,
+      "duration_s": 755.08,
+      "frame_count": 1513,
       "departure_icao": "KHAF",
       "destination_icao": "KHAF",
       "outcome": "MISSED_APPROACH_HOLD_ESTABLISHED",

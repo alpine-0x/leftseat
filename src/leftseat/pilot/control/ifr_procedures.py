@@ -64,6 +64,7 @@ class IfrProcedureStatus:
     holding_fix: str
     holding_entry_type: str
     exit_ready: bool
+    rnav_gps_lost: bool = False
     approach_status: ApproachStatus | None = None
     holding_status: HoldingStatus | None = None
 
@@ -93,6 +94,7 @@ class InstrumentProcedureController:
 
         self.active_mode: str = procedure.approach_type.value
         self.downgraded_to_lnav: bool = False
+        self.rnav_gps_lost_missed: bool = False
         self.missed_approach_triggered: bool = False
         self.missed_hold_complete: bool = False
         self.lpv_gp_captured: bool = False
@@ -203,11 +205,30 @@ class InstrumentProcedureController:
             self.downgraded_to_lnav = True
             self.lpv_gp_captured = False
 
+        # FAA AIM 1-1-17: Complete loss of GPS integrity on an RNAV (GPS) approach requires
+        # immediate Missed Approach rather than descending into terrain on dead reckoning.
+        if (
+            (not is_vor)
+            and (not est.gps_valid)
+            and self._subphase in ("TRANSITION_TO_IAF", "COURSE_REVERSAL_HOLD", "INTERMEDIATE_IF_FAF", "FINAL_APPROACH")
+        ):
+            self.rnav_gps_lost_missed = True
+            self._begin_missed_approach()
+
         # One-time initialization: choose best transition fix or jump straight onto intermediate/final
         # if initialized airborne already aligned inside the approach corridor.
         if not self._initialized:
             self._initialized = True
-            self._selected_iaf = proc.select_best_iaf(ac_lat, ac_lon)
+            if (self.hold_at_iaf_circuits > 0 or atc_hold_active) and proc.iaf_hold is not None:
+                self._selected_iaf = ApproachFix(
+                    name=proc.iaf_hold.fix_name,
+                    lat_deg=proc.iaf_hold.fix_lat_deg,
+                    lon_deg=proc.iaf_hold.fix_lon_deg,
+                    role="IAF",
+                    min_alt_msl_ft=proc.iaf_hold.min_alt_msl_ft,
+                )
+            else:
+                self._selected_iaf = proc.select_best_iaf(ac_lat, ac_lon)
             hdg_diff = abs(heading_diff_deg(proc.final_course_true_deg, est.track_true_deg))
             d_faf_m = distance_m(ac_lat, ac_lon, self._faf_fix.lat_deg, self._faf_fix.lon_deg)
             d_if_m = distance_m(ac_lat, ac_lon, self._if_fix.lat_deg, self._if_fix.lon_deg)
@@ -342,6 +363,7 @@ class InstrumentProcedureController:
                 holding_fix=mahp.fix_name,
                 holding_entry_type="",
                 exit_ready=False,
+                rnav_gps_lost=self.rnav_gps_lost_missed,
             )
 
         if self._subphase == "MISSED_HOLD":
@@ -364,12 +386,22 @@ class InstrumentProcedureController:
                 holding_fix=proc.missed_hold.fix_name,
                 holding_entry_type=h_st.entry_type,
                 exit_ready=False,
+                rnav_gps_lost=self.rnav_gps_lost_missed,
                 holding_status=h_st,
             )
 
         # --- SUBPHASE 3: TRANSITION_TO_IAF -> COURSE_REVERSAL_HOLD ---
         if self._subphase == "TRANSITION_TO_IAF":
-            iaf = self._selected_iaf or self._if_fix
+            if (self.hold_at_iaf_circuits > 0 or atc_hold_active) and proc.iaf_hold is not None:
+                iaf = ApproachFix(
+                    name=proc.iaf_hold.fix_name,
+                    lat_deg=proc.iaf_hold.fix_lat_deg,
+                    lon_deg=proc.iaf_hold.fix_lon_deg,
+                    role="IAF",
+                    min_alt_msl_ft=proc.iaf_hold.min_alt_msl_ft,
+                )
+            else:
+                iaf = self._selected_iaf or self._if_fix
             d_iaf_m = distance_m(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg)
             brg_iaf = bearing_deg(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg)
             self.lateral.track_heading(
@@ -427,7 +459,7 @@ class InstrumentProcedureController:
         if self._subphase == "COURSE_REVERSAL_HOLD":
             assert self._hold_ctrl is not None and proc.iaf_hold is not None
             want_exit = (
-                self._hold_ctrl.circuits_completed >= max(1, self.hold_at_iaf_circuits)
+                (self._hold_ctrl.circuits_completed + 1) >= max(1, self.hold_at_iaf_circuits)
                 and not atc_hold_active
             )
             h_st = self._hold_ctrl.step(est, actuators, dt, exit_requested=want_exit)

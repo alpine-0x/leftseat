@@ -1930,8 +1930,9 @@ class InstrumentApproachAndHoldNode(BTNode):
         self._ctrl: InstrumentProcedureController | None = None
         self._approach_requested = False
         self._missed_reported = False
+        self._gps_lost_logged = False
         self._downgrade_logged = False
-        self._hold_reported_circuits = -1
+        self._hold_reported_circuits = 0
         self._baro_synced = False
 
     def tick(self, bb: PilotBlackboard) -> Status:
@@ -2009,17 +2010,24 @@ class InstrumentApproachAndHoldNode(BTNode):
             self._downgrade_logged = True
             bb.log_event("LPV_DOWNGRADED_TO_LNAV")
 
+        if st.rnav_gps_lost and not self._gps_lost_logged:
+            self._gps_lost_logged = True
+            bb.log_event("RNAV_GPS_LOST_MISSED_APPROACH")
+
         if st.subphase == "COURSE_REVERSAL_HOLD" and st.holding_status is not None:
             bb.phase = "HoldingPattern"
             bb.active_checklist = "HoldingPattern"
+            # Report established on the inbound leg of each circuit (AIM 5-3-3) so ATC
+            # can clear the approach prior to fix passage for a clean single-circuit release.
+            in_circuit_idx = st.holding_status.circuits_completed + 1
             if (
-                st.holding_status.established
-                and st.holding_status.circuits_completed > self._hold_reported_circuits
+                st.holding_status.subphase == "INBOUND"
+                and in_circuit_idx > self._hold_reported_circuits
                 and self.use_atc
                 and self.radio is not None
                 and self.airport.frequencies.approach_mhz is not None
             ):
-                self._hold_reported_circuits = st.holding_status.circuits_completed
+                self._hold_reported_circuits = in_circuit_idx
                 self.radio.transmit(
                     bb.actuators,
                     now_t,
@@ -2090,8 +2098,9 @@ class InstrumentApproachAndHoldNode(BTNode):
         self._ctrl = None
         self._approach_requested = False
         self._missed_reported = False
+        self._gps_lost_logged = False
         self._downgrade_logged = False
-        self._hold_reported_circuits = -1
+        self._hold_reported_circuits = 0
         self._baro_synced = False
 
 

@@ -247,6 +247,7 @@ export interface ActiveFaultsSnapshot {
   crosswind_gale?: boolean;
   gps_failed?: boolean;
   waas_lpv_degraded?: boolean;
+  deny_bravo_active?: boolean;
   bravo_denied?: boolean;
 }
 

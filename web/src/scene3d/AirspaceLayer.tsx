@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { Line } from "@react-three/drei";
 import * as THREE from "three";
 import type { AirspaceShelfData } from "../types/telemetry";
@@ -98,6 +98,15 @@ export function AirspaceLayer({ shelves, origin, visible }: AirspaceLayerProps) 
       };
     });
   }, [shelves, origin, visible]);
+
+  useEffect(() => {
+    return () => {
+      for (const s of prepared) {
+        s.outerWallGeo.dispose();
+        s.innerWallGeo?.dispose();
+      }
+    };
+  }, [prepared]);
 
   if (!visible || prepared.length === 0) return null;
 

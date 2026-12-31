@@ -246,7 +246,13 @@ def _extract_highlights(
         if any(e.startswith("MISSED_APPROACH_") and not e.startswith("MISSED_APPROACH_HOLD_") for e in evs):
             _add_once("missed_approach", t, "Missed Approach Executed", "warning")
 
-        if any(e.startswith("MISSED_APPROACH_HOLD_ESTABLISHED_") for e in evs) or fr.pilot.missed_approach_hold_active:
+        if (
+            any(e.startswith("MISSED_APPROACH_HOLD_ESTABLISHED_") for e in evs)
+            or (
+                fr.pilot.missed_approach_hold_active
+                and (fr.pilot.holding_entry_type or "").upper() in ("DIRECT", "TEARDROP", "PARALLEL")
+            )
+        ):
             _add_once("missed_hold_est", t, "Published Hold Established", "milestone")
 
         if any(e.startswith("MISSED_HOLD_CIRCUIT_COMPLETE_") for e in evs):

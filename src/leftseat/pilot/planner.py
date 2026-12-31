@@ -778,12 +778,20 @@ def build_flight_plan(
             + [(w.lat_deg, w.lon_deg) for w in astar_wps]
             + [(lead_lat, lead_lon)]
         )
+        is_mtn_pass = any(w.name.startswith("PASS_") for w in astar_wps)
+        pass_corridor = 0.004 if is_mtn_pass else 0.012
         route_max_terr = max(departure.elevation_ft, dest.elevation_ft)
         for p1, p2 in zip(leg_pts[:-1], leg_pts[1:]):
             route_max_terr = max(
                 route_max_terr,
                 terrain.max_elevation_along_segment_ft(
-                    p1[0], p1[1], p2[0], p2[1], samples=28, obstacle_catalog=obs_cat
+                    p1[0],
+                    p1[1],
+                    p2[0],
+                    p2[1],
+                    samples=28,
+                    corridor_half_width_deg=pass_corridor,
+                    obstacle_catalog=obs_cat,
                 ),
             )
         max_terr = route_max_terr

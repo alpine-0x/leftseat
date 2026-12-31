@@ -755,9 +755,12 @@ class StateEstimator:
                             st.groundspeed_kt = st.groundspeed_mps * MPS_TO_KT
                             st.track_true_deg = wrap_360(math.degrees(math.atan2(st.vel_east_mps, st.vel_north_mps)))
                     else:
-                        gain_v = 0.025
-                        st.east_m += gain_v * (vor_e - st.east_m)
-                        st.north_m += gain_v * (vor_n - st.north_m)
+                        # Smooth complementary VOR/DME fusion (~1.8 s tau) to bound DR drift without
+                        # passing 60 Hz radial jitter into flare; freeze below 60 ft AGL during flare.
+                        if (not sensors.weight_on_wheels) and st.wheel_agl_ft >= 60.0:
+                            gain_v = dt / (1.8 + dt)
+                            st.east_m += gain_v * (vor_e - st.east_m)
+                            st.north_m += gain_v * (vor_n - st.north_m)
                     st.lat_deg, st.lon_deg = self.airport.enu_to_latlon(st.east_m, st.north_m)
                     vor_fused = True
 

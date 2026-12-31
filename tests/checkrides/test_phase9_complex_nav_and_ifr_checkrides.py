@@ -439,3 +439,162 @@ def test_phase9_khaf_rnav_missed_approach_to_published_hold_in_wind() -> None:
     assert report.metrics.airspace_bust_count == 0
     assert report.passed, report.summary()
     assert len(report.violations) == 0
+
+
+def test_phase9_atc_directed_iaf_course_reversal_hold_and_approach_release() -> None:
+    """ATC-directed IAF holding pattern (`hold_next_arrival_circuits=1`) executes exactly 1 circuit,
+    reports established on inbound, receives `CLEARED_APPROACH`, and lands cleanly on KTVL RWY 18.
+    """
+    world_ref = WorldModel.norcal("KTVL")
+    ktvl_ref = world_ref.airports["KTVL"]
+    proc = world_ref.procedures.get("KTVL_RNAV_18")
+    assert proc is not None
+
+    imc_cell = WeatherCell(
+        name="TahoeHoldImc",
+        center_lat_deg=ktvl_ref.ref_lat_deg,
+        center_lon_deg=ktvl_ref.ref_lon_deg,
+        radius_nm=20.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.0,
+        cloud_base_msl_ft=ktvl_ref.elevation_ft + 850.0,
+        cloud_top_msl_ft=11500.0,
+        visibility_sm=2.0,
+    )
+    world = WorldModel.norcal("KTVL", wind=WindModel.calm(), weather_cells=[imc_cell], oat_c=8.0, seed=910)
+    ktvl = world.airports["KTVL"]
+    iaf_c = proc.iaf_fixes[1]
+    lat0, lon0 = destination_point(iaf_c.lat_deg, iaf_c.lon_deg, (proc.final_course_true_deg + 180.0) % 360.0, 2500.0)
+
+    atc = AtcEngine(
+        world=world,
+        traffic=TrafficManager(),
+        player_callsign="N172LS",
+        hold_next_arrival_circuits=1,
+    )
+    sim = C172PSimulation(world=world, seed=910, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, iaf_c.min_alt_msl_ft, 88.0, proc.final_course_true_deg, throttle=0.72)
+
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="18",
+        destination_airport=ktvl,
+        destination_runway_id="18",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        approach_procedure_id="KTVL_RNAV_18",
+        hold_at_iaf_circuits=1,
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1400.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="18",
+        require_gate_to_gate=False,
+        require_high_da_leaning=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    sim.run_headless(pilot.step, max_sim_seconds=1350.0, examiner=examiner, phase_fn=lambda: pilot.bb.phase)
+    report = examiner.finalize()
+
+    intents = [r.intent.value for r in pilot.radio.log]
+    assert "HOLD_AT_FIX" in intents, f"ATC never issued HOLD_AT_FIX: {intents}"
+    assert "REPORT_ESTABLISHED_HOLD" in intents, f"Pilot never reported established in hold: {intents}"
+    assert "CLEARED_APPROACH" in intents, f"ATC never cleared approach after hold: {intents}"
+    assert pilot.last_status == Status.SUCCESS, f"IAF+ATC hold failed: phase={pilot.bb.phase}, events={pilot.bb.events[-12:]}"
+    assert report.metrics.landed_on_runway
+    assert report.metrics.touchdowns[0].runway_end_id == "18"
+    assert report.passed, report.summary()
+    assert len(report.violations) == 0
+
+
+def test_phase9_rnav_gps_failure_mid_approach_executes_safe_missed_approach() -> None:
+    """Injecting total GPS failure (`gps_failed=True`) mid-approach on RNAV-only KTVL_RNAV_18
+    must immediately abort to a terrain-safe Missed Approach Hold over Lake Tahoe (0 CFIT, 0 violations).
+    """
+    world_ref = WorldModel.norcal("KTVL")
+    ktvl_ref = world_ref.airports["KTVL"]
+    proc = world_ref.procedures.get("KTVL_RNAV_18")
+    assert proc is not None
+
+    imc_cell = WeatherCell(
+        name="TahoeGpsOutImc",
+        center_lat_deg=ktvl_ref.ref_lat_deg,
+        center_lon_deg=ktvl_ref.ref_lon_deg,
+        radius_nm=20.0,
+        oat_sl_c=12.0,
+        dewpoint_sl_c=11.0,
+        cloud_base_msl_ft=ktvl_ref.elevation_ft + 850.0,
+        cloud_top_msl_ft=11500.0,
+        visibility_sm=2.0,
+    )
+    world = WorldModel.norcal("KTVL", wind=WindModel.calm(), weather_cells=[imc_cell], oat_c=8.0, seed=911)
+    ktvl = world.airports["KTVL"]
+    iaf0 = proc.iaf_fixes[0]
+    faf = proc.fix_by_role("FAF")
+    assert faf is not None
+    lat0, lon0 = destination_point(iaf0.lat_deg, iaf0.lon_deg, (proc.final_course_true_deg + 180.0) % 360.0, 2200.0)
+
+    atc = AtcEngine(world=world, traffic=TrafficManager(), player_callsign="N172LS")
+    sim = C172PSimulation(world=world, seed=911, noise_scale=1.0, atc=atc)
+    sim.reset_airborne(lat0, lon0, iaf0.min_alt_msl_ft, 88.0, proc.final_course_true_deg, throttle=0.72)
+
+    pilot = GateToGatePilot(
+        airport=ktvl,
+        runway_end_id="18",
+        destination_airport=ktvl,
+        destination_runway_id="18",
+        destination_parking_id="PARK_1",
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airports_catalog=world.airports,
+        airspace=world.airspace,
+        procedures=world.procedures,
+        approach_procedure_id="KTVL_RNAV_18",
+        use_atc=True,
+        start_airborne=True,
+        mission_timeout_s=1200.0,
+    )
+    examiner = CheckrideExaminer(
+        airport=ktvl,
+        target_runway_id="18",
+        require_gate_to_gate=False,
+        require_high_da_leaning=False,
+        alternate_airports=world.airports,
+        terrain=world.terrain,
+        obstacles=world.obstacles,
+        airspace=world.airspace,
+        atc=atc,
+        enforce_airspace=True,
+    )
+
+    gps_killed = False
+
+    def _step_kill_gps(sensors, dt):
+        nonlocal gps_killed
+        if (not gps_killed) and pilot.bb.active_waypoint == faf.name:
+            gps_killed = True
+            sim.faults = FaultConfig(gps_failed=True)
+        return pilot.step(sensors, dt)
+
+    sim.run_headless(_step_kill_gps, max_sim_seconds=1100.0, examiner=examiner, phase_fn=lambda: pilot.bb.phase)
+    report = examiner.finalize()
+
+    assert gps_killed
+    assert pilot.last_status == Status.SUCCESS, f"RNAV GPS-lost missed approach failed: phase={pilot.bb.phase}"
+    assert pilot.bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED"
+    assert "RNAV_GPS_LOST_MISSED_APPROACH" in pilot.bb.events
+    assert not report.metrics.landed_on_runway
+    assert report.passed, report.summary()
+    assert len(report.violations) == 0

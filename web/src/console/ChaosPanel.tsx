@@ -104,7 +104,7 @@ const CHAOS_BUTTONS: {
     type: "deny_bravo",
     label: "Deny Class B",
     hint: "Forces NorCal Approach to deny KSFO Class B transition; triggers live 3D A* shelf reroute",
-    isActive: (f) => f.bravo_denied ?? false,
+    isActive: (f) => (f.deny_bravo_active ?? f.bravo_denied ?? false),
   },
 ];
 
