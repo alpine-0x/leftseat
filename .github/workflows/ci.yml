@@ -31,23 +31,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CMake, Ninja, CBMC, Z3, zlib, and Python3
+      - name: Remove preinstalled libz3-dev and install build tools
         run: |
+          sudo apt-get remove -y libz3-dev || true
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build cbmc z3 libz3-dev zlib1g-dev python3
+          sudo apt-get install -y cmake ninja-build zlib1g-dev python3 curl unzip
+
+      - name: Install CBMC 6.6.0
+        run: |
+          curl -fsSL -o /tmp/cbmc-6.6.0.deb \
+            https://github.com/diffblue/cbmc/releases/download/cbmc-6.6.0/ubuntu-24.04-cbmc-6.6.0-Linux.deb
+          sudo apt-get install -y /tmp/cbmc-6.6.0.deb
+          rm -f /tmp/cbmc-6.6.0.deb
+          cbmc --version
+          cbmc --version | grep -q "6\.6\.0"
+
+      - name: Install Z3 4.13.3
+        run: |
+          curl -fsSL -o /tmp/z3-4.13.3.zip \
+            https://github.com/Z3Prover/z3/releases/download/z3-4.13.3/z3-4.13.3-x64-glibc-2.35.zip
+          unzip -q /tmp/z3-4.13.3.zip -d /tmp/z3-4.13.3
+          sudo mkdir -p /usr/local/include /usr/local/bin /usr/local/lib
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/include/. /usr/local/include/
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/bin/z3 /usr/local/bin/z3
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/bin/libz3.so /usr/local/lib/libz3.so
+          sudo chmod 755 /usr/local/bin/z3 /usr/local/lib/libz3.so
+          sudo ldconfig
+          rm -rf /tmp/z3-4.13.3*
+          z3 --version
+          z3 --version | grep -q "4\.13\.3"
 
       - name: Configure and build Release formal suite
         run: |
           PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
-          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DZ3_INCLUDE_DIR=/usr/local/include \
+            -DZ3_LIBRARY=/usr/local/lib/libz3.so
           cmake --build "$PROJECT_CACHE_DIR/build-release" --parallel
+          grep -Eq "^Z3_LIBRARY:[^=]*=/usr/local/lib/libz3\.so$" "$PROJECT_CACHE_DIR/build-release/CMakeCache.txt"
+          ldd "$PROJECT_CACHE_DIR/build-release/formal/verify_z3_theorems" | grep -F "/usr/local/lib/libz3.so"
 
       - name: Run traceability, Z3 theorems, CBMC proofs, and vacuity checks
         run: |
           PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
           ctest --test-dir "$PROJECT_CACHE_DIR/build-release" \
             -R "verify_requirements_traceability|verify_z3_theorems|proof_|vacuity_" \
-            --output-on-failure
+            --output-on-failure \
+            --parallel "$(nproc)"
 
   release-and-sanitizers:
     name: Release Unit/Fuzz/Checkrides & ASan/UBSan/FloatDivByZero
@@ -56,15 +86,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CMake, Ninja, Z3, zlib, and Python3
+      - name: Remove preinstalled libz3-dev and install build tools
         run: |
+          sudo apt-get remove -y libz3-dev || true
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build z3 libz3-dev zlib1g-dev python3
+          sudo apt-get install -y cmake ninja-build zlib1g-dev python3 curl unzip
+
+      - name: Install Z3 4.13.3
+        run: |
+          curl -fsSL -o /tmp/z3-4.13.3.zip \
+            https://github.com/Z3Prover/z3/releases/download/z3-4.13.3/z3-4.13.3-x64-glibc-2.35.zip
+          unzip -q /tmp/z3-4.13.3.zip -d /tmp/z3-4.13.3
+          sudo mkdir -p /usr/local/include /usr/local/bin /usr/local/lib
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/include/. /usr/local/include/
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/bin/z3 /usr/local/bin/z3
+          sudo cp -a /tmp/z3-4.13.3/z3-4.13.3-x64-glibc-2.35/bin/libz3.so /usr/local/lib/libz3.so
+          sudo chmod 755 /usr/local/bin/z3 /usr/local/lib/libz3.so
+          sudo ldconfig
+          rm -rf /tmp/z3-4.13.3*
+          z3 --version
+          z3 --version | grep -q "4\.13\.3"
 
       - name: Configure, build, and run Release CTest suite
         run: |
           PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
-          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DZ3_INCLUDE_DIR=/usr/local/include \
+            -DZ3_LIBRARY=/usr/local/lib/libz3.so
           cmake --build "$PROJECT_CACHE_DIR/build-release" --parallel
           ctest --test-dir "$PROJECT_CACHE_DIR/build-release" --output-on-failure --parallel
 
@@ -72,6 +120,8 @@ jobs:
         run: |
           PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
           cmake -S . -B "$PROJECT_CACHE_DIR/build-asan" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DZ3_INCLUDE_DIR=/usr/local/include \
+            -DZ3_LIBRARY=/usr/local/lib/libz3.so \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined,float-divide-by-zero -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,float-divide-by-zero -fno-omit-frame-pointer"
           cmake --build "$PROJECT_CACHE_DIR/build-asan" --parallel
