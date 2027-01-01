@@ -92,9 +92,9 @@ void StanleyTaxiController::reset() noexcept {
 }
 
 double StanleyTaxiController::slew(double prev, double target, double max_rate, double dt) noexcept {
-    const double step = max_rate * dt;
-    if (target > prev + step) return prev + step;
-    if (target < prev - step) return prev - step;
+    const double max_delta = max_rate * dt;
+    if (target > prev + max_delta) return prev + max_delta;
+    if (target < prev - max_delta) return prev - max_delta;
     return target;
 }
 

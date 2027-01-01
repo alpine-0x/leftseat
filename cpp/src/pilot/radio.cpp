@@ -59,7 +59,7 @@ std::string format_default_phraseology(const chart::RadioMessage& msg) {
         std::string alt_txt;
         if (msg.altitude_ft.has_value() && *msg.altitude_ft != 0.0) {
             char buf[32];
-            std::snprintf(buf, sizeof(buf), " at %.0f", *msg.altitude_ft);
+            (void)std::snprintf(buf, sizeof(buf), " at %.0f", *msg.altitude_ft);
             alt_txt = buf;
         }
         return "NorCal Approach, " + msg.sender + ", Cessna 172" + alt_txt +
@@ -69,7 +69,7 @@ std::string format_default_phraseology(const chart::RadioMessage& msg) {
         std::string alt_txt;
         if (msg.altitude_ft.has_value() && *msg.altitude_ft != 0.0) {
             char buf[32];
-            std::snprintf(buf, sizeof(buf), " level %.0f", *msg.altitude_ft);
+            (void)std::snprintf(buf, sizeof(buf), " level %.0f", *msg.altitude_ft);
             alt_txt = buf;
         }
         return title_str(msg.recipient) + ", " + msg.sender + alt_txt + ".";
@@ -220,11 +220,10 @@ std::optional<chart::RadioMessage> RadioClient::transmit(
     msg.intent = intent;
     msg.airport_icao = airport.icao;
     msg.runway_id = runway_id;
-    msg.phraseology = phraseology;
     msg.msg_id = msg_seq_;
     msg.fix_name = fix_name;
     msg.procedure_id = procedure_id;
-    msg.phraseology = format_default_phraseology(msg);
+    msg.phraseology = phraseology.empty() ? format_default_phraseology(msg) : phraseology;
 
     actuators.radio_tx = msg;
     log_.push_back(chart::RadioLogEntry{
@@ -248,7 +247,7 @@ std::optional<chart::RadioMessage> RadioClient::transmit_on_freq(
     bool enqueue_if_busy) {
     const double freq = round_3(freq_mhz);
     char freq_buf[24];
-    std::snprintf(freq_buf, sizeof(freq_buf), "%.3f", freq);
+    (void)std::snprintf(freq_buf, sizeof(freq_buf), "%.3f", freq);
     const std::string key_a = freq_buf;
     const std::string key_b = chart::radio_intent_to_string(intent);
     const std::string& key_c = !airport_icao.empty() ? airport_icao : (!sector_id.empty() ? sector_id : recipient);
@@ -272,11 +271,10 @@ std::optional<chart::RadioMessage> RadioClient::transmit_on_freq(
     msg.airport_icao = airport_icao;
     msg.runway_id = runway_id;
     msg.altitude_ft = altitude_ft;
-    msg.phraseology = phraseology;
     msg.msg_id = msg_seq_;
     msg.sector_id = sector_id;
     msg.squawk_code = squawk_code;
-    msg.phraseology = format_default_phraseology(msg);
+    msg.phraseology = phraseology.empty() ? format_default_phraseology(msg) : phraseology;
 
     if (enqueue_if_busy) {
         pending_tx_queue_.emplace_back(freq, msg);
@@ -344,7 +342,7 @@ std::vector<chart::RadioMessage> RadioClient::update(const AvionicsSensorInput& 
 
         state_.last_rx_intent = msg.intent;
         if (msg.altimeter_inhg.has_value()) {
-            state_.last_altimeter_inhg = *msg.altimeter_inhg;
+            state_.last_altimeter_inhg = msg.altimeter_inhg;
         }
 
         const std::string icao = upper_str(msg.airport_icao);
@@ -443,7 +441,7 @@ std::vector<chart::RadioMessage> RadioClient::update(const AvionicsSensorInput& 
             break;
         case chart::RadioIntent::CONTACT_FREQUENCY:
             if (msg.handoff_freq_mhz.has_value()) {
-                state_.pending_handoff_freq_mhz = *msg.handoff_freq_mhz;
+                state_.pending_handoff_freq_mhz = msg.handoff_freq_mhz;
                 state_.pending_handoff_facility =
                     !msg.handoff_facility.empty() ? msg.handoff_facility : msg.sender;
                 state_.pending_handoff_sector_id = msg.sector_id;
@@ -459,7 +457,7 @@ std::vector<chart::RadioMessage> RadioClient::update(const AvionicsSensorInput& 
             state_.vector_cleared_approach = false;
             state_.assigned_squawk = msg.squawk_code.value_or(1200u);
             if (msg.handoff_freq_mhz.has_value()) {
-                state_.pending_handoff_freq_mhz = *msg.handoff_freq_mhz;
+                state_.pending_handoff_freq_mhz = msg.handoff_freq_mhz;
                 state_.pending_handoff_facility =
                     !msg.handoff_facility.empty() ? msg.handoff_facility : "CTAF";
                 state_.pending_handoff_sector_id.clear();
@@ -469,10 +467,10 @@ std::vector<chart::RadioMessage> RadioClient::update(const AvionicsSensorInput& 
         case chart::RadioIntent::RADAR_VECTOR:
             state_.radar_vector_active = true;
             if (msg.heading_deg.has_value()) {
-                state_.vector_heading_mag_deg = *msg.heading_deg;
+                state_.vector_heading_mag_deg = msg.heading_deg;
             }
             if (msg.altitude_ft.has_value()) {
-                state_.vector_alt_msl_ft = *msg.altitude_ft;
+                state_.vector_alt_msl_ft = msg.altitude_ft;
             }
             if (!msg.sector_id.empty()) {
                 state_.active_sector_id = msg.sector_id;

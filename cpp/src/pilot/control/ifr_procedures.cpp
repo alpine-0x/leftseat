@@ -382,10 +382,11 @@ IfrProcedureStatus InstrumentProcedureController::step(
             subphase_ = "INTERMEDIATE_IF_FAF";
             hold_ctrl_.reset();
         }
+        const std::string hold_fix_name = proc.iaf_hold.has_value() ? proc.iaf_hold->fix_name : proc.missed_hold.fix_name;
         return IfrProcedureStatus{
             subphase_,
             active_mode,
-            proc.iaf_hold->fix_name,
+            hold_fix_name,
             is_vor ? "VOR" : "GPS",
             cdi_dots,
             0.0,
@@ -394,7 +395,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             false,
             false,
             true,
-            proc.iaf_hold->fix_name,
+            hold_fix_name,
             h_st.entry_type,
             false,
             false,

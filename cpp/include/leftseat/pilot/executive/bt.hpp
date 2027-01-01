@@ -20,7 +20,7 @@ enum class Status {
 
 class BTNode {
 public:
-    explicit BTNode(std::string name);
+    explicit BTNode(std::string node_name);
     virtual ~BTNode() = default;
 
     BTNode(const BTNode&) = delete;

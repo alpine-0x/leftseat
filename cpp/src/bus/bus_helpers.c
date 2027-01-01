@@ -68,10 +68,6 @@ void cockpit_actuator_bus_cold_and_dark(CockpitActuatorBus_t *bus) {
 
 void cockpit_actuator_bus_clamp(CockpitActuatorBus_t *bus) {
     uint16_t sq;
-    uint16_t d0;
-    uint16_t d1;
-    uint16_t d2;
-    uint16_t d3;
     uint8_t f;
 
     if (bus == NULL) {
@@ -113,14 +109,13 @@ void cockpit_actuator_bus_clamp(CockpitActuatorBus_t *bus) {
     if (sq > 7777u) {
         sq = 1200u;
     } else {
-        d0 = (uint16_t)(sq % 10u);
-        d1 = (uint16_t)((sq / 10u) % 10u);
-        d2 = (uint16_t)((sq / 100u) % 10u);
-        d3 = (uint16_t)((sq / 1000u) % 10u);
+        uint16_t d0 = (uint16_t)(sq % 10u);
+        uint16_t d1 = (uint16_t)((sq / 10u) % 10u);
+        uint16_t d2 = (uint16_t)((sq / 100u) % 10u);
+        uint16_t d3 = (uint16_t)((sq / 1000u) % 10u);
         if (d0 > 7u) { d0 = 7u; }
         if (d1 > 7u) { d1 = 7u; }
         if (d2 > 7u) { d2 = 7u; }
-        if (d3 > 7u) { d3 = 7u; }
         sq = (uint16_t)(d3 * 1000u + d2 * 100u + d1 * 10u + d0);
     }
     bus->squawk_code = sq;
@@ -167,9 +162,11 @@ void fcc_fault_injection_bus_init(FccFaultInjectionBus_t *bus) {
         return;
     }
     memset(bus, 0, sizeof(*bus));
-    for (i = 0u; i < (size_t)MAX_ADAHRS_CHANNELS; ++i) {
+    for (i = 0u; i < (size_t)FCC_FAULT_MAX_LANES; ++i) {
         bus->lane_fault_mode[i] = (uint8_t)FCC_FAULT_NONE;
         bus->lane_fault_param[i] = 0.0f;
+    }
+    for (i = 0u; i < (size_t)MAX_ADAHRS_CHANNELS; ++i) {
         bus->adahrs_ssm_override[i] = 0xFFu;
         bus->adahrs_inject_nan[i] = 0u;
     }

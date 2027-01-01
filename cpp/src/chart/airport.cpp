@@ -379,12 +379,12 @@ std::vector<std::string> Airport::extract_taxiway_sequence(
         if (edge == nullptr || edge->is_runway) {
             continue;
         }
-        const std::string name = trim_upper(edge->name);
-        if (name.empty() || name == "RAMP" || name.rfind("RWY", 0) == 0) {
+        const std::string edge_name = trim_upper(edge->name);
+        if (edge_name.empty() || edge_name == "RAMP" || edge_name.rfind("RWY", 0) == 0) {
             continue;
         }
-        if (seq.empty() || seq.back() != name) {
-            seq.push_back(name);
+        if (seq.empty() || seq.back() != edge_name) {
+            seq.push_back(edge_name);
         }
     }
     return seq;

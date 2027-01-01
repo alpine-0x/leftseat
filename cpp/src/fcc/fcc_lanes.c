@@ -1,4 +1,5 @@
 #include "leftseat/fcc/fcc_lanes.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -70,7 +71,7 @@ static float lanes_heading_diff_deg(float target_deg, float current_deg) {
 
 static float lanes_stall_speed_kias(float flaps_deg) {
     float f = lanes_clampf(flaps_deg, 0.0f, 30.0f);
-    return 47.0f - 7.0f * (f / 30.0f);
+    return FCC_C172_VS_CLEAN_KIAS - FCC_C172_VS_FLAP_DELTA_KIAS * (f / 30.0f);
 }
 
 static float lanes_trim_alpha_deg(float ias_kt, float flaps_deg) {
@@ -106,9 +107,9 @@ static float lanes_effective_target_ias_kt(
     float *v_min_kt_out
 ) {
     float flaps_deg = lanes_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
-    float w_scale = lanes_finite_clamped(sensors->weight_scale_factor, 1.0f, 1.25f, 1.0f);
+    float w_scale = lanes_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
     float ice_margin = ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) ? 8.0f : 0.0f;
-    float v_min_kt = 1.25f * lanes_stall_speed_kias(flaps_deg) * w_scale + ice_margin;
+    float v_min_kt = FCC_NORMAL_VS_SCALE * lanes_stall_speed_kias(flaps_deg) * w_scale + ice_margin;
     float target_ias = lanes_finite_clamped(guidance->target_ias_kt, 30.0f, 180.0f, 75.0f);
     float v_cmd_kt = (target_ias > v_min_kt) ? target_ias : v_min_kt;
 
@@ -120,9 +121,7 @@ static float lanes_effective_target_ias_kt(
         if (v_cmd_kt > 145.0f) { v_cmd_kt = 145.0f; }
     }
 
-    if (v_min_kt_out != NULL) {
-        *v_min_kt_out = v_min_kt;
-    }
+    *v_min_kt_out = v_min_kt;
     return v_cmd_kt;
 }
 
@@ -132,9 +131,6 @@ static float lanes_compute_vs_cmd_fpm(
 ) {
     float min_vs = lanes_finite_clamped(guidance->min_vs_fpm, -3000.0f, 0.0f, -750.0f);
     float max_vs = lanes_finite_clamped(guidance->max_vs_fpm, 0.0f, 3000.0f, 750.0f);
-    if (max_vs < min_vs) {
-        max_vs = min_vs;
-    }
 
     if (guidance->has_target_vs != 0u ||
         guidance->vert_mode == (uint8_t)GFC_VERT_VS ||
@@ -155,38 +151,31 @@ static float lanes_compute_vs_cmd_fpm(
 
 static float lanes_compute_bank_cmd_deg(
     const AdahrsVoterOutput_t *sensors,
-    const FccGuidanceCmd_t *guidance,
-    uint8_t use_l1_nonlinear
+    const FccGuidanceCmd_t *guidance
 ) {
     float max_bank = lanes_finite_clamped(guidance->max_bank_deg, 5.0f, 45.0f, 25.0f);
-    float pp = (guidance->partial_panel != 0u || sensors->partial_panel != 0u) ? 1u : 0u;
-    if (pp != 0u && max_bank > 15.0f) {
-        max_bank = 15.0f;
+    uint8_t pp = (guidance->partial_panel != 0u || sensors->partial_panel != 0u) ? 1u : 0u;
+    if (pp != 0u && max_bank > FCC_PP_MAX_BANK_DEG) {
+        max_bank = FCC_PP_MAX_BANK_DEG;
     }
 
     if (guidance->has_track_line != 0u) {
         float eta_deg = lanes_finite_clamped(guidance->track_line_eta_deg, -180.0f, 180.0f, 0.0f);
-        if (use_l1_nonlinear != 0u) {
-            float vg_kt = ((sensors->discrete_flags & ADAHRS_DISC_GPS_VALID) != 0u && sensors->gps_gs_kt > 15.0f)
-                              ? sensors->gps_gs_kt
-                              : sensors->tas_kt;
-            float vg = lanes_clampf(vg_kt * FCC_KT_TO_MPS, 18.0f, 120.0f);
-            float l1_dist = (1.0f / FCC_PI) * 0.88f * 19.0f * vg;
-            float eta_rad;
-            float a_lat;
-            float bank;
-            if (l1_dist < 130.0f) {
-                l1_dist = 130.0f;
-            }
-            eta_rad = lanes_clampf(eta_deg * FCC_DEG_TO_RAD, -FCC_PI * 0.45f, FCC_PI * 0.45f);
-            a_lat = 2.0f * (vg * vg / l1_dist) * sinf(eta_rad);
-            bank = atan2f(a_lat, FCC_G_MPS2) * FCC_RAD_TO_DEG;
-            return lanes_clampf(bank, -max_bank, max_bank);
-        } else {
-            float cross_m = lanes_finite_clamped(guidance->track_line_cross_m, -5000.0f, 5000.0f, 0.0f);
-            float bank = 1.25f * eta_deg - 0.03f * cross_m;
-            return lanes_clampf(bank, -max_bank, max_bank);
+        float vg_kt = ((sensors->discrete_flags & ADAHRS_DISC_GPS_VALID) != 0u && sensors->gps_gs_kt > 15.0f)
+                          ? sensors->gps_gs_kt
+                          : sensors->tas_kt;
+        float vg = lanes_clampf(vg_kt * FCC_KT_TO_MPS, 18.0f, 120.0f);
+        float l1_dist = (1.0f / FCC_PI) * 0.88f * 19.0f * vg;
+        float eta_rad;
+        float a_lat;
+        float bank;
+        if (l1_dist < 130.0f) {
+            l1_dist = 130.0f;
         }
+        eta_rad = lanes_clampf(eta_deg * FCC_DEG_TO_RAD, -FCC_PI * 0.45f, FCC_PI * 0.45f);
+        a_lat = 2.0f * (vg * vg / l1_dist) * sinf(eta_rad);
+        bank = atan2f(a_lat, FCC_G_MPS2) * FCC_RAD_TO_DEG;
+        return lanes_clampf(bank, -max_bank, max_bank);
     }
 
     if (guidance->lat_mode == (uint8_t)GFC_LAT_ROL) {
@@ -270,10 +259,12 @@ void fcc_compute_flight_director(
             float min_p = lanes_finite_clamped(guidance->min_pitch_deg, -20.0f, 10.0f, -8.0f);
             float max_p = lanes_finite_clamped(guidance->max_pitch_deg, 0.0f, 25.0f, 12.5f);
             float v_min_kt = 55.0f;
-            float v_cmd_kt = lanes_effective_target_ias_kt(sensors, guidance, &v_min_kt);
+            float v_cmd_kt;
+            if (max_p < min_p) { max_p = min_p; }
+            v_cmd_kt = lanes_effective_target_ias_kt(sensors, guidance, &v_min_kt);
 
             fd_active = 1u;
-            fd_roll = lanes_compute_bank_cmd_deg(sensors, guidance, 1u);
+            fd_roll = lanes_compute_bank_cmd_deg(sensors, guidance);
 
             if (guidance->vert_mode == (uint8_t)GFC_VERT_PIT) {
                 fd_pitch = lanes_clampf(lanes_finite_clamped(guidance->target_pitch_deg, -20.0f, 25.0f, 2.0f), min_p, max_p);
@@ -282,12 +273,12 @@ void fcc_compute_flight_director(
             } else {
                 float vs_cmd_fpm = lanes_compute_vs_cmd_fpm(sensors, guidance);
                 float ias_mps = lanes_clampf(sensors->ias_kt * FCC_KT_TO_MPS, 18.0f, 120.0f);
-                float gamma_deg = (vs_cmd_fpm / 60.0f * FCC_M_PER_FT / ias_mps) * FCC_RAD_TO_DEG;
                 float trim_alpha = lanes_trim_alpha_deg(sensors->ias_kt, sensors->flaps_pos_deg);
                 float speed_corr = 0.25f * (sensors->ias_kt - v_cmd_kt);
                 if (guidance->engine_out != 0u || guidance->speed_priority != 0u || sensors->ias_kt < v_min_kt + 1.5f) {
                     fd_pitch = lanes_clampf(sensors->pitch_deg + speed_corr, min_p, max_p);
                 } else {
+                    float gamma_deg = (vs_cmd_fpm / 60.0f * FCC_M_PER_FT / ias_mps) * FCC_RAD_TO_DEG;
                     fd_pitch = lanes_clampf(gamma_deg + trim_alpha + 0.12f * speed_corr, min_p, max_p);
                 }
             }
@@ -485,7 +476,7 @@ static void step_lane_a(
 
     /* Lateral L1 + inner roll & coordinated yaw */
     max_bank_deg = lanes_finite_clamped(guidance->max_bank_deg, 5.0f, 45.0f, 25.0f);
-    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance, 1u);
+    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance);
 
     if (pp != 0u && wow == 0u) {
         float eff_max = (max_bank_deg < 15.0f) ? max_bank_deg : 15.0f;
@@ -706,7 +697,7 @@ static void step_lane_b(
 
     /* Lateral state-feedback roll PD + coordinated rudder */
     max_bank_deg = lanes_finite_clamped(guidance->max_bank_deg, 5.0f, 45.0f, 25.0f);
-    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance, 1u);
+    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance);
 
     if (pp != 0u && wow == 0u) {
         float eff_max = (max_bank_deg < 15.0f) ? max_bank_deg : 15.0f;
@@ -796,8 +787,6 @@ static void step_lane_c(
     float ele_cmd;
     float bank_cmd_deg;
     float max_bank_deg;
-    float p_cmd_dps;
-    float p_err;
     float ail_cmd;
     float rud_cmd;
     float omega_cmd_dps = 0.0f;
@@ -919,7 +908,7 @@ static void step_lane_c(
 
     /* Outer bank -> p_cmd -> aileron cascade */
     max_bank_deg = lanes_finite_clamped(guidance->max_bank_deg, 5.0f, 45.0f, 25.0f);
-    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance, 1u);
+    bank_cmd_deg = lanes_compute_bank_cmd_deg(sensors, guidance);
 
     if (pp != 0u && wow == 0u) {
         float eff_max = (max_bank_deg < 15.0f) ? max_bank_deg : 15.0f;
@@ -940,8 +929,8 @@ static void step_lane_c(
     } else {
         float phi_cmd = lanes_clampf(bank_cmd_deg, -max_bank_deg, max_bank_deg);
         float roll_err = phi_cmd - sensors->roll_deg;
-        p_cmd_dps = lanes_clampf(3.0f * roll_err, -80.0f, 80.0f);
-        p_err = p_cmd_dps - sensors->roll_rate_dps;
+        float p_cmd_dps = lanes_clampf(3.0f * roll_err, -80.0f, 80.0f);
+        float p_err = p_cmd_dps - sensors->roll_rate_dps;
         if (fabsf(roll_err) < 12.0f) {
             lanes->c_p_int = lanes_clampf(lanes->c_p_int + 0.004f * roll_err * dt, -0.18f, 0.18f);
         }
@@ -1052,13 +1041,13 @@ static void apply_lane_fault(
         param = isfinite(faults->lane_fault_param[lane_idx]) ? faults->lane_fault_param[lane_idx] : 0.0f;
     }
 
-    switch ((FccLaneFaultMode_t)mode) {
-    case FCC_FAULT_NONE:
+    switch (mode) {
+    case (uint8_t)FCC_FAULT_NONE:
         lanes->fault_frozen[lane_idx] = 0u;
         lanes->fault_drift_accum[lane_idx] = 0.0f;
         break;
 
-    case FCC_FAULT_HARDOVER_POS: {
+    case (uint8_t)FCC_FAULT_HARDOVER_POS: {
         float mag = (param > 0.0f) ? lanes_clampf(param, 0.1f, 1.0f) : 1.0f;
         cmd->aileron = mag;
         cmd->elevator = mag;
@@ -1066,7 +1055,7 @@ static void apply_lane_fault(
         break;
     }
 
-    case FCC_FAULT_HARDOVER_NEG: {
+    case (uint8_t)FCC_FAULT_HARDOVER_NEG: {
         float mag = (param > 0.0f) ? lanes_clampf(param, 0.1f, 1.0f) : 1.0f;
         cmd->aileron = -mag;
         cmd->elevator = -mag;
@@ -1074,7 +1063,7 @@ static void apply_lane_fault(
         break;
     }
 
-    case FCC_FAULT_FREEZE:
+    case (uint8_t)FCC_FAULT_FREEZE:
         if (lanes->fault_frozen[lane_idx] == 0u) {
             lanes->fault_freeze_ail[lane_idx] = cmd->aileron;
             lanes->fault_freeze_ele[lane_idx] = cmd->elevator;
@@ -1088,12 +1077,12 @@ static void apply_lane_fault(
         cmd->throttle = lanes->fault_freeze_thr[lane_idx];
         break;
 
-    case FCC_FAULT_NAN_INF:
+    case (uint8_t)FCC_FAULT_NAN_INF:
         cmd->aileron = NAN;
         cmd->elevator = NAN;
         break;
 
-    case FCC_FAULT_SLOW_DRIFT: {
+    case (uint8_t)FCC_FAULT_SLOW_DRIFT: {
         float rate = (param != 0.0f) ? lanes_clampf(param, -2.0f, 2.0f) : 0.15f;
         lanes->fault_drift_accum[lane_idx] = lanes_clampf(lanes->fault_drift_accum[lane_idx] + rate * dt, -1.0f, 1.0f);
         cmd->aileron = lanes_clampf(cmd->aileron + lanes->fault_drift_accum[lane_idx], -1.0f, 1.0f);
@@ -1101,7 +1090,7 @@ static void apply_lane_fault(
         break;
     }
 
-    case FCC_FAULT_POLARITY_INV:
+    case (uint8_t)FCC_FAULT_POLARITY_INV:
         cmd->aileron = -cmd->aileron;
         cmd->elevator = -cmd->elevator;
         cmd->rudder = -cmd->rudder;
@@ -1133,7 +1122,7 @@ void fcc_lanes_step(
         return;
     }
 
-    dt_safe = lanes_finite_clamped(dt, 1e-4f, 0.1f, 1.0f / 60.0f);
+    dt_safe = lanes_finite_clamped(dt, FCC_DT_MIN_S, FCC_DT_MAX_S, FCC_DT_NOMINAL_S);
 
     if (guidance->direct_surface_override != 0u ||
         guidance->control_mode_manual != 0u ||

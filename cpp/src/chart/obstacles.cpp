@@ -349,6 +349,7 @@ ObstacleCatalog build_norcal_obstacles(
                 primary_rwy = &r;
             }
         }
+        if (primary_rwy == nullptr) continue;
         const auto& thr_a = primary_rwy->end_a;
         const double hdg_a = thr_a.heading_true_deg;
         const auto u = heading_to_unit_en(hdg_a);

@@ -26,6 +26,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,14 +46,14 @@ void copy_ascii4(char dst[4], const std::string& src) noexcept {
     std::memset(dst, 0, 4);
     const std::size_t n = std::min<std::size_t>(4u, src.size());
     if (n > 0) {
-        std::memcpy(dst, src.data(), n);
+        std::copy_n(src.data(), n, dst);
     }
 }
 
 std::string to_upper_copy(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::toupper(ch));
+    });
     return s;
 }
 
@@ -104,30 +105,37 @@ std::uint32_t compute_faults_mask(
     if (f.vacuum_pump_failed) m |= (1u << 2);
     if (f.alternator_failed) m |= (1u << 3);
     if (f.engine_seized) m |= (1u << 4);
-    for (const auto& c : world.weather_cells) {
-        if (c.visibility_sm <= 0.6 && c.cloud_base_msl_ft <= world.primary_airport().elevation_ft + 250.0) {
-            m |= (1u << 5);
-            break;
-        }
+    if (std::any_of(world.weather_cells.begin(), world.weather_cells.end(), [&](const auto& c) {
+            return c.visibility_sm <= 0.6 && c.cloud_base_msl_ft <= world.primary_airport().elevation_ft + 250.0;
+        })) {
+        m |= (1u << 5);
     }
     if (atc) {
-        for (const auto& ac : atc->traffic.aircraft) {
-            if (ac.active && ac.stage == "RUNWAY_INCURSION") { m |= (1u << 6); break; }
+        if (std::any_of(atc->traffic.aircraft.begin(), atc->traffic.aircraft.end(), [](const auto& ac) {
+                return ac.active && ac.stage == "RUNWAY_INCURSION";
+            })) {
+            m |= (1u << 6);
         }
         if (atc->deny_bravo_transition) m |= (1u << 14);
-        for (const auto& ac : atc->traffic.aircraft) {
-            if (ac.active && ac.icao_hex == "A88888") { m |= (1u << 18); break; }
+        if (std::any_of(atc->traffic.aircraft.begin(), atc->traffic.aircraft.end(), [](const auto& ac) {
+                return ac.active && ac.icao_hex == "A88888";
+            })) {
+            m |= (1u << 18);
         }
         if (atc->radar_vector_stage != "NONE") m |= (1u << 19);
-        for (const auto& ac : atc->traffic.aircraft) {
-            if (ac.active && ac.icao_hex == "A77777") { m |= (1u << 20); break; }
+        if (std::any_of(atc->traffic.aircraft.begin(), atc->traffic.aircraft.end(), [](const auto& ac) {
+                return ac.active && ac.icao_hex == "A77777";
+            })) {
+            m |= (1u << 20);
         }
     }
     if (f.static_port_blocked) m |= (1u << 7);
     if (f.oil_pump_failed) m |= (1u << 8);
     if (f.flaps_inoperable) m |= (1u << 9);
-    for (const auto& c : world.weather_cells) {
-        if (c.downdraft_fpm >= 500.0) { m |= (1u << 10); break; }
+    if (std::any_of(world.weather_cells.begin(), world.weather_cells.end(), [](const auto& c) {
+            return c.downdraft_fpm >= 500.0;
+        })) {
+        m |= (1u << 10);
     }
     if (f.gps_failed) m |= (1u << 12);
     if (f.waas_lpv_degraded) m |= (1u << 13);
@@ -207,13 +215,9 @@ std::vector<chart::LsrbHighlight> extract_highlights(
         }
     };
 
-    bool has_custom_efato = false;
-    for (const auto& m : marks) {
-        if (m.label.find("EFATO") != std::string::npos || m.label.find("Seized") != std::string::npos) {
-            has_custom_efato = true;
-            break;
-        }
-    }
+    const bool has_custom_efato = std::any_of(marks.begin(), marks.end(), [](const auto& m) {
+        return m.label.find("EFATO") != std::string::npos || m.label.find("Seized") != std::string::npos;
+    });
 
     bool ever_on_ground = false;
     bool has_lifted_off = false;
@@ -368,7 +372,7 @@ std::vector<chart::LsrbHighlight> extract_highlights(
         if (evs.count("SOFT_FIELD_GROUND_EFFECT_ACCEL")) add_once("soft_field_ge", t, "Soft-Field Ground Effect", HL_MILESTONE);
         if (fr.squawk_code != 1200) {
             char sqbuf[40];
-            std::snprintf(sqbuf, sizeof(sqbuf), "Radar Contact (Squawk %04u)", static_cast<unsigned>(fr.squawk_code));
+            (void)std::snprintf(sqbuf, sizeof(sqbuf), "Radar Contact (Squawk %04u)", static_cast<unsigned>(fr.squawk_code));
             add_once("tracon_radar_contact", t, sqbuf, HL_MILESTONE);
         }
         if (fr.phase == "RadarVectors" || fr.radar_vectors) {
@@ -387,11 +391,11 @@ std::vector<chart::LsrbHighlight> extract_highlights(
             const auto& td = fr.touchdowns.back();
             char tdbuf[96];
             if (td.runway_end_id == "WATER_DITCHING") {
-                std::snprintf(tdbuf, sizeof(tdbuf), "Water Ditching Touchdown (%.0f fpm)", td.sink_rate_fpm);
+                (void)std::snprintf(tdbuf, sizeof(tdbuf), "Water Ditching Touchdown (%.0f fpm)", td.sink_rate_fpm);
             } else if (td.runway_end_id == "OFF_FIELD") {
-                std::snprintf(tdbuf, sizeof(tdbuf), "Off-Field Touchdown (%.0f fpm)", td.sink_rate_fpm);
+                (void)std::snprintf(tdbuf, sizeof(tdbuf), "Off-Field Touchdown (%.0f fpm)", td.sink_rate_fpm);
             } else {
-                std::snprintf(tdbuf, sizeof(tdbuf), "Touchdown RWY %s (%.0f fpm)", td.runway_end_id.c_str(), td.sink_rate_fpm);
+                (void)std::snprintf(tdbuf, sizeof(tdbuf), "Touchdown RWY %s (%.0f fpm)", td.runway_end_id.c_str(), td.sink_rate_fpm);
             }
             add_once("td_" + std::to_string(fr.touchdowns.size()), td.sim_time_s, tdbuf, HL_SUCCESS);
             has_touched_down = true;
@@ -1224,11 +1228,11 @@ ExportJobResult run_curated_replay_export(
     };
 
     if (start_airborne) {
-        double lat0 = w_dep_ap->ref_lat_deg;
-        double lon0 = w_dep_ap->ref_lon_deg;
-        double alt0 = cruise_alt.value_or(3500.0);
+        double lat0;
+        double lon0;
+        double alt0;
         double ias0 = 88.0;
-        double hdg0 = w_dst_rwy.thr.heading_true_deg;
+        double hdg0;
         double pitch0 = 1.0;
         double roll0 = 0.0;
         double flaps0 = 0.0;
@@ -1368,10 +1372,7 @@ ExportJobResult run_curated_replay_export(
         ex_cruise_alt = w_dep_ap->elevation_ft + 1000.0;
         ex_cruise_ias = 90.0;
         ex_cruise_hdg = chart::wrap_360(w_dep_rwy.thr.heading_true_deg + 180.0);
-    } else if (sid == "sierra_crossing_kpvf_to_ktvl") {
-        ex_cruise_alt = pilot.flight_plan().cruise_alt_msl_ft;
-        ex_cruise_ias = 88.0;
-    } else if (sid == "echo_summit_pass_right_teardrop") {
+    } else if (sid == "sierra_crossing_kpvf_to_ktvl" || sid == "echo_summit_pass_right_teardrop") {
         ex_cruise_alt = pilot.flight_plan().cruise_alt_msl_ft;
         ex_cruise_ias = 88.0;
     }
@@ -1592,10 +1593,9 @@ ExportJobResult run_curated_replay_export(
             (sid == "deep_stall_and_inverted_recovery" &&
              (inv_stage == "ROLLING" || pilot.unusual_attitude_recovery_active() || cur_t < 25.0))) {
             eff_hz = std::max(sample_hz, 4.0f);
-        } else if ((sid == "dead_stick_ksjc_runway" || sid == "oil_loss_to_dead_stick_save") &&
-                   !sim_obj.truth().weight_on_wheels) {
-            eff_hz = std::max(sample_hz, 3.0f);
-        } else if ((sid == "pacific_water_ditching" && sim_obj.truth().alt_agl_ft < 350.0) ||
+        } else if (((sid == "dead_stick_ksjc_runway" || sid == "oil_loss_to_dead_stick_save") &&
+                    !sim_obj.truth().weight_on_wheels) ||
+                   (sid == "pacific_water_ditching" && sim_obj.truth().alt_agl_ft < 350.0) ||
                    (sid == "tahoe_alpine_water_ditching" && sim_obj.truth().alt_agl_ft < 300.0) ||
                    (sid == "microburst_windshear_escape" && pilot.blackboard().phase == "GoAround")) {
             eff_hz = std::max(sample_hz, 3.0f);
@@ -1706,154 +1706,164 @@ ExportJobResult run_curated_replay_export(
 }  // namespace
 
 int main(int argc, char** argv) {
-    fs::path output_dir = "web/public/replays";
-    fs::path data_dir;
-    bool verify = false;
-    unsigned int num_threads = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
-    std::vector<std::string> only_ids;
-    std::optional<float> sample_hz_override;
+    try {
+        fs::path output_dir = "web/public/replays";
+        fs::path data_dir;
+        bool verify = false;
+        unsigned int num_threads = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        std::vector<std::string> only_ids;
+        std::optional<float> sample_hz_override;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto need_val = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
-                std::cerr << "Missing value for " << flag << "\n";
-                std::exit(2);
-            }
-            return argv[++i];
-        };
-        if (arg == "--output-dir") {
-            output_dir = need_val("--output-dir");
-        } else if (arg == "--data-dir") {
-            data_dir = need_val("--data-dir");
-        } else if (arg == "--verify") {
-            verify = true;
-        } else if (arg == "--threads") {
-            num_threads = std::max(1u, static_cast<unsigned int>(std::stoul(need_val("--threads"))));
-        } else if (arg == "--only") {
-            only_ids.push_back(need_val("--only"));
-        } else if (arg == "--sample-hz") {
-            sample_hz_override = std::stof(need_val("--sample-hz"));
-        } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: leftseat_export [--output-dir web/public/replays] [--data-dir data] "
-                      << "[--threads N] [--only <replay_id>] [--sample-hz <hz>] [--verify]\n";
-            return 0;
-        }
-    }
-
-    if (data_dir.empty()) {
-        for (const auto& cand : {fs::path("data"), fs::path("../data"), fs::path("../../data")}) {
-            if (fs::exists(cand / "airports" / "KPAO.json")) {
-                data_dir = cand;
-                break;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            auto need_val = [&](const char* flag) -> std::string {
+                if (i + 1 >= argc) {
+                    std::cerr << "Missing value for " << flag << "\n";
+                    std::exit(2);
+                }
+                return argv[++i];
+            };
+            if (arg == "--output-dir") {
+                output_dir = need_val("--output-dir");
+            } else if (arg == "--data-dir") {
+                data_dir = need_val("--data-dir");
+            } else if (arg == "--verify") {
+                verify = true;
+            } else if (arg == "--threads") {
+                num_threads = std::max(1u, static_cast<unsigned int>(std::stoul(need_val("--threads"))));
+            } else if (arg == "--only") {
+                only_ids.push_back(need_val("--only"));
+            } else if (arg == "--sample-hz") {
+                sample_hz_override = std::stof(need_val("--sample-hz"));
+            } else if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: leftseat_export [--output-dir web/public/replays] [--data-dir data] "
+                          << "[--threads N] [--only <replay_id>] [--sample-hz <hz>] [--verify]\n";
+                return 0;
             }
         }
-    }
-    fs::create_directories(output_dir);
 
-    const auto& all_replays = sim::all_curated_replays();
-    std::vector<const sim::CuratedReplaySpec*> jobs;
-    if (only_ids.empty()) {
-        for (const auto& r : all_replays) {
-            jobs.push_back(&r);
-        }
-    } else {
-        for (const auto& id : only_ids) {
-            const auto* r = sim::find_curated_replay(id);
-            if (!r) {
-                std::cerr << "Unknown replay id: " << id << "\n";
-                return 2;
-            }
-            jobs.push_back(r);
-        }
-    }
-
-    // Warm up shared ChartWorld cache once before spawning worker threads
-    (void)sim::WorldModel::norcal("KPAO", sim::WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, data_dir);
-
-    std::vector<std::optional<ExportJobResult>> results(jobs.size());
-    std::atomic<std::size_t> next_idx{0};
-    std::mutex io_mu;
-    std::atomic<bool> any_exception{false};
-
-    const unsigned int workers = std::min<unsigned int>(num_threads, static_cast<unsigned int>(jobs.size()));
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (unsigned int w = 0; w < workers; ++w) {
-        pool.emplace_back([&]() {
-            while (true) {
-                const std::size_t idx = next_idx.fetch_add(1);
-                if (idx >= jobs.size()) break;
-                const auto* spec = jobs[idx];
-                try {
-                    auto res = run_curated_replay_export(*spec, output_dir, data_dir, sample_hz_override);
-                    {
-                        std::lock_guard<std::mutex> lk(io_mu);
-                        std::cout << "[leftseat_export] [" << (idx + 1) << "/" << jobs.size() << "] "
-                                  << spec->id << ": " << res.manifest_entry.frame_count << " frames, "
-                                  << std::fixed << std::setprecision(1) << res.manifest_entry.duration_s << "s sim, "
-                                  << (static_cast<double>(res.manifest_entry.size_bytes) / 1024.0) << " KiB, "
-                                  << "score=" << res.score << "/100 (" << (res.passed ? "PASS" : "FAIL")
-                                  << ", viol=" << res.violation_count << ", out=" << res.outcome << ") in "
-                                  << res.wall_s << "s\n" << std::flush;
-                    }
-                    results[idx] = std::move(res);
-                } catch (const std::exception& ex) {
-                    std::lock_guard<std::mutex> lk(io_mu);
-                    std::cerr << "[leftseat_export] ERROR in " << spec->id << ": " << ex.what() << "\n";
-                    any_exception.store(true);
+        if (data_dir.empty()) {
+            for (const auto& cand : {fs::path("data"), fs::path("../data"), fs::path("../../data")}) {
+                if (fs::exists(cand / "airports" / "KPAO.json")) {
+                    data_dir = cand;
+                    break;
                 }
             }
-        });
-    }
-    for (auto& t : pool) {
-        t.join();
-    }
+        }
+        fs::create_directories(output_dir);
 
-    if (any_exception.load()) {
-        return 1;
-    }
-
-    std::vector<chart::LsmnEntry> manifest_entries;
-    manifest_entries.reserve(results.size());
-    int failed_count = 0;
-    for (std::size_t i = 0; i < results.size(); ++i) {
-        const auto& r = *results[i];
-        manifest_entries.push_back(r.manifest_entry);
-        const bool ok = r.passed && r.violation_count == 0u && r.score >= 95.0;
-        if (!ok) {
-            ++failed_count;
-            std::cerr << "[leftseat_export] VERIFY FAIL: " << jobs[i]->id
-                      << " passed=" << r.passed << " score=" << r.score
-                      << " violations=" << r.violation_count << " outcome=" << r.outcome
-                      << " phase=" << r.phase << "\n";
-            for (const auto& v : r.violations) {
-                std::cerr << "  [" << v.severity << "] " << v.code << " @ t=" << v.sim_time_s
-                          << "s: " << v.message << "\n";
+        const auto& all_replays = sim::all_curated_replays();
+        std::vector<const sim::CuratedReplaySpec*> jobs;
+        if (only_ids.empty()) {
+            jobs.reserve(all_replays.size());
+            std::transform(all_replays.begin(), all_replays.end(), std::back_inserter(jobs),
+                           [](const auto& r) { return &r; });
+        } else {
+            for (const auto& id : only_ids) {
+                const auto* r = sim::find_curated_replay(id);
+                if (!r) {
+                    std::cerr << "Unknown replay id: " << id << "\n";
+                    return 2;
+                }
+                jobs.push_back(r);
             }
         }
-    }
 
-    const std::uint64_t epoch_s = static_cast<std::uint64_t>(std::time(nullptr));
-    const auto manifest_bytes = chart::pack_lsmn_manifest(manifest_entries, epoch_s);
-    const fs::path manifest_path = output_dir / "manifest.bin";
-    {
-        std::ofstream ofs(manifest_path, std::ios::binary);
-        if (!ofs) {
-            std::cerr << "Failed to write " << manifest_path << "\n";
+        // Warm up shared ChartWorld cache once before spawning worker threads
+        (void)sim::WorldModel::norcal("KPAO", sim::WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, data_dir);
+
+        std::vector<std::optional<ExportJobResult>> results(jobs.size());
+        std::atomic<std::size_t> next_idx{0};
+        std::mutex io_mu;
+        std::atomic<bool> any_exception{false};
+
+        const unsigned int workers = std::min<unsigned int>(num_threads, static_cast<unsigned int>(jobs.size()));
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        for (unsigned int w = 0; w < workers; ++w) {
+            pool.emplace_back([&]() {
+                while (true) {
+                    const std::size_t idx = next_idx.fetch_add(1);
+                    if (idx >= jobs.size()) break;
+                    const auto* spec = jobs[idx];
+                    try {
+                        auto res = run_curated_replay_export(*spec, output_dir, data_dir, sample_hz_override);
+                        {
+                            std::lock_guard<std::mutex> lk(io_mu);
+                            std::cout << "[leftseat_export] [" << (idx + 1) << "/" << jobs.size() << "] "
+                                      << spec->id << ": " << res.manifest_entry.frame_count << " frames, "
+                                      << std::fixed << std::setprecision(1) << res.manifest_entry.duration_s << "s sim, "
+                                      << (static_cast<double>(res.manifest_entry.size_bytes) / 1024.0) << " KiB, "
+                                      << "score=" << res.score << "/100 (" << (res.passed ? "PASS" : "FAIL")
+                                      << ", viol=" << res.violation_count << ", out=" << res.outcome << ") in "
+                                      << res.wall_s << "s\n" << std::flush;
+                        }
+                        results[idx] = std::move(res);
+                    } catch (const std::exception& ex) {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        std::cerr << "[leftseat_export] ERROR in " << spec->id << ": " << ex.what() << "\n";
+                        any_exception.store(true);
+                    }
+                }
+            });
+        }
+        for (auto& t : pool) {
+            t.join();
+        }
+
+        if (any_exception.load()) {
             return 1;
         }
-        ofs.write(reinterpret_cast<const char*>(manifest_bytes.data()),
-                  static_cast<std::streamsize>(manifest_bytes.size()));
-    }
 
-    std::cout << "[leftseat_export] Wrote " << manifest_path.string() << " ("
-              << manifest_entries.size() << " entries, " << manifest_bytes.size() << " bytes)\n";
+        std::vector<chart::LsmnEntry> manifest_entries;
+        manifest_entries.reserve(results.size());
+        int failed_count = 0;
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            const auto& opt = results[i];
+            if (!opt.has_value()) {
+                ++failed_count;
+                continue;
+            }
+            const auto& r = *opt;
+            manifest_entries.push_back(r.manifest_entry);
+            const bool ok = r.passed && r.violation_count == 0u && r.score >= 95.0;
+            if (!ok) {
+                ++failed_count;
+                std::cerr << "[leftseat_export] VERIFY FAIL: " << jobs[i]->id
+                          << " passed=" << r.passed << " score=" << r.score
+                          << " violations=" << r.violation_count << " outcome=" << r.outcome
+                          << " phase=" << r.phase << "\n";
+                for (const auto& v : r.violations) {
+                    std::cerr << "  [" << v.severity << "] " << v.code << " @ t=" << v.sim_time_s
+                              << "s: " << v.message << "\n";
+                }
+            }
+        }
 
-    if (verify && failed_count > 0) {
-        std::cerr << "[leftseat_export] Verification FAILED: " << failed_count << "/"
-                  << results.size() << " replays failed checkride criteria.\n";
+        const std::uint64_t epoch_s = static_cast<std::uint64_t>(std::time(nullptr));
+        const auto manifest_bytes = chart::pack_lsmn_manifest(manifest_entries, epoch_s);
+        const fs::path manifest_path = output_dir / "manifest.bin";
+        {
+            std::ofstream ofs(manifest_path, std::ios::binary);
+            if (!ofs) {
+                std::cerr << "Failed to write " << manifest_path << "\n";
+                return 1;
+            }
+            ofs.write(reinterpret_cast<const char*>(manifest_bytes.data()),
+                      static_cast<std::streamsize>(manifest_bytes.size()));
+        }
+
+        std::cout << "[leftseat_export] Wrote " << manifest_path.string() << " ("
+                  << manifest_entries.size() << " entries, " << manifest_bytes.size() << " bytes)\n";
+
+        if (verify && failed_count > 0) {
+            std::cerr << "[leftseat_export] Verification FAILED: " << failed_count << "/"
+                      << results.size() << " replays failed checkride criteria.\n";
+            return 1;
+        }
+        return 0;
+    } catch (const std::exception& exc) {
+        std::cerr << "leftseat_export failed: " << exc.what() << "\n";
         return 1;
     }
-    return 0;
 }

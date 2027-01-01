@@ -137,7 +137,7 @@ public:
     static constexpr double MAX_TOUCHDOWN_CRAB_DEG = 3.0;
     static constexpr double OIL_PRESS_TIMEOUT_S = 30.0;
 
-    CheckrideExaminer(
+    explicit CheckrideExaminer(
         const chart::Airport& airport,
         const std::string& target_runway_id = "31",
         const std::string& parking_node_id = "PARK_1",

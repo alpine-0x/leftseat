@@ -32,7 +32,7 @@ void copy_ascii4(char dst[4], const std::string& src) noexcept {
     std::memset(dst, 0, 4);
     const std::size_t n = std::min<std::size_t>(4u, src.size());
     if (n > 0) {
-        std::memcpy(dst, src.data(), n);
+        std::copy_n(src.data(), n, dst);
     }
 }
 
@@ -1706,10 +1706,10 @@ bool SimSession::load_scenario(const std::string& scenario_id) {
         aircraft_root_dir_);
 
     if (spec->start_airborne) {
-        double init_lat = w_dep_ap->ref_lat_deg;
-        double init_lon = w_dep_ap->ref_lon_deg;
-        double init_alt = spec->cruise_alt_msl_ft.value_or(3500.0);
-        double init_hdg = dst_rwy_ref.thr.heading_true_deg;
+        double init_lat;
+        double init_lon;
+        double init_alt;
+        double init_hdg;
         double init_ias = 88.0;
         double init_pitch = 1.0;
         double init_roll = 0.0;

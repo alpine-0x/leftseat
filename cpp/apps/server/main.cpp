@@ -152,9 +152,9 @@ bool set_nonblocking(int fd) {
 }
 
 std::string to_lower_copy(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
     return s;
 }
 
@@ -286,9 +286,9 @@ struct ServerConfig {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::signal(SIGPIPE, SIG_IGN);
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
+    (void)std::signal(SIGPIPE, SIG_IGN);
+    (void)std::signal(SIGINT, handle_signal);
+    (void)std::signal(SIGTERM, handle_signal);
 
     ServerConfig cfg;
     for (int i = 1; i < argc; ++i) {
@@ -401,7 +401,9 @@ int main(int argc, char** argv) {
             pending_bcast_frame = std::move(frame);
         }
         const std::uint8_t b = 1u;
-        (void)::write(wake_pipe[1], &b, 1);
+        if (::write(wake_pipe[1], &b, 1) < 0) {
+            // Non-blocking wake pipe; EAGAIN means a wake byte is already pending.
+        }
     };
 
     // Simulation thread running at 60 Hz pilot ticks * time_warp
@@ -509,7 +511,7 @@ int main(int argc, char** argv) {
         std::string target = raw_target;
         const std::size_t qpos = target.find('?');
         if (qpos != std::string::npos) {
-            target = target.substr(0, qpos);
+            target.resize(qpos);
         }
 
         const bool keep_alive = (version == "HTTP/1.1") && (conn_hdr.find("close") == std::string::npos);
@@ -780,7 +782,7 @@ int main(int argc, char** argv) {
         // Process client I/O (note: pfds index = 2 + i)
         for (std::size_t i = 0; i < clients.size();) {
             auto& c = clients[i];
-            const short rev = (2u + i < pfds.size()) ? pfds[2u + i].revents : 0;
+            const short rev = (2u + i < pfds.size()) ? pfds[2u + i].revents : static_cast<short>(0);
             bool drop = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
 
             if (!drop && (rev & POLLIN) != 0) {

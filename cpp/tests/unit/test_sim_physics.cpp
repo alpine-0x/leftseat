@@ -373,8 +373,10 @@ LS_TEST(mountain_wave_lee_135x_downdraft_in_norcal_world) {
     double best_grad = 0.0;
     double best_de = 0.0;
     double best_dn = 0.0;
-    for (double lat = 37.10; lat <= 37.45; lat += 0.01) {
-        for (double lon = -122.35; lon <= -121.60; lon += 0.01) {
+    for (int lat_idx = 0; lat_idx <= 35; ++lat_idx) {
+        const double lat = 37.10 + static_cast<double>(lat_idx) * 0.01;
+        for (int lon_idx = 0; lon_idx <= 75; ++lon_idx) {
+            const double lon = -122.35 + static_cast<double>(lon_idx) * 0.01;
             const auto [de, dn] = world.terrain_ptr()->gradient_en(lat, lon, 1000.0);
             const double g = std::hypot(de, dn);
             if (g > best_grad) {

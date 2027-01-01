@@ -1,0 +1,22 @@
+---
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'cpp/(include|src|apps)/.*'
+Checks: >-
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-optin.performance.Padding,
+  bugprone-*,
+  cert-*,
+  -cert-err58-cpp,
+  misc-no-recursion
+CheckOptions:
+  - key: bugprone-easily-swappable-parameters.MinimumLength
+    value: '4'
+  - key: bugprone-easily-swappable-parameters.ModelImplicitConversions
+    value: 'false'
+  - key: bugprone-easily-swappable-parameters.SuppressParametersUsedTogether
+    value: 'true'
+  - key: bugprone-easily-swappable-parameters.IgnoredParameterNames
+    value: '"";a;b;c;x;y;z;lat;lon;lat1;lon1;lat2;lon2;e1;n1;e2;n2;lhs;rhs'
+...

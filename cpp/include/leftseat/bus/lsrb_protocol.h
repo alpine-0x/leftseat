@@ -205,12 +205,21 @@ typedef enum {
     LSCB_SW_PRIMER_LOCKED = 11
 } LscbSwitchBit_t;
 
+#ifdef __cplusplus
+#define LSCB_ANALOG_UNCHANGED_I16 (static_cast<int16_t>(-32768))
+#define LSCB_ANALOG_UNCHANGED_U16 (static_cast<uint16_t>(0xFFFFu))
+#define LSCB_U8_UNCHANGED         (static_cast<uint8_t>(0xFFu))
+#define LSCB_SCENARIO_UNCHANGED   (static_cast<uint16_t>(0xFFFFu))
+#define LSCB_CHAOS_NONE           (static_cast<uint8_t>(254u))
+#define LSCB_CHAOS_CLEAR_FAULTS   (static_cast<uint8_t>(255u))
+#else
 #define LSCB_ANALOG_UNCHANGED_I16 ((int16_t)-32768)
 #define LSCB_ANALOG_UNCHANGED_U16 ((uint16_t)0xFFFFu)
 #define LSCB_U8_UNCHANGED         ((uint8_t)0xFFu)
 #define LSCB_SCENARIO_UNCHANGED   ((uint16_t)0xFFFFu)
 #define LSCB_CHAOS_NONE           ((uint8_t)254u)
 #define LSCB_CHAOS_CLEAR_FAULTS   ((uint8_t)255u)
+#endif
 
 /* 512-byte exact fixed-stride LSFB telemetry frame header */
 typedef struct {
@@ -585,13 +594,87 @@ typedef struct {
 static_assert(sizeof(LsmnHeader_t) == 16, "LsmnHeader_t must be 16 bytes");
 
 /* Alignment-safe, endian-safe little-endian pack/unpack primitives */
+#ifdef __cplusplus
+static inline void lsrb_write_u16_le(uint8_t *dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+static inline void lsrb_write_i16_le(uint8_t *dst, int16_t v) {
+    uint16_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    lsrb_write_u16_le(dst, u);
+}
+
+static inline void lsrb_write_u32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+static inline void lsrb_write_u64_le(uint8_t *dst, uint64_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    dst[4] = static_cast<uint8_t>((v >> 32) & 0xFFu);
+    dst[5] = static_cast<uint8_t>((v >> 40) & 0xFFu);
+    dst[6] = static_cast<uint8_t>((v >> 48) & 0xFFu);
+    dst[7] = static_cast<uint8_t>((v >> 56) & 0xFFu);
+}
+
+static inline void lsrb_write_f32_le(uint8_t *dst, float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    lsrb_write_u32_le(dst, u);
+}
+
+static inline void lsrb_write_f64_le(uint8_t *dst, double v) {
+    uint64_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    lsrb_write_u64_le(dst, u);
+}
+
+static inline uint16_t lsrb_read_u16_le(const uint8_t *src) {
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(src[0]) |
+        static_cast<uint16_t>(static_cast<uint16_t>(src[1]) << 8));
+}
+
+static inline int16_t lsrb_read_i16_le(const uint8_t *src) {
+    uint16_t u = lsrb_read_u16_le(src);
+    int16_t v = 0;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static inline uint32_t lsrb_read_u32_le(const uint8_t *src) {
+    return (static_cast<uint32_t>(src[0])) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+static inline uint64_t lsrb_read_u64_le(const uint8_t *src) {
+    return (static_cast<uint64_t>(src[0])) |
+           (static_cast<uint64_t>(src[1]) << 8) |
+           (static_cast<uint64_t>(src[2]) << 16) |
+           (static_cast<uint64_t>(src[3]) << 24) |
+           (static_cast<uint64_t>(src[4]) << 32) |
+           (static_cast<uint64_t>(src[5]) << 40) |
+           (static_cast<uint64_t>(src[6]) << 48) |
+           (static_cast<uint64_t>(src[7]) << 56);
+}
+#else
 static inline void lsrb_write_u16_le(uint8_t *dst, uint16_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
     dst[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
 static inline void lsrb_write_i16_le(uint8_t *dst, int16_t v) {
-    uint16_t u = (uint16_t)v;
+    uint16_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
     lsrb_write_u16_le(dst, u);
 }
 
@@ -630,7 +713,10 @@ static inline uint16_t lsrb_read_u16_le(const uint8_t *src) {
 }
 
 static inline int16_t lsrb_read_i16_le(const uint8_t *src) {
-    return (int16_t)lsrb_read_u16_le(src);
+    uint16_t u = lsrb_read_u16_le(src);
+    int16_t v = 0;
+    memcpy(&v, &u, sizeof(v));
+    return v;
 }
 
 static inline uint32_t lsrb_read_u32_le(const uint8_t *src) {
@@ -650,6 +736,7 @@ static inline uint64_t lsrb_read_u64_le(const uint8_t *src) {
            ((uint64_t)src[6] << 48) |
            ((uint64_t)src[7] << 56);
 }
+#endif
 
 static inline float lsrb_read_f32_le(const uint8_t *src) {
     uint32_t u = lsrb_read_u32_le(src);

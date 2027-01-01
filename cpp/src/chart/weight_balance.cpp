@@ -74,19 +74,19 @@ WeightAndBalanceReport WeightAndBalanceConfig::evaluate(
     std::vector<std::string> reasons;
     char buf[96];
     if (gross > MAX_GROSS_NORMAL_LBS + 1e-6) {
-        std::snprintf(buf, sizeof(buf), "OVERWEIGHT_%.0f_GT_%.0fLBS", gross, MAX_GROSS_NORMAL_LBS);
+        (void)std::snprintf(buf, sizeof(buf), "OVERWEIGHT_%.0f_GT_%.0fLBS", gross, MAX_GROSS_NORMAL_LBS);
         reasons.emplace_back(buf);
     }
     if (w_bag > MAX_BAGGAGE_LBS + 1e-6) {
-        std::snprintf(buf, sizeof(buf), "BAGGAGE_EXCEEDED_%.0f_GT_%.0fLBS", w_bag, MAX_BAGGAGE_LBS);
+        (void)std::snprintf(buf, sizeof(buf), "BAGGAGE_EXCEEDED_%.0f_GT_%.0fLBS", w_bag, MAX_BAGGAGE_LBS);
         reasons.emplace_back(buf);
     }
     if (cg_x < fwd_lim - 1e-6) {
-        std::snprintf(buf, sizeof(buf), "CG_FORWARD_%.2f_LT_%.2fIN", cg_x, fwd_lim);
+        (void)std::snprintf(buf, sizeof(buf), "CG_FORWARD_%.2f_LT_%.2fIN", cg_x, fwd_lim);
         reasons.emplace_back(buf);
     }
     if (cg_x > aft_lim + 1e-6) {
-        std::snprintf(buf, sizeof(buf), "CG_AFT_%.2f_GT_%.2fIN", cg_x, aft_lim);
+        (void)std::snprintf(buf, sizeof(buf), "CG_AFT_%.2f_GT_%.2fIN", cg_x, aft_lim);
         reasons.emplace_back(buf);
     }
 

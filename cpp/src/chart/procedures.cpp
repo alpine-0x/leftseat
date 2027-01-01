@@ -386,7 +386,7 @@ InstrumentApproachProcedure build_vor_dme_approach(
     auto dme_name = [&](double d) {
         const int d_int = static_cast<int>(std::clamp(std::lround(d), 0L, 99L));
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.8s%02d", vid.c_str(), d_int);
+        (void)std::snprintf(buf, sizeof(buf), "%.8s%02d", vid.c_str(), d_int);
         return std::string(buf);
     };
 
@@ -421,8 +421,8 @@ InstrumentApproachProcedure build_vor_dme_approach(
     }
 
     char title_buf[64];
-    std::snprintf(title_buf, sizeof(title_buf), "VOR/DME RWY %s (%s %.2f)",
-                  runway_end_id.c_str(), vor.ident.c_str(), vor.freq_mhz);
+    (void)std::snprintf(title_buf, sizeof(title_buf), "VOR/DME RWY %s (%s %.2f)",
+                        runway_end_id.c_str(), vor.ident.c_str(), vor.freq_mhz);
 
     InstrumentApproachProcedure proc;
     proc.id = airport.icao + "_VOR_DME_" + runway_end_id;
@@ -661,7 +661,7 @@ RnavGuidanceReading compute_rnav_guidance(
         (proc.approach_type == ApproachType::RNAV_LPV || proc.approach_type == ApproachType::RNAV_LNAV);
 
     std::string mode;
-    double full_scale_m = M_PER_NM;
+    double full_scale_m = 0.0;
     if (use_lpv) {
         mode = "LPV";
         const double ang_full_scale_m = (dist_to_map_m + 1800.0) * std::tan(2.0 * DEG_TO_RAD);

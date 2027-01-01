@@ -161,8 +161,8 @@ TerrainGrid TerrainGrid::load_nsrm(
     if (version != 1u) {
         throw std::runtime_error("Unsupported NSRM version");
     }
-    const std::uint32_t n_lat = lsrb_read_u32_le(buf.data() + 0x08);
-    const std::uint32_t n_lon = lsrb_read_u32_le(buf.data() + 0x0C);
+    const std::uint32_t hdr_n_lat = lsrb_read_u32_le(buf.data() + 0x08);
+    const std::uint32_t hdr_n_lon = lsrb_read_u32_le(buf.data() + 0x0C);
     const double lat_min = lsrb_read_f64_le(buf.data() + 0x10);
     const double lat_max = lsrb_read_f64_le(buf.data() + 0x18);
     const double lon_min = lsrb_read_f64_le(buf.data() + 0x20);
@@ -172,7 +172,7 @@ TerrainGrid TerrainGrid::load_nsrm(
     const std::uint32_t water_offset = lsrb_read_u32_le(buf.data() + 0x38);
     const std::uint32_t water_len = lsrb_read_u32_le(buf.data() + 0x3C);
 
-    const std::size_t n_cells = static_cast<std::size_t>(n_lat) * static_cast<std::size_t>(n_lon);
+    const std::size_t n_cells = static_cast<std::size_t>(hdr_n_lat) * static_cast<std::size_t>(hdr_n_lon);
     const std::size_t elev_bytes = n_cells * 2u;
     if (static_cast<std::size_t>(elev_offset) + elev_bytes > buf.size()) {
         throw std::runtime_error("NSRM elevation payload truncated");
@@ -191,7 +191,8 @@ TerrainGrid TerrainGrid::load_nsrm(
         }
         water_bits.assign(
             buf.begin() + static_cast<std::ptrdiff_t>(water_offset),
-            buf.begin() + static_cast<std::ptrdiff_t>(water_offset + water_len));
+            buf.begin() + static_cast<std::ptrdiff_t>(water_offset) +
+                static_cast<std::ptrdiff_t>(water_len));
     }
 
     std::vector<EmergencyField> fields =
@@ -199,7 +200,7 @@ TerrainGrid TerrainGrid::load_nsrm(
 
     return TerrainGrid(
         lat_min, lat_max, lon_min, lon_max,
-        static_cast<std::size_t>(n_lat), static_cast<std::size_t>(n_lon),
+        static_cast<std::size_t>(hdr_n_lat), static_cast<std::size_t>(hdr_n_lon),
         std::move(elev_grid), std::move(fields), std::move(water_bits));
 }
 
@@ -273,12 +274,12 @@ std::pair<double, double> TerrainGrid::gradient_en(
     constexpr double m_per_deg_lat = 110992.0;
     const double cos_lat = std::max(0.2, std::cos(lat_deg * DEG_TO_RAD));
     const double m_per_deg_lon = 111320.0 * cos_lat;
-    const double dlat = span / m_per_deg_lat;
-    const double dlon = span / m_per_deg_lon;
-    const double z_e = elevation_ft(lat_deg, lon_deg + dlon);
-    const double z_w = elevation_ft(lat_deg, lon_deg - dlon);
-    const double z_n = elevation_ft(lat_deg + dlat, lon_deg);
-    const double z_s = elevation_ft(lat_deg - dlat, lon_deg);
+    const double delta_lat = span / m_per_deg_lat;
+    const double delta_lon = span / m_per_deg_lon;
+    const double z_e = elevation_ft(lat_deg, lon_deg + delta_lon);
+    const double z_w = elevation_ft(lat_deg, lon_deg - delta_lon);
+    const double z_n = elevation_ft(lat_deg + delta_lat, lon_deg);
+    const double z_s = elevation_ft(lat_deg - delta_lat, lon_deg);
     const double inv_2span = M_PER_FT / (2.0 * span);
     return {(z_e - z_w) * inv_2span, (z_n - z_s) * inv_2span};
 }
@@ -530,22 +531,22 @@ double TerrainGrid::max_elevation_along_segment_ft(
     const ObstacleCatalog* obstacle_catalog) const {
     const double seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg);
     const int n = std::max({2, samples, static_cast<int>(std::ceil(seg_dist_m / 1200.0))});
-    const double dlat = lat2_deg - lat1_deg;
-    const double dlon = lon2_deg - lon1_deg;
-    const double seg_len = std::hypot(dlat, dlon);
+    const double delta_lat = lat2_deg - lat1_deg;
+    const double delta_lon = lon2_deg - lon1_deg;
+    const double seg_len = std::hypot(delta_lat, delta_lon);
     double plat = 0.0;
     double plon = 0.0;
     if (seg_len > 1e-6) {
-        plat = -dlon / seg_len * corridor_half_width_deg;
-        plon = dlat / seg_len * corridor_half_width_deg;
+        plat = -delta_lon / seg_len * corridor_half_width_deg;
+        plon = delta_lat / seg_len * corridor_half_width_deg;
     }
 
     double max_elev = -std::numeric_limits<double>::infinity();
     constexpr std::array<double, 5> kOffsets = {-1.0, -0.5, 0.0, 0.5, 1.0};
     for (int k = 0; k <= n; ++k) {
         const double t = static_cast<double>(k) / static_cast<double>(n);
-        const double bla = lat1_deg + t * dlat;
-        const double blo = lon1_deg + t * dlon;
+        const double bla = lat1_deg + t * delta_lat;
+        const double blo = lon1_deg + t * delta_lon;
         for (double s : kOffsets) {
             const double z = elevation_ft(bla + s * plat, blo + s * plon);
             if (z > max_elev) {
@@ -819,12 +820,26 @@ double compute_effective_glide_ratio(
     double wind_north_mps,
     double alt_msl_ft,
     double oat_c,
-    double flaps_deg,
-    double base_clean_ld,
-    double best_glide_ias_kt) noexcept {
-    const double f = std::clamp(flaps_deg, 0.0, 30.0);
+    const GlidePolarParams& polar) noexcept {
+    if (!std::isfinite(bearing_true_deg)) bearing_true_deg = 0.0;
+    if (!std::isfinite(wind_east_mps)) wind_east_mps = 0.0;
+    if (!std::isfinite(wind_north_mps)) wind_north_mps = 0.0;
+    if (!std::isfinite(alt_msl_ft)) alt_msl_ft = 1500.0;
+    if (!std::isfinite(oat_c)) oat_c = 15.0;
+
+    const double raw_ld = std::isfinite(polar.base_clean_ld)
+        ? polar.base_clean_ld
+        : leftseat::pilot::spec::BASE_CLEAN_LD;
+    const double raw_ias = std::isfinite(polar.best_glide_ias_kt)
+        ? polar.best_glide_ias_kt
+        : leftseat::pilot::spec::BEST_GLIDE_IAS_KT;
+    const double raw_flaps = std::isfinite(polar.flaps_deg) ? polar.flaps_deg : 0.0;
+
+    const double clean_ld = std::clamp(raw_ld, 2.0, 25.0);
+    const double glide_ias = std::clamp(raw_ias, 35.0, 180.0);
+    const double f = std::clamp(raw_flaps, 0.0, 30.0);
     const double flap_factor = 1.0 - 0.25 * (f / 30.0);
-    const double ld_still = std::max(4.5, base_clean_ld * flap_factor);
+    const double ld_still = std::max(4.5, clean_ld * flap_factor);
 
     const double h_ft = std::max(0.0, alt_msl_ft);
     const double sigma_isa = std::pow(std::max(0.45, 1.0 - 6.8756e-6 * h_ft), 4.256);
@@ -832,7 +847,7 @@ double compute_effective_glide_ratio(
     const double t_oat_k = std::max(200.0, oat_c + 273.15);
     const double sigma = std::clamp(sigma_isa * (t_isa_k / t_oat_k), 0.40, 1.25);
 
-    const double v_tas_mps = (best_glide_ias_kt * KT_TO_MPS) / std::sqrt(sigma);
+    const double v_tas_mps = (glide_ias * KT_TO_MPS) / std::sqrt(sigma);
     const double v_sink_mps = v_tas_mps / ld_still;
 
     const auto u = heading_to_unit_en(bearing_true_deg);
@@ -845,17 +860,50 @@ double compute_effective_glide_ratio(
     return std::max(0.8, v_ground / std::max(0.5, v_sink_mps));
 }
 
+double compute_effective_glide_ratio(
+    double bearing_true_deg,
+    double wind_east_mps,
+    double wind_north_mps,
+    double alt_msl_ft,
+    double oat_c,
+    double flaps_deg,
+    double base_clean_ld,
+    double best_glide_ias_kt) noexcept {
+    return compute_effective_glide_ratio(
+        bearing_true_deg,
+        wind_east_mps,
+        wind_north_mps,
+        alt_msl_ft,
+        oat_c,
+        GlidePolarParams{base_clean_ld, best_glide_ias_kt, flaps_deg});
+}
+
 double compute_turn_altitude_loss_ft(
     double turn_angle_deg,
     double alt_msl_ft,
     double oat_c,
     double bank_deg,
-    double best_glide_ias_kt,
-    double base_clean_ld) noexcept {
+    const GlidePolarParams& polar) noexcept {
+    if (!std::isfinite(turn_angle_deg)) {
+        return 0.0;
+    }
     const double dpsi = std::abs(turn_angle_deg);
     if (dpsi < 4.0) {
         return 0.0;
     }
+
+    if (!std::isfinite(alt_msl_ft)) alt_msl_ft = 1500.0;
+    if (!std::isfinite(oat_c)) oat_c = 15.0;
+    if (!std::isfinite(bank_deg)) bank_deg = 30.0;
+
+    const double raw_ld = std::isfinite(polar.base_clean_ld)
+        ? polar.base_clean_ld
+        : leftseat::pilot::spec::BASE_CLEAN_LD;
+    const double raw_ias = std::isfinite(polar.best_glide_ias_kt)
+        ? polar.best_glide_ias_kt
+        : leftseat::pilot::spec::BEST_GLIDE_IAS_KT;
+    const double clean_ld = std::clamp(raw_ld, 2.0, 25.0);
+    const double glide_ias = std::clamp(raw_ias, 35.0, 180.0);
 
     const double h_ft = std::max(0.0, alt_msl_ft);
     const double sigma_isa = std::pow(std::max(0.45, 1.0 - 6.8756e-6 * h_ft), 4.256);
@@ -863,18 +911,18 @@ double compute_turn_altitude_loss_ft(
     const double t_oat_k = std::max(200.0, oat_c + 273.15);
     const double sigma = std::clamp(sigma_isa * (t_isa_k / t_oat_k), 0.40, 1.25);
 
-    const double v_tas_mps = (best_glide_ias_kt * KT_TO_MPS) / std::sqrt(sigma);
+    const double v_tas_mps = (glide_ias * KT_TO_MPS) / std::sqrt(sigma);
     const double phi_rad = std::clamp(bank_deg, 15.0, 42.0) * DEG_TO_RAD;
     const double omega_rad_s = (G_MPS2 * std::tan(phi_rad)) / v_tas_mps;
-    const double v_sink_level_fps = (v_tas_mps / base_clean_ld) * FT_PER_M;
+    const double v_sink_level_fps = (v_tas_mps / clean_ld) * FT_PER_M;
     const double cos_phi = std::cos(phi_rad);
     const double v_sink_bank_fps = v_sink_level_fps / (cos_phi * std::sqrt(cos_phi));
 
     double eff_turn_deg = dpsi;
-    double lag_s = 0.6;
-    if (dpsi >= 110.0) {
-        eff_turn_deg = dpsi + 55.0;
-        lag_s = 3.5;
+    double lag_s = leftseat::pilot::spec::FWD_ALIGN_LAG_S;
+    if (dpsi >= leftseat::pilot::spec::TURNBACK_MIN_ANGLE_DEG) {
+        eff_turn_deg = dpsi + leftseat::pilot::spec::TURNBACK_EXTRA_DEG;
+        lag_s = leftseat::pilot::spec::TURNBACK_LAG_S;
     } else if (dpsi >= 45.0) {
         eff_turn_deg = dpsi + 10.0;
         lag_s = 1.8;
@@ -882,6 +930,21 @@ double compute_turn_altitude_loss_ft(
 
     const double turn_time_s = (eff_turn_deg * DEG_TO_RAD) / std::max(0.03, omega_rad_s);
     return v_sink_bank_fps * turn_time_s + v_sink_level_fps * lag_s;
+}
+
+double compute_turn_altitude_loss_ft(
+    double turn_angle_deg,
+    double alt_msl_ft,
+    double oat_c,
+    double bank_deg,
+    double best_glide_ias_kt,
+    double base_clean_ld) noexcept {
+    return compute_turn_altitude_loss_ft(
+        turn_angle_deg,
+        alt_msl_ft,
+        oat_c,
+        bank_deg,
+        GlidePolarParams{base_clean_ld, best_glide_ias_kt, 0.0});
 }
 
 std::array<LatLon, 36> compute_glide_ring(
@@ -900,12 +963,13 @@ std::array<LatLon, 36> compute_glide_ring(
     bool airframe_icing_suspected,
     double base_seized_ld,
     double fallback_ground_elev_ft) {
-    double eff_base_ld = prop_windmilling ? 7.7 : base_seized_ld;
+    double eff_base_ld = prop_windmilling ? leftseat::pilot::spec::WINDMILL_LD : base_seized_ld;
     if (airframe_icing_suspected) {
-        eff_base_ld *= 0.78;
+        eff_base_ld *= leftseat::pilot::spec::ICING_LD_SCALE;
     }
     const double glide_ias_kt =
-        65.0 * std::clamp(weight_scale_factor, 1.0, 1.15) + (airframe_icing_suspected ? 6.0 : 0.0);
+        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(weight_scale_factor, 1.0, 1.15) +
+        (airframe_icing_suspected ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
 
     const auto [m_per_deg_lat, m_per_deg_lon] = wgs84_deg_to_m_scales(lat_deg);
     const double inv_m_lat = 1.0 / m_per_deg_lat;
@@ -974,12 +1038,13 @@ GlideSolution score_emergency_sites(
     const ObstacleCatalog* obs_cat =
         (obstacles != nullptr) ? obstacles : ((terrain != nullptr) ? terrain->obstacle_catalog() : nullptr);
 
-    double eff_base_ld = prop_windmilling ? 7.7 : base_clean_ld;
+    double eff_base_ld = prop_windmilling ? leftseat::pilot::spec::WINDMILL_LD : base_clean_ld;
     if (airframe_icing_suspected) {
-        eff_base_ld *= 0.78;
+        eff_base_ld *= leftseat::pilot::spec::ICING_LD_SCALE;
     }
     const double glide_ias_kt =
-        65.0 * std::clamp(weight_scale_factor, 1.0, 1.15) + (airframe_icing_suspected ? 6.0 : 0.0);
+        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(weight_scale_factor, 1.0, 1.15) +
+        (airframe_icing_suspected ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
 
     double min_ap_elev = 0.0;
     if (!airports.empty()) {
@@ -994,7 +1059,9 @@ GlideSolution score_emergency_sites(
 
     std::vector<GlideCandidate> evaluated;
     double best_turnback_margin = -9999.0;
-    const auto [m_per_deg_lat, m_per_deg_lon] = wgs84_deg_to_m_scales(lat_deg);
+    const auto scales = wgs84_deg_to_m_scales(lat_deg);
+    const double m_per_deg_lat = scales.first;
+    const double m_per_deg_lon = scales.second;
 
     auto eval_site = [&](
         const std::string& site_id,
@@ -1019,7 +1086,8 @@ GlideSolution score_emergency_sites(
         const double turn_deg = std::abs(heading_diff_deg(brg, heading_true_deg));
         const double site_hdg_diff = std::abs(heading_diff_deg(site_hdg, heading_true_deg));
         const double align_deg = std::abs(heading_diff_deg(site_hdg, brg));
-        const bool is_turnback = (turn_deg >= 110.0) || (site_hdg_diff >= 110.0);
+        const bool is_turnback = (turn_deg >= leftseat::pilot::spec::TURNBACK_MIN_ANGLE_DEG) ||
+                                 (site_hdg_diff >= leftseat::pilot::spec::TURNBACK_MIN_ANGLE_DEG);
         const double eff_turn_deg = is_turnback
             ? std::max(turn_deg, site_hdg_diff)
             : (turn_deg + ((d_m < 4000.0) ? (0.35 * align_deg) : (0.20 * align_deg)));
@@ -1126,7 +1194,8 @@ GlideSolution score_emergency_sites(
         }
     }
 
-    std::optional<GlideCandidate> best_fwd_cand;
+    GlideCandidate best_fwd_cand{};
+    bool has_fwd_cand = false;
     for (double offset_deg : {0.0, -25.0, 25.0}) {
         const double fwd_hdg = wrap_360(heading_true_deg + offset_deg);
         const double fwd_ld = compute_effective_glide_ratio(
@@ -1150,28 +1219,29 @@ GlideSolution score_emergency_sites(
             1800.0, 150.0, fwd_dist_m, fwd_hdg, std::abs(offset_deg), t_loss_f,
             fwd_ld, fwd_margin_ft, true, false, fwd_score,
         };
-        if (!best_fwd_cand.has_value() || cand.score > best_fwd_cand->score) {
+        if (!has_fwd_cand || cand.score > best_fwd_cand.score) {
             best_fwd_cand = std::move(cand);
+            has_fwd_cand = true;
         }
     }
 
-    if (terrain != nullptr && terrain->is_water(best_fwd_cand->lat_deg, best_fwd_cand->lon_deg)) {
+    if (terrain != nullptr && terrain->is_water(best_fwd_cand.lat_deg, best_fwd_cand.lon_deg)) {
         const double wind_spd_mps = std::hypot(wind_east_mps, wind_north_mps);
         const double wind_spd_kt = wind_spd_mps * MPS_TO_KT;
         const double wind_from_true_deg = (wind_spd_mps > 0.2)
             ? wrap_360(std::atan2(wind_east_mps, wind_north_mps) * RAD_TO_DEG + 180.0)
             : heading_true_deg;
-        double ditch_hdg = (wind_spd_kt >= 6.0) ? wind_from_true_deg : best_fwd_cand->heading_true_deg;
+        double ditch_hdg = (wind_spd_kt >= 6.0) ? wind_from_true_deg : best_fwd_cand.heading_true_deg;
         double ditch_ld = compute_effective_glide_ratio(
             ditch_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, glide_ias_kt);
         double ditch_dist_m = std::clamp((std::max(40.0, agl_ft) * M_PER_FT) * ditch_ld * 0.72, 120.0, 1800.0);
         const auto ud = heading_to_unit_en(ditch_hdg);
         LatLon ditch_ll = enu_to_latlon(ditch_dist_m * ud.east_m, ditch_dist_m * ud.north_m, lat_deg, lon_deg);
         if (!terrain->is_water(ditch_ll.lat_deg, ditch_ll.lon_deg)) {
-            ditch_hdg = best_fwd_cand->heading_true_deg;
-            ditch_ld = best_fwd_cand->eff_ld;
-            ditch_dist_m = best_fwd_cand->distance_m;
-            ditch_ll = {best_fwd_cand->lat_deg, best_fwd_cand->lon_deg};
+            ditch_hdg = best_fwd_cand.heading_true_deg;
+            ditch_ld = best_fwd_cand.eff_ld;
+            ditch_dist_m = best_fwd_cand.distance_m;
+            ditch_ll = {best_fwd_cand.lat_deg, best_fwd_cand.lon_deg};
         }
         const double ditch_elev_ft = terrain->elevation_ft(ditch_ll.lat_deg, ditch_ll.lon_deg);
         const double ditch_turn_deg = std::abs(heading_diff_deg(ditch_hdg, heading_true_deg));
@@ -1190,7 +1260,7 @@ GlideSolution score_emergency_sites(
         };
     }
 
-    evaluated.push_back(*best_fwd_cand);
+    evaluated.push_back(best_fwd_cand);
     std::stable_sort(evaluated.begin(), evaluated.end(), [](const GlideCandidate& a, const GlideCandidate& b) {
         return a.score > b.score;
     });

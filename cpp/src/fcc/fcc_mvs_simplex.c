@@ -1,4 +1,5 @@
 #include "leftseat/fcc/fcc_mvs_simplex.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -50,6 +51,13 @@ static float mvs_max4f(float a, float b, float c, float d) {
     return m;
 }
 
+static uint8_t mvs_majority3_u8(uint8_t a, uint8_t b, uint8_t c) {
+    uint8_t ba = (a != 0u) ? 1u : 0u;
+    uint8_t bb = (b != 0u) ? 1u : 0u;
+    uint8_t bc = (c != 0u) ? 1u : 0u;
+    return (uint8_t)((ba & bb) | (bb & bc) | (ba & bc));
+}
+
 static uint8_t lane_cmd_is_finite(const FccControlSurfaceTarget_t *c) {
     if (c == NULL || c->valid == 0u) {
         return 0u;
@@ -91,21 +99,21 @@ static void simplex_safe_envelope_law(
     float thr_cmd;
 
     if (sensors != NULL) {
-        roll_deg = mvs_finite_clamped(sensors->roll_deg, -180.0f, 180.0f, 0.0f);
-        pitch_deg = mvs_finite_clamped(sensors->pitch_deg, -90.0f, 90.0f, 0.0f);
-        roll_rate_dps = mvs_finite_clamped(sensors->roll_rate_dps, -500.0f, 500.0f, 0.0f);
-        pitch_rate_dps = mvs_finite_clamped(sensors->pitch_rate_dps, -500.0f, 500.0f, 0.0f);
+        roll_deg = mvs_finite_clamped(sensors->roll_deg, -ADAHRS_ROLL_ABS_MAX_DEG, ADAHRS_ROLL_ABS_MAX_DEG, 0.0f);
+        pitch_deg = mvs_finite_clamped(sensors->pitch_deg, -ADAHRS_PITCH_ABS_MAX_DEG, ADAHRS_PITCH_ABS_MAX_DEG, 0.0f);
+        roll_rate_dps = mvs_finite_clamped(sensors->roll_rate_dps, -ADAHRS_RATE_ABS_MAX_DPS, ADAHRS_RATE_ABS_MAX_DPS, 0.0f);
+        pitch_rate_dps = mvs_finite_clamped(sensors->pitch_rate_dps, -ADAHRS_RATE_ABS_MAX_DPS, ADAHRS_RATE_ABS_MAX_DPS, 0.0f);
         slip_ball = mvs_finite_clamped(sensors->slip_ball_norm, -1.0f, 1.0f, 0.0f);
-        ias_kt = mvs_finite_clamped(sensors->ias_kt, 0.0f, 260.0f, 70.0f);
+        ias_kt = mvs_finite_clamped(sensors->ias_kt, ADAHRS_IAS_OUT_MIN_KT, ADAHRS_IAS_MAX_KT, 70.0f);
         flaps_deg = mvs_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
-        w_scale = mvs_finite_clamped(sensors->weight_scale_factor, 1.0f, 1.25f, 1.0f);
-        normal_g = mvs_finite_clamped(sensors->normal_g, -6.0f, 10.0f, 1.0f);
+        w_scale = mvs_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
+        normal_g = mvs_finite_clamped(sensors->normal_g, ADAHRS_NORMAL_G_MIN, ADAHRS_NORMAL_G_MAX, 1.0f);
     }
 
     if (guidance != NULL) {
         engine_out = guidance->engine_out ? 1u : 0u;
         if (guidance->lat_mode == (uint8_t)GFC_LAT_ROL && isfinite(guidance->target_bank_deg)) {
-            phi_cmd = mvs_clampf(guidance->target_bank_deg, -15.0f, 15.0f);
+            phi_cmd = mvs_clampf(guidance->target_bank_deg, -FCC_MON_MAX_BANK_DEG, FCC_MON_MAX_BANK_DEG);
         }
     }
 
@@ -114,8 +122,8 @@ static void simplex_safe_envelope_law(
     rud_cmd = mvs_clampf(0.40f * slip_ball, -0.40f, 0.40f);
 
     /* Safe airspeed floor: 1.30 * Vs(flaps) * weight_scale */
-    vs_kt = 47.0f - 7.0f * (flaps_deg / 30.0f);
-    v_safe = 1.30f * vs_kt * w_scale;
+    vs_kt = FCC_C172_VS_CLEAN_KIAS - FCC_C172_VS_FLAP_DELTA_KIAS * (flaps_deg / 30.0f);
+    v_safe = FCC_MON_VS_SCALE * vs_kt * w_scale;
 
     if (ias_kt < v_safe) {
         /* Nose-down unload to recover airspeed margin >= 1.30 * Vs */
@@ -126,7 +134,7 @@ static void simplex_safe_envelope_law(
         out->w_h_zero = 1u;
     } else {
         /* Proportional pitch hold in [0 .. +3 deg] */
-        pitch_target = 1.5f;
+        pitch_target = FCC_MON_PITCH_HOLD_DEG;
         thr_cmd = (engine_out != 0u) ? 0.0f : 0.65f;
         out->underspeed_active = 0u;
         out->w_h_zero = (engine_out != 0u) ? 1u : 0u;
@@ -135,10 +143,10 @@ static void simplex_safe_envelope_law(
     ele_cmd = mvs_clampf(0.050f * (pitch_target - pitch_deg) - 0.015f * pitch_rate_dps, -0.55f, 0.55f);
 
     /* Hard G-limit awareness inside MON */
-    if (normal_g >= 3.20f && ele_cmd > 0.0f) {
+    if (normal_g >= FCC_MON_G_LIM_POS && ele_cmd > 0.0f) {
         ele_cmd = 0.0f;
     }
-    if (normal_g <= -1.00f && ele_cmd < 0.0f) {
+    if (normal_g <= FCC_MON_G_LIM_NEG && ele_cmd < 0.0f) {
         ele_cmd = 0.0f;
     }
 
@@ -274,8 +282,12 @@ void fcc_mvs_simplex_step(
             out->roll_cmd_deg = med_rol;
             out->vs_cmd_fpm = med_vs;
             out->effective_target_ias_kt = med_ias;
-            out->underspeed_active = san[0].underspeed_active;
-            out->w_h_zero = san[0].w_h_zero;
+            out->underspeed_active = mvs_majority3_u8(
+                san[0].underspeed_active, san[1].underspeed_active, san[2].underspeed_active
+            );
+            out->w_h_zero = mvs_majority3_u8(
+                san[0].w_h_zero, san[1].w_h_zero, san[2].w_h_zero
+            );
             out->valid = 1u;
             return;
         }

@@ -1,6 +1,7 @@
 #include "leftseat/pilot/control/glide.hpp"
 
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/pilot/gnc_spec_constants.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,14 +14,14 @@ DeadStickGlideController::DeadStickGlideController(
     double initial_agl_ft_in,
     bool wet_runway_in) noexcept
     : initial_agl_ft(initial_agl_ft_in),
-      is_efato(initial_agl_ft_in < 700.0),
+      is_efato(initial_agl_ft_in < spec::EFATO_LOW_AGL_FT),
       wet_runway(wet_runway_in),
       tecs_(tecs),
       lateral_(lateral) {}
 
 void DeadStickGlideController::reset(double initial_agl_ft_in) noexcept {
     initial_agl_ft = initial_agl_ft_in;
-    is_efato = initial_agl_ft_in < 700.0;
+    is_efato = initial_agl_ft_in < spec::EFATO_LOW_AGL_FT;
     subphase_ = "GLIDE_ENROUTE";
     orbiting_ = false;
     sturn_side_ = -1.0;
@@ -87,22 +88,20 @@ DeadStickStatus DeadStickGlideController::step(
     const double brg_aim = (dist_aim_m > 10.0)
                                ? chart::bearing_deg(ac_lat, ac_lon, target.lat_deg, target.lon_deg)
                                : target.heading_true_deg;
-    double base_ld = est.prop_windmilling ? 7.7 : 8.8;
+    double base_ld = est.prop_windmilling ? spec::WINDMILL_LD : spec::SEIZED_PROP_LD;
     if (est.airframe_icing_suspected) {
-        base_ld *= 0.78;
+        base_ld *= spec::ICING_LD_SCALE;
     }
     const double w_scale = std::max(1.0, std::min(1.15, est.weight_scale_factor));
     const double eff_best_glide_kt =
-        BEST_GLIDE_KIAS * w_scale + (est.airframe_icing_suspected ? 6.0 : 0.0);
+        BEST_GLIDE_KIAS * w_scale + (est.airframe_icing_suspected ? spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
     const double eff_ld = chart::compute_effective_glide_ratio(
         brg_aim,
         est.wind_east_mps,
         est.wind_north_mps,
         est.alt_msl_ft,
         est.oat_c,
-        0.0,
-        eff_best_glide_kt,
-        base_ld);
+        chart::GlidePolarParams{base_ld, eff_best_glide_kt, 0.0});
     const double h_req_ft = (dist_aim_m * chart::FT_PER_M) / eff_ld;
     const double h_excess_ft = h_agl_ft - h_req_ft;
 
@@ -177,6 +176,7 @@ DeadStickStatus DeadStickGlideController::step(
     int desired_flaps = static_cast<int>(ctrl.bus.flaps_detent_deg);
     if (allow_flaps && (!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
         if (subphase_ == "FINAL_GLIDE") {
+            // NOLINTBEGIN(bugprone-branch-clone)
             if (target.site_type != "RUNWAY" && h_agl_ft <= 165.0 && est.ias_kt < 80.0) {
                 desired_flaps = 30;
                 flaps_energy_mgmt_used = true;
@@ -193,6 +193,7 @@ DeadStickStatus DeadStickGlideController::step(
                 desired_flaps = std::max(desired_flaps, 30);
                 flaps_energy_mgmt_used = true;
             }
+            // NOLINTEND(bugprone-branch-clone)
         } else {
             desired_flaps = 0;
         }
@@ -222,8 +223,11 @@ DeadStickStatus DeadStickGlideController::step(
         forward_slip_used = true;
     }
 
-    const double base_ias = (ctrl.bus.flaps_detent_deg >= 20) ? FINAL_FLAP_GLIDE_KIAS : BEST_GLIDE_KIAS;
-    double target_ias = base_ias * w_scale + (est.airframe_icing_suspected ? 6.0 : 0.0);
+    double base_ias = BEST_GLIDE_KIAS;
+    if (ctrl.bus.flaps_detent_deg >= 20) {
+        base_ias = FINAL_FLAP_GLIDE_KIAS;
+    }
+    double target_ias = base_ias * w_scale + (est.airframe_icing_suspected ? spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
     if (slip_active_) {
         target_ias = 63.0 * w_scale;
     }

@@ -4,14 +4,15 @@
 #include <stdint.h>
 
 #include "leftseat/fcc/adahrs_voter.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 #include "leftseat/fcc/gfc_modes.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define FCC_MVS_TRIP_TICKS 15u /* 0.25 s at 60 Hz */
-#define FCC_MVS_EPS_CMP    0.18f
+#define FCC_MVS_TRIP_TICKS FCC_MVS_TRIP_TICKS_SPEC /* 0.25 s at 60 Hz */
+#define FCC_MVS_EPS_CMP    FCC_MVS_EPS_CMP_SPEC
 
 typedef struct {
     uint8_t redundancy_mode; /* FccRedundancyMode_t */

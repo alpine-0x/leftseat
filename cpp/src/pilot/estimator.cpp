@@ -768,8 +768,8 @@ const EstimatedState& StateEstimator::update(
     st.partial_panel_active = vacuum_gyro_failed_;
 
     // 4. Attitude & Heading Estimation
-    double hdg_mag = raw_hdg_mag;
-    double hdg_true = chart::wrap_360(hdg_mag + airport_.mag_variation_deg);
+    double hdg_mag = 0.0;
+    double hdg_true = 0.0;
     if (!vacuum_gyro_failed_) {
         const double a_att = dt / (0.04 + dt);
         st.pitch_deg += a_att * (meas_pitch_deg - st.pitch_deg);
@@ -935,9 +935,9 @@ const EstimatedState& StateEstimator::update(
                 pitot_extreme_s_ = std::max(0.0, pitot_extreme_s_ - 2.0 * dt);
             }
 
-            if ((!static_suspect) && has_gps_wind && pitot_err_kt > PITOT_DISAGREE_KT && aero_err_kt > 7.5) {
-                pitot_disagree_s_ += dt;
-            } else if ((!static_suspect) && (!has_gps_wind) && std::abs(ias_dot_mps2_) < 0.35 && aero_err_kt > 14.0) {
+            if ((!static_suspect) &&
+                ((has_gps_wind && pitot_err_kt > PITOT_DISAGREE_KT && aero_err_kt > 7.5) ||
+                 ((!has_gps_wind) && std::abs(ias_dot_mps2_) < 0.35 && aero_err_kt > 14.0))) {
                 pitot_disagree_s_ += dt;
             } else {
                 pitot_disagree_s_ = std::max(0.0, pitot_disagree_s_ - 2.0 * dt);

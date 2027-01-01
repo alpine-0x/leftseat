@@ -40,8 +40,20 @@ void copy_ascii(char* dst, std::size_t width, const std::string& src) noexcept {
     std::memset(dst, 0, width);
     const std::size_t n = std::min(width, src.size());
     if (n > 0) {
-        std::memcpy(dst, src.data(), n);
+        std::copy_n(src.data(), n, dst);
     }
+}
+
+const chart::Runway& find_runway_by_end(
+    const chart::Airport& airport, const std::string& runway_end_id) {
+    for (const auto& entry : airport.runways) {
+        if (entry.second.end_a.id == runway_end_id ||
+            entry.second.end_b.id == runway_end_id) {
+            return entry.second;
+        }
+    }
+    throw std::out_of_range(
+        "Airport " + airport.icao + " has no runway end '" + runway_end_id + "'");
 }
 
 std::string phonetic_twy(const std::string& s) {
@@ -78,36 +90,37 @@ std::string fmt_hdg3(double hdg_deg) {
         h += 360;
     }
     char buf[8];
-    std::snprintf(buf, sizeof(buf), "%03d", h);
+    (void)std::snprintf(buf, sizeof(buf), "%03d", h);
     return std::string(buf);
 }
 
 std::string fmt_f0(double v) {
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.0f", v);
+    (void)std::snprintf(buf, sizeof(buf), "%.0f", v);
     return std::string(buf);
 }
 
 std::string fmt_f1(double v) {
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.1f", v);
+    (void)std::snprintf(buf, sizeof(buf), "%.1f", v);
     return std::string(buf);
 }
 
 std::string fmt_f2(double v) {
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f", v);
+    (void)std::snprintf(buf, sizeof(buf), "%.2f", v);
     return std::string(buf);
 }
 
 std::string fmt_squawk(std::uint16_t sq) {
     char buf[16];
-    std::snprintf(buf, sizeof(buf), "%04u", static_cast<unsigned>(sq));
+    (void)std::snprintf(buf, sizeof(buf), "%04u", static_cast<unsigned>(sq));
     return std::string(buf);
 }
 
 }  // namespace
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::uint8_t compute_adsb_threat_level(
     double own_lat_deg,
     double own_lon_deg,
@@ -116,6 +129,7 @@ std::uint8_t compute_adsb_threat_level(
     double own_track_deg,
     double own_vs_fpm,
     const LsfbAdsbEntry_t& target) noexcept {
+// NOLINTEND(bugprone-easily-swappable-parameters)
     const auto [re, rn] =
         chart::latlon_to_enu_m(target.lat_deg, target.lon_deg, own_lat_deg, own_lon_deg);
     const double range_m = std::hypot(re, rn);
@@ -182,7 +196,7 @@ TrafficAircraft TrafficAircraft::on_pattern(
     const std::string st = to_upper(stage);
 
     double a = 0.0;
-    double c = s * 40.0;
+    double c = 0.0;
     double alt = 4.0;
     double spd = 0.0;
     bool gnd = true;
@@ -368,14 +382,12 @@ void TrafficAircraft::sync_heading_for_stage(double rwy_hdg) noexcept {
     if (stage == "TAKEOFF_ROLL" || stage == "UPWIND" || stage == "FINAL" ||
         stage == "LANDING_ROLLOUT" || stage == "RUNWAY_INCURSION") {
         heading_true_deg = rwy_hdg;
-    } else if (stage == "CROSSWIND") {
+    } else if (stage == "CROSSWIND" || stage == "EXITING" || stage == "HOLD_SHORT" || stage == "PARKED") {
         heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? 90.0 : -90.0));
     } else if (stage == "DOWNWIND") {
         heading_true_deg = chart::wrap_360(rwy_hdg + 180.0);
     } else if (stage == "BASE") {
         heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? -90.0 : 90.0));
-    } else if (stage == "EXITING" || stage == "HOLD_SHORT" || stage == "PARKED") {
-        heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? 90.0 : -90.0));
     }
 }
 
@@ -781,8 +793,7 @@ LsfbAdsbEntry_t TrafficAircraft::to_adsb_target() const {
     }
 
     if (!cached_rwy_ || cached_rwy_id_ != runway_end_id) {
-        const auto ref = airport->get_runway_by_end(runway_end_id);
-        cached_rwy_ = &ref.runway;
+        cached_rwy_ = &find_runway_by_end(*airport, runway_end_id);
         cached_rwy_id_ = runway_end_id;
     }
     const auto en = cached_rwy_->enu_from_local(
@@ -1033,7 +1044,8 @@ AtcEngine::match_airport_facility(double freq_mhz, double lat_deg, double lon_de
     double best_d = 1e30;
     const chart::Airport* best_ap = nullptr;
     chart::RadioFacility best_fac = chart::RadioFacility::CTAF;
-    for (const auto& [icao, ap] : world->airports()) {
+    for (const auto& kv : world->airports()) {
+        const auto& ap = kv.second;
         const double d = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
         if (d > 85000.0) {
             continue;
@@ -1067,7 +1079,8 @@ std::string AtcEngine::choose_active_runway(
         try {
             (void)airport.get_runway_by_end(requested_rwy);
             return requested_rwy;
-        } catch (const std::exception&) {
+        } catch (const std::exception& exc) {
+            (void)exc;
         }
     }
     const auto m = world->metar(airport.icao);
@@ -1446,7 +1459,7 @@ void AtcEngine::step_tracon_supervision(
         subsector_handoff_issued_icaos_.insert(dest_ap->icao);
         const std::string app_name =
             (dest_ap->icao == "KRNO") ? std::string("RENO APPROACH") : (dest_ap->icao + " APPROACH");
-        pending_handoff_freq_mhz = *dest_app_freq;
+        pending_handoff_freq_mhz = dest_app_freq;
         pending_handoff_issued_t = sim_time_s;
         pending_handoff_sector_id = cur_sec.id;
         pending_handoff_facility = app_name;
@@ -1459,7 +1472,7 @@ void AtcEngine::step_tracon_supervision(
         msg.intent = chart::RadioIntent::CONTACT_FREQUENCY;
         msg.airport_icao = dest_ap->icao;
         msg.sector_id = cur_sec.id;
-        msg.handoff_freq_mhz = *dest_app_freq;
+        msg.handoff_freq_mhz = dest_app_freq;
         msg.handoff_facility = app_name;
         msg.phraseology = player_callsign + ", contact " + to_title(app_name) + " on " +
                           fmt_f2(*dest_app_freq) + ".";

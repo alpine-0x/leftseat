@@ -1091,7 +1091,16 @@ class BinaryReader {
     return v;
   }
 
+  private ensureAvailable(len: number, label: string): void {
+    if (!Number.isInteger(len) || len < 0 || this.pos + len > this.bytes.byteLength) {
+      throw new Error(
+        `BinaryReader ${label} out of bounds: need ${len} bytes at ${this.pos} of ${this.bytes.byteLength}`
+      );
+    }
+  }
+
   fixedAscii(width: number): string {
+    this.ensureAvailable(width, "fixedAscii");
     const s = readFixedAscii(this.bytes, this.pos, width);
     this.pos += width;
     return s;
@@ -1099,6 +1108,7 @@ class BinaryReader {
 
   str16(): string {
     const len = this.u16();
+    this.ensureAvailable(len, "str16");
     const s = readUtf8(this.bytes, this.pos, len);
     this.pos += len;
     return s;
@@ -1106,6 +1116,7 @@ class BinaryReader {
 
   str8(): string {
     const len = this.u8();
+    this.ensureAvailable(len, "str8");
     const s = readUtf8(this.bytes, this.pos, len);
     this.pos += len;
     return s;
@@ -1117,6 +1128,7 @@ class BinaryReader {
   }
 
   subBytes(len: number): Uint8Array {
+    this.ensureAvailable(len, "subBytes");
     const copy = this.bytes.slice(this.pos, this.pos + len);
     this.pos += len;
     return copy;

@@ -167,7 +167,9 @@ TraconSector TraconSector::from_json(const nlohmann::json& j) {
         j.value("airports", std::vector<std::string>{}),
         std::move(poly),
         j.at("base_mva_ft").get<double>(),
-        j.value("is_mountainous", false));
+        (j.contains("is_mountainous") && j.at("is_mountainous").is_boolean())
+            ? j.at("is_mountainous").get<bool>()
+            : false);
 }
 
 TraconSectorCatalog::TraconSectorCatalog(std::vector<TraconSector> sectors)

@@ -51,8 +51,8 @@ C172PSimulation::C172PSimulation(
         if (nit != nodes.end()) {
             init_lat = nit->second.lat_deg;
             init_lon = nit->second.lon_deg;
-            if (nit->second.heading_deg.has_value()) {
-                init_hdg = *nit->second.heading_deg;
+            if (const auto hdg_opt = nit->second.heading_deg; hdg_opt.has_value()) {
+                init_hdg = *hdg_opt;
             }
         }
     }
@@ -164,7 +164,7 @@ std::optional<double> C172PSimulation::effective_trim_override() {
         return std::nullopt;
     }
     if (faults_.stuck_elevator_trim_value.has_value()) {
-        return *faults_.stuck_elevator_trim_value;
+        return faults_.stuck_elevator_trim_value;
     }
     if (!latched_stuck_trim_.has_value()) {
         latched_stuck_trim_ = static_cast<double>(actuators_.elevator_trim);

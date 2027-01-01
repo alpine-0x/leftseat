@@ -123,10 +123,11 @@ TakeoffStatus TakeoffController::step(
     const double vy_kias = VY_KIAS * s_w;
 
     if (is_short || is_soft) {
-        if (subphase_ == "STATIC_POWER" || subphase_ == "ROLL" || subphase_ == "ROTATE" ||
-            subphase_ == "GROUND_EFFECT_ACCEL" || subphase_ == "CLIMB_VX") {
-            actuators.bus.flaps_detent_deg = 10u;
-        } else if (est.ias_kt >= 62.0 * s_w && est.wheel_agl_ft >= std::max(80.0, obstacle_clearance_agl_ft_)) {
+        const bool in_flap_phase =
+            (subphase_ == "STATIC_POWER" || subphase_ == "ROLL" || subphase_ == "ROTATE" ||
+             subphase_ == "GROUND_EFFECT_ACCEL" || subphase_ == "CLIMB_VX");
+        if (!in_flap_phase && est.ias_kt >= 62.0 * s_w &&
+            est.wheel_agl_ft >= std::max(80.0, obstacle_clearance_agl_ft_)) {
             actuators.bus.flaps_detent_deg = 0u;
         } else {
             actuators.bus.flaps_detent_deg = 10u;

@@ -44,3 +44,44 @@ leftseat_add_unit_test(test_lsrb_binary_protocol
     leftseat_bus
     ZLIB::ZLIB
 )
+
+leftseat_add_unit_test(test_dal_a_mcdc_complete
+    test_dal_a_mcdc_complete.cpp
+    leftseat_fcc_dal_a
+    leftseat_bus
+    m
+)
+
+leftseat_add_unit_test(test_pilot_estimator
+    test_pilot_estimator.cpp
+    leftseat_pilot
+    leftseat_chart
+    leftseat_fcc_dal_a
+    leftseat_bus
+)
+
+leftseat_add_unit_test(test_pilot_gnc_controllers
+    test_pilot_gnc_controllers.cpp
+    leftseat_pilot
+    leftseat_chart
+    leftseat_fcc_dal_a
+    leftseat_bus
+)
+
+leftseat_add_unit_test(test_pilot_planner_and_traffic
+    test_pilot_planner_and_traffic.cpp
+    leftseat_pilot
+    leftseat_chart
+    leftseat_fcc_dal_a
+    leftseat_bus
+)
+
+leftseat_add_unit_test(test_protocol_fuzz_robustness
+    test_protocol_fuzz_robustness.cpp
+    leftseat_sim
+    leftseat_pilot
+    leftseat_chart
+    leftseat_fcc_dal_a
+    leftseat_bus
+    ZLIB::ZLIB
+)

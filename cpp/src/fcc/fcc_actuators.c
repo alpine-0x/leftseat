@@ -1,4 +1,5 @@
 #include "leftseat/fcc/fcc_actuators.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -92,7 +93,7 @@ void fcc_actuators_apply(
         roll_deg = act_finite_clamped(sensors->roll_deg, -180.0f, 180.0f, 0.0f);
         pitch_deg = act_finite_clamped(sensors->pitch_deg, -90.0f, 90.0f, 0.0f);
         flaps_pos = act_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
-        w_scale = act_finite_clamped(sensors->weight_scale_factor, 1.0f, 1.25f, 1.0f);
+        w_scale = act_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
         wow = ((sensors->discrete_flags & ADAHRS_DISC_WOW) != 0u) ? 1u : 0u;
     }
 
@@ -120,39 +121,39 @@ void fcc_actuators_apply(
     }
 
     /* 1. Manual-mode toggleable Garmin ESP (<= 0.35 authority restoring nudge) */
-    if (is_manual != 0u && guidance != NULL && guidance->esp_enabled != 0u && wow == 0u) {
-        float vs_kt = 47.0f - 7.0f * (flaps_pos / 30.0f);
-        float esp_vmin = 1.15f * vs_kt * w_scale;
+    if (is_manual != 0u && guidance->esp_enabled != 0u && wow == 0u) {
+        float vs_kt = FCC_C172_VS_CLEAN_KIAS - FCC_C172_VS_FLAP_DELTA_KIAS * (flaps_pos / 30.0f);
+        float esp_vmin = FCC_ESP_VS_SCALE * vs_kt * w_scale;
         float esp_ele_nudge = 0.0f;
 
-        if (roll_deg > 45.0f) {
-            float nudge = act_clampf(-0.025f * (roll_deg - 45.0f), -0.35f, 0.0f);
+        if (roll_deg > FCC_ESP_MAX_BANK_DEG) {
+            float nudge = act_clampf(-0.025f * (roll_deg - FCC_ESP_MAX_BANK_DEG), -FCC_ESP_MAX_AUTHORITY, 0.0f);
             ail = act_clampf(ail + nudge, -1.0f, 1.0f);
             esp_intervening = 1u;
-        } else if (roll_deg < -45.0f) {
-            float nudge = act_clampf(-0.025f * (roll_deg + 45.0f), 0.0f, 0.35f);
+        } else if (roll_deg < -FCC_ESP_MAX_BANK_DEG) {
+            float nudge = act_clampf(-0.025f * (roll_deg + FCC_ESP_MAX_BANK_DEG), 0.0f, FCC_ESP_MAX_AUTHORITY);
             ail = act_clampf(ail + nudge, -1.0f, 1.0f);
             esp_intervening = 1u;
         }
 
-        if (pitch_deg > 20.0f) {
-            esp_ele_nudge += act_clampf(-0.025f * (pitch_deg - 20.0f), -0.35f, 0.0f);
+        if (pitch_deg > FCC_ESP_MAX_PITCH_DEG) {
+            esp_ele_nudge += act_clampf(-0.025f * (pitch_deg - FCC_ESP_MAX_PITCH_DEG), -FCC_ESP_MAX_AUTHORITY, 0.0f);
             esp_intervening = 1u;
-        } else if (pitch_deg < -15.0f) {
-            esp_ele_nudge += act_clampf(-0.025f * (pitch_deg + 15.0f), 0.0f, 0.35f);
+        } else if (pitch_deg < FCC_ESP_MIN_PITCH_DEG) {
+            esp_ele_nudge += act_clampf(-0.025f * (pitch_deg - FCC_ESP_MIN_PITCH_DEG), 0.0f, FCC_ESP_MAX_AUTHORITY);
             esp_intervening = 1u;
         }
 
         if (ias_safe < esp_vmin) {
-            esp_ele_nudge += act_clampf(-0.030f * (esp_vmin - ias_safe), -0.35f, 0.0f);
+            esp_ele_nudge += act_clampf(-0.030f * (esp_vmin - ias_safe), -FCC_ESP_MAX_AUTHORITY, 0.0f);
             esp_intervening = 1u;
-        } else if (ias_safe > 145.0f) {
-            esp_ele_nudge += act_clampf(0.030f * (ias_safe - 145.0f), 0.0f, 0.35f);
+        } else if (ias_safe > FCC_ESP_VMAX_KIAS) {
+            esp_ele_nudge += act_clampf(0.030f * (ias_safe - FCC_ESP_VMAX_KIAS), 0.0f, FCC_ESP_MAX_AUTHORITY);
             esp_intervening = 1u;
         }
 
         if (esp_ele_nudge != 0.0f) {
-            esp_ele_nudge = act_clampf(esp_ele_nudge, -0.35f, 0.35f);
+            esp_ele_nudge = act_clampf(esp_ele_nudge, -FCC_ESP_MAX_AUTHORITY, FCC_ESP_MAX_AUTHORITY);
             ele = act_clampf(ele + esp_ele_nudge, -1.0f, 1.0f);
         }
     }
@@ -161,12 +162,12 @@ void fcc_actuators_apply(
      *    sqrt(q0 / qbar) == V_q0 / IAS for q0 = 15.0 psf (V_q0 = 66.563011 KIAS).
      *    Closed-form quotient avoids sqrtf() and intermediate float squaring overflow.
      */
-    dt_safe = act_finite_clamped(dt, 1e-4f, 0.1f, 1.0f / 60.0f);
+    dt_safe = act_finite_clamped(dt, FCC_DT_MIN_S, FCC_DT_MAX_S, FCC_DT_NOMINAL_S);
     {
-        const float v_q0_kt = 66.563011f;
-        q_scale = (ias_safe > v_q0_kt) ? act_clampf(v_q0_kt / ias_safe, 0.35f, 1.0f) : 1.0f;
+        const float v_q0_kt = FCC_QBAR_REF_KIAS;
+        q_scale = (ias_safe > v_q0_kt) ? act_clampf(v_q0_kt / ias_safe, FCC_QBAR_MIN_SCALE, 1.0f) : 1.0f;
     }
-    max_step = 4.0f * q_scale * dt_safe;
+    max_step = FCC_SERVO_MAX_RATE_PER_S * q_scale * dt_safe;
 
     if (act_state != NULL && act_state->initialized != 0u) {
         float prev_ail = act_finite_clamped(act_state->prev_aileron, -1.0f, 1.0f, 0.0f);
@@ -178,10 +179,10 @@ void fcc_actuators_apply(
     }
 
     /* 3. Hard Load-Factor Limiter ([-1.2G, +3.5G]) enforced post-rate-limit */
-    if (normal_g >= 3.50f && ele > 0.0f) {
+    if (normal_g >= FCC_G_LIM_POS && ele > 0.0f) {
         ele = 0.0f;
     }
-    if (normal_g <= -1.20f && ele < 0.0f) {
+    if (normal_g <= FCC_G_LIM_NEG && ele < 0.0f) {
         ele = 0.0f;
     }
 
@@ -248,9 +249,9 @@ void fcc_actuators_apply(
 
     /* 5. Vfe Flap Overspeed Lockout (>85 KIAS -> <=10 deg; >110 KIAS -> 0 deg) */
     if (sensors != NULL) {
-        if (!isfinite(ias_raw) || ias_raw > 110.0f) {
+        if (!isfinite(ias_raw) || ias_raw > FCC_VFE_10_KIAS) {
             flaps_req = 0u;
-        } else if (ias_raw > 85.0f && flaps_req > 10u) {
+        } else if (ias_raw > FCC_VFE_FULL_KIAS && flaps_req > 10u) {
             flaps_req = 10u;
         }
     }
