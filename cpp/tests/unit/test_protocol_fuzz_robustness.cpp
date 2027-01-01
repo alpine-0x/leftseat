@@ -109,7 +109,7 @@ LS_TEST(fuzz_binary_protocol_100k) {
         leftseat::test::aircraft_dir());
     session.step_once(true);
 
-    std::uint8_t buf512[512]{};
+    std::uint8_t buf544[LSFB_HEADER_BYTES]{};
     std::uint8_t buf64[64]{};
     std::uint8_t buf48[48]{};
     std::uint8_t buf32[32]{};
@@ -122,17 +122,17 @@ LS_TEST(fuzz_binary_protocol_100k) {
     std::uint64_t reader_caught = 0;
 
     for (std::uint64_t iter = 0; iter < g_fuzz_iterations; ++iter) {
-        // 1. Fuzz LSFB 512 B header + malformed TLV tail
-        rng.fill_bytes(buf512, sizeof(buf512));
+        // 1. Fuzz LSFB 544 B header + malformed TLV tail
+        rng.fill_bytes(buf544, sizeof(buf544));
         const bool inject_lsfb_magic = (iter % 4U == 0U);
         if (inject_lsfb_magic) {
-            buf512[0] = LSFB_MAGIC_0;
-            buf512[1] = LSFB_MAGIC_1;
-            buf512[2] = LSFB_MAGIC_2;
-            buf512[3] = LSFB_MAGIC_3;
+            buf544[0] = LSFB_MAGIC_0;
+            buf544[1] = LSFB_MAGIC_1;
+            buf544[2] = LSFB_MAGIC_2;
+            buf544[3] = LSFB_MAGIC_3;
         }
         LsfbHeader_t fh{};
-        const int rc_fb = lsfb_header_unpack(buf512, &fh);
+        const int rc_fb = lsfb_header_unpack(buf544, &fh);
         if (inject_lsfb_magic) {
             LS_CHECK_EQ(rc_fb, 0);
             ++lsfb_valid;
@@ -176,10 +176,10 @@ LS_TEST(fuzz_binary_protocol_100k) {
             const std::uint8_t op_sel = static_cast<std::uint8_t>(rng.next_u32() % 12U);
             cmd.cmd_opcode = op_sel;
             if (op_sel == LSCB_OP_LOAD_SCENARIO) {
-                // Use out-of-range scenario_index (42..65534) or LSCB_SCENARIO_UNCHANGED so JSBSim isn't reloaded 8k times
+                // Use out-of-range scenario_index (48..65534) or LSCB_SCENARIO_UNCHANGED so JSBSim isn't reloaded 8k times
                 cmd.scenario_index = (iter % 2U == 0U)
                                          ? LSCB_SCENARIO_UNCHANGED
-                                         : static_cast<std::uint16_t>(42U + (rng.next_u16() % 500U));
+                                         : static_cast<std::uint16_t>(48U + (rng.next_u16() % 500U));
             } else if (op_sel == LSCB_OP_STEP_N) {
                 cmd.step_count = 0U;  // keep 100k fuzz fast while exercising LSCB_OP_STEP_N dispatch
             } else if (op_sel == LSCB_OP_MANUAL_INPUT) {
@@ -189,7 +189,7 @@ LS_TEST(fuzz_binary_protocol_100k) {
                     cmd.throttle_e4 = std::numeric_limits<std::uint16_t>::max();
                 }
             } else if (op_sel == LSCB_OP_INJECT_CHAOS) {
-                cmd.chaos_id = static_cast<std::uint8_t>(24U + (rng.next_u8() % 232U));
+                cmd.chaos_id = static_cast<std::uint8_t>(29U + (rng.next_u8() % 227U));
                 if (cmd.chaos_id == LSCB_CHAOS_CLEAR_FAULTS) {
                     cmd.chaos_id = 250U;
                 }

@@ -51,7 +51,7 @@ ApproachAndLandingController::ApproachAndLandingController(
     L1LateralController& lateral,
     double approach_mixture_in,
     const std::string& field_ops_mode_in,
-    bool wet_runway_in)
+    chart::SurfaceContamination surface_contamination_in)
     : airport(airport_in),
       runway_end_id(runway_end_id_in),
       runway(airport_in.get_runway_by_end(runway_end_id_in).runway),
@@ -59,7 +59,7 @@ ApproachAndLandingController::ApproachAndLandingController(
       opp(airport_in.get_runway_by_end(runway_end_id_in).opp),
       approach_mixture(std::max(0.50, std::min(1.0, approach_mixture_in))),
       field_ops_mode(normalize_field_ops(field_ops_mode_in)),
-      wet_runway(wet_runway_in),
+      surface_contamination(surface_contamination_in),
       tecs_(tecs),
       lateral_(lateral) {
     const auto c1 = airport.latlon_to_enu(thr.lat_deg, thr.lon_deg);
@@ -95,6 +95,7 @@ void ApproachAndLandingController::reset() noexcept {
     xwind_limit_s_ = 0.0;
     flare_balloon_s_ = 0.0;
     no_flap_landing_ = false;
+    antiskid_active_ = false;
 }
 
 bool ApproachAndLandingController::runway_occupied(
@@ -174,7 +175,11 @@ ApproachStatus ApproachAndLandingController::step(
     const double crab_deg = chart::heading_diff_deg(rwy_hdg, est.heading_true_deg);
 
     const double w_along_kt = (est.wind_east_mps * ue_ + est.wind_north_mps * un_) * chart::MPS_TO_KT;
-    const double aimpoint_m = std::max(22.0, std::min(78.0, 74.0 - 3.6 * std::max(0.0, w_along_kt)));
+    const bool no_flap_wet =
+        (surface_contamination != chart::SurfaceContamination::DRY) &&
+        (est.flaps_inoperable || est.flaps_deg < 5.0);
+    const double base_aim_m = no_flap_wet ? 56.0 : 74.0;
+    const double aimpoint_m = std::max(22.0, std::min(78.0, base_aim_m - 3.6 * std::max(0.0, w_along_kt)));
     const double dist_to_aim_m = std::max(0.0, aimpoint_m - along_m);
     const double gs_wheel_agl_ft =
         dist_to_aim_m * std::tan(GLIDESLOPE_DEG * chart::DEG_TO_RAD) * chart::FT_PER_M;
@@ -299,19 +304,29 @@ ApproachStatus ApproachAndLandingController::step(
         }
     }
 
-    if (subphase_ == "FINAL" && est.wheel_agl_ft <= FLARE_START_AGL_FT && along_m > -180.0) {
-        subphase_ = "FLARE";
-        flare_pitch_cmd_ = std::max(-1.0, std::min(2.5, est.pitch_deg));
-        flare_vs_int_ = 0.0;
-        flare_ele_int_ = std::max(-0.48, std::min(0.58, static_cast<double>(ctrl.bus.elevator)));
-        flare_thr_start_ = static_cast<double>(ctrl.bus.throttle);
-    }
-
     const bool can_command_flaps =
         (!est.flaps_inoperable) && (est.bus_voltage_v >= 16.0 || est.avionics_powered);
     const bool no_flap_mode = (!can_command_flaps) && est.flaps_deg < 5.0;
     if (no_flap_mode) {
         no_flap_landing_ = true;
+    }
+
+    const bool wet_or_precip_flare =
+        (surface_contamination != chart::SurfaceContamination::DRY);
+    const double eff_flare_start_agl_ft =
+        (est.partial_panel_active && (est.airframe_icing_suspected || (wet_or_precip_flare && est.flaps_deg < 15.0)))
+            ? 30.5
+            : ((no_flap_mode && wet_or_precip_flare)
+                   ? 26.5
+                   : (est.airframe_icing_suspected
+                          ? 25.5
+                          : (wet_or_precip_flare ? 27.5 : FLARE_START_AGL_FT)));
+    if (subphase_ == "FINAL" && est.wheel_agl_ft <= eff_flare_start_agl_ft && along_m > -180.0) {
+        subphase_ = "FLARE";
+        flare_pitch_cmd_ = std::max(-1.0, std::min(2.5, est.pitch_deg));
+        flare_vs_int_ = 0.0;
+        flare_ele_int_ = std::max(-0.48, std::min(0.58, static_cast<double>(ctrl.bus.elevator)));
+        flare_thr_start_ = static_cast<double>(ctrl.bus.throttle);
     }
     if (subphase_ == "FINAL" && can_command_flaps) {
         int max_landing_flaps = 30;
@@ -341,7 +356,9 @@ ApproachStatus ApproachAndLandingController::step(
     ctrl.bus.right_brake = 0.0f;
 
     const bool pp_xwind_mode = est.partial_panel_active && w_cross_kt > 5.5;
-    const double eff_decrab_ft = pp_xwind_mode ? 9.2 : DECRAB_START_AGL_FT;
+    const double eff_decrab_ft =
+        pp_xwind_mode ? 9.2
+                      : ((est.partial_panel_active && wet_or_precip_flare) ? 10.5 : DECRAB_START_AGL_FT);
     const bool decrab_active = (est.wheel_agl_ft <= eff_decrab_ft && along_m > -350.0);
     if (decrab_active) {
         step_decrab_lateral(est, ctrl, dt, cross_m, rwy_hdg);
@@ -427,8 +444,10 @@ void ApproachAndLandingController::step_decrab_lateral(
     const double w_cross_mps = est.wind_east_mps * re_ + est.wind_north_mps * rn_;
     const double w_cross_kt = std::abs(w_cross_mps) * chart::MPS_TO_KT;
     const bool pp_xwind_mode = est.partial_panel_active && w_cross_kt > 5.5;
-    const double decrab_start_ft = pp_xwind_mode ? 9.2 : DECRAB_START_AGL_FT;
-    const double decrab_end_ft = pp_xwind_mode ? 5.0 : 20.0;
+    const bool contam = (surface_contamination != chart::SurfaceContamination::DRY);
+    const double decrab_start_ft =
+        pp_xwind_mode ? 9.2 : ((est.partial_panel_active && contam) ? 10.5 : DECRAB_START_AGL_FT);
+    const double decrab_end_ft = (pp_xwind_mode || (est.partial_panel_active && contam)) ? 5.0 : 20.0;
     const double blend = std::max(
         0.0,
         std::min(1.0, (decrab_start_ft - est.wheel_agl_ft) / std::max(1.0, decrab_start_ft - decrab_end_ft)));
@@ -482,9 +501,10 @@ void ApproachAndLandingController::step_decrab_lateral(
     }
     if (est.partial_panel_active) {
         const double pp_bank =
-            std::max(-3.5, std::min(3.5, ff_bank_deg - 0.24 * cross_m - 0.70 * cross_vel_mps));
+            std::max(-3.5, std::min(3.5, ff_bank_deg - 0.28 * cross_m - 0.75 * cross_vel_mps));
+        const double pp_rud_gain = contam ? 0.18 : 0.06;
         const double pp_rud =
-            std::max(-0.35, std::min(0.35, 0.06 * crab_err_deg - 0.065 * est.yaw_rate_dps));
+            std::max(-0.45, std::min(0.45, pp_rud_gain * crab_err_deg - 0.055 * est.yaw_rate_dps));
         (void)lateral_.apply_bank_and_yaw(est, ctrl, dt, pp_bank, 4.0, pp_rud);
         return;
     }
@@ -508,6 +528,8 @@ void ApproachAndLandingController::step_radar_alt_flare(
         std::abs(est.wind_east_mps * re_ + est.wind_north_mps * rn_) * chart::MPS_TO_KT;
     const double w_along_kt = (est.wind_east_mps * ue_ + est.wind_north_mps * un_) * chart::MPS_TO_KT;
 
+    const bool wet_or_precip_flare =
+        (surface_contamination != chart::SurfaceContamination::DRY);
     if (w_cross_kt > 8.0) {
         const double thr_frac = std::max(0.0, std::min(1.0, (h_ft - 2.0) / 14.0));
         double min_propwash_thr = 0.0;
@@ -521,10 +543,12 @@ void ApproachAndLandingController::step_radar_alt_flare(
         }
         ctrl.bus.throttle = static_cast<float>(
             std::max(min_propwash_thr, std::min(flare_thr_start_, std::max(0.26, min_propwash_thr)) * thr_frac));
-    } else if (field_ops_mode == "SOFT_FIELD") {
+    } else if (field_ops_mode == "SOFT_FIELD" ||
+               (wet_or_precip_flare && field_ops_mode == "SHORT_FIELD") ||
+               (est.partial_panel_active && (est.airframe_icing_suspected || wet_or_precip_flare))) {
         const double thr_frac = std::max(0.0, std::min(1.0, (h_ft - 1.5) / 14.0));
         ctrl.bus.throttle = static_cast<float>(
-            std::max((h_ft > 1.5) ? 0.10 : 0.06, std::min(flare_thr_start_, 0.22) * thr_frac));
+            std::max((h_ft > 1.5) ? 0.11 : 0.06, std::min(flare_thr_start_, 0.22) * thr_frac));
     } else if (w_along_kt > 4.0) {
         const double thr_frac = std::max(0.0, std::min(1.0, (h_ft - 14.0) / 6.0));
         ctrl.bus.throttle = static_cast<float>(std::min(flare_thr_start_, 0.14) * thr_frac);
@@ -553,28 +577,44 @@ void ApproachAndLandingController::step_radar_alt_flare(
     } else if (field_ops_mode == "SOFT_FIELD") {
         td_vs_fpm = 85.0;
     }
-    const double vs_target_fpm = -(td_vs_fpm + (350.0 - td_vs_fpm) * (h_ft / FLARE_START_AGL_FT));
+    if (wet_or_precip_flare) {
+        td_vs_fpm = std::min(td_vs_fpm, no_flap_mode ? 95.0 : 90.0);
+    }
+    const double flare_ref_agl_ft =
+        (est.partial_panel_active && (est.airframe_icing_suspected || (wet_or_precip_flare && est.flaps_deg < 15.0)))
+            ? 30.5
+            : ((no_flap_mode && wet_or_precip_flare)
+                   ? 26.5
+                   : (est.airframe_icing_suspected
+                          ? 25.5
+                          : (wet_or_precip_flare ? 27.5 : FLARE_START_AGL_FT)));
+    const double vs_target_fpm = -(td_vs_fpm + (350.0 - td_vs_fpm) * (h_ft / flare_ref_agl_ft));
     const double vs_meas_fpm = est.radar_alt_valid ? est.flare_vs_fpm : est.vsi_fpm;
     const double vs_err_fpm = vs_target_fpm - vs_meas_fpm;
 
-    const double progress = std::max(0.0, std::min(1.0, 1.0 - h_ft / FLARE_START_AGL_FT));
+    const double progress = std::max(0.0, std::min(1.0, 1.0 - h_ft / flare_ref_agl_ft));
     const double alpha_ff = std::pow(progress, 1.25);
     const double td_pitch_ff =
         no_flap_mode
-            ? 2.8
-            : (((w_cross_kt > 9.5) ? 2.45 : ((est.flaps_deg > 22.0) ? 3.8 : 4.2)) -
+            ? (wet_or_precip_flare ? 4.45 : 2.8)
+            : (((w_cross_kt > 9.5) ? (wet_or_precip_flare ? 3.75 : 2.45)
+                                   : ((est.flaps_deg > 22.0) ? (wet_or_precip_flare ? 4.10 : 3.8) : 4.2)) -
                std::min(0.35, 0.05 * xw_excess_kt));
     const double pitch_ff = (1.0 - alpha_ff) * flare_pitch_cmd_ + alpha_ff * td_pitch_ff;
 
-    const double ki_vs = no_flap_mode ? 0.0085 : 0.0095;
+    const double ki_vs = wet_or_precip_flare ? 0.0175 : (no_flap_mode ? 0.0085 : 0.0095);
     const double vs_err_int =
         (h_ft < 6.0 && vs_err_fpm < 0.0 && vs_meas_fpm < -50.0 && w_cross_kt > 9.0 && !no_flap_mode)
             ? 0.72 * vs_err_fpm
             : vs_err_fpm;
     flare_vs_int_ = std::max(
         -0.5,
-        std::min(no_flap_mode ? 3.5 : 3.8, flare_vs_int_ + (ki_vs * vs_err_int) * dt));
-    const double kp_gain = (vs_err_fpm > 0.0 && w_cross_kt > 9.0 && !no_flap_mode) ? 0.032 : 0.010;
+        std::min(no_flap_mode ? (wet_or_precip_flare ? 4.6 : 3.5) : (wet_or_precip_flare ? 4.4 : 3.8),
+                 flare_vs_int_ + (ki_vs * vs_err_int) * dt));
+    const double kp_gain =
+        (vs_err_fpm > 0.0 && (wet_or_precip_flare || (w_cross_kt > 9.0 && !no_flap_mode)))
+            ? (no_flap_mode && wet_or_precip_flare ? 0.038 : 0.032)
+            : 0.010;
     const double kp_term = std::max(-1.6, std::min(no_flap_mode ? 3.2 : 4.2, kp_gain * vs_err_fpm));
 
     const double min_flare_pitch = std::max(
@@ -593,7 +633,18 @@ void ApproachAndLandingController::step_radar_alt_flare(
         double ele_cmd = 0.0;
         double ele_max = 0.38;
         double stall_cap = 0.12;
-        if (w_cross_kt > 9.0) {
+        if (est.airframe_icing_suspected || est.flaps_deg < 15.0) {
+            flare_ele_int_ = std::max(
+                0.0,
+                std::min(
+                    wet_or_precip_flare ? 0.50 : 0.45,
+                    flare_ele_int_ + (wet_or_precip_flare ? 0.00042 : 0.00035) * vs_err_fpm * dt));
+            const double ele_ff =
+                (wet_or_precip_flare ? 0.175 : 0.145) + (wet_or_precip_flare ? 0.39 : 0.35) * alpha_ff;
+            ele_cmd = ele_ff + (wet_or_precip_flare ? 0.00052 : 0.00044) * vs_err_fpm + flare_ele_int_;
+            ele_max = wet_or_precip_flare ? 0.62 : 0.56;
+            stall_cap = 0.25;
+        } else if (w_cross_kt > 9.0) {
             flare_ele_int_ = std::max(0.0, std::min(0.36, flare_ele_int_ + 0.00024 * vs_err_fpm * dt));
             const double ele_ff = 0.04 + 0.25 * alpha_ff;
             ele_cmd = ele_ff + 0.00032 * vs_err_fpm + flare_ele_int_;
@@ -705,6 +756,11 @@ ApproachStatus ApproachAndLandingController::step_rollout(
     }
     ctrl.bus.elevator_trim = 0.0f;
 
+    const bool is_wet = (surface_contamination == chart::SurfaceContamination::WET);
+    const bool is_heavy_contam =
+        (surface_contamination != chart::SurfaceContamination::DRY &&
+         surface_contamination != chart::SurfaceContamination::WET);
+
     if (field_ops_mode == "SOFT_FIELD") {
         if (est.groundspeed_kt > 42.0) {
             ctrl.bus.elevator = 0.16f;
@@ -712,6 +768,14 @@ ApproachStatus ApproachAndLandingController::step_rollout(
             ctrl.bus.elevator = 0.65f;
         } else {
             ctrl.bus.elevator = 0.50f;
+        }
+    } else if (is_heavy_contam) {
+        if (est.weight_on_wheels && est.groundspeed_kt > 38.0) {
+            ctrl.bus.elevator = 0.34f;
+        } else if (est.weight_on_wheels && est.groundspeed_kt > 14.0) {
+            ctrl.bus.elevator = 0.48f;
+        } else {
+            ctrl.bus.elevator = 0.08f;
         }
     } else if (field_ops_mode == "SHORT_FIELD") {
         if (est.groundspeed_kt > 42.0) {
@@ -721,7 +785,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         } else {
             ctrl.bus.elevator = 0.15f;
         }
-    } else if (wet_runway) {
+    } else if (is_wet) {
         ctrl.bus.elevator = (est.weight_on_wheels && est.groundspeed_kt > 14.0) ? 0.42f : 0.08f;
     } else if (flare_ele_int_ < -0.15) {
         ctrl.bus.elevator = static_cast<float>(std::max(-0.35, std::min(-0.04, flare_ele_int_)));
@@ -744,14 +808,37 @@ ApproachStatus ApproachAndLandingController::step_rollout(
     const double rud_cmd = (0.120 * steer_err - 0.024 * est.yaw_rate_dps) * rud_scale + rollout_rud_int_;
     ctrl.bus.rudder = static_cast<float>(std::max(-1.0, std::min(1.0, rud_cmd)));
 
+    const bool is_ice_contam =
+        (surface_contamination == chart::SurfaceContamination::ICE ||
+         surface_contamination == chart::SurfaceContamination::WET_ICE);
+    const double eff_exit_speed_kt =
+        is_ice_contam ? 4.8 : (is_heavy_contam ? 6.8 : ROLLOUT_EXIT_SPEED_KT);
     const bool stopped_for_exit =
-        est.groundspeed_kt <= ROLLOUT_EXIT_SPEED_KT &&
+        est.groundspeed_kt <= eff_exit_speed_kt &&
         (est.valid_position || est.pitot_blocked || est.raw_pitot_ias_kt <= 12.0);
     double brk = 0.0;
+    antiskid_active_ = false;
     if (!stopped_for_exit) {
-        if (field_ops_mode == "SOFT_FIELD") {
+        if (is_heavy_contam) {
+            antiskid_active_ = true;
+            const auto fp = chart::resolve_surface_friction(
+                runway.surface, surface_contamination, est.groundspeed_kt);
+            const double mu_ratio = std::clamp(fp.static_friction / 0.80, 0.06, 1.0);
+            double brk_cap = std::clamp(0.08 + 0.76 * mu_ratio, 0.12, 0.72);
+            if ((surface_contamination == chart::SurfaceContamination::STANDING_WATER ||
+                 surface_contamination == chart::SurfaceContamination::SLUSH) &&
+                est.groundspeed_kt > 38.0) {
+                const double hydro_f = std::clamp((est.groundspeed_kt - 38.0) / 14.0, 0.0, 1.0);
+                brk_cap = std::min(brk_cap, 0.12 + (1.0 - hydro_f) * 0.30);
+            }
+            const double skid_relief =
+                1.0 - std::clamp((std::abs(est.yaw_rate_dps) - 2.5) * 0.15, 0.0, 0.65);
+            const double raw_brk =
+                (0.18 + 0.011 * std::max(0.0, est.groundspeed_kt - eff_exit_speed_kt));
+            brk = std::clamp(std::min(brk_cap, raw_brk) * skid_relief, 0.06, brk_cap);
+        } else if (field_ops_mode == "SOFT_FIELD") {
             brk = std::min(0.22, std::max(0.05, 0.008 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT)));
-        } else if (wet_runway) {
+        } else if (is_wet) {
             brk = std::min(0.58, 0.30 + 0.014 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT));
         } else if (field_ops_mode == "SHORT_FIELD") {
             brk = std::min(0.90, 0.62 + 0.018 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT));
@@ -783,6 +870,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         go_around_reason_,
         subphase_ == "EXIT_READY",
         false,
+        antiskid_active_,
     };
 }
 

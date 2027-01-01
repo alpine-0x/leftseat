@@ -39,13 +39,15 @@ StanleyTaxiController::StanleyTaxiController(
     double straight_speed_kt,
     double turn_speed_kt,
     bool stop_at_end,
-    bool soft_surface)
+    bool soft_surface,
+    chart::SurfaceContamination surface_contamination)
     : airport_(&airport),
       route_(std::move(route)),
       straight_speed_kt_(std::min(10.0, straight_speed_kt)),
       turn_speed_kt_(std::min(4.0, turn_speed_kt)),
       stop_at_end_(stop_at_end),
-      soft_surface_(soft_surface) {
+      soft_surface_(soft_surface),
+      surface_contamination_(surface_contamination) {
     if (route_.size() < 2) {
         throw std::invalid_argument("Taxi route must contain at least 2 nodes");
     }
@@ -167,8 +169,18 @@ TaxiStatus StanleyTaxiController::step(
     const double hdg_err_deg = chart::heading_diff_deg(proj.seg_heading_deg, est.heading_true_deg);
 
     const std::string cur_surf = est.valid_position ? airport_->surface_at(est.lat_deg, est.lon_deg) : "ASPHALT";
+    const auto surf_prof =
+        chart::resolve_surface_friction(cur_surf, surface_contamination_, est.groundspeed_kt);
+    const double mu_eff = std::clamp(surf_prof.static_friction, 0.08, 0.85);
+    const bool is_contaminated = (surface_contamination_ != chart::SurfaceContamination::DRY);
+    const bool slush_or_snow_drag =
+        (surface_contamination_ == chart::SurfaceContamination::SLUSH ||
+         surface_contamination_ == chart::SurfaceContamination::DRY_SNOW ||
+         surface_contamination_ == chart::SurfaceContamination::COMPACTED_SNOW);
     const bool on_soft_surface =
-        soft_surface_ || (cur_surf == "TURF" || cur_surf == "GRASS" || cur_surf == "GRAVEL" || cur_surf == "DIRT");
+        soft_surface_ ||
+        (cur_surf == "TURF" || cur_surf == "GRASS" || cur_surf == "GRAVEL" || cur_surf == "DIRT");
+    const bool high_drag_surface = on_soft_surface || slush_or_snow_drag;
     const auto [ail_xw, ele_xw] = compute_poh_crosswind_taxi_controls(
         est.heading_true_deg, est.wind_from_true_deg, est.wind_speed_kt);
     actuators.bus.aileron = static_cast<float>(ail_xw);
@@ -176,9 +188,13 @@ TaxiStatus StanleyTaxiController::step(
     actuators.bus.elevator_trim = 0.0f;
     actuators.bus.parking_brake = 0u;
 
+    const double max_contam_brk =
+        is_contaminated ? std::clamp(0.24 + 0.55 * (mu_eff / 0.80), 0.28, 0.72) : 1.0;
+
     if (stop_at_end_ && rem_m <= STOP_TOLERANCE_M) {
         actuators.bus.throttle = 0.0f;
-        const double stop_brk = (est.groundspeed_kt > 1.2) ? 0.55 : 0.70;
+        const double stop_brk =
+            std::min(max_contam_brk, (est.groundspeed_kt > 1.2) ? 0.55 : 0.70);
         actuators.bus.left_brake = static_cast<float>(stop_brk);
         actuators.bus.right_brake = static_cast<float>(stop_brk);
         actuators.bus.elevator = static_cast<float>(std::max(0.08, static_cast<double>(actuators.bus.elevator)));
@@ -228,6 +244,19 @@ TaxiStatus StanleyTaxiController::step(
     }
 
     double target_kt = straight_speed_kt_;
+    double eff_turn_kt = turn_speed_kt_;
+    if (is_contaminated) {
+        if (mu_eff <= 0.20) {
+            target_kt = std::min(target_kt, 4.4);
+            eff_turn_kt = std::min(eff_turn_kt, 1.9);
+        } else if (mu_eff <= 0.36) {
+            target_kt = std::min(target_kt, 5.5);
+            eff_turn_kt = std::min(eff_turn_kt, 2.2);
+        } else if (mu_eff <= 0.50) {
+            target_kt = std::min(target_kt, 6.3);
+            eff_turn_kt = std::min(eff_turn_kt, 2.4);
+        }
+    }
     if (traffic_speed_cap_kt.has_value()) {
         target_kt = std::min(target_kt, std::max(0.0, *traffic_speed_cap_kt));
     }
@@ -238,20 +267,24 @@ TaxiStatus StanleyTaxiController::step(
     const auto [turn_dist_m, turn_ang_deg] = distance_to_next_turn_m(seg_idx_, proj.along_m);
     if (turn_ang_deg >= 12.0) {
         if (turn_dist_m <= 28.0) {
-            target_kt = std::min(target_kt, turn_speed_kt_);
+            target_kt = std::min(target_kt, eff_turn_kt);
         } else if (turn_dist_m <= 48.0) {
             const double frac = (turn_dist_m - 28.0) / 20.0;
-            target_kt = std::min(target_kt, turn_speed_kt_ + frac * (target_kt - turn_speed_kt_));
+            target_kt = std::min(target_kt, eff_turn_kt + frac * (target_kt - eff_turn_kt));
         }
     }
 
     if (std::abs(hdg_err_deg) > 10.0 || std::abs(est.yaw_rate_dps) > 4.2 || std::abs(proj.cross_m) > 2.0) {
-        target_kt = std::min(target_kt, turn_speed_kt_);
+        target_kt = std::min(target_kt, eff_turn_kt);
     }
 
-    if (stop_at_end_ && rem_m < 32.0) {
-        const double v_stop_kt = std::sqrt(2.0 * 0.55 * std::max(0.0, rem_m - 0.5)) / chart::KT_TO_MPS;
-        target_kt = std::min(target_kt, std::max(1.8, v_stop_kt));
+    const double stop_lookahead_m = is_contaminated ? 46.0 : 32.0;
+    if (stop_at_end_ && rem_m < stop_lookahead_m) {
+        const double decel_mps2 =
+            is_contaminated ? std::max(0.18, 0.55 * (mu_eff / 0.80)) : 0.55;
+        const double v_stop_kt =
+            std::sqrt(2.0 * decel_mps2 * std::max(0.0, rem_m - 0.5)) / chart::KT_TO_MPS;
+        target_kt = std::min(target_kt, std::max(is_contaminated ? 1.65 : 1.8, v_stop_kt));
     }
 
     const double v_mps = std::max(0.5, est.groundspeed_mps);
@@ -287,14 +320,14 @@ TaxiStatus StanleyTaxiController::step(
         actuators.bus.throttle = 0.0f;
         sym_brake = std::clamp((est.groundspeed_kt - 2.6) * 0.36, 0.30, 0.65);
     } else if (spd_err_kt >= -0.25) {
-        const double soft_ff = on_soft_surface ? 0.18 : 0.0;
+        const double soft_ff = high_drag_surface ? 0.18 : 0.0;
         double thr = 0.16 + soft_ff + 0.065 * spd_err_kt + speed_int_;
-        if (est.groundspeed_kt < 0.8 && target_kt > 1.5) {
-            const double breakaway_min = on_soft_surface ? 0.52 : 0.36;
+        if (est.groundspeed_kt < 0.8 && target_kt > 1.0) {
+            const double breakaway_min = high_drag_surface ? 0.52 : 0.36;
             thr = std::max(thr, breakaway_min + std::max(0.0, speed_int_ * 0.7));
-            actuators.bus.throttle = static_cast<float>(std::clamp(thr, 0.0, on_soft_surface ? 0.72 : 0.58));
+            actuators.bus.throttle = static_cast<float>(std::clamp(thr, 0.0, high_drag_surface ? 0.72 : 0.58));
         } else {
-            actuators.bus.throttle = static_cast<float>(std::clamp(thr, 0.0, on_soft_surface ? 0.66 : 0.52));
+            actuators.bus.throttle = static_cast<float>(std::clamp(thr, 0.0, high_drag_surface ? 0.66 : 0.52));
         }
         sym_brake = 0.0;
     } else {
@@ -306,8 +339,8 @@ TaxiStatus StanleyTaxiController::step(
         actuators.bus.elevator = static_cast<float>(std::max(0.10, static_cast<double>(actuators.bus.elevator)));
     }
 
-    double left_brk = sym_brake;
-    double right_brk = sym_brake;
+    double left_brk = std::min(max_contam_brk, sym_brake);
+    double right_brk = std::min(max_contam_brk, sym_brake);
     if (std::abs(steer_deg) > 26.0 && est.groundspeed_kt > 1.8 && est.groundspeed_kt < 3.8 && sym_brake < 0.20) {
         const double diff_mag = std::min(0.32, (std::abs(steer_deg) - 26.0) / 70.0);
         if (steer_deg > 0.0) {

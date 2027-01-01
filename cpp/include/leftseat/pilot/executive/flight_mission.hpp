@@ -259,6 +259,8 @@ private:
     bool avoid_was_active_ = false;
     std::string avoid_logged_callsign_;
     bool vector_logged_ = false;
+    double last_nexrad_check_t_ = -1000.0;
+    double last_nexrad_reroute_t_ = -1000.0;
 };
 
 class PatternAndLandingNode : public BTNode {
@@ -415,6 +417,7 @@ private:
     bool downgrade_logged_ = false;
     int hold_reported_circuits_ = 0;
     bool baro_synced_ = false;
+    bool cold_corr_logged_ = false;
 };
 
 [[nodiscard]] BTNodePtr build_phase2_flight_mission_tree(
@@ -528,7 +531,7 @@ struct PilotConfig {
     double initial_fuel_left_gal = 20.0;
     double initial_fuel_right_gal = 20.0;
     std::string field_ops_mode = "AUTO";
-    bool wet_runway = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
     bool enforce_wb_gate = true;
     double wind_east_mps = 0.0;
     double wind_north_mps = 0.0;
@@ -657,6 +660,9 @@ private:
     FuelBalanceSupervisor fuel_balance_supervisor_;
     AirframeIcingSupervisor airframe_icing_supervisor_;
     MountainDowndraftSupervisor mountain_downdraft_supervisor_;
+    ThermalManagementSupervisor thermal_supervisor_;
+    ConvectiveWeatherSupervisor convective_supervisor_;
+    std::map<std::string, FisbMetar> observed_metars_;
 
     BTNodePtr active_emergency_node_;
     BTNodePtr suspended_emergency_node_;

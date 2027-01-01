@@ -38,7 +38,8 @@ public:
         double takeoff_mixture = 1.0,
         double obstacle_clearance_agl_ft = 50.0,
         const std::string& field_ops_mode = "NORMAL",
-        double weight_scale_factor = 1.0);
+        double weight_scale_factor = 1.0,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     void reset();
 
@@ -64,6 +65,7 @@ private:
     double obstacle_clearance_agl_ft_ = 50.0;
     std::string field_ops_mode_ = "NORMAL";
     double weight_scale_factor_ = 1.0;
+    chart::SurfaceContamination surface_contamination_ = chart::SurfaceContamination::DRY;
 
     double e1_ = 0.0;
     double n1_ = 0.0;

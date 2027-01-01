@@ -89,6 +89,7 @@ static void simplex_safe_envelope_law(
     float w_scale = 1.0f;
     float normal_g = 1.0f;
     uint8_t engine_out = 0u;
+    uint8_t ice_active = 0u;
     float phi_cmd = 0.0f;
     float vs_kt;
     float v_safe;
@@ -108,10 +109,16 @@ static void simplex_safe_envelope_law(
         flaps_deg = mvs_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
         w_scale = mvs_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
         normal_g = mvs_finite_clamped(sensors->normal_g, ADAHRS_NORMAL_G_MIN, ADAHRS_NORMAL_G_MAX, 1.0f);
+        if ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) {
+            ice_active = 1u;
+        }
     }
 
     if (guidance != NULL) {
         engine_out = guidance->engine_out ? 1u : 0u;
+        if (guidance->icing_suspected != 0u) {
+            ice_active = 1u;
+        }
         if (guidance->lat_mode == (uint8_t)GFC_LAT_ROL && isfinite(guidance->target_bank_deg)) {
             phi_cmd = mvs_clampf(guidance->target_bank_deg, -FCC_MON_MAX_BANK_DEG, FCC_MON_MAX_BANK_DEG);
         }
@@ -121,9 +128,9 @@ static void simplex_safe_envelope_law(
     ail_cmd = mvs_clampf(0.035f * (phi_cmd - roll_deg) - 0.010f * roll_rate_dps, -0.50f, 0.50f);
     rud_cmd = mvs_clampf(0.40f * slip_ball, -0.40f, 0.40f);
 
-    /* Safe airspeed floor: 1.30 * Vs(flaps) * weight_scale */
+    /* Safe airspeed floor: 1.30 * Vs(flaps) * weight_scale (+ 8 kt icing margin <= 84.375 < Va) */
     vs_kt = FCC_C172_VS_CLEAN_KIAS - FCC_C172_VS_FLAP_DELTA_KIAS * (flaps_deg / 30.0f);
-    v_safe = FCC_MON_VS_SCALE * vs_kt * w_scale;
+    v_safe = FCC_MON_VS_SCALE * vs_kt * w_scale + ((ice_active != 0u) ? FCC_ICE_MARGIN_KIAS : 0.0f);
 
     if (ias_kt < v_safe) {
         /* Nose-down unload to recover airspeed margin >= 1.30 * Vs */

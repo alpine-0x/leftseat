@@ -34,7 +34,8 @@ TakeoffController::TakeoffController(
     double takeoff_mixture,
     double obstacle_clearance_agl_ft,
     const std::string& field_ops_mode,
-    double weight_scale_factor)
+    double weight_scale_factor,
+    chart::SurfaceContamination surface_contamination)
     : airport_(airport),
       runway_end_id_(runway_end_id),
       tecs_(&tecs),
@@ -44,7 +45,8 @@ TakeoffController::TakeoffController(
       obstacle_clearance_agl_ft_(
           std::clamp(obstacle_clearance_agl_ft, OBSTACLE_CLEAR_FT, std::max(OBSTACLE_CLEAR_FT, handoff_agl_ft - 50.0))),
       field_ops_mode_(normalize_field_mode(field_ops_mode)),
-      weight_scale_factor_(std::clamp(weight_scale_factor, 0.95, 1.15)) {
+      weight_scale_factor_(std::clamp(weight_scale_factor, 0.95, 1.15)),
+      surface_contamination_(surface_contamination) {
     const auto ref = airport_.get_runway_by_end(runway_end_id_);
     runway_ = ref.runway;
     thr_ = ref.thr;
@@ -84,6 +86,13 @@ std::optional<std::string> TakeoffController::detect_roll_anomaly(
     }
     if (est.engine_roughness_g > 0.35) {
         return "TAKEOFF_ROLL_ENGINE_ROUGHNESS";
+    }
+    const bool high_drag_contam =
+        (surface_contamination_ == chart::SurfaceContamination::SLUSH ||
+         surface_contamination_ == chart::SurfaceContamination::STANDING_WATER);
+    if (high_drag_contam && along_m > runway_.length_m() * 0.52 &&
+        (runway_.length_m() - along_m) >= 280.0 && est.ias_kt < 33.0) {
+        return "TAKEOFF_ROLL_CONTAMINATED_DRAG";
     }
     const double max_accel_frac = (field_ops_mode_ == "SOFT_FIELD") ? 0.80 : 0.68;
     const double min_accel_ias = (field_ops_mode_ == "SOFT_FIELD") ? 40.0 : 45.0;
@@ -228,8 +237,14 @@ TakeoffStatus TakeoffController::step(
         } else {
             abort_stopped_s_ = 0.0;
             actuators.bus.parking_brake = 0u;
-            actuators.bus.left_brake = 0.65f;
-            actuators.bus.right_brake = 0.65f;
+            const auto fp = chart::resolve_surface_friction(
+                runway_.surface, surface_contamination_, est.groundspeed_kt);
+            const float abort_brk =
+                (surface_contamination_ == chart::SurfaceContamination::DRY)
+                    ? 0.65f
+                    : static_cast<float>(std::clamp(0.20 + 0.58 * (fp.static_friction / 0.80), 0.22, 0.65));
+            actuators.bus.left_brake = abort_brk;
+            actuators.bus.right_brake = abort_brk;
         }
         return TakeoffStatus{
             subphase_, cross_m, along_m, est.wheel_agl_ft, est.ias_kt, false, (subphase_ == "ABORTED"), abort_reason_};
@@ -279,6 +294,9 @@ TakeoffStatus TakeoffController::step(
             const double xw_weight = std::max(0.25, 1.0 - std::max(0.0, est.ias_kt - 20.0) / 55.0);
             const double ail_cmd = 0.65 * xw_weight * ail_xw - 0.03 * est.roll_deg - 0.008 * est.roll_rate_dps;
             actuators.bus.aileron = static_cast<float>(std::clamp(ail_cmd, -0.65, 0.65));
+            const bool slush_or_snow =
+                (surface_contamination_ == chart::SurfaceContamination::SLUSH ||
+                 surface_contamination_ == chart::SurfaceContamination::DRY_SNOW);
             if (is_soft) {
                 if (est.pitch_deg > 7.2) {
                     actuators.bus.elevator = static_cast<float>(std::max(0.05, 0.42 - 0.14 * (est.pitch_deg - 7.2)));
@@ -286,6 +304,9 @@ TakeoffStatus TakeoffController::step(
                     actuators.bus.elevator = 0.42f;
                 }
                 actuators.bus.elevator_trim = 0.08f;
+            } else if (slush_or_snow) {
+                actuators.bus.elevator = (est.pitch_deg > 5.5) ? 0.06f : 0.22f;
+                actuators.bus.elevator_trim = 0.06f;
             } else {
                 actuators.bus.elevator = 0.02f;
                 actuators.bus.elevator_trim = 0.05f;

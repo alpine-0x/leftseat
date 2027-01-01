@@ -615,6 +615,70 @@ LS_TEST(estimator_vacuum_adsb_compass_mcdc) {
     }
 }
 
+LS_TEST(phase13_non_isa_hydrostatic_baro_compensation_and_weather_discretes) {
+    const auto ktvl = make_test_airport("KTVL", 38.8939, -119.9953, 6268.0);
+    pilot::StateEstimator est(ktvl);
+    const double dt = 0.05;
+
+    // 1. Sub-zero (-25 C at 9,000 ft indicated) hydrostatic column compression:
+    //    ISA @ 9,000 ft is -2.83 C, so -25 C is ~22.2 C colder than ISA -> true GPS altitude is ~213 ft lower
+    //    above 6,268 ft field (~680 ft vs sea level). Estimator must NOT false-trip static_port_blocked!
+    double t = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += dt;
+        auto s = make_airborne_cruise_sensors(t, 38.95, -120.00, 9000.0, 86.0);
+        s.oat_c = -25.0;
+        const double isa_c = 15.0 - 0.0019812 * 9000.0;
+        const double expected_non_isa_ft =
+            std::max(0.0, 9000.0 - ktvl.elevation_ft) * ((-25.0 - isa_c) / 288.15);
+        s.gps_alt_msl_ft = 9000.0 + expected_non_isa_ft;
+        (void)est.update(s, dt);
+    }
+    LS_CHECK_MSG(!est.state().static_port_blocked,
+                 "-25 C non-ISA barometric compression must not false-trip static_port_blocked");
+
+    // 2. Extreme heat (+44 C at 6,500 ft above KMOD 97 ft) hydrostatic column expansion:
+    const auto kmod = make_test_airport("KMOD", 37.6258, -120.9544, 97.0);
+    est.set_reference_airport(kmod);
+    est.reset();
+    t = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += dt;
+        auto s = make_airborne_cruise_sensors(t, 37.80, -120.90, 6500.0, 88.0);
+        s.oat_c = 34.0;
+        const double isa_c = 15.0 - 0.0019812 * 6500.0;
+        const double expected_non_isa_ft = (6500.0 - kmod.elevation_ft) * ((34.0 - isa_c) / 288.15);
+        s.gps_alt_msl_ft = 6500.0 + expected_non_isa_ft;
+        s.oil_temp_f = 228.0;
+        s.cht_f = 452.0;
+        (void)est.update(s, dt);
+    }
+    LS_CHECK_MSG(!est.state().static_port_blocked,
+                 "Extreme hot-day non-ISA barometric expansion must not false-trip static_port_blocked");
+    LS_CHECK_NEAR(est.state().oil_temp_f, 228.0, 1e-3);
+    LS_CHECK_NEAR(est.state().cht_f, 452.0, 1e-3);
+
+    // 3. ADAHRS_DISC_ICE_SUSPECTED & ADAHRS_DISC_SEVERE_TURB voted discretes
+    AdahrsVoterOutput_t voted{};
+    voted.ias_kt = 86.0f;
+    voted.alt_msl_ft = 5500.0f;
+    voted.vsi_fpm = 0.0f;
+    voted.pitch_deg = 2.0f;
+    voted.roll_deg = 0.0f;
+    voted.heading_true_deg = 270.0f;
+    voted.normal_g = 1.65f;
+    voted.oat_c = -3.0f;
+    voted.healthy_count = 3u;
+    voted.channel_healthy_mask = 0x07u;
+    voted.discrete_flags =
+        ADAHRS_DISC_AVIONICS_PWR | ADAHRS_DISC_ICE_SUSPECTED | ADAHRS_DISC_SEVERE_TURB;
+    auto s = make_airborne_cruise_sensors(t + dt, 37.80, -120.90, 5500.0, 86.0);
+    s.oat_c = -3.0;
+    const auto& st_wx = est.update(s, dt, &voted);
+    LS_CHECK(st_wx.airframe_icing_suspected);
+    LS_CHECK(st_wx.severe_turbulence_detected);
+}
+
 }  // namespace
 
 int main() {

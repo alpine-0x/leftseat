@@ -80,11 +80,30 @@ private:
     std::optional<double> last_t_;
 };
 
+struct AtmosphericLayer {
+    double altitude_msl_ft = 0.0;
+    double temp_offset_c = 0.0;
+    std::optional<double> wind_from_true_deg;
+    std::optional<double> wind_speed_kt;
+};
+
+struct VerticalAtmosphereProfile {
+    std::vector<AtmosphericLayer> layers;
+
+    [[nodiscard]] bool empty() const noexcept { return layers.empty(); }
+    [[nodiscard]] double temp_offset_at_msl_ft(double alt_msl_ft) const noexcept;
+    [[nodiscard]] std::optional<std::pair<double, double>> wind_aloft_ne_fps_at_msl_ft(
+        double alt_msl_ft) const noexcept;
+};
+
 struct WeatherCell {
     std::string name;
     double center_lat_deg = 0.0;
     double center_lon_deg = 0.0;
     double radius_nm = 15.0;
+    double spawn_sim_time_s = 0.0;
+    double drift_heading_true_deg = 0.0;
+    double drift_speed_kt = 0.0;
     WindModel wind = WindModel::calm();
     std::optional<double> wind_aloft_from_deg;
     std::optional<double> wind_aloft_speed_kt;
@@ -96,10 +115,19 @@ struct WeatherCell {
     double cloud_base_msl_ft = 12000.0;
     double cloud_top_msl_ft = 15000.0;
     double visibility_sm = 10.0;
-    bool precipitation = false;
+    PrecipType precip_type = PrecipType::NONE;
+    double precip_rate_norm = 0.0;
+    double nexrad_dbz = 0.0;
+    bool is_convective = false;
+    double updraft_core_fpm = 0.0;
+    double outflow_gust_kt = 0.0;
+    double lightning_intensity = 0.0;
     double downdraft_fpm = 0.0;
 
-    [[nodiscard]] double weight_at(double lat_deg, double lon_deg) const noexcept;
+    [[nodiscard]] chart::LatLon position_at(double sim_time_s) const noexcept;
+    [[nodiscard]] double weight_at(
+        double lat_deg, double lon_deg, double sim_time_s = 0.0) const noexcept;
+    [[nodiscard]] double effective_nexrad_dbz() const noexcept;
     [[nodiscard]] WindSample wind_ne_down_fps(
         double sim_time_s, double alt_msl_ft, double alt_agl_ft) const noexcept;
 };
@@ -119,7 +147,7 @@ public:
         std::optional<chart::ChartWorld> chart_world = std::nullopt,
         std::vector<WeatherCell> weather_cells = {},
         double turbulence_intensity = 0.0,
-        bool surface_wet = false,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY,
         std::uint64_t seed = 42,
         bool has_terrain = true);
 
@@ -131,7 +159,7 @@ public:
         double dewpoint_c = 8.0,
         double altimeter_inhg = 29.92,
         double turbulence_intensity = 0.0,
-        bool surface_wet = false,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY,
         std::uint64_t seed = 42,
         const std::filesystem::path& data_dir = {});
 
@@ -154,6 +182,9 @@ public:
         const std::optional<std::string>& icao = std::nullopt,
         std::optional<double> lat_deg = std::nullopt,
         std::optional<double> lon_deg = std::nullopt,
+        double sim_time_s = 0.0) const;
+
+    [[nodiscard]] std::vector<FisbNexradCell> sample_fisb_nexrad(
         double sim_time_s = 0.0) const;
 
     [[nodiscard]] bool compute_runway_in_sight(
@@ -195,8 +226,13 @@ public:
 
     WindModel wind;
     std::vector<WeatherCell> weather_cells;
+    VerticalAtmosphereProfile vertical_profile;
     double turbulence_intensity = 0.0;
-    bool surface_wet = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    double contaminant_depth_mm = 0.0;
+    PrecipType default_precip_type = PrecipType::NONE;
+    double default_precip_rate_norm = 0.0;
+    std::unordered_map<std::string, chart::SurfaceContamination> airport_surface_overrides;
     double oat_c = 15.0;
     double dewpoint_c = 8.0;
     double relative_humidity = 0.55;
@@ -218,6 +254,7 @@ private:
     double base_isa_delta_t_c_ = 0.0;
     double base_oat_sl_c_ = 15.0;
     double base_dew_sl_c_ = 8.0;
+    std::optional<double> last_contam_sim_time_s_;
 
     std::vector<chart::IlsApproach> ils_list_;
     std::unordered_map<int, std::vector<std::size_t>> ils_by_chan_;

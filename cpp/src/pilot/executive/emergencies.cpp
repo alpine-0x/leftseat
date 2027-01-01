@@ -183,7 +183,7 @@ Status EngineOutEmergencyNode::tick(PilotBlackboard& bb) {
                 : std::max(0.0, est.alt_msl_ft - estimator_.airport().elevation_ft);
         efato_mode_ = (init_agl < GlideFootprintSolver::EFATO_LOW_AGL_FT);
         glide_ctrl_ = std::make_unique<control::DeadStickGlideController>(
-            tecs_, lateral_, init_agl, bb.wet_runway_active);
+            tecs_, lateral_, init_agl, bb.surface_contamination);
         bb.engine_failure_detected = true;
         bb.efato_triggered = efato_mode_;
         bb.phase = efato_mode_ ? "EFATOForcedLanding" : "EngineOutGlide";
@@ -500,7 +500,8 @@ Status WeatherDiversionAndIlsNode::tick(PilotBlackboard& bb) {
             diversion.iaf_lat_deg,
             diversion.iaf_lon_deg,
             diversion.iaf_alt_msl_ft,
-            (ap.elevation_ft < 3000.0) ? 1.0 : bb.takeoff_mixture);
+            (ap.elevation_ft < 3000.0) ? 1.0 : bb.takeoff_mixture,
+            bb.surface_contamination);
     }
 
     const auto& est = estimator_.state();
@@ -532,12 +533,17 @@ Status WeatherDiversionAndIlsNode::tick(PilotBlackboard& bb) {
         ils_ctrl_->iaf_alt_msl_ft = diversion.iaf_alt_msl_ft;
     }
 
+    ils_ctrl_->surface_contamination = bb.surface_contamination;
     const std::string prev_sub = ils_ctrl_->subphase();
     const bool atc_go_around = use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive();
     const auto st =
         ils_ctrl_->step(est, act, bb.dt, bb.sensors.adsb_targets, false, atc_go_around);
     bb.ils_loc_captured = bb.ils_loc_captured || st.loc_captured;
     bb.ils_gs_captured = bb.ils_gs_captured || st.gs_captured;
+    bb.cold_alt_correction_active = st.cold_alt_correction_active;
+    if (st.approach_status.has_value()) {
+        bb.antiskid_active = st.approach_status->antiskid_active;
+    }
 
     if (st.subphase != prev_sub) {
         bb.log_event("ILS_STAGE_" + st.subphase);
@@ -1144,6 +1150,226 @@ bool MountainDowndraftSupervisor::update(const EstimatedState& est, PilotBlackbo
     (void)lateral_.track_heading(
         est, act, bb.dt, escape_hdg_deg_.value_or(est.heading_true_deg), true, 18.0);
     bb.mountain_wave_escape_active = true;
+    return true;
+}
+
+void ThermalManagementSupervisor::reset() noexcept {
+    active_ = false;
+}
+
+bool ThermalManagementSupervisor::update(const EstimatedState& est, PilotBlackboard& bb) {
+    if (est.weight_on_wheels || (!est.engine_audible_firing) || bb.engine_failure_detected) {
+        active_ = false;
+        bb.thermal_climb_active = false;
+        return false;
+    }
+
+    const bool in_cruise = (bb.phase == "CruiseNavigation");
+    if (!active_) {
+        if ((!in_cruise || est.cht_f >= 460.0) &&
+            (est.cht_f >= ACTIVATE_CHT_F || est.oil_temp_f >= ACTIVATE_OIL_F)) {
+            active_ = true;
+            bb.log_event("THERMAL_COOLING_CLIMB_ACTIVE");
+        }
+    } else {
+        if ((est.cht_f <= CLEAR_CHT_F && est.oil_temp_f <= CLEAR_OIL_F) ||
+            (in_cruise && est.cht_f <= 445.0 && est.oil_temp_f <= 232.0)) {
+            active_ = false;
+            bb.log_event("THERMAL_COOLING_CLIMB_CLEARED");
+        }
+    }
+
+    bb.thermal_climb_active = active_;
+    if (active_) {
+        bb.actuators.bus.carb_heat = 0;
+        const float rich_cool_mix =
+            (est.alt_msl_ft >= 2800.0 || est.oat_c >= 30.0) ? 0.86f : 0.94f;
+        bb.actuators.bus.mixture = std::max(bb.actuators.bus.mixture, rich_cool_mix);
+    }
+    return active_;
+}
+
+ConvectiveWeatherSupervisor::ConvectiveWeatherSupervisor(
+    control::TECSController& tecs,
+    control::L1LateralController& lateral,
+    const chart::TerrainGrid* terrain) noexcept
+    : tecs_(tecs), lateral_(lateral), terrain_(terrain) {}
+
+void ConvectiveWeatherSupervisor::reset() noexcept {
+    va_mode_active_ = false;
+    va_hold_s_ = 0.0;
+    core_escape_active_ = false;
+    escape_hdg_true_deg_.reset();
+    dest_diversion_latched_ = false;
+    pending_dest_diversion_ = false;
+}
+
+bool ConvectiveWeatherSupervisor::consume_destination_storm_diversion() noexcept {
+    const bool out = pending_dest_diversion_;
+    pending_dest_diversion_ = false;
+    return out;
+}
+
+bool ConvectiveWeatherSupervisor::update(
+    const EstimatedState& est,
+    PilotBlackboard& bb,
+    const chart::Airport& destination) {
+    if (est.weight_on_wheels || bb.engine_failure_detected) {
+        va_mode_active_ = false;
+        va_hold_s_ = 0.0;
+        core_escape_active_ = false;
+        escape_hdg_true_deg_.reset();
+        bb.turbulence_va_mode_active = false;
+        return false;
+    }
+
+    double min_conv_edge_nm = 1e9;
+    const chart::FisbNexradCell* nearest_core = nullptr;
+    double nearest_core_edge_m = 1e12;
+    if (est.valid_position && !bb.sensors.fisb_nexrad_cells.empty()) {
+        const double dist_dest_m =
+            chart::distance_m(est.lat_deg, est.lon_deg, destination.ref_lat_deg, destination.ref_lon_deg);
+        const double gs_mps = std::max(28.0, est.groundspeed_mps);
+        const double t_dest_eta_s = dist_dest_m / gs_mps;
+
+        for (const auto& cell : bb.sensors.fisb_nexrad_cells) {
+            if (cell.max_dbz < 40.0 && !cell.convective) {
+                continue;
+            }
+            const double r_core_m =
+                std::max(1500.0, cell.radius_nm * chart::M_PER_NM);
+            const double d_now_m =
+                chart::distance_m(est.lat_deg, est.lon_deg, cell.center_lat_deg, cell.center_lon_deg);
+            const double edge_nm = (d_now_m - r_core_m) / chart::M_PER_NM;
+            min_conv_edge_nm = std::min(min_conv_edge_nm, edge_nm);
+
+            if (cell.convective && cell.max_dbz >= 46.0 && (d_now_m - r_core_m) < nearest_core_edge_m) {
+                nearest_core_edge_m = d_now_m - r_core_m;
+                nearest_core = &cell;
+            }
+
+            if ((!dest_diversion_latched_) && (!bb.weather_diversion_active) &&
+                (cell.convective && cell.max_dbz >= 48.0) &&
+                dist_dest_m > 5500.0 && dist_dest_m <= 36000.0) {
+                const auto u_drift = chart::heading_to_unit_en(cell.drift_heading_true_deg);
+                const double drift_m =
+                    std::max(0.0, cell.drift_speed_kt * chart::KT_TO_MPS * t_dest_eta_s);
+                const auto adv_ll = chart::enu_to_latlon(
+                    drift_m * u_drift.east_m,
+                    drift_m * u_drift.north_m,
+                    cell.center_lat_deg,
+                    cell.center_lon_deg);
+                const double d_dest_cell_m = chart::distance_m(
+                    destination.ref_lat_deg, destination.ref_lon_deg, adv_ll.lat_deg, adv_ll.lon_deg);
+                if (d_dest_cell_m <= r_core_m + 1.2 * chart::M_PER_NM) {
+                    dest_diversion_latched_ = true;
+                    pending_dest_diversion_ = true;
+                    bb.storm_avoidance_active = true;
+                    bb.log_event("DESTINATION_THUNDERSTORM_CELL_COVERED_" + destination.icao);
+                }
+            }
+        }
+    }
+
+    const bool want_va_mode = est.severe_turbulence_detected || (min_conv_edge_nm <= 4.5);
+    if (want_va_mode) {
+        if (!va_mode_active_) {
+            va_mode_active_ = true;
+            bb.log_event("SEVERE_TURBULENCE_VA_PENETRATION_ACTIVE");
+        }
+        va_hold_s_ = 8.0;
+    } else if (va_mode_active_) {
+        va_hold_s_ = std::max(0.0, va_hold_s_ - bb.dt);
+        if (va_hold_s_ <= 0.0) {
+            va_mode_active_ = false;
+            bb.log_event("SEVERE_TURBULENCE_VA_CLEARED");
+        }
+    }
+    bb.turbulence_va_mode_active = va_mode_active_;
+
+    const bool blocked_phase =
+        (bb.phase == "TakeoffRoll" || bb.phase == "InstrumentApproach" ||
+         bb.phase == "HoldingPattern" || bb.phase == "MissedApproach" ||
+         bb.phase == "ApproachAndLanding" || bb.phase == "PatternAndLanding" ||
+         bb.phase == "RolloutAndExit" || bb.phase == "TaxiToParking" ||
+         bb.phase == "ShutdownAndSecure") ||
+        (est.radar_alt_valid && est.wheel_agl_ft < 450.0);
+
+    if (blocked_phase || nearest_core == nullptr || !est.valid_position) {
+        core_escape_active_ = false;
+        escape_hdg_true_deg_.reset();
+        return false;
+    }
+
+    const double brg_to_cell = chart::bearing_deg(
+        est.lat_deg, est.lon_deg, nearest_core->center_lat_deg, nearest_core->center_lon_deg);
+    const double cur_trk = (est.groundspeed_kt > 15.0) ? est.track_true_deg : est.heading_true_deg;
+    const double diff_to_cell = std::abs(chart::heading_diff_deg(brg_to_cell, cur_trk));
+
+    if (!core_escape_active_) {
+        if (nearest_core_edge_m <= 1.6 * chart::M_PER_NM && diff_to_cell < 85.0) {
+            core_escape_active_ = true;
+            bb.storm_avoidance_active = true;
+            const double cand_left = chart::wrap_360(brg_to_cell - 120.0);
+            const double cand_right = chart::wrap_360(brg_to_cell + 120.0);
+            double chosen =
+                (std::abs(chart::heading_diff_deg(cand_left, cur_trk)) <=
+                 std::abs(chart::heading_diff_deg(cand_right, cur_trk)))
+                    ? cand_left
+                    : cand_right;
+            if (terrain_ != nullptr) {
+                const auto u_l = chart::heading_to_unit_en(cand_left);
+                const auto u_r = chart::heading_to_unit_en(cand_right);
+                const auto ll_l = chart::enu_to_latlon(
+                    7000.0 * u_l.east_m, 7000.0 * u_l.north_m, est.lat_deg, est.lon_deg);
+                const auto ll_r = chart::enu_to_latlon(
+                    7000.0 * u_r.east_m, 7000.0 * u_r.north_m, est.lat_deg, est.lon_deg);
+                const double terr_l = terrain_->max_elevation_along_segment_ft(
+                    est.lat_deg, est.lon_deg, ll_l.lat_deg, ll_l.lon_deg, 10, 0.01);
+                const double terr_r = terrain_->max_elevation_along_segment_ft(
+                    est.lat_deg, est.lon_deg, ll_r.lat_deg, ll_r.lon_deg, 10, 0.01);
+                if (terr_l + 600.0 < terr_r) {
+                    chosen = cand_left;
+                } else if (terr_r + 600.0 < terr_l) {
+                    chosen = cand_right;
+                }
+            }
+            escape_hdg_true_deg_ = chosen;
+            bb.log_event("CONVECTIVE_CORE_PROXIMITY_ESCAPE");
+        } else {
+            return false;
+        }
+    } else {
+        if (nearest_core_edge_m >= 2.4 * chart::M_PER_NM) {
+            core_escape_active_ = false;
+            escape_hdg_true_deg_.reset();
+            bb.log_event("CONVECTIVE_CORE_CLEAR_RESUMING_ROUTE");
+            return false;
+        }
+        if (escape_hdg_true_deg_.has_value()) {
+            const double side_sign =
+                (chart::heading_diff_deg(*escape_hdg_true_deg_, brg_to_cell) >= 0.0) ? 1.0 : -1.0;
+            escape_hdg_true_deg_ = chart::wrap_360(brg_to_cell + side_sign * 120.0);
+        }
+    }
+
+    auto& act = bb.actuators;
+    act.bus.carb_heat = 0;
+    if (act.bus.flaps_detent_deg > 0 && (!est.flaps_inoperable)) {
+        act.bus.flaps_detent_deg = 0;
+    }
+    const double va_ias = std::min(95.0, 86.5 * std::max(1.0, est.weight_scale_factor));
+    double hold_alt = est.alt_msl_ft;
+    if (terrain_ != nullptr) {
+        hold_alt = std::max(hold_alt, terrain_->elevation_ft(est.lat_deg, est.lon_deg) + 1000.0);
+    }
+    (void)tecs_.step(
+        est, act, bb.dt, va_ias, hold_alt, std::nullopt, -600.0, 600.0, -5.0, 8.5);
+    (void)lateral_.track_heading(
+        est, act, bb.dt, escape_hdg_true_deg_.value_or(cur_trk), true, 20.0);
+    bb.phase = "ConvectiveStormEscape";
+    bb.active_checklist = "ConvectiveStormEscape";
+    bb.storm_avoidance_active = true;
     return true;
 }
 

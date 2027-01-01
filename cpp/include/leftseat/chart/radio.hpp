@@ -96,6 +96,18 @@ struct RadioLogEntry {
     std::string phraseology;
 };
 
+struct FisbNexradCell {
+    double center_lat_deg = 0.0;
+    double center_lon_deg = 0.0;
+    double radius_nm = 10.0;
+    double drift_heading_true_deg = 0.0;
+    double drift_speed_kt = 0.0;
+    double max_dbz = 0.0;
+    double top_msl_ft = 20000.0;
+    bool convective = false;
+    bool hail_likely = false;
+};
+
 [[nodiscard]] const char* radio_facility_to_string(RadioFacility f) noexcept;
 [[nodiscard]] const char* radio_intent_to_string(RadioIntent intent) noexcept;
 [[nodiscard]] RadioIntent radio_intent_from_string(const std::string& s) noexcept;

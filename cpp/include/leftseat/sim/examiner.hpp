@@ -98,6 +98,14 @@ struct CheckrideMetrics {
     int fcc_failover_events = 0;
     bool fcc_simplex_engaged = false;
     int fcc_non_finite_actuator_events = 0;
+
+    // Phase 13 all-weather & thermal envelope audit metrics
+    double max_cht_f = 0.0;
+    double max_oil_temp_f = 0.0;
+    double min_oat_c = 99.0;
+    double max_oat_c = -99.0;
+    double max_nexrad_dbz_encountered = 0.0;
+    double min_surface_static_friction = 1.0;
 };
 
 struct CheckrideReport {
@@ -136,6 +144,12 @@ public:
     static constexpr double MAX_TOUCHDOWN_CROSS_M = 3.0;
     static constexpr double MAX_TOUCHDOWN_CRAB_DEG = 3.0;
     static constexpr double OIL_PRESS_TIMEOUT_S = 30.0;
+    static constexpr double CHT_REDLINE_F = 500.0;
+    static constexpr double OIL_TEMP_REDLINE_F = 245.0;
+    static constexpr double COLD_OIL_MIN_TEMP_F = 40.0;
+    static constexpr double COLD_OIL_MAX_RPM = 1500.0;
+    static constexpr double COLD_OIL_MAX_PSI = 100.0;
+    static constexpr double CONVECTIVE_CORE_DBZ = 50.0;
 
     explicit CheckrideExaminer(
         const chart::Airport& airport,
@@ -234,6 +248,11 @@ private:
 
     std::uint8_t prev_fcc_redundancy_ = 0;
     double lane_fault_persist_s_[3]{0.0, 0.0, 0.0};
+    double cht_redline_s_ = 0.0;
+    double oil_temp_redline_s_ = 0.0;
+    double cold_oil_abuse_s_ = 0.0;
+    double convective_core_s_ = 0.0;
+    double turb_va_exceed_s_ = 0.0;
 };
 
 }  // namespace leftseat::sim

@@ -482,8 +482,8 @@ LS_TEST(chart_subsystem_deep_coverage) {
             LS_CHECK(threw);
         }
         for (const char* surf : {"ASPHALT", "CONCRETE", "GRASS", "TURF", "GRAVEL", "SAND", "WATER", "DIRT", "UNKNOWN"}) {
-            (void)chart::resolve_surface_friction(surf, false);
-            (void)chart::resolve_surface_friction(surf, true);
+            (void)chart::resolve_surface_friction(surf, chart::SurfaceContamination::DRY);
+            (void)chart::resolve_surface_friction(surf, chart::SurfaceContamination::WET);
         }
 
         const auto tr_json = world.tracon.to_json();
@@ -672,8 +672,8 @@ LS_TEST(planner_airport_glide_and_branch_sweep) {
 
     // 1. airport.cpp surface strings, missing dirs, KSFO ILS to_json & no-PAPI/no-ILS from_json
     for (const char* sf : {"", "  pasture ", "MEADOW", "AG_FIELD", "DIRT_LEVEE"}) {
-        (void)chart::resolve_surface_friction(sf, false);
-        (void)chart::resolve_surface_friction(sf, true);
+        (void)chart::resolve_surface_friction(sf, chart::SurfaceContamination::DRY);
+        (void)chart::resolve_surface_friction(sf, chart::SurfaceContamination::WET);
     }
     const auto ksfo_rt = chart::Airport::from_json(ksfo->to_json());
     LS_CHECK_EQ(ksfo_rt.icao, "KSFO");
@@ -1155,6 +1155,103 @@ LS_TEST(airport_route_variants_surface_and_terrain_edges_mcdc) {
         (void)chart::compute_vor_reading(vor0, vor0.lat_deg, vor0.lon_deg, vor0.elevation_ft - 200.0, 90.0);
         (void)chart::compute_vor_reading(vor0, std::numeric_limits<double>::quiet_NaN(), vor0.lon_deg, 3000.0, 90.0);
     }
+}
+
+LS_TEST(phase13_cold_temp_aim731_4d_nexrad_avoidance_and_rcc_diversion) {
+    const auto world = chart::ChartWorld::load_norcal(leftseat::test::data_dir());
+    const auto* klvk = world.get_airport("KLVK");
+    const auto* ksac = world.get_airport("KSAC");
+    const auto* ksjc = world.get_airport("KSJC");
+    LS_CHECK(klvk != nullptr && ksac != nullptr && ksjc != nullptr);
+
+    // 1. FAA AIM 7-3-1 cold-temperature altitude correction (0 above 0 C, positive below 0 C)
+    LS_CHECK_NEAR(pilot::compute_cold_temp_altitude_correction_ft(5.0, 2000.0), 0.0, 1e-6);
+    const double corr_m15 = pilot::compute_cold_temp_altitude_correction_ft(-15.0, 2000.0);
+    const double corr_m25 = pilot::compute_cold_temp_altitude_correction_ft(-25.0, 2000.0);
+    LS_CHECK(corr_m15 > 120.0);
+    LS_CHECK(corr_m25 > corr_m15 + 50.0);
+
+    // 2. 4D advecting NEXRAD convective cell intersection & 3D A* lateral storm detour
+    chart::FisbNexradCell squall{};
+    squall.center_lat_deg = 0.5 * (klvk->ref_lat_deg + ksac->ref_lat_deg);
+    squall.center_lon_deg = 0.5 * (klvk->ref_lon_deg + ksac->ref_lon_deg);
+    squall.radius_nm = 5.5;
+    squall.drift_heading_true_deg = 95.0;
+    squall.drift_speed_kt = 8.0;
+    squall.max_dbz = 54.0;
+    squall.top_msl_ft = 28000.0;
+    squall.convective = true;
+    squall.hail_likely = true;
+
+    const std::vector<chart::LatLon> direct_pts = {
+        {klvk->ref_lat_deg, klvk->ref_lon_deg},
+        {ksac->ref_lat_deg, ksac->ref_lon_deg},
+    };
+    LS_CHECK(pilot::route_intersects_advecting_nexrad(direct_pts, 4500.0, {squall}, 95.0, 42.0, 2.5));
+
+    const auto detour_wps = pilot::plan_xc_route_3d(
+        klvk->ref_lat_deg,
+        klvk->ref_lon_deg,
+        2500.0,
+        ksac->ref_lat_deg,
+        ksac->ref_lon_deg,
+        1500.0,
+        4500.0,
+        &world.terrain,
+        &world.obstacles,
+        &world.airspace,
+        false,
+        false,
+        {},
+        1000.0,
+        11500.0,
+        2500.0,
+        650.0,
+        0.0,
+        0.0,
+        {squall},
+        95.0);
+    LS_CHECK(!detour_wps.empty());
+    std::vector<chart::LatLon> detour_pts;
+    detour_pts.push_back({klvk->ref_lat_deg, klvk->ref_lon_deg});
+    for (const auto& w : detour_wps) {
+        detour_pts.push_back({w.lat_deg, w.lon_deg});
+    }
+    detour_pts.push_back({ksac->ref_lat_deg, ksac->ref_lon_deg});
+    LS_CHECK_MSG(!pilot::route_intersects_advecting_nexrad(detour_pts, 4500.0, {squall}, 95.0, 48.0, 0.5),
+                 "4D NEXRAD A* route must laterally avoid the 54 dBZ convective storm core");
+
+    // 3. Weather diversion alternate scoring rejects thunderstorm_vicinity & RCC 1 ICE alternate
+    std::map<std::string, pilot::FisbMetar> metars;
+    pilot::FisbMetar m_bad{};
+    m_bad.station_icao = "KSJC";
+    m_bad.visibility_sm = 4.0;
+    m_bad.ceiling_agl_ft = 1200.0;
+    m_bad.runway_rcc = 1u;
+    m_bad.surface_contamination = chart::SurfaceContamination::ICE;
+    m_bad.thunderstorm_vicinity = true;
+    metars["KSJC"] = m_bad;
+
+    pilot::FisbMetar m_good{};
+    m_good.station_icao = "KLVK";
+    m_good.visibility_sm = 6.0;
+    m_good.ceiling_agl_ft = 2500.0;
+    m_good.runway_rcc = 6u;
+    m_good.surface_contamination = chart::SurfaceContamination::DRY;
+    m_good.thunderstorm_vicinity = false;
+    metars["KLVK"] = m_good;
+
+    const auto div = pilot::select_weather_diversion_alternate(
+        37.45,
+        -122.05,
+        world.airports,
+        {"KPAO", "KSFO", "KOAK"},
+        280.0,
+        &world.terrain,
+        "CONVECTIVE_WEATHER",
+        true,
+        &metars);
+    LS_CHECK(div.alternate_airport.icao != "KSJC");
 }
 
 }  // namespace

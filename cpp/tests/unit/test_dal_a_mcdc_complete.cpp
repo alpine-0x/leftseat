@@ -125,12 +125,12 @@ LS_TEST(bus_protocol_round_trip_and_bounds) {
     fcc_fault_injection_bus_init(nullptr);
 
     LsfbHeader_t lsfb{};
-    uint8_t buf512[512]{};
+    uint8_t buf544[LSFB_HEADER_BYTES]{};
     lsfb_header_init(nullptr);
-    lsfb_header_pack(nullptr, buf512);
+    lsfb_header_pack(nullptr, buf544);
     lsfb_header_pack(&lsfb, nullptr);
     LS_CHECK_EQ(lsfb_header_unpack(nullptr, &lsfb), -1);
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, nullptr), -1);
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, nullptr), -1);
 
     lsfb_header_init(&lsfb);
     lsfb.flags = 0x1234u;
@@ -139,22 +139,28 @@ LS_TEST(bus_protocol_round_trip_and_bounds) {
     lsfb.lon_deg = -122.4;
     lsfb.alt_msl_ft = 5500.0f;
     lsfb.squawk_code = 4242u;
-    lsfb_header_pack(&lsfb, buf512);
+    lsfb.precip_rate_norm = 0.65f;
+    lsfb.nexrad_dbz = 48.0f;
+    lsfb.runway_rcc = 3u;
+    lsfb.isa_delta_t_c = -12;
+    lsfb_header_pack(&lsfb, buf544);
     LsfbHeader_t lsfb_out{};
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &lsfb_out), 0);
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &lsfb_out), 0);
     LS_CHECK_EQ(lsfb_out.flags, 0x1234u);
     LS_CHECK_EQ(lsfb_out.squawk_code, 4242u);
-    buf512[0] = 'X';
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &lsfb_out), -1);
-    buf512[0] = LSFB_MAGIC_0;
-    buf512[1] = 'X';
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &lsfb_out), -1);
-    buf512[1] = LSFB_MAGIC_1;
-    buf512[2] = 'X';
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &lsfb_out), -1);
-    buf512[2] = LSFB_MAGIC_2;
-    buf512[3] = 'X';
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &lsfb_out), -1);
+    LS_CHECK_EQ(lsfb_out.runway_rcc, 3u);
+    LS_CHECK_EQ(lsfb_out.isa_delta_t_c, static_cast<int8_t>(-12));
+    buf544[0] = 'X';
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &lsfb_out), -1);
+    buf544[0] = LSFB_MAGIC_0;
+    buf544[1] = 'X';
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &lsfb_out), -1);
+    buf544[1] = LSFB_MAGIC_1;
+    buf544[2] = 'X';
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &lsfb_out), -1);
+    buf544[2] = LSFB_MAGIC_2;
+    buf544[3] = 'X';
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &lsfb_out), -1);
 
     // LSCB
     LscbCommand_t lscb{};
@@ -2459,6 +2465,179 @@ LS_TEST(adahrs_circular_roll_and_frechet_median) {
         }
         adahrs_voter_step(&voter, &bb, &faults, &out);
         LS_CHECK_NEAR(out.heading_true_deg, 10.0f, 1e-3f);
+    }
+}
+
+LS_TEST(phase13_weather_envelope_mcdc_complete) {
+    // 1. fcc_lanes.c: lanes_is_ice_active & lanes_is_turb_active (ADAHRS discrete vs guidance),
+    //    Va turbulence speed cap (v_cmd_kt > va_kt vs <= va_kt), and GFC_VERT_ALT softened 4.5f gain
+    {
+        FccLanesState_t lanes{};
+        fcc_lanes_reset(&lanes);
+        FccFaultInjectionBus_t faults{};
+        fcc_fault_injection_bus_init(&faults);
+        FccControlSurfaceTarget_t outs[MAX_FCC_LANES]{};
+
+        // (A) Ice active via ADAHRS_DISC_ICE_SUSPECTED vs guidance.icing_suspected
+        AdahrsVoterOutput_t s = make_nominal_sensors();
+        FccGuidanceCmd_t g = make_auto_guidance();
+        g.target_ias_kt = 55.0f;
+        s.discrete_flags |= ADAHRS_DISC_ICE_SUSPECTED;
+        g.icing_suspected = 0u;
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        const float vmin_ice_disc = outs[0].effective_target_ias_kt;
+        LS_CHECK(vmin_ice_disc >= 65.5f);
+
+        s.discrete_flags &= ~ADAHRS_DISC_ICE_SUSPECTED;
+        g.icing_suspected = 1u;
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        LS_CHECK_NEAR(outs[0].effective_target_ias_kt, vmin_ice_disc, 1e-4f);
+
+        g.icing_suspected = 0u;
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        LS_CHECK(outs[0].effective_target_ias_kt < vmin_ice_disc - 7.0f);
+
+        // (B) Turbulence active via ADAHRS_DISC_SEVERE_TURB vs guidance.turbulence_mode,
+        //     covering v_cmd_kt > va_kt (115 > 88.5) AND v_cmd_kt <= va_kt (75 <= 88.5),
+        //     plus GFC_VERT_ALT softened gain (4.5f vs 7.0f)
+        s = make_nominal_sensors();
+        s.alt_msl_ft = 3450.0f;
+        g = make_auto_guidance();
+        g.vert_mode = static_cast<uint8_t>(GFC_VERT_ALT);
+        g.target_alt_ft = 3500.0f;
+        g.target_ias_kt = 115.0f;
+
+        s.discrete_flags |= ADAHRS_DISC_SEVERE_TURB;
+        g.turbulence_mode = 0u;
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        LS_CHECK_NEAR(outs[0].effective_target_ias_kt, FCC_C172_VA_REF_KIAS, 1e-3f);
+        const float vs_turb = outs[0].vs_cmd_fpm;
+
+        s.discrete_flags &= ~ADAHRS_DISC_SEVERE_TURB;
+        g.turbulence_mode = 1u;
+        g.target_ias_kt = 75.0f;  // v_cmd_kt <= va_kt branch
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        LS_CHECK_NEAR(outs[0].effective_target_ias_kt, 75.0f, 1e-3f);
+
+        g.turbulence_mode = 0u;
+        g.target_ias_kt = 115.0f;
+        fcc_lanes_step(&lanes, &s, &g, &faults, FCC_DT_NOMINAL_S, outs);
+        LS_CHECK_NEAR(outs[0].effective_target_ias_kt, 115.0f, 1e-3f);
+        LS_CHECK(outs[0].vs_cmd_fpm > vs_turb + 50.0f);
+    }
+
+    // 2. fcc_mvs_simplex.c: MON Simplex +8 kt icing stall margin (ADAHRS discrete vs guidance)
+    {
+        FccMvsState_t mvs{};
+        FccControlSurfaceTarget_t bad[MAX_FCC_LANES]{};  // valid=0 -> immediate MON Simplex
+        AdahrsVoterOutput_t s = make_nominal_sensors();
+        s.ias_kt = 66.0f;  // > 62.4 kt clean floor, < 70.4 kt iced floor
+        FccGuidanceCmd_t g = make_auto_guidance();
+        FccControlSurfaceTarget_t out{};
+
+        // Clean: 66 kt >= 62.4 kt -> underspeed_active == 0
+        fcc_mvs_simplex_reset(&mvs);
+        fcc_mvs_simplex_step(&mvs, bad, &s, &g, &out);
+        LS_CHECK_EQ(out.underspeed_active, 0u);
+
+        // Ice via ADAHRS_DISC_ICE_SUSPECTED: 66 kt < 70.4 kt -> underspeed_active == 1
+        s.discrete_flags |= ADAHRS_DISC_ICE_SUSPECTED;
+        fcc_mvs_simplex_reset(&mvs);
+        fcc_mvs_simplex_step(&mvs, bad, &s, &g, &out);
+        LS_CHECK_EQ(out.underspeed_active, 1u);
+
+        // Ice via guidance.icing_suspected: 66 kt < 70.4 kt -> underspeed_active == 1
+        s.discrete_flags &= ~ADAHRS_DISC_ICE_SUSPECTED;
+        g.icing_suspected = 1u;
+        fcc_mvs_simplex_reset(&mvs);
+        fcc_mvs_simplex_step(&mvs, bad, &s, &g, &out);
+        LS_CHECK_EQ(out.underspeed_active, 1u);
+    }
+
+    // 3. fcc_actuators.c: full MC/DC independence pairs for:
+    //    - ice_active & turb_active via ADAHRS discrete vs guidance
+    //    - manual ESP ice_active vmin boost & turb_active vmax cap (ias_safe > va_kt + 4)
+    //    - (ice_active != 0u && flaps_req > FCC_ICE_MAX_FLAPS_DEG): (T,T), (F,T), (T,F)
+    //    - (wow == 0u && crank == 0u) -> (ice_active != 0u && oat_c <= 4.0f): all independence pairs
+    {
+        FccActuatorState_t act{};
+        CockpitActuatorBus_t out{};
+        FccControlSurfaceTarget_t auto_t = make_lane_target(0.0f, 0.0f, 0.0f, 0.5f);
+
+        // Manual ESP with ice_active (via discrete) & turb_active (via discrete vs guidance)
+        AdahrsVoterOutput_t s = make_nominal_sensors();
+        FccGuidanceCmd_t g = make_auto_guidance();
+        g.control_mode_manual = 1u;
+        g.esp_enabled = 1u;
+        s.ias_kt = 60.0f;  // above clean esp_vmin (~55.2), below iced esp_vmin (~63.2)
+        s.discrete_flags |= ADAHRS_DISC_ICE_SUSPECTED;
+        fcc_actuators_reset(&act);
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.esp_currently_intervening, 1u);
+
+        s.discrete_flags &= ~ADAHRS_DISC_ICE_SUSPECTED;
+        s.discrete_flags |= ADAHRS_DISC_SEVERE_TURB;
+        s.ias_kt = 98.0f;  // above va_kt + 4 (92.5), below normal ESP vmax (154)
+        fcc_actuators_reset(&act);
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.esp_currently_intervening, 1u);
+
+        s.discrete_flags &= ~ADAHRS_DISC_SEVERE_TURB;
+        g.turbulence_mode = 1u;
+        fcc_actuators_reset(&act);
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.esp_currently_intervening, 1u);
+
+        // Flap lockout MC/DC pairs: (ice_active != 0u && flaps_req > 10u)
+        s = make_nominal_sensors();
+        s.ias_kt = 75.0f;  // <= Vfe_30 (85 kt)
+        g = make_auto_guidance();
+        g.icing_suspected = 1u;
+        g.flaps_detent_deg = 30u;  // (T, T) -> clamped to 10
+        fcc_actuators_reset(&act);
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.flaps_detent_deg, 10u);
+
+        g.icing_suspected = 0u;
+        g.flaps_detent_deg = 30u;  // (F, T) -> stays 30
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.flaps_detent_deg, 30u);
+
+        g.icing_suspected = 1u;
+        g.flaps_detent_deg = 10u;  // (T, F) -> stays 10
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.flaps_detent_deg, 10u);
+
+        // Auto pitot_heat MC/DC pairs:
+        // Outer (wow == 0u && crank == 0u): (T,T), (F,T), (T,F)
+        // Inner (ice_active != 0u && oat_c <= 4.0f): (T,T), (F,T), (T,F)
+        g.pitot_heat = 0u;
+        g.icing_suspected = 1u;
+        s.oat_c = 2.0f;
+        s.discrete_flags &= ~ADAHRS_DISC_WOW;
+        g.starter_crank = 0u;
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.pitot_heat, 1u);  // outer (T,T), inner (T,T)
+
+        s.discrete_flags |= ADAHRS_DISC_WOW;
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.pitot_heat, 0u);  // outer (F,T)
+
+        s.discrete_flags &= ~ADAHRS_DISC_WOW;
+        g.starter_crank = 1u;
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.pitot_heat, 0u);  // outer (T,F)
+
+        g.starter_crank = 0u;
+        g.icing_suspected = 0u;
+        s.oat_c = 2.0f;
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.pitot_heat, 0u);  // inner (F,T)
+
+        g.icing_suspected = 1u;
+        s.oat_c = 8.0f;
+        fcc_actuators_apply(&act, &s, &g, &auto_t, FCC_DT_NOMINAL_S, &out);
+        LS_CHECK_EQ(out.pitot_heat, 0u);  // inner (T,F)
     }
 }
 

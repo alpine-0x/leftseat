@@ -198,9 +198,11 @@ void lsfb_header_init(LsfbHeader_t *hdr) {
     hdr->min_ground_traffic_sep_m = -1.0f;
     hdr->lane_health_mask = 0x07u;
     hdr->adahrs_health_mask = 0x07u;
+    hdr->gear_static_friction = 0.80f;
+    hdr->runway_rcc = 6u;
 }
 
-void lsfb_header_pack(const LsfbHeader_t *h, uint8_t out[512]) {
+void lsfb_header_pack(const LsfbHeader_t *h, uint8_t out[544]) {
     if (h == NULL || out == NULL) {
         return;
     }
@@ -363,9 +365,21 @@ void lsfb_header_pack(const LsfbHeader_t *h, uint8_t out[512]) {
     out[0x1FD] = h->radio_cnt;
     out[0x1FE] = h->touchdown_cnt;
     out[0x1FF] = h->violation_cnt;
+
+    lsrb_write_f32_le(out + 0x200, h->precip_rate_norm);
+    lsrb_write_f32_le(out + 0x204, h->nexrad_dbz);
+    lsrb_write_f32_le(out + 0x208, h->turbulence_intensity);
+    lsrb_write_f32_le(out + 0x20C, h->convective_vertical_fpm);
+    lsrb_write_f32_le(out + 0x210, h->lightning_intensity);
+    lsrb_write_f32_le(out + 0x214, h->gear_static_friction);
+    lsrb_write_f32_le(out + 0x218, h->density_altitude_ft);
+    out[0x21C] = h->precip_type;
+    out[0x21D] = h->surface_contamination;
+    out[0x21E] = h->runway_rcc;
+    lsrb_write_i8(out + 0x21F, h->isa_delta_t_c);
 }
 
-int lsfb_header_unpack(const uint8_t in[512], LsfbHeader_t *h) {
+int lsfb_header_unpack(const uint8_t in[544], LsfbHeader_t *h) {
     if (in == NULL || h == NULL) {
         return -1;
     }
@@ -533,6 +547,18 @@ int lsfb_header_unpack(const uint8_t in[512], LsfbHeader_t *h) {
     h->radio_cnt = in[0x1FD];
     h->touchdown_cnt = in[0x1FE];
     h->violation_cnt = in[0x1FF];
+
+    h->precip_rate_norm = lsrb_read_f32_le(in + 0x200);
+    h->nexrad_dbz = lsrb_read_f32_le(in + 0x204);
+    h->turbulence_intensity = lsrb_read_f32_le(in + 0x208);
+    h->convective_vertical_fpm = lsrb_read_f32_le(in + 0x20C);
+    h->lightning_intensity = lsrb_read_f32_le(in + 0x210);
+    h->gear_static_friction = lsrb_read_f32_le(in + 0x214);
+    h->density_altitude_ft = lsrb_read_f32_le(in + 0x218);
+    h->precip_type = in[0x21C];
+    h->surface_contamination = in[0x21D];
+    h->runway_rcc = in[0x21E];
+    h->isa_delta_t_c = lsrb_read_i8(in + 0x21F);
     return 0;
 }
 

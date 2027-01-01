@@ -31,7 +31,7 @@ void refresh_buffers(bool force_world) {
     }
     g_lsfb_buf = g_session->build_lsfb_frame(true, false);
     std::uint16_t cur_world_seq = g_world_seq;
-    if (g_lsfb_buf.size() >= 512u) {
+    if (g_lsfb_buf.size() >= LSFB_HEADER_BYTES) {
         cur_world_seq = lsrb_read_u16_le(g_lsfb_buf.data() + 0x1BA);
     }
     if (force_world || cur_world_seq != g_world_seq || g_lswb_buf.empty()) {

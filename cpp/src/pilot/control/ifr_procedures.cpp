@@ -1,6 +1,7 @@
 #include "leftseat/pilot/control/ifr_procedures.hpp"
 
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/pilot/planner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +33,8 @@ InstrumentProcedureController::InstrumentProcedureController(
     L1LateralController& lateral,
     double approach_mixture_in,
     int hold_at_iaf_circuits_in,
-    int missed_hold_circuits_in)
+    int missed_hold_circuits_in,
+    chart::SurfaceContamination surface_contamination_in)
     : airport(airport_in),
       procedure(procedure_in),
       runway_end_id(procedure_in.runway_end_id),
@@ -42,6 +44,7 @@ InstrumentProcedureController::InstrumentProcedureController(
       approach_mixture(std::max(0.55, std::min(1.0, approach_mixture_in))),
       hold_at_iaf_circuits(std::max(0, hold_at_iaf_circuits_in)),
       missed_hold_circuits(std::max(1, missed_hold_circuits_in)),
+      surface_contamination(surface_contamination_in),
       active_mode(chart::approach_type_to_string(procedure_in.approach_type)),
       tecs_(tecs),
       lateral_(lateral),
@@ -63,7 +66,7 @@ void InstrumentProcedureController::begin_missed_approach() noexcept {
 void InstrumentProcedureController::enter_final_landing() {
     subphase_ = "FINAL_LANDING";
     final_ctrl_ = std::make_unique<ApproachAndLandingController>(
-        airport, runway_end_id, tecs_, lateral_, approach_mixture);
+        airport, runway_end_id, tecs_, lateral_, approach_mixture, "NORMAL", surface_contamination);
 }
 
 std::tuple<bool, bool, bool> InstrumentProcedureController::compute_vor_stepdown_progress(
@@ -201,8 +204,22 @@ IfrProcedureStatus InstrumentProcedureController::step(
     cdi_dot_rate_ += (dt / (0.45 + dt)) * (std::max(-3.0, std::min(3.0, raw_rate)) - cdi_dot_rate_);
 
     const double max_bank = est.partial_panel_active ? 15.0 : 20.0;
+    const bool cold_corr_active =
+        (est.oat_c <= 0.0) &&
+        (compute_cold_temp_altitude_correction_ft(est.oat_c, 1500.0) >= 10.0);
+    auto cold_compensated_alt = [&](double pub_alt_msl_ft) noexcept -> double {
+        if (!cold_corr_active) {
+            return pub_alt_msl_ft;
+        }
+        const double corr_ft = compute_cold_temp_altitude_correction_ft(
+            est.oat_c, std::max(0.0, pub_alt_msl_ft - thr.elevation_ft));
+        // When GPS geometric compensation is offline, apply full AIM 7-3-1 baro error correction;
+        // when GPS geometric MSL is active, retain a conservative cold-air terrain buffer.
+        return pub_alt_msl_ft + (est.gps_valid ? (0.15 * corr_ft) : corr_ft);
+    };
 
     if (subphase_ == "FINAL_LANDING" || subphase_ == "EXIT_READY") {
+        final_ctrl_->surface_contamination = surface_contamination;
         const auto app_st =
             final_ctrl_->step(est, ctrl, dt, adsb_targets, true, atc_go_around);
         if (app_st.exit_ready) {
@@ -226,6 +243,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             "",
             app_st.exit_ready,
             false,
+            cold_corr_active,
             app_st,
             std::nullopt,
         };
@@ -243,13 +261,14 @@ IfrProcedureStatus InstrumentProcedureController::step(
             }
         }
         const auto& mahp = proc.missed_hold;
+        const double mahp_alt = cold_compensated_alt(mahp.min_alt_msl_ft);
         const double climb_ias = (est.flaps_deg > 12.0) ? 74.0 : 76.0;
         (void)tecs_.step(
             est,
             ctrl,
             dt,
             climb_ias,
-            mahp.min_alt_msl_ft,
+            mahp_alt,
             std::nullopt,
             150.0,
             750.0,
@@ -264,7 +283,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
         } else {
             subphase_ = "MISSED_HOLD";
             hold_ctrl_ = std::make_unique<HoldingPatternController>(
-                mahp, airport, tecs_, lateral_, mahp.min_alt_msl_ft, 82.0, approach_mixture);
+                mahp, airport, tecs_, lateral_, mahp_alt, 82.0, approach_mixture);
         }
         return IfrProcedureStatus{
             subphase_,
@@ -282,6 +301,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             "",
             false,
             rnav_gps_lost_missed,
+            cold_corr_active,
             std::nullopt,
             std::nullopt,
         };
@@ -308,6 +328,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             h_st.entry_type,
             false,
             rnav_gps_lost_missed,
+            cold_corr_active,
             std::nullopt,
             h_st,
         };
@@ -327,14 +348,15 @@ IfrProcedureStatus InstrumentProcedureController::step(
         } else if (selected_iaf_.has_value()) {
             iaf = *selected_iaf_;
         }
+        const double iaf_target_alt = cold_compensated_alt(iaf.min_alt_msl_ft);
         const double d_iaf_m = chart::distance_m(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg);
         const double brg_iaf = chart::bearing_deg(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg);
         (void)lateral_.track_heading(est, ctrl, dt, brg_iaf, est.gps_valid, max_bank);
-        ctrl.bus.carb_heat = (est.alt_msl_ft > iaf.min_alt_msl_ft + 250.0) ? 1 : 0;
+        ctrl.bus.carb_heat = (est.alt_msl_ft > iaf_target_alt + 250.0) ? 1 : 0;
         if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
             ctrl.bus.flaps_detent_deg = 0;
         }
-        (void)tecs_.step(est, ctrl, dt, 88.0, iaf.min_alt_msl_ft, std::nullopt, -550.0, 600.0, -6.0, 9.5);
+        (void)tecs_.step(est, ctrl, dt, 88.0, iaf_target_alt, std::nullopt, -550.0, 600.0, -6.0, 9.5);
         if (d_iaf_m <= 850.0) {
             const bool need_hold =
                 (hold_at_iaf_circuits > 0 || atc_hold_active) && proc.iaf_hold.has_value();
@@ -345,7 +367,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
                     airport,
                     tecs_,
                     lateral_,
-                    proc.iaf_hold->min_alt_msl_ft,
+                    cold_compensated_alt(proc.iaf_hold->min_alt_msl_ft),
                     84.0,
                     approach_mixture);
             } else {
@@ -368,6 +390,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             "",
             false,
             false,
+            cold_corr_active,
             std::nullopt,
             std::nullopt,
         };
@@ -399,6 +422,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             h_st.entry_type,
             false,
             false,
+            cold_corr_active,
             std::nullopt,
             h_st,
         };
@@ -422,6 +446,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             "",
             false,
             false,
+            cold_corr_active,
             std::nullopt,
             std::nullopt,
         };
@@ -497,7 +522,8 @@ IfrProcedureStatus InstrumentProcedureController::step(
 
     const double w_cross_kt =
         std::abs(est.wind_east_mps * re_f + est.wind_north_mps * rn_f) * chart::MPS_TO_KT;
-    const int max_flaps = (w_cross_kt > 10.0) ? 10 : ((w_cross_kt > 7.0) ? 20 : 30);
+    const int max_flaps =
+        (est.airframe_icing_suspected || w_cross_kt > 10.0) ? 10 : ((w_cross_kt > 7.0) ? 20 : 30);
     const bool can_flaps =
         (!est.flaps_inoperable) && (est.bus_voltage_v >= 16.0 || est.avionics_powered);
 
@@ -510,8 +536,9 @@ IfrProcedureStatus InstrumentProcedureController::step(
             ctrl.bus.flaps_detent_deg =
                 static_cast<std::uint8_t>(std::max<int>(ctrl.bus.flaps_detent_deg, 10));
         }
-        const double target_alt = faf_fix_.min_alt_msl_ft;
-        const double cmd_ias = (est.flaps_deg > 12.0) ? 75.0 : 80.0;
+        const double target_alt = cold_compensated_alt(faf_fix_.min_alt_msl_ft);
+        const double cmd_ias =
+            ((est.flaps_deg > 12.0) ? 75.0 : 80.0) + (est.airframe_icing_suspected ? 8.0 : 0.0);
         (void)tecs_.step(est, ctrl, dt, cmd_ias, target_alt, std::nullopt, -550.0, 450.0, -6.0, 8.5);
         if (active_mode == lpv_str && gp_valid && std::abs(cdi_dots) <= 2.2 && gp_dots <= 0.35 &&
             along_map_m >= -13500.0) {
@@ -523,6 +550,9 @@ IfrProcedureStatus InstrumentProcedureController::step(
         active_fix_name =
             (!stepdowns_.empty() && !step_passed) ? stepdowns_[0].name : map_fix_.name;
         if (can_flaps) {
+            if (est.airframe_icing_suspected && ctrl.bus.flaps_detent_deg > 10) {
+                ctrl.bus.flaps_detent_deg = 10;
+            }
             if (std::abs(along_map_m) < 5500.0 && est.ias_kt < 78.0) {
                 ctrl.bus.flaps_detent_deg =
                     static_cast<std::uint8_t>(std::max<int>(ctrl.bus.flaps_detent_deg, std::min(20, max_flaps)));
@@ -538,7 +568,8 @@ IfrProcedureStatus InstrumentProcedureController::step(
         const bool no_flap = (!can_flaps) && est.flaps_deg < 5.0;
         double cmd_ias = (std::abs(along_map_m) < 5500.0) ? (no_flap ? 72.0 : 68.0)
                                                           : (no_flap ? 78.0 : 74.0);
-        cmd_ias += std::min(6.0, 0.5 * std::max(0.0, w_cross_kt - 5.0));
+        cmd_ias += (est.airframe_icing_suspected ? 8.0 : 0.0) +
+                   std::min(6.0, 0.5 * std::max(0.0, w_cross_kt - 5.0));
         if (est.flaps_deg > 12.0) {
             cmd_ias = std::min(cmd_ias, 75.0);
         }
@@ -577,9 +608,10 @@ IfrProcedureStatus InstrumentProcedureController::step(
                 begin_missed_approach();
             }
         } else {
-            const double mda_ft = proc.mda_msl_ft.value_or(thr.elevation_ft + 450.0);
+            const double mda_ft = cold_compensated_alt(proc.mda_msl_ft.value_or(thr.elevation_ft + 450.0));
             const double target_alt =
-                (!stepdowns_.empty() && !step_passed) ? stepdowns_[0].min_alt_msl_ft : mda_ft;
+                (!stepdowns_.empty() && !step_passed) ? cold_compensated_alt(stepdowns_[0].min_alt_msl_ft)
+                                                      : mda_ft;
             (void)tecs_.step(est, ctrl, dt, cmd_ias, target_alt, std::nullopt, -620.0, 350.0, -6.5, 8.5);
             const double vdp_m = std::max(
                 1350.0,
@@ -612,6 +644,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
         "",
         false,
         false,
+        cold_corr_active,
         std::nullopt,
         std::nullopt,
     };

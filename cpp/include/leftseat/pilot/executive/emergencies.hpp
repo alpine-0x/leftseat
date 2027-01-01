@@ -212,4 +212,50 @@ private:
     std::optional<double> escape_hdg_deg_;
 };
 
+class ThermalManagementSupervisor {
+public:
+    static constexpr double ACTIVATE_CHT_F = 435.0;
+    static constexpr double CLEAR_CHT_F = 405.0;
+    static constexpr double ACTIVATE_OIL_F = 220.0;
+    static constexpr double CLEAR_OIL_F = 208.0;
+
+    ThermalManagementSupervisor() = default;
+
+    void reset() noexcept;
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    bool update(const EstimatedState& est, PilotBlackboard& bb);
+
+private:
+    bool active_ = false;
+};
+
+class ConvectiveWeatherSupervisor {
+public:
+    ConvectiveWeatherSupervisor(
+        control::TECSController& tecs,
+        control::L1LateralController& lateral,
+        const chart::TerrainGrid* terrain = nullptr) noexcept;
+
+    void reset() noexcept;
+    [[nodiscard]] bool active() const noexcept { return core_escape_active_; }
+    [[nodiscard]] bool va_mode_active() const noexcept { return va_mode_active_; }
+    [[nodiscard]] bool consume_destination_storm_diversion() noexcept;
+    bool update(
+        const EstimatedState& est,
+        PilotBlackboard& bb,
+        const chart::Airport& destination);
+
+private:
+    control::TECSController& tecs_;
+    control::L1LateralController& lateral_;
+    const chart::TerrainGrid* terrain_ = nullptr;
+
+    bool va_mode_active_ = false;
+    double va_hold_s_ = 0.0;
+    bool core_escape_active_ = false;
+    std::optional<double> escape_hdg_true_deg_;
+    bool dest_diversion_latched_ = false;
+    bool pending_dest_diversion_ = false;
+};
+
 }  // namespace leftseat::pilot::executive

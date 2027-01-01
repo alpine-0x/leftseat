@@ -47,6 +47,17 @@ struct FlightPlan {
     double top_of_descent_dist_m = 0.0;
 };
 
+[[nodiscard]] double compute_cold_temp_altitude_correction_ft(
+    double airport_oat_c, double height_above_airport_ft) noexcept;
+
+[[nodiscard]] bool route_intersects_advecting_nexrad(
+    const std::vector<chart::LatLon>& route_pts,
+    double cruise_alt_ft,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells,
+    double groundspeed_est_kt = 95.0,
+    double min_dbz = 38.0,
+    double clearance_pad_nm = 2.8) noexcept;
+
 [[nodiscard]] std::string choose_best_runway_for_wind(
     const chart::Airport& airport, double wind_from_true_deg);
 
@@ -82,7 +93,9 @@ struct FlightPlan {
     double cell_size_m = 2500.0,
     double lateral_pad_m = 650.0,
     double wind_east_mps = 0.0,
-    double wind_north_mps = 0.0);
+    double wind_north_mps = 0.0,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells = {},
+    double groundspeed_est_kt = 95.0);
 
 [[nodiscard]] FlightPlan build_flight_plan(
     const chart::Airport& departure,
@@ -103,7 +116,9 @@ struct FlightPlan {
     const std::unordered_set<std::string>& cleared_icaos = {},
     const std::string& pattern_entry_mode = "AUTO",
     double wind_east_mps = 0.0,
-    double wind_north_mps = 0.0);
+    double wind_north_mps = 0.0,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells = {},
+    double groundspeed_est_kt = 95.0);
 
 struct DiversionPlan {
     std::string reason;
@@ -132,7 +147,8 @@ struct DiversionPlan {
     double wind_from_true_deg = 310.0,
     const chart::TerrainGrid* terrain = nullptr,
     const std::string& reason = "VFR_INTO_IMC",
-    bool require_ils = true);
+    bool require_ils = true,
+    const std::map<std::string, FisbMetar>* station_metars = nullptr);
 
 [[nodiscard]] DiversionPlan select_wind_diversion_alternate(
     double lat_deg,

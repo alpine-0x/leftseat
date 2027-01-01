@@ -27,6 +27,7 @@ struct IlsApproachStatus {
     double wheel_agl_ft = 0.0;
     bool exit_ready = false;
     bool go_around_triggered = false;
+    bool cold_alt_correction_active = false;
     std::optional<ApproachStatus> approach_status;
 };
 
@@ -43,7 +44,8 @@ public:
         double iaf_lat_deg,
         double iaf_lon_deg,
         double iaf_alt_msl_ft,
-        double approach_mixture = 1.0);
+        double approach_mixture = 1.0,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     [[nodiscard]] const std::string& subphase() const noexcept { return subphase_; }
     void set_subphase(const std::string& sub) { subphase_ = sub; }
@@ -72,6 +74,7 @@ public:
     double iaf_lon_deg = 0.0;
     double iaf_alt_msl_ft = 0.0;
     double approach_mixture = 1.0;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
 private:
     void resequence_after_go_around(double cross_m = 0.0) noexcept;

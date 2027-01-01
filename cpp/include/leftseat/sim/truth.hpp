@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leftseat/bus/fcc_fault_bus.h"
+#include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/radio.hpp"
 
 #include <cstdint>
@@ -8,6 +9,9 @@
 #include <string>
 
 namespace leftseat::sim {
+
+using PrecipType = chart::PrecipType;
+using FisbNexradCell = chart::FisbNexradCell;
 
 struct FisbMetar {
     std::string station_icao;
@@ -19,6 +23,11 @@ struct FisbMetar {
     double oat_c = 15.0;
     double dewpoint_c = 8.0;
     double altimeter_inhg = 29.92;
+    PrecipType precip_type = PrecipType::NONE;
+    double precip_rate_mm_hr = 0.0;
+    std::uint8_t runway_rcc = 6;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    bool thunderstorm_vicinity = false;
 };
 
 using WeatherMetar = FisbMetar;
@@ -34,13 +43,20 @@ struct EnvironmentState {
     double wind_east_fps = 0.0;
     double wind_down_fps = 0.0;
     bool visible_moisture = false;
-    bool precipitation = false;
+    PrecipType precip_type = PrecipType::NONE;
+    double precip_rate_norm = 0.0;
+    double nexrad_dbz = 0.0;
+    double convective_vertical_fpm = 0.0;
+    double turbulence_intensity = 0.0;
+    double lightning_intensity = 0.0;
     std::optional<double> isa_delta_t_c;
     double visibility_sm = 10.0;
     double ceiling_agl_ft = 12000.0;
     double orographic_vertical_fpm = 0.0;
     std::string surface_type = "ASPHALT";
-    bool surface_wet = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    std::uint8_t runway_rcc = 6;
+    double contaminant_depth_mm = 0.0;
 };
 
 struct FaultConfig {
@@ -74,12 +90,12 @@ struct FaultConfig {
     bool elevator_trim_stuck = false;
     std::optional<double> stuck_elevator_trim_value;
 
-    // Phase 10: Structural icing, asymmetric fuel leak & slick runway faults
+    // Phase 10 & 13: Structural icing, asymmetric fuel leak & runway contamination faults
     double initial_airframe_ice = 0.0;
     double force_airframe_icing_rate = 0.0;
     std::optional<std::string> fuel_leak_side;  // "LEFT" or "RIGHT"
     double fuel_leak_rate_gph = 0.0;
-    bool force_wet_runway = false;
+    std::optional<chart::SurfaceContamination> force_surface_contamination;
 
     // Phase 12: Hardware DAL-A FCC & Triplex ADAHRS fault-injection bus
     FccFaultInjectionBus_t fcc_faults{};

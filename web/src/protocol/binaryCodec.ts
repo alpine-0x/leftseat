@@ -1,4 +1,4 @@
-import { S, TelemetryStore, U } from "../store/telemetryStore";
+import { PRECIP_TYPE_NAMES, S, SURFACE_CONTAM_NAMES, TelemetryStore, U } from "../store/telemetryStore";
 import type {
   AirportData,
   AirportNodeData,
@@ -33,8 +33,9 @@ import type {
   ReplayMetadata,
 } from "../types/replay";
 
-export const LSRB_PROTOCOL_VERSION = 4;
-export const LSFB_HEADER_BYTES = 512;
+export const LSRB_PROTOCOL_VERSION = 5;
+export const LSFB_HEADER_BYTES = 544;
+export const LSFB_CLOUD_ENTRY_BYTES = 64;
 export const LSCB_PACKET_BYTES = 64;
 export const LSWB_HEADER_BYTES = 32;
 export const LSRB_HEADER_BYTES = 48;
@@ -119,6 +120,11 @@ const CHAOS_TYPE_TO_ID: Record<ChaosType, number> = {
   fault_fcc_lane_a: 21,
   fault_fcc_lane_b: 22,
   fault_fcc_lane_c: 23,
+  thunderstorm_cell: 24,
+  freezing_rain: 25,
+  blizzard_snow_runway: 26,
+  extreme_heatwave: 27,
+  arctic_deep_freeze: 28,
   clear_faults: LSCB_CHAOS_CLEAR_FAULTS,
 };
 
@@ -198,6 +204,7 @@ const FLIGHT_PHASES = [
   "MissedApproachDiversion",
   "TaxiAbortToRamp",
   "EmergencyShutdown",
+  "ConvectiveStormEscape",
 ] as const;
 
 const NODE_TYPES = [
@@ -298,7 +305,7 @@ export function decodeLsfbFrame(
 ): number {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (bytes.byteLength - baseOffset < LSFB_HEADER_BYTES) {
-    throw new Error(`LSFB buffer too small (${bytes.byteLength - baseOffset} B < 512 B)`);
+    throw new Error(`LSFB buffer too small (${bytes.byteLength - baseOffset} B < ${LSFB_HEADER_BYTES} B)`);
   }
   if (!matchMagic(bytes, baseOffset, 0x4c, 0x53, 0x46, 0x42)) {
     throw new Error("Invalid LSFB magic header");
@@ -518,6 +525,23 @@ export function decodeLsfbFrame(
   ui[U.TOUCHDOWN_CNT] = touchdownCnt;
   ui[U.VIOLATION_CNT] = violationCnt;
 
+  // 0x200..0x21F (32 B Phase 13 All-Weather & Surface State Block)
+  sc[S.PRECIP_RATE] = view.getFloat32(0x200, true);
+  sc[S.NEXRAD_DBZ] = view.getFloat32(0x204, true);
+  sc[S.TURB_INTENSITY] = view.getFloat32(0x208, true);
+  sc[S.CONVECTIVE_FPM] = view.getFloat32(0x20c, true);
+  sc[S.LIGHTNING_INTENSITY] = view.getFloat32(0x210, true);
+  sc[S.GEAR_STATIC_MU] = view.getFloat32(0x214, true);
+  sc[S.DENSITY_ALT_FT] = view.getFloat32(0x218, true);
+  const precipTypeIdx = view.getUint8(0x21c);
+  const surfContamIdx = view.getUint8(0x21d);
+  const runwayRcc = view.getUint8(0x21e);
+  const isaDeltaTC = view.getInt8(0x21f);
+  ui[U.PRECIP_TYPE] = precipTypeIdx;
+  ui[U.SURFACE_CONTAM] = surfContamIdx;
+  ui[U.RUNWAY_RCC] = runwayRcc;
+  sc[S.ISA_DELTA_T_C] = isaDeltaTC;
+
   // Populate reusable liveFrame in-place (zero object allocation!)
   lf.sim_time_s = sc[S.SIM_TIME_S];
   lf.lat_deg = sc[S.LAT_DEG];
@@ -557,9 +581,20 @@ export function decodeLsfbFrame(
 
   lf.weight_on_wheels = (truthFlags & (1 << 0)) !== 0;
   lf.paused = (truthFlags & (1 << 1)) !== 0;
-  lf.surface_wet = (truthFlags & (1 << 2)) !== 0;
   lf.prop_windmilling = (truthFlags & (1 << 3)) !== 0;
   lf.runway_surface = RUNWAY_SURFACES[rwySurfIdx] ?? "ASPHALT";
+  lf.precip_type = PRECIP_TYPE_NAMES[precipTypeIdx] ?? "NONE";
+  lf.precip_rate_norm = sc[S.PRECIP_RATE];
+  lf.nexrad_dbz = sc[S.NEXRAD_DBZ];
+  lf.turbulence_intensity = sc[S.TURB_INTENSITY];
+  lf.convective_vertical_fpm = sc[S.CONVECTIVE_FPM];
+  lf.lightning_intensity = sc[S.LIGHTNING_INTENSITY];
+  lf.surface_contamination = SURFACE_CONTAM_NAMES[surfContamIdx] ?? "DRY";
+  lf.surface_wet = lf.surface_contamination !== "DRY";
+  lf.runway_rcc = runwayRcc;
+  lf.gear_static_friction = sc[S.GEAR_STATIC_MU];
+  lf.density_altitude_ft = sc[S.DENSITY_ALT_FT];
+  lf.isa_delta_t_c = isaDeltaTC;
   lf.scenario_index = ui[U.SCENARIO_INDEX];
 
   // Instruments
@@ -694,6 +729,12 @@ export function decodeLsfbFrame(
   voter.nav_position_source = NAV_POS_SOURCES[(pHi >>> 10) & 0x3] ?? "GPS";
   pilot.nav_cdi_source = NAV_CDI_SOURCES[(pHi >>> 12) & 0x7] ?? "GPS";
   pilot.traffic_alert_level = TRAFFIC_ALERT_LEVELS[(pHi >>> 15) & 0x3] ?? "NONE";
+  pilot.storm_avoidance_active = (pHi & (1 << 18)) !== 0;
+  pilot.turbulence_va_mode_active = (pHi & (1 << 19)) !== 0;
+  pilot.cold_temp_corr_active = (pHi & (1 << 20)) !== 0;
+  pilot.thermal_cooling_climb_active = (pHi & (1 << 21)) !== 0;
+  pilot.antiskid_active = (pHi & (1 << 22)) !== 0;
+  pilot.cold_warmup_hold_active = (pHi & (1 << 23)) !== 0;
 
   voter.raw_pitot_ias_kt = sc[S.RAW_PITOT_IAS_KT];
   voter.aero_ias_kt = sc[S.AERO_IAS_KT];
@@ -793,6 +834,11 @@ export function decodeLsfbFrame(
   faults.fault_fcc_lane_a = (faultsMask & (1 << 21)) !== 0;
   faults.fault_fcc_lane_b = (faultsMask & (1 << 22)) !== 0;
   faults.fault_fcc_lane_c = (faultsMask & (1 << 23)) !== 0;
+  faults.thunderstorm_cell_active = (faultsMask & (1 << 24)) !== 0;
+  faults.freezing_rain_active = (faultsMask & (1 << 25)) !== 0;
+  faults.blizzard_snow_active = (faultsMask & (1 << 26)) !== 0;
+  faults.extreme_heatwave_active = (faultsMask & (1 << 27)) !== 0;
+  faults.arctic_deep_freeze_active = (faultsMask & (1 << 28)) !== 0;
 
   // Clear transient per-frame lists when header reports 0 entries
   if (adsbCount === 0 && outStore.adsbCount !== 0) {
@@ -862,10 +908,14 @@ export function decodeLsfbFrame(
       outStore.glideRingCount = n;
       outStore.glideRingVersion++;
     } else if (tag === LSFB_TAG_CLOUDS) {
-      const n = Math.min(count, Math.floor((payloadEnd - ptr) / 44), outStore.cloudPool.length);
+      const n = Math.min(
+        count,
+        Math.floor((payloadEnd - ptr) / LSFB_CLOUD_ENTRY_BYTES),
+        outStore.cloudPool.length
+      );
       lf.weather_clouds.length = 0;
       for (let i = 0; i < n; i++) {
-        const recOff = ptr + i * 44;
+        const recOff = ptr + i * LSFB_CLOUD_ENTRY_BYTES;
         const absOff = baseOffset + recOff;
         const dst = outStore.cloudPool[i];
         dst.name = readFixedAscii(bytes, absOff, 16);
@@ -875,7 +925,16 @@ export function decodeLsfbFrame(
         dst.cloud_base_msl_ft = view.getFloat32(recOff + 28, true);
         dst.cloud_top_msl_ft = view.getFloat32(recOff + 32, true);
         dst.visibility_sm = view.getFloat32(recOff + 36, true);
-        dst.precipitation = view.getUint32(recOff + 40, true) !== 0;
+        dst.precip_rate_norm = view.getFloat32(recOff + 40, true);
+        dst.nexrad_dbz = view.getFloat32(recOff + 44, true);
+        dst.drift_heading_deg = view.getFloat32(recOff + 48, true);
+        dst.drift_speed_kt = view.getFloat32(recOff + 52, true);
+        dst.lightning_intensity = view.getFloat32(recOff + 56, true);
+        const cPrecipIdx = view.getUint8(recOff + 60);
+        dst.precip_type = PRECIP_TYPE_NAMES[cPrecipIdx] ?? "NONE";
+        dst.is_convective = view.getUint8(recOff + 61) !== 0;
+        dst.hail_likely = view.getUint8(recOff + 62) !== 0;
+        dst.precipitation = dst.precip_rate_norm > 0.02 || dst.precip_type !== "NONE";
         lf.weather_clouds.push(dst);
       }
       outStore.cloudCount = n;

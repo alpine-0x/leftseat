@@ -39,7 +39,8 @@ public:
         double straight_speed_kt = STRAIGHT_SPEED_KT,
         double turn_speed_kt = TURN_SPEED_KT,
         bool stop_at_end = true,
-        bool soft_surface = false);
+        bool soft_surface = false,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     void reset() noexcept;
 
@@ -64,6 +65,7 @@ private:
     double turn_speed_kt_ = TURN_SPEED_KT;
     bool stop_at_end_ = true;
     bool soft_surface_ = false;
+    chart::SurfaceContamination surface_contamination_ = chart::SurfaceContamination::DRY;
 
     std::vector<chart::EnuCoord> pts_;
     std::vector<double> seg_lens_;

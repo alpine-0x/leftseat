@@ -1,6 +1,7 @@
 #include "leftseat/pilot/control/ils.hpp"
 
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/pilot/planner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +18,8 @@ IlsApproachController::IlsApproachController(
     double iaf_lat_deg_in,
     double iaf_lon_deg_in,
     double iaf_alt_msl_ft_in,
-    double approach_mixture_in)
+    double approach_mixture_in,
+    chart::SurfaceContamination surface_contamination_in)
 // NOLINTEND(bugprone-easily-swappable-parameters)
     : airport(airport_in),
       runway_end_id(runway_end_id_in),
@@ -31,6 +33,7 @@ IlsApproachController::IlsApproachController(
       iaf_lon_deg(iaf_lon_deg_in),
       iaf_alt_msl_ft(iaf_alt_msl_ft_in),
       approach_mixture(std::max(0.55, std::min(1.0, approach_mixture_in))),
+      surface_contamination(surface_contamination_in),
       tecs_(tecs),
       lateral_(lateral) {
     const auto c1 = airport.latlon_to_enu(thr.lat_deg, thr.lon_deg);
@@ -99,7 +102,14 @@ IlsApproachStatus IlsApproachController::step(
     auto [along_m, cross_m] = runway.local_frame(
         runway_end_id, ac_lat, ac_lon, airport.ref_lat_deg, airport.ref_lon_deg);
 
+    const double cold_corr_ft = compute_cold_temp_altitude_correction_ft(
+        est.oat_c, std::max(0.0, iaf_alt_msl_ft - thr.elevation_ft));
+    const bool cold_corr_active = (est.oat_c <= 0.0) && (cold_corr_ft >= 10.0);
+    const double eff_iaf_alt_ft =
+        iaf_alt_msl_ft + (cold_corr_active ? (est.gps_valid ? (0.15 * cold_corr_ft) : cold_corr_ft) : 0.0);
+
     if (subphase_ == "FINAL_LANDING") {
+        final_ctrl_->surface_contamination = surface_contamination;
         const auto app_st =
             final_ctrl_->step(est, ctrl, dt, adsb_targets, allow_go_around, atc_go_around);
         if (app_st.exit_ready) {
@@ -122,11 +132,13 @@ IlsApproachStatus IlsApproachController::step(
             est.wheel_agl_ft,
             app_st.exit_ready,
             subphase_ == "GO_AROUND",
+            cold_corr_active,
             app_st,
         };
     }
 
     if (subphase_ == "EXIT_READY") {
+        final_ctrl_->surface_contamination = surface_contamination;
         const auto app_st =
             final_ctrl_->step(est, ctrl, dt, adsb_targets, allow_go_around, atc_go_around);
         return IlsApproachStatus{
@@ -140,11 +152,13 @@ IlsApproachStatus IlsApproachController::step(
             est.wheel_agl_ft,
             app_st.exit_ready,
             false,
+            cold_corr_active,
             app_st,
         };
     }
 
     if (subphase_ == "GO_AROUND") {
+        final_ctrl_->surface_contamination = surface_contamination;
         const auto app_st =
             final_ctrl_->step(est, ctrl, dt, adsb_targets, allow_go_around, atc_go_around);
         if (app_st.go_around_complete) {
@@ -161,6 +175,7 @@ IlsApproachStatus IlsApproachController::step(
             est.wheel_agl_ft,
             false,
             subphase_ == "GO_AROUND",
+            cold_corr_active,
             app_st,
         };
     }
@@ -256,7 +271,7 @@ IlsApproachStatus IlsApproachController::step(
             brg_to_iaf = chart::bearing_deg(ac_lat, ac_lon, iaf_lat_deg, iaf_lon_deg);
         }
         (void)lateral_.track_heading(est, ctrl, dt, brg_to_iaf, true, max_bank);
-        const double target_alt = iaf_alt_msl_ft;
+        const double target_alt = eff_iaf_alt_ft;
         double enroute_ias =
             (missed_approach_outbound_ && est.alt_msl_ft < target_alt - 150.0) ? 80.0 : 90.0;
         if (est.flaps_deg > 12.0) {
@@ -316,7 +331,8 @@ IlsApproachStatus IlsApproachController::step(
         const double rn = -ue;
         const double w_cross_kt =
             std::abs(est.wind_east_mps * re + est.wind_north_mps * rn) * chart::MPS_TO_KT;
-        const int max_flaps = (w_cross_kt > 10.0) ? 10 : ((w_cross_kt > 7.0) ? 20 : 30);
+        const int max_flaps =
+            (est.airframe_icing_suspected || w_cross_kt > 10.0) ? 10 : ((w_cross_kt > 7.0) ? 20 : 30);
 
         ctrl.bus.landing_light = 1;
         ctrl.bus.carb_heat = (est.wheel_agl_ft > 180.0) ? 1 : 0;
@@ -325,6 +341,9 @@ IlsApproachStatus IlsApproachController::step(
             const bool can_command_flaps =
                 (!est.flaps_inoperable) && (est.bus_voltage_v >= 16.0 || est.avionics_powered);
             if (can_command_flaps) {
+                if (est.airframe_icing_suspected && ctrl.bus.flaps_detent_deg > 10) {
+                    ctrl.bus.flaps_detent_deg = 10;
+                }
                 int target_flaps = static_cast<int>(ctrl.bus.flaps_detent_deg);
                 if (along_m > -5500.0 && est.ias_kt < 78.0) {
                     target_flaps = max_flaps;
@@ -343,7 +362,8 @@ IlsApproachStatus IlsApproachController::step(
             const bool no_flap_mode = (!can_command_flaps) && est.flaps_deg < 5.0;
             double target_ias = (along_m > -5500.0) ? (no_flap_mode ? 72.0 : 66.0)
                                                     : (no_flap_mode ? 78.0 : 74.0);
-            target_ias += std::min(6.0, 0.5 * std::max(0.0, w_cross_kt - 5.0));
+            target_ias += (est.airframe_icing_suspected ? 8.0 : 0.0) +
+                          std::min(6.0, 0.5 * std::max(0.0, w_cross_kt - 5.0));
             if (est.flaps_deg > 12.0) {
                 target_ias = std::min(target_ias, 75.0);
             }
@@ -384,13 +404,14 @@ IlsApproachStatus IlsApproachController::step(
                 ctrl.bus.flaps_detent_deg =
                     static_cast<std::uint8_t>(std::max<int>(ctrl.bus.flaps_detent_deg, 10));
             }
-            const double hold_ias = (est.flaps_deg > 12.0) ? 75.0 : 80.0;
+            const double hold_ias =
+                ((est.flaps_deg > 12.0) ? 75.0 : 80.0) + (est.airframe_icing_suspected ? 8.0 : 0.0);
             (void)tecs_.step(
                 est,
                 ctrl,
                 dt,
                 hold_ias,
-                iaf_alt_msl_ft,
+                eff_iaf_alt_ft,
                 std::nullopt,
                 -500.0,
                 450.0,
@@ -402,7 +423,7 @@ IlsApproachStatus IlsApproachController::step(
             (est.radar_alt_valid && est.wheel_agl_ft <= 340.0 && along_m > -3500.0)) {
             subphase_ = "FINAL_LANDING";
             final_ctrl_ = std::make_unique<ApproachAndLandingController>(
-                airport, runway_end_id, tecs_, lateral_, approach_mixture);
+                airport, runway_end_id, tecs_, lateral_, approach_mixture, "NORMAL", surface_contamination);
         }
     }
 
@@ -417,6 +438,7 @@ IlsApproachStatus IlsApproachController::step(
         est.wheel_agl_ft,
         false,
         false,
+        cold_corr_active,
         std::nullopt,
     };
 }

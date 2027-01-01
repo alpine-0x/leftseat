@@ -12,10 +12,10 @@ DeadStickGlideController::DeadStickGlideController(
     TECSController& tecs,
     L1LateralController& lateral,
     double initial_agl_ft_in,
-    bool wet_runway_in) noexcept
+    chart::SurfaceContamination surface_contamination_in) noexcept
     : initial_agl_ft(initial_agl_ft_in),
       is_efato(initial_agl_ft_in < spec::EFATO_LOW_AGL_FT),
-      wet_runway(wet_runway_in),
+      surface_contamination(surface_contamination_in),
       tecs_(tecs),
       lateral_(lateral) {}
 
@@ -473,11 +473,14 @@ DeadStickStatus DeadStickGlideController::step_rollout(
     } else {
         ctrl.bus.parking_brake = 0;
         double brk = 0.75;
-        if (wet_runway) {
+        if (surface_contamination != chart::SurfaceContamination::DRY) {
             if (est.weight_on_wheels && est.groundspeed_kt > 12.0) {
                 ctrl.bus.elevator = std::max(ctrl.bus.elevator, 0.42f);
             }
-            brk = (est.groundspeed_kt > 28.0) ? 0.45 : 0.62;
+            const auto fp = chart::resolve_surface_friction(
+                "ASPHALT", surface_contamination, est.groundspeed_kt);
+            const double mu_scale = std::clamp(fp.static_friction / 0.80, 0.12, 1.0);
+            brk = ((est.groundspeed_kt > 28.0) ? 0.45 : 0.62) * std::max(0.32, mu_scale);
         }
         ctrl.bus.left_brake = static_cast<float>(brk);
         ctrl.bus.right_brake = static_cast<float>(brk);

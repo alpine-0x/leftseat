@@ -57,7 +57,7 @@ function postWorldIfChanged(m: WasmModule): void {
 function postTelemetryFrame(m: WasmModule): void {
   const ptr = m._leftseat_wasm_get_lsfb_ptr ? m._leftseat_wasm_get_lsfb_ptr() : 0;
   const len = m._leftseat_wasm_get_lsfb_len ? m._leftseat_wasm_get_lsfb_len() : 0;
-  if (ptr > 0 && len >= 512) {
+  if (ptr > 0 && len >= 544) {
     const copy = m.HEAPU8.slice(ptr, ptr + len);
     const msg: WorkerOutMessage = { type: "frame", buffer: copy.buffer };
     self.postMessage(msg, [copy.buffer]);

@@ -98,6 +98,27 @@ private:
     std::optional<double> stall_since_;
 };
 
+class ColdOilWarmupNode : public BTNode {
+public:
+    explicit ColdOilWarmupNode(
+        std::string name = "ColdOilWarmup",
+        double min_oil_temp_f = 55.0,
+        double max_oil_pressure_psi = 94.0,
+        double timeout_s = 120.0);
+
+    Status tick(PilotBlackboard& bb) override;
+    void reset() override;
+
+    double min_oil_temp_f = 55.0;
+    double max_oil_pressure_psi = 94.0;
+    double timeout_s = 120.0;
+
+private:
+    std::optional<double> start_t_;
+    std::optional<double> stall_since_;
+    bool holding_logged_ = false;
+};
+
 class WaitEngineRunningNode : public BTNode {
 public:
     WaitEngineRunningNode(std::string name, double duration_s);

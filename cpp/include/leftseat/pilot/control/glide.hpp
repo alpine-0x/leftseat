@@ -32,7 +32,7 @@ public:
         TECSController& tecs,
         L1LateralController& lateral,
         double initial_agl_ft = 1000.0,
-        bool wet_runway = false) noexcept;
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY) noexcept;
 
     [[nodiscard]] bool orbiting() const noexcept { return orbiting_; }
 
@@ -47,7 +47,7 @@ public:
 
     double initial_agl_ft = 1000.0;
     bool is_efato = false;
-    bool wet_runway = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
     // Diagnostic flags
     bool forward_slip_used = false;

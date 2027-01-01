@@ -17,13 +17,13 @@ namespace {
 
 using namespace leftseat;
 
-LS_TEST(lsfb_header_512b_and_lscb_64b_pack_unpack_fidelity) {
-    LS_CHECK_EQ(sizeof(LsfbHeader_t), 512u);
+LS_TEST(lsfb_header_544b_and_lscb_64b_pack_unpack_fidelity) {
+    LS_CHECK_EQ(sizeof(LsfbHeader_t), 544u);
     LS_CHECK_EQ(sizeof(LscbCommand_t), 64u);
     LS_CHECK_EQ(sizeof(LsfbTlvHeader_t), 8u);
     LS_CHECK_EQ(sizeof(LsfbAdsbEntry_t), 48u);
     LS_CHECK_EQ(sizeof(LsfbGlidePoint_t), 8u);
-    LS_CHECK_EQ(sizeof(LsfbCloudEntry_t), 44u);
+    LS_CHECK_EQ(sizeof(LsfbCloudEntry_t), 64u);
     LS_CHECK_EQ(sizeof(LsfbTouchdownEntry_t), 32u);
     LS_CHECK_EQ(sizeof(LswbHeader_t), 32u);
     LS_CHECK_EQ(sizeof(LsrbHeader_t), 48u);
@@ -48,12 +48,23 @@ LS_TEST(lsfb_header_512b_and_lscb_64b_pack_unpack_fidelity) {
     h.scenario_index = 17u;
     std::memcpy(h.dep_icao, "KPAO", 4);
     std::memcpy(h.dst_icao, "KHAF", 4);
+    h.precip_rate_norm = 0.85f;
+    h.nexrad_dbz = 54.0f;
+    h.turbulence_intensity = 0.78f;
+    h.convective_vertical_fpm = 640.0f;
+    h.lightning_intensity = 0.65f;
+    h.gear_static_friction = 0.28f;
+    h.density_altitude_ft = 8450.0f;
+    h.precip_type = static_cast<uint8_t>(LSFB_PRECIP_THUNDERSTORM_HAIL);
+    h.surface_contamination = static_cast<uint8_t>(LSFB_CONTAM_COMPACTED_SNOW);
+    h.runway_rcc = 3u;
+    h.isa_delta_t_c = -18;
     h.tail_bytes = 256u;
 
-    uint8_t buf512[512]{};
-    lsfb_header_pack(&h, buf512);
+    uint8_t buf544[LSFB_HEADER_BYTES]{};
+    lsfb_header_pack(&h, buf544);
     LsfbHeader_t h2{};
-    LS_CHECK_EQ(lsfb_header_unpack(buf512, &h2), 0);
+    LS_CHECK_EQ(lsfb_header_unpack(buf544, &h2), 0);
     LS_CHECK_EQ(h2.version, LSRB_PROTOCOL_VERSION);
     LS_CHECK_EQ(h2.flags, h.flags);
     LS_CHECK_NEAR(h2.sim_time_s, 123.456, 1e-9);
@@ -70,6 +81,17 @@ LS_TEST(lsfb_header_512b_and_lscb_64b_pack_unpack_fidelity) {
     LS_CHECK_EQ(h2.scenario_index, 17u);
     LS_CHECK(std::memcmp(h2.dep_icao, "KPAO", 4) == 0);
     LS_CHECK(std::memcmp(h2.dst_icao, "KHAF", 4) == 0);
+    LS_CHECK_NEAR(h2.precip_rate_norm, 0.85f, 1e-5f);
+    LS_CHECK_NEAR(h2.nexrad_dbz, 54.0f, 1e-4f);
+    LS_CHECK_NEAR(h2.turbulence_intensity, 0.78f, 1e-5f);
+    LS_CHECK_NEAR(h2.convective_vertical_fpm, 640.0f, 1e-3f);
+    LS_CHECK_NEAR(h2.lightning_intensity, 0.65f, 1e-5f);
+    LS_CHECK_NEAR(h2.gear_static_friction, 0.28f, 1e-5f);
+    LS_CHECK_NEAR(h2.density_altitude_ft, 8450.0f, 1e-3f);
+    LS_CHECK_EQ(h2.precip_type, static_cast<uint8_t>(LSFB_PRECIP_THUNDERSTORM_HAIL));
+    LS_CHECK_EQ(h2.surface_contamination, static_cast<uint8_t>(LSFB_CONTAM_COMPACTED_SNOW));
+    LS_CHECK_EQ(h2.runway_rcc, 3u);
+    LS_CHECK_EQ(h2.isa_delta_t_c, static_cast<int8_t>(-18));
     LS_CHECK_EQ(h2.tail_bytes, 256u);
 
     // LSCB pack/unpack + all 12 analog controls + FCC faults via SimSession::apply_lscb
@@ -176,7 +198,12 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
     clouds[0].cloud_base_msl_ft = 800.0f;
     clouds[0].cloud_top_msl_ft = 3200.0f;
     clouds[0].visibility_sm = 1.5f;
-    clouds[0].precipitation = 1u;
+    clouds[0].drift_heading_deg = 105.0f;
+    clouds[0].drift_speed_kt = 14.0f;
+    clouds[0].nexrad_dbz = 52.0f;
+    clouds[0].precip_rate_norm = 0.85f;
+    clouds[0].precip_type = static_cast<uint8_t>(LSFB_PRECIP_THUNDERSTORM_HAIL);
+    clouds[0].is_convective = 1u;
     hdr.cloud_cnt = 1u;
     chart::append_tlv_record(tail, LSFB_TAG_CLOUDS, 1u, chart::pack_clouds_tlv(clouds));
 
@@ -214,14 +241,14 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
         tail, LSFB_TAG_CHECKRIDE_FULL, 1u, chart::pack_checkride_full_tlv({td}, {vio}));
 
     const auto lsfb_frame = chart::pack_lsfb_frame(hdr, tail.data());
-    LS_CHECK(lsfb_frame.size() > 512u);
+    LS_CHECK(lsfb_frame.size() > LSFB_HEADER_BYTES);
 
     LsfbHeader_t unpacked_hdr{};
     LS_CHECK_EQ(lsfb_header_unpack(lsfb_frame.data(), &unpacked_hdr), 0);
-    LS_CHECK_EQ(unpacked_hdr.tail_bytes, static_cast<uint16_t>(lsfb_frame.size() - 512u));
+    LS_CHECK_EQ(unpacked_hdr.tail_bytes, static_cast<uint16_t>(lsfb_frame.size() - LSFB_HEADER_BYTES));
 
     std::set<uint16_t> seen_tags;
-    std::size_t off = 512u;
+    std::size_t off = LSFB_HEADER_BYTES;
     while (off + 8u <= lsfb_frame.size()) {
         LsfbTlvHeader_t th{};
         lsfb_tlv_header_unpack(lsfb_frame.data() + off, &th);
@@ -270,7 +297,7 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
     LS_CHECK_EQ(dir[4].count, 18u);   // airspace shelves
     LS_CHECK_EQ(dir[5].count, 8u);    // TRACON sectors
     LS_CHECK_EQ(dir[7].count, 1u);    // flight_plan
-    LS_CHECK_EQ(dir[8].count, 42u);   // scenario_catalog
+    LS_CHECK_EQ(dir[8].count, 48u);   // scenario_catalog
 
     // 3. LSRB v4 & LSMN round-trip verification
     chart::LsrbMeta meta{"nominal_kpao_khaf_xc", "Title", "Sub", "Desc", "Nominal",
@@ -330,11 +357,12 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
     LS_CHECK_EQ(mr.remaining(), 0u);
 }
 
-LS_TEST(sim_session_all_42_live_scenarios_and_24_chaos_triggers_plus_clear) {
+LS_TEST(sim_session_all_48_live_scenarios_and_29_chaos_triggers_plus_clear) {
     const auto& scenarios = sim::all_live_scenarios();
-    LS_CHECK_EQ(scenarios.size(), 42u);
+    LS_CHECK_EQ(scenarios.size(), 48u);
+    LS_CHECK_EQ(sim::all_curated_replays().size(), 36u);
     const auto& chaos_names = sim::all_chaos_trigger_names();
-    LS_CHECK_EQ(chaos_names.size(), 24u);
+    LS_CHECK_EQ(chaos_names.size(), 29u);
 
     auto handle = std::make_shared<leftseat::test::PilotAdapterHandle>();
     sim::SimSession session(
@@ -343,14 +371,14 @@ LS_TEST(sim_session_all_42_live_scenarios_and_24_chaos_triggers_plus_clear) {
         leftseat::test::data_dir(),
         leftseat::test::aircraft_dir());
 
-    // Verify all 42 live scenarios load cleanly, step, and emit valid LSFB + LSWB
+    // Verify all 48 live scenarios load cleanly, step, and emit valid LSFB + LSWB
     for (const auto& sc : scenarios) {
         LS_CHECK_MSG(session.load_scenario_by_index(sc.index), sc.id.c_str());
         LS_CHECK_EQ(session.scenario_id(), sc.id);
         LS_CHECK_EQ(session.scenario_index(), sc.index);
         session.step_n(12, true);
         const auto frame = session.build_lsfb_frame(true, false);
-        LS_CHECK(frame.size() >= 512u);
+        LS_CHECK(frame.size() >= LSFB_HEADER_BYTES);
         LsfbHeader_t fh{};
         LS_CHECK_EQ(lsfb_header_unpack(frame.data(), &fh), 0);
         LS_CHECK_EQ(fh.scenario_index, sc.index);

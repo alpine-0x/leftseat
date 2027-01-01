@@ -80,7 +80,10 @@ public:
     [[nodiscard]] double dt() const noexcept { return dt_; }
 
 private:
-    void apply_surface_friction(const std::string& surface_type, bool surface_wet);
+    void apply_surface_friction(
+        const std::string& surface_type,
+        chart::SurfaceContamination contam,
+        double groundspeed_kt = 0.0);
     void apply_environment(const EnvironmentState& env);
 
     double dt_ = DEFAULT_DT;
@@ -90,7 +93,8 @@ private:
     double env_sig_[6]{};
     bool has_surface_sig_ = false;
     std::string last_surface_type_;
-    bool last_surface_wet_ = false;
+    chart::SurfaceContamination last_surface_contam_ = chart::SurfaceContamination::DRY;
+    double last_surface_gs_kt_ = -10.0;
     double cur_rolling_friction_ = 0.020;
     double cur_static_friction_ = 0.80;
 

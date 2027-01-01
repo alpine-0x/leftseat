@@ -542,7 +542,7 @@ int main(int argc, char** argv) {
 
         if (method == "get" && target == "/api/health") {
             std::ostringstream js;
-            js << "{\"status\":\"ok\",\"version\":4"
+            js << "{\"status\":\"ok\",\"version\":" << LSRB_PROTOCOL_VERSION
                << ",\"scenario_id\":\"" << session->scenario_id() << "\""
                << ",\"control_mode\":\"" << session->control_mode() << "\""
                << ",\"sim_time_s\":" << session->sim().truth().sim_time_s

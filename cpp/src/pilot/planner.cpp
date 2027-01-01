@@ -53,7 +53,81 @@ std::vector<double> dilate_3x3_max(const std::vector<double>& arr, int nu, int n
     return out;
 }
 
+chart::LatLon advected_nexrad_pos(const chart::FisbNexradCell& cell, double dt_s) noexcept {
+    if (dt_s <= 0.0 || cell.drift_speed_kt <= 0.05) {
+        return chart::LatLon{cell.center_lat_deg, cell.center_lon_deg};
+    }
+    const double drift_m = cell.drift_speed_kt * chart::KT_TO_MPS * dt_s;
+    const auto u = chart::heading_to_unit_en(cell.drift_heading_true_deg);
+    return chart::enu_to_latlon(
+        drift_m * u.east_m, drift_m * u.north_m, cell.center_lat_deg, cell.center_lon_deg);
+}
+
+double min_dist_to_advected_cell_m(
+    double lat_deg, double lon_deg, const chart::FisbNexradCell& cell, double t_eta_s) noexcept {
+    double best = 1e18;
+    for (double scale : {0.82, 1.00, 1.18}) {
+        const auto pos = advected_nexrad_pos(cell, std::max(0.0, t_eta_s * scale));
+        best = std::min(best, chart::distance_m(lat_deg, lon_deg, pos.lat_deg, pos.lon_deg));
+    }
+    return best;
+}
+
 }  // namespace
+
+double compute_cold_temp_altitude_correction_ft(
+    double airport_oat_c, double height_above_airport_ft) noexcept {
+    if (!std::isfinite(airport_oat_c) || !std::isfinite(height_above_airport_ft) ||
+        airport_oat_c > 0.0 || height_above_airport_ft <= 0.0) {
+        return 0.0;
+    }
+    const double t0_c = std::clamp(airport_oat_c, -60.0, 0.0);
+    const double h_ft = std::clamp(height_above_airport_ft, 0.0, 30000.0);
+    const double denom = std::max(180.0, 273.15 + t0_c - 0.5 * 0.0019812 * h_ft);
+    return std::max(0.0, h_ft * ((15.0 - t0_c) / denom));
+}
+
+bool route_intersects_advecting_nexrad(
+    const std::vector<chart::LatLon>& route_pts,
+    double cruise_alt_ft,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells,
+    double groundspeed_est_kt,
+    double min_dbz,
+    double clearance_pad_nm) noexcept {
+    if (route_pts.size() < 2 || nexrad_cells.empty()) {
+        return false;
+    }
+    const double gs_mps = std::max(28.0, groundspeed_est_kt * chart::KT_TO_MPS);
+    double cum_dist_m = 0.0;
+    for (std::size_t idx = 0; idx + 1 < route_pts.size(); ++idx) {
+        const auto& a = route_pts[idx];
+        const auto& b = route_pts[idx + 1];
+        const double seg_m = chart::distance_m(a.lat_deg, a.lon_deg, b.lat_deg, b.lon_deg);
+        const int n_s = std::max(6, static_cast<int>(seg_m / 2500.0) + 1);
+        for (int s = 0; s < n_s; ++s) {
+            const double frac = (n_s > 1) ? (static_cast<double>(s) / static_cast<double>(n_s - 1)) : 0.0;
+            const double slat = a.lat_deg + frac * (b.lat_deg - a.lat_deg);
+            const double slon = a.lon_deg + frac * (b.lon_deg - a.lon_deg);
+            const double t_eta_s = (cum_dist_m + frac * seg_m) / gs_mps;
+            for (const auto& cell : nexrad_cells) {
+                if (cell.max_dbz < min_dbz && !cell.convective) {
+                    continue;
+                }
+                if (cruise_alt_ft > cell.top_msl_ft + 1500.0) {
+                    continue;
+                }
+                const double r_req_m =
+                    (std::max(1.0, static_cast<double>(cell.radius_nm)) + clearance_pad_nm) *
+                    chart::M_PER_NM;
+                if (min_dist_to_advected_cell_m(slat, slon, cell, t_eta_s) < r_req_m) {
+                    return true;
+                }
+            }
+        }
+        cum_dist_m += seg_m;
+    }
+    return false;
+}
 
 std::string choose_best_runway_for_wind(
     const chart::Airport& airport, double wind_from_true_deg) {
@@ -174,7 +248,9 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     double cell_size_m,
     double lateral_pad_m,
     double wind_east_mps,
-    double wind_north_mps) {
+    double wind_north_mps,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells,
+    double groundspeed_est_kt) {
     const double total_dist_m = chart::distance_m(start_lat_deg, start_lon_deg, goal_lat_deg, goal_lon_deg);
     if (total_dist_m < 6000.0) {
         return {};
@@ -183,6 +259,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     const chart::ObstacleCatalog* obs_cat =
         obstacles ? obstacles : (terrain ? terrain->obstacle_catalog() : nullptr);
     const double pref_alt = std::clamp(preferred_cruise_alt_ft, 1500.0, max_ceiling_ft);
+    const double gs_mps = std::max(28.0, groundspeed_est_kt * chart::KT_TO_MPS);
 
     // 1. Fast direct-corridor gate
     std::vector<const chart::AirspaceShelf*> direct_airspace_hits;
@@ -226,7 +303,17 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         strong_mtn_wind ||
         (direct_max_terr_ft + eff_min_clr_ft > pref_alt);
 
-    if (direct_airspace_hits.empty() && !mountain_barrier) {
+    const bool storm_barrier =
+        (!nexrad_cells.empty()) &&
+        route_intersects_advecting_nexrad(
+            {chart::LatLon{start_lat_deg, start_lon_deg}, chart::LatLon{goal_lat_deg, goal_lon_deg}},
+            pref_alt,
+            nexrad_cells,
+            groundspeed_est_kt,
+            35.0,
+            5.5);
+
+    if (direct_airspace_hits.empty() && (!mountain_barrier) && (!storm_barrier)) {
         return {};
     }
 
@@ -239,7 +326,9 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     const double rn = -ue;
 
     const double u_pad = std::min(14000.0, std::max(6000.0, 0.12 * total_dist_m));
-    const double v_half = std::max(24000.0, std::min(46000.0, 0.48 * total_dist_m));
+    const double v_half = storm_barrier
+                              ? std::max(38000.0, std::min(62000.0, 0.68 * total_dist_m))
+                              : std::max(24000.0, std::min(46000.0, 0.48 * total_dist_m));
     const double u_min = -u_pad;
     const double u_max = total_dist_m + u_pad;
     const double v_min = -v_half;
@@ -296,6 +385,47 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     }
     const std::vector<double> terr_dilated =
         (terrain != nullptr) ? dilate_3x3_max(terr_grid, nu, nv) : terr_grid;
+
+    std::vector<uint8_t> storm_forb_2d(grid_n, 0u);
+    std::vector<double> storm_pen_2d(grid_n, 0.0);
+    if (storm_barrier) {
+        for (int i = 0; i < nu; ++i) {
+            const double uu = u_vals[static_cast<std::size_t>(i)];
+            for (int j = 0; j < nv; ++j) {
+                const double vv = v_vals[static_cast<std::size_t>(j)];
+                const std::size_t gidx = flat_2d(i, j, nv);
+                const double lat = lat_grid[gidx];
+                const double lon = lon_grid[gidx];
+                const double approx_leg_m = std::max(0.0, uu) + 0.55 * std::abs(vv);
+                const double t_eta_s = approx_leg_m / gs_mps;
+                const bool near_endpoints =
+                    (chart::distance_m(lat, lon, start_lat_deg, start_lon_deg) < 5500.0) ||
+                    (chart::distance_m(lat, lon, goal_lat_deg, goal_lon_deg) < 5500.0);
+                for (const auto& cell : nexrad_cells) {
+                    if (cell.max_dbz < 34.0 && !cell.convective) {
+                        continue;
+                    }
+                    const double r_core_m =
+                        std::max(1500.0, cell.radius_nm * chart::M_PER_NM);
+                    const double d_m = min_dist_to_advected_cell_m(lat, lon, cell, t_eta_s);
+                    const double hard_r_m =
+                        (cell.convective || cell.max_dbz >= 45.0)
+                            ? (r_core_m + 3.0 * chart::M_PER_NM)
+                            : ((cell.max_dbz >= 38.0) ? (r_core_m + 1.0 * chart::M_PER_NM) : 0.0);
+                    if (!near_endpoints && hard_r_m > 0.0 && d_m < hard_r_m) {
+                        storm_forb_2d[gidx] = 1u;
+                    }
+                    const double soft_r_m = r_core_m + 6.5 * chart::M_PER_NM;
+                    if (d_m < soft_r_m) {
+                        const double f_pen = (soft_r_m - d_m) / soft_r_m;
+                        const double w_pen =
+                            (cell.convective || cell.max_dbz >= 45.0) ? 32000.0 : 12000.0;
+                        storm_pen_2d[gidx] += (f_pen * f_pen) * w_pen;
+                    }
+                }
+            }
+        }
+    }
 
     // Build candidate altitude shelves
     std::set<double> alt_candidates;
@@ -378,6 +508,9 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
             for (int j = 0; j < nv; ++j) {
                 const std::size_t gidx = flat_2d(i, j, nv);
                 bool blocked = (terr_grid[gidx] + eff_clr) > alt_k;
+                if (!blocked && storm_forb_2d[gidx] != 0u) {
+                    blocked = true;
+                }
                 if (!blocked && !active_shelves.empty()) {
                     const double lat = lat_grid[gidx];
                     const double lon = lon_grid[gidx];
@@ -537,7 +670,8 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                 }
                 const double ceil_pen = std::max(0.0, nxt_alt - pref_alt) * (strong_mtn_wind ? 1.2 : 4.0);
                 const double alt_chg_pen = dh_ft * 1.8;
-                const double step_cost = d.dist_m + alt_chg_pen + ceil_pen + ridge_pen;
+                const double step_cost =
+                    d.dist_m + alt_chg_pen + ceil_pen + ridge_pen + storm_pen_2d[gidx];
 
                 const double ng = cur.g + step_cost;
                 if (ng < g_score[nxt_flat]) {
@@ -645,6 +779,36 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                 return false;
             }
         }
+        if (storm_barrier) {
+            const int ns_wx = std::max(10, n_samp);
+            for (int s = 0; s < ns_wx; ++s) {
+                const double t = static_cast<double>(s) / static_cast<double>(ns_wx - 1);
+                const double slat = a.lat + t * (b.lat - a.lat);
+                const double slon = a.lon + t * (b.lon - a.lon);
+                const double salt = a.alt_ft + t * (b.alt_ft - a.alt_ft);
+                const double d_from_start = chart::distance_m(start_lat_deg, start_lon_deg, slat, slon);
+                const double d_to_goal = chart::distance_m(slat, slon, goal_lat_deg, goal_lon_deg);
+                if (d_from_start < 4500.0 || d_to_goal < 4500.0) {
+                    continue;
+                }
+                const double t_eta_s = d_from_start / gs_mps;
+                for (const auto& cell : nexrad_cells) {
+                    if (cell.max_dbz < 38.0 && !cell.convective) {
+                        continue;
+                    }
+                    if (salt > cell.top_msl_ft + 1500.0) {
+                        continue;
+                    }
+                    const double r_core_m =
+                        std::max(1500.0, cell.radius_nm * chart::M_PER_NM);
+                    const double pad_m =
+                        ((cell.convective || cell.max_dbz >= 45.0) ? 3.0 : 1.0) * chart::M_PER_NM;
+                    if (min_dist_to_advected_cell_m(slat, slon, cell, t_eta_s) < (r_core_m + pad_m)) {
+                        return false;
+                    }
+                }
+            }
+        }
         return true;
     };
 
@@ -680,9 +844,10 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         }
         const bool is_shelf = (walt < pref_alt - 250.0) || alt_changed;
         const std::string label =
-            (mountain_barrier && direct_airspace_hits.empty())
-                ? ("PASS_" + std::to_string(k_wp))
-                : ("ASTAR_" + std::to_string(k_wp));
+            (!direct_airspace_hits.empty())
+                ? ("ASTAR_" + std::to_string(k_wp))
+                : (mountain_barrier ? ("PASS_" + std::to_string(k_wp))
+                                    : ("WX_AVOID_" + std::to_string(k_wp)));
         out_wps.push_back(RouteWaypoint{label, wlat, wlon, walt, 950.0, is_shelf});
         prev_lat = wlat;
         prev_lon = wlon;
@@ -720,7 +885,9 @@ FlightPlan build_flight_plan(
     const std::unordered_set<std::string>& cleared_icaos,
     const std::string& pattern_entry_mode,
     double wind_east_mps,
-    double wind_north_mps) {
+    double wind_north_mps,
+    const std::vector<chart::FisbNexradCell>& nexrad_cells,
+    double groundspeed_est_kt) {
     const chart::Airport& dest = (destination != nullptr) ? *destination : departure;
     const bool is_xc = upper_copy(dest.icao) != upper_copy(departure.icao);
 
@@ -838,7 +1005,7 @@ FlightPlan build_flight_plan(
     }
 
     std::vector<RouteWaypoint> astar_wps;
-    if (airspace != nullptr ||
+    if (airspace != nullptr || !nexrad_cells.empty() ||
         (terrain != nullptr && (max_terr > 6500.0 || (wind_spd_kt >= 14.0 && max_terr > 4500.0)))) {
         astar_wps = plan_xc_route_3d(
             dep_wp_ll.lat_deg,
@@ -860,7 +1027,9 @@ FlightPlan build_flight_plan(
             2500.0,
             650.0,
             wind_east_mps,
-            wind_north_mps);
+            wind_north_mps,
+            nexrad_cells,
+            groundspeed_est_kt);
     }
 
     double chosen_alt = pref_alt;
@@ -964,7 +1133,8 @@ DiversionPlan select_weather_diversion_alternate(
     double wind_from_true_deg,
     const chart::TerrainGrid* terrain,
     const std::string& reason,
-    bool require_ils) {
+    bool require_ils,
+    const std::map<std::string, FisbMetar>* station_metars) {
     std::unordered_set<std::string> excluded;
     for (const auto& c : exclude_icaos) {
         excluded.insert(upper_copy(c));
@@ -980,8 +1150,21 @@ DiversionPlan select_weather_diversion_alternate(
         const bool need_ils = (pass == 0) ? require_ils : false;
         for (const auto& [icao, ap] : airports) {
             (void)icao;
-            if (excluded.count(upper_copy(ap.icao)) > 0) {
+            const std::string ap_u = upper_copy(ap.icao);
+            if (excluded.count(ap_u) > 0) {
                 continue;
+            }
+            const FisbMetar* ap_metar = nullptr;
+            if (station_metars != nullptr) {
+                if (const auto it_m = station_metars->find(ap_u); it_m != station_metars->end()) {
+                    ap_metar = &it_m->second;
+                } else if (const auto it_raw = station_metars->find(ap.icao);
+                           it_raw != station_metars->end()) {
+                    ap_metar = &it_raw->second;
+                }
+            }
+            if (pass == 0 && ap_metar != nullptr && ap_metar->runway_rcc == 0) {
+                continue;  // Reject NIL braking (WET_ICE RCC 0) when safer alternates exist
             }
             const double d_m = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
             for (const auto& [rwy_key, rwy] : ap.runways) {
@@ -998,8 +1181,26 @@ DiversionPlan select_weather_diversion_alternate(
                     const double primary_bonus = (!thr->id.empty() && thr->id.back() == 'L') ? 200.0 : 0.0;
                     const std::string ap_cls = upper_copy(ap.frequencies.airspace_class);
                     const double airspace_penalty =
-                        (ap_cls == "B") ? -30000.0 : ((upper_copy(ap.icao) == "KOAK") ? -18000.0 : 0.0);
-                    const double score = ils_bonus + len_bonus + hw_bonus + primary_bonus + airspace_penalty - d_m;
+                        (ap_cls == "B") ? -30000.0 : ((ap_u == "KOAK") ? -18000.0 : 0.0);
+                    double wx_surface_penalty = 0.0;
+                    if (ap_metar != nullptr) {
+                        if (ap_metar->runway_rcc == 0) {
+                            wx_surface_penalty -= 900000.0;
+                        } else if (ap_metar->runway_rcc <= 1) {
+                            wx_surface_penalty -= (rwy.length_ft < 4000.0) ? 350000.0 : 120000.0;
+                        } else {
+                            wx_surface_penalty -=
+                                static_cast<double>(6 - std::min<int>(6, ap_metar->runway_rcc)) * 8000.0;
+                        }
+                        if (ap_metar->thunderstorm_vicinity) {
+                            wx_surface_penalty -= 260000.0;
+                        }
+                        if (is_metar_below_ils_minimums(*ap_metar)) {
+                            wx_surface_penalty -= 420000.0;
+                        }
+                    }
+                    const double score = ils_bonus + len_bonus + hw_bonus + primary_bonus +
+                                         airspace_penalty + wx_surface_penalty - d_m;
                     if (!found || score > best_score) {
                         found = true;
                         best_score = score;

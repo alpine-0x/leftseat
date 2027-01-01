@@ -906,7 +906,7 @@ std::vector<ScenarioSpec> build_live_scenarios() {
         s.category = "Phase 10 / Study Physics";
         s.initial_fuel_left_gal = 0.01;
         s.initial_fuel_right_gal = 0.01;
-        s.wet_runway = true;
+        s.surface_contamination = chart::SurfaceContamination::WET;
         s.emergency_mode = true;
         AirbornePresetSpec ap;
         ap.airport_icao = "KPAO";
@@ -1134,6 +1134,171 @@ std::vector<ScenarioSpec> build_live_scenarios() {
         push(std::move(s));
     }
 
+    // 43..48: Phase 13 All-Weather Modeling & Stress Verification Scenarios
+    {
+        ScenarioSpec s;
+        s.id = "squall_line_nexrad_reroute_xc";
+        s.name = "Phase 13: Moving 54 dBZ Squall Line -> 4D FIS-B NEXRAD Reroute (KLVK -> KSAC)";
+        s.description = "Airborne Central Valley cross-country (KLVK -> KSAC @ 4,500 ft) confronting an eastward-advecting 54 dBZ convective thunderstorm squall line with hail, lightning, and outflow shear; executes zero-cheat 4D FIS-B NEXRAD A* lateral avoidance and Va turbulence mode.";
+        s.departure_icao = "KLVK";
+        s.destination_icao = "KSAC";
+        s.departure_runway = "25R";
+        s.destination_runway = "20";
+        s.start_airborne = true;
+        s.cruise_alt_msl_ft = 4500.0;
+        s.crosswind_kt = 6.0;
+        s.gust_kt = 2.0;
+        s.oat_c = 21.0;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1301;
+        s.category = "Phase 13 / All-Weather";
+        s.weather_profile = "squall_line_valley_nexrad";
+        AirbornePresetSpec ap;
+        ap.lat_deg = 37.8000;
+        ap.lon_deg = -121.7700;
+        ap.alt_msl_ft = 4500.0;
+        ap.ias_kt = 92.0;
+        ap.heading_true_deg = 20.0;
+        ap.throttle = 0.72;
+        s.airborne_preset = ap;
+        push(std::move(s));
+    }
+    {
+        ScenarioSpec s;
+        s.id = "freezing_rain_inversion_clear_ice_escape";
+        s.name = "Phase 13: Warm-Nose Inversion Freezing Rain (FZRA) -> DAL-A Flap Lockout & Escape";
+        s.description = "Sierra foothills cruise (KPVF -> KSAC @ 7,500 ft) beneath a +3.9 C warm-nose melting inversion into -4.3 C sub-freezing air generating rapid 2.6x glaze clear icing; DAL-A FCC enforces auto pitot heat, +8 kt ice stall margin, and <=10 deg tailplane-ice flap lockout during warm-valley escape.";
+        s.departure_icao = "KPVF";
+        s.destination_icao = "KSAC";
+        s.departure_runway = "23";
+        s.destination_runway = "20";
+        s.start_airborne = true;
+        s.cruise_alt_msl_ft = 7500.0;
+        s.crosswind_kt = 5.0;
+        s.gust_kt = 1.5;
+        s.oat_c = 10.5;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1302;
+        s.category = "Phase 13 / All-Weather";
+        s.weather_profile = "sierra_freezing_rain_inversion";
+        s.emergency_mode = true;
+        AirbornePresetSpec ap;
+        ap.lat_deg = 38.7200;
+        ap.lon_deg = -120.7800;
+        ap.alt_msl_ft = 7500.0;
+        ap.ias_kt = 88.0;
+        ap.heading_true_deg = 255.0;
+        ap.throttle = 0.72;
+        s.airborne_preset = ap;
+        push(std::move(s));
+    }
+    {
+        ScenarioSpec s;
+        s.id = "tahoe_blizzard_compacted_snow_rnav";
+        s.name = "Phase 13: -14 C Tahoe Blizzard RNAV 18 -> AIM 7-3-1 Cold-Temp & RCC 3 Anti-Skid";
+        s.description = "Sub-zero (-14 C) Sierra snowstorm WAAS RNAV RWY 18 approach into Lake Tahoe (KTVL) applying FAA AIM 7-3-1 cold-temperature altitude correction and closed-loop TALPA anti-skid rollout on RCC 3 compacted snow (mu=0.28).";
+        s.departure_icao = "KTVL";
+        s.destination_icao = "KTVL";
+        s.departure_runway = "18";
+        s.destination_runway = "18";
+        s.start_airborne = true;
+        s.cruise_alt_msl_ft = 9000.0;
+        s.crosswind_kt = 6.0;
+        s.gust_kt = 2.0;
+        s.oat_c = -14.0;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1303;
+        s.category = "Phase 13 / All-Weather";
+        s.weather_profile = "ktvl_blizzard_snow_imc";
+        s.approach_procedure_id = "KTVL_RNAV_18";
+        s.surface_contamination = chart::SurfaceContamination::COMPACTED_SNOW;
+        AirbornePresetSpec ap;
+        ap.airport_icao = "KTVL";
+        ap.runway_id = "18";
+        ap.along_m = -14500.0;
+        ap.cross_m = 200.0;
+        ap.alt_msl_ft = 8950.0;
+        ap.ias_kt = 86.0;
+        s.airborne_preset = ap;
+        push(std::move(s));
+    }
+    {
+        ScenarioSpec s;
+        s.id = "arctic_cold_soak_gate_to_gate_ktrk";
+        s.name = "Phase 13: -20 C Arctic Cold-Soak Gate-to-Gate (KTRK · RCC 3 Compacted Snow)";
+        s.description = "Cold-and-dark -20 C ramp-to-ramp flight at Truckee-Tahoe (5,904 ft): 2.9x cold-battery cranking voltage sag, 6-stroke cold priming, slow oil-gallery prime, 1000 RPM Vernatherm cold-oil warmup hold (>=75 F before 1700 RPM run-up), and snow-contaminated rollout.";
+        s.departure_icao = "KTRK";
+        s.destination_icao = "KTRK";
+        s.departure_runway = "29";
+        s.destination_runway = "29";
+        s.start_airborne = false;
+        s.crosswind_kt = 4.0;
+        s.gust_kt = 1.0;
+        s.oat_c = -20.0;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1304;
+        s.category = "Phase 13 / All-Weather";
+        s.weather_profile = "ktrk_arctic_cold_soak";
+        s.surface_contamination = chart::SurfaceContamination::COMPACTED_SNOW;
+        push(std::move(s));
+    }
+    {
+        ScenarioSpec s;
+        s.id = "valley_extreme_heatwave_high_da_climb";
+        s.name = "Phase 13: +44 C Central Valley Heatwave -> Thermal CHT/Oil Cooling Climb (KMOD -> KPVF)";
+        s.description = "+44 C (111 F) Central Valley heatwave climb from Modesto to foothills Placerville at 2,310 lb gross weight (DA > 8,800 ft) through +/-480 fpm PBL thermal plumes; ThermalManagementSupervisor holds CHT < 500 F and Oil < 245 F via rich shallow cooling climb before peak-EGT cruise leaning.";
+        s.departure_icao = "KMOD";
+        s.destination_icao = "KPVF";
+        s.departure_runway = "28R";
+        s.destination_runway = "23";
+        s.start_airborne = true;
+        s.cruise_alt_msl_ft = 5600.0;
+        s.crosswind_kt = 5.0;
+        s.gust_kt = 2.0;
+        s.oat_c = 44.0;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1305;
+        s.category = "Phase 13 / All-Weather";
+        s.weather_profile = "valley_extreme_heatwave_pbl";
+        chart::WeightAndBalanceConfig wb;
+        wb.pilot_lbs = 185.0;
+        wb.copilot_lbs = 175.0;
+        wb.rear_left_pax_lbs = 155.0;
+        wb.rear_right_pax_lbs = 145.0;
+        wb.baggage_lbs = 20.0;
+        s.weight_balance = wb;
+        AirbornePresetSpec ap;
+        ap.lat_deg = 38.2000;
+        ap.lon_deg = -120.8550;
+        ap.alt_msl_ft = 1500.0;
+        ap.ias_kt = 76.0;
+        ap.heading_true_deg = 12.0;
+        ap.throttle = 0.98;
+        s.airborne_preset = ap;
+        push(std::move(s));
+    }
+    {
+        ScenarioSpec s;
+        s.id = "heavy_rain_hydroplaning_short_field_kpao";
+        s.name = "Phase 13: Heavy Downpour & Standing-Water Hydroplaning Short-Field (KPAO RWY 31)";
+        s.description = "Cold-and-dark short-field gate-to-gate on 2,443 ft KPAO RWY 31 in heavy downpour (~29 mm/hr) and RCC 2 standing water: water-film aerodynamic penalty, Horne dynamic tire hydroplaning above Vp=50.1 kt, aerodynamic aft-stick braking, and closed-loop anti-skid rollout.";
+        s.departure_icao = "KPAO";
+        s.destination_icao = "KPAO";
+        s.departure_runway = "31";
+        s.destination_runway = "31";
+        s.start_airborne = false;
+        s.crosswind_kt = 6.0;
+        s.gust_kt = 2.0;
+        s.oat_c = 16.0;
+        s.spawn_pattern_traffic = false;
+        s.seed = 1306;
+        s.category = "Phase 13 / All-Weather";
+        s.field_ops_mode = "SHORT_FIELD";
+        s.weather_profile = "kpao_heavy_rain_downpour";
+        s.surface_contamination = chart::SurfaceContamination::STANDING_WATER;
+        push(std::move(s));
+    }
+
     return v;
 }
 
@@ -1326,6 +1491,43 @@ std::vector<CuratedReplaySpec> build_curated_replays() {
           "ADAHRS-1 SSM=FT and ADAHRS-2 NaN faults in Monterey IMC; 0-tick voter isolates both and locks ADAHRS-3 onto ILS 10R.",
           "DAL-A FCC", 2.0f, "triplex_adahrs_ssm_isolation", 800.0, "FLIGHT_COMPLETE", false, false, 0.0, 6.0, 1.5, 12.0, std::nullopt, 1203});
 
+    // 31..36: Phase 13 All-Weather Modeling & Stress Verification Replays
+    push({0, "squall_line_nexrad_reroute_xc",
+          "Phase 13: 54 dBZ Squall Line -> 4D NEXRAD Reroute (KLVK -> KSAC)",
+          "Moving Convective Storm + Hail + Lightning · Zero-Cheat 4D FIS-B NEXRAD A* · Va Mode",
+          "Eastward-advecting 54 dBZ thunderstorm squall line avoided via zero-cheat 4D FIS-B NEXRAD A* lateral routing and DAL-A Va turbulence mode.",
+          "All-Weather", 1.2f, "squall_line_nexrad_reroute_xc", 2850.0, "FLIGHT_COMPLETE", false, false, 0.0, 6.0, 2.0, 21.0, std::nullopt, 1301});
+
+    push({0, "freezing_rain_inversion_clear_ice_escape",
+          "Phase 13: Warm-Nose Inversion Freezing Rain (FZRA) Escape",
+          "+3.9 C Melting Layer Aloft / -4.3 C Below · 2.6x Clear Glaze Ice · DAL-A <=10 deg Flap Lockout",
+          "Warm-nose temperature inversion generating rapid freezing-rain glaze icing; DAL-A FCC locks flaps <=10 deg while escaping to warm Sacramento Valley air.",
+          "All-Weather", 1.0f, "freezing_rain_inversion_clear_ice_escape", 2850.0, "FLIGHT_COMPLETE", false, false, 0.0, 5.0, 1.5, 10.5, std::nullopt, 1302});
+
+    push({0, "tahoe_blizzard_compacted_snow_rnav",
+          "Phase 13: -14 C Tahoe Blizzard RNAV 18 & Compacted-Snow Rollout",
+          "FAA AIM 7-3-1 Cold-Temp Altitude Compensation · Heavy Snow · RCC 3 Anti-Skid Rollout",
+          "Sub-zero (-14 C) snowstorm RNAV 18 approach into Lake Tahoe with AIM 7-3-1 cold-temperature altitude compensation and TALPA anti-skid compacted-snow braking.",
+          "All-Weather", 2.0f, "tahoe_blizzard_compacted_snow_rnav", 1850.0, "FLIGHT_COMPLETE", false, false, 0.0, 6.0, 2.0, -14.0, std::nullopt, 1303});
+
+    push({0, "arctic_cold_soak_gate_to_gate_ktrk",
+          "Phase 13: -20 C Arctic Cold-Soak Gate-to-Gate (KTRK)",
+          "Cold Battery Sag · 6-Stroke Prime · 1000 RPM Cold-Oil Warmup Hold · RCC 3 Snow Circuit",
+          "Cold-and-dark -20 C ramp-to-ramp flight at Truckee-Tahoe: cold-soaked battery sag, 6-stroke priming, Vernatherm cold-oil warmup hold before run-up, and snow rollout.",
+          "All-Weather", 1.2f, "arctic_cold_soak_gate_to_gate_ktrk", 2200.0, "FLIGHT_COMPLETE", true, true, 0.0, 4.0, 1.0, -20.0, std::nullopt, 1304});
+
+    push({0, "valley_extreme_heatwave_high_da_climb",
+          "Phase 13: +44 C Heatwave High-DA Cooling Climb (KMOD -> KPVF)",
+          "+44 C (111 F) · DA > 8,800 ft · PBL Thermal Plumes · CHT/Oil Cooling Climb & Peak-EGT Lean",
+          "Heavy-gross +44 C Central Valley heatwave climb through convective PBL thermals; ThermalManagementSupervisor holds CHT < 500 F and Oil < 245 F into Placerville.",
+          "All-Weather", 1.2f, "valley_extreme_heatwave_high_da_climb", 2500.0, "FLIGHT_COMPLETE", false, true, 0.0, 5.0, 2.0, 44.0, std::nullopt, 1305});
+
+    push({0, "heavy_rain_hydroplaning_short_field_kpao",
+          "Phase 13: Heavy Rain & Standing-Water Hydroplaning Short-Field (KPAO)",
+          "29 mm/hr Downpour · RCC 2 Standing Water · Horne Vp=50.1 kt Hydroplaning · Anti-Skid",
+          "Short-field gate-to-gate on 2,443 ft KPAO RWY 31 in heavy downpour and RCC 2 standing water with Horne dynamic hydroplaning and anti-skid braking.",
+          "All-Weather", 1.5f, "heavy_rain_hydroplaning_short_field_kpao", 1800.0, "FLIGHT_COMPLETE", true, false, 0.0, 6.0, 2.0, 16.0, std::nullopt, 1306});
+
     return v;
 }
 
@@ -1355,6 +1557,11 @@ const std::vector<std::string>& build_chaos_names() {
         "fault_fcc_lane_a",
         "fault_fcc_lane_b",
         "fault_fcc_lane_c",
+        "thunderstorm_cell",
+        "freezing_rain",
+        "blizzard_snow_runway",
+        "extreme_heatwave",
+        "arctic_deep_freeze",
     };
     return names;
 }
@@ -1423,6 +1630,217 @@ const char* chaos_name_from_id(std::uint8_t chaos_id) noexcept {
     return "";
 }
 
+void apply_scenario_weather_profile(
+    WorldModel& world,
+    const ScenarioSpec& spec,
+    const WindModel& wind,
+    const chart::Airport& dep_ap,
+    const chart::Airport& dst_ap) {
+    auto& weather_cells = world.weather_cells;
+    if (spec.weather_profile == "kmry_imc") {
+        WeatherCell c;
+        c.name = "MontereyMarineLayer";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 20.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 0.5;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 350.0;
+        c.cloud_top_msl_ft = 4500.0;
+        c.visibility_sm = 1.2;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "khaf_coastal_fog") {
+        WeatherCell c;
+        c.name = "CoastalMarineFogKHAF";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 8.0;
+        c.oat_sl_c = 12.0;
+        c.dewpoint_sl_c = 11.8;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 200.0;
+        c.cloud_top_msl_ft = 2500.0;
+        c.visibility_sm = 0.5;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "kpao_final_microburst") {
+        const auto mb_ref = dst_ap.get_runway_by_end(spec.destination_runway);
+        const auto en_mb = mb_ref.runway.enu_from_local(
+            spec.destination_runway, -950.0, 0.0, dst_ap.ref_lat_deg, dst_ap.ref_lon_deg);
+        const auto ll_mb = dst_ap.enu_to_latlon(en_mb.east_m, en_mb.north_m);
+        WeatherCell c;
+        c.name = "FinalMicroburstKPAO";
+        c.center_lat_deg = ll_mb.lat_deg;
+        c.center_lon_deg = ll_mb.lon_deg;
+        c.radius_nm = 0.75;
+        c.wind = WindModel(chart::wrap_360(mb_ref.thr.heading_true_deg + 180.0), 15.0, 6.0, 0.0, 0.0, spec.seed);
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 1.5;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 1200.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 5000.0;
+        c.visibility_sm = 3.0;
+        c.turbulence_intensity = 0.70;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.75;
+        c.downdraft_fpm = 1050.0;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "ktvl_mountain_imc") {
+        WeatherCell c;
+        c.name = "TahoeMountainImc";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 18.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c + 12.0;
+        c.dewpoint_sl_c = spec.oat_c + 11.2;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 460.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 4200.0;
+        c.visibility_sm = 1.6;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "kccr_vor_imc") {
+        WeatherCell c;
+        c.name = "ConcordStratusImc";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 18.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 0.6;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 680.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 3800.0;
+        c.visibility_sm = 1.8;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "khaf_below_minimums_fog") {
+        WeatherCell c;
+        c.name = "HalfMoonBayDenseFog";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 14.0;
+        c.wind = wind;
+        c.oat_sl_c = 12.0;
+        c.dewpoint_sl_c = 11.9;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 100.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 2800.0;
+        c.visibility_sm = 0.25;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "sierra_freezing_imc_icing") {
+        WeatherCell c;
+        c.name = "SierraFreezingStratusIcing";
+        c.center_lat_deg = dep_ap.ref_lat_deg;
+        c.center_lon_deg = dep_ap.ref_lon_deg;
+        c.radius_nm = 24.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 0.4;
+        c.cloud_base_msl_ft = 5200.0;
+        c.cloud_top_msl_ft = 9600.0;
+        c.visibility_sm = 1.4;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "squall_line_valley_nexrad") {
+        WeatherCell c;
+        c.name = "ValleySquallLine54dBZ";
+        c.center_lat_deg = 38.1200;
+        c.center_lon_deg = -121.6350;
+        c.radius_nm = 6.0;
+        c.drift_heading_true_deg = 105.0;
+        c.drift_speed_kt = 14.0;
+        c.wind = WindModel(240.0, 20.0, 8.0, 0.0, 0.0, spec.seed);
+        c.oat_sl_c = 19.0;
+        c.dewpoint_sl_c = 17.8;
+        c.cloud_base_msl_ft = 2800.0;
+        c.cloud_top_msl_ft = 28000.0;
+        c.visibility_sm = 0.8;
+        c.turbulence_intensity = 0.82;
+        c.precip_type = chart::PrecipType::THUNDERSTORM_HAIL;
+        c.precip_rate_norm = 0.92;
+        c.nexrad_dbz = 54.0;
+        c.is_convective = true;
+        c.updraft_core_fpm = 900.0;
+        c.downdraft_fpm = 1100.0;
+        c.outflow_gust_kt = 16.0;
+        c.lightning_intensity = 0.85;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "sierra_freezing_rain_inversion") {
+        world.vertical_profile.layers = {
+            AtmosphericLayer{0.0, 0.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{3500.0, 0.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{7400.0, -5.2, std::nullopt, std::nullopt},
+            AtmosphericLayer{9200.0, 6.8, std::nullopt, std::nullopt},
+            AtmosphericLayer{12000.0, 0.0, std::nullopt, std::nullopt},
+        };
+        WeatherCell c;
+        c.name = "FoothillsFreezingRainInversion";
+        c.center_lat_deg = dep_ap.ref_lat_deg;
+        c.center_lon_deg = dep_ap.ref_lon_deg;
+        c.radius_nm = 19.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c + 5.1;
+        c.dewpoint_sl_c = spec.oat_c + 4.7;
+        c.cloud_base_msl_ft = 5200.0;
+        c.cloud_top_msl_ft = 10800.0;
+        c.visibility_sm = 1.4;
+        c.precip_type = chart::PrecipType::FREEZING_RAIN;
+        c.precip_rate_norm = 0.68;
+        weather_cells.push_back(std::move(c));
+    } else if (spec.weather_profile == "ktvl_blizzard_snow_imc") {
+        WeatherCell c;
+        c.name = "TahoeBlizzardSnowImc";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 18.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c + 0.0019812 * dst_ap.elevation_ft;
+        c.dewpoint_sl_c = c.oat_sl_c - 0.8;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 480.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 4800.0;
+        c.visibility_sm = 1.5;
+        c.turbulence_intensity = 0.22;
+        c.precip_type = chart::PrecipType::SNOW;
+        c.precip_rate_norm = 0.42;
+        weather_cells.push_back(std::move(c));
+        world.airport_surface_overrides[dst_ap.icao] = chart::SurfaceContamination::COMPACTED_SNOW;
+    } else if (spec.weather_profile == "ktrk_arctic_cold_soak") {
+        world.airport_surface_overrides[dep_ap.icao] = chart::SurfaceContamination::COMPACTED_SNOW;
+        world.contaminant_depth_mm = 8.0;
+    } else if (spec.weather_profile == "valley_extreme_heatwave_pbl") {
+        world.dewpoint_c = 11.0;
+        world.turbulence_intensity = std::max(world.turbulence_intensity, 0.24);
+    } else if (spec.weather_profile == "kpao_heavy_rain_downpour") {
+        WeatherCell c;
+        c.name = "PaloAltoHeavyDownpour";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 12.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 0.6;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 2200.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 8500.0;
+        c.visibility_sm = 3.6;
+        c.turbulence_intensity = 0.20;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.72;
+        c.nexrad_dbz = 43.0;
+        weather_cells.push_back(std::move(c));
+        world.airport_surface_overrides[dst_ap.icao] = chart::SurfaceContamination::STANDING_WATER;
+        world.contaminant_depth_mm = 5.5;
+    } else if (spec.force_ils_approach || spec.weather_profile == "san_jose_imc") {
+        WeatherCell c;
+        c.name = "SanJoseMarineLayer";
+        c.center_lat_deg = dst_ap.ref_lat_deg;
+        c.center_lon_deg = dst_ap.ref_lon_deg;
+        c.radius_nm = 22.0;
+        c.wind = wind;
+        c.oat_sl_c = spec.oat_c;
+        c.dewpoint_sl_c = spec.oat_c - 0.5;
+        c.cloud_base_msl_ft = dst_ap.elevation_ft + 450.0;
+        c.cloud_top_msl_ft = dst_ap.elevation_ft + 3400.0;
+        c.visibility_sm = 1.5;
+        weather_cells.push_back(std::move(c));
+    }
+}
+
 SimSession::SimSession(
     const std::string& initial_scenario,
     PilotSessionAdapter adapter,
@@ -1466,6 +1884,11 @@ bool SimSession::load_scenario(const std::string& scenario_id) {
     chaos_fog_active_ = false;
     chaos_microburst_active_ = false;
     chaos_crosswind_gale_active_ = false;
+    chaos_thunderstorm_active_ = false;
+    chaos_freezing_rain_active_ = false;
+    chaos_blizzard_active_ = false;
+    chaos_heatwave_active_ = false;
+    chaos_arctic_freeze_active_ = false;
     timed_trigger_fired_ = false;
     last_pilot_ = PilotSessionTelemetry{};
     cached_lswb_.clear();
@@ -1474,7 +1897,16 @@ bool SimSession::load_scenario(const std::string& scenario_id) {
     ++taxi_seq_;
 
     WorldModel ref_world = WorldModel::norcal(
-        spec->departure_icao, WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, spec->seed, data_dir_);
+        spec->departure_icao,
+        WindModel::calm(),
+        {},
+        15.0,
+        8.0,
+        29.92,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        spec->seed,
+        data_dir_);
     const auto* dep_ap = ref_world.chart_world().get_airport(spec->departure_icao);
     const auto* dst_ap = ref_world.chart_world().get_airport(spec->destination_icao);
     if (!dep_ap || !dst_ap) {
@@ -1499,131 +1931,25 @@ bool SimSession::load_scenario(const std::string& scenario_id) {
     }
     base_wind_ = wind;
 
-    std::vector<WeatherCell> weather_cells;
-    if (spec->weather_profile == "kmry_imc") {
-        WeatherCell c;
-        c.name = "MontereyMarineLayer";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 20.0;
-        c.wind = wind;
-        c.oat_sl_c = spec->oat_c;
-        c.dewpoint_sl_c = spec->oat_c - 0.5;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 350.0;
-        c.cloud_top_msl_ft = 4500.0;
-        c.visibility_sm = 1.2;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "khaf_coastal_fog") {
-        WeatherCell c;
-        c.name = "CoastalMarineFogKHAF";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 8.0;
-        c.oat_sl_c = 12.0;
-        c.dewpoint_sl_c = 11.8;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 200.0;
-        c.cloud_top_msl_ft = 2500.0;
-        c.visibility_sm = 0.5;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "kpao_final_microburst") {
-        const auto mb_ref = dst_ap->get_runway_by_end(spec->destination_runway);
-        const auto en_mb = mb_ref.runway.enu_from_local(
-            spec->destination_runway, -950.0, 0.0, dst_ap->ref_lat_deg, dst_ap->ref_lon_deg);
-        const auto ll_mb = dst_ap->enu_to_latlon(en_mb.east_m, en_mb.north_m);
-        WeatherCell c;
-        c.name = "FinalMicroburstKPAO";
-        c.center_lat_deg = ll_mb.lat_deg;
-        c.center_lon_deg = ll_mb.lon_deg;
-        c.radius_nm = 0.75;
-        c.wind = WindModel(chart::wrap_360(mb_ref.thr.heading_true_deg + 180.0), 15.0, 6.0, 0.0, 0.0, spec->seed);
-        c.oat_sl_c = spec->oat_c;
-        c.dewpoint_sl_c = spec->oat_c - 1.5;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 1200.0;
-        c.cloud_top_msl_ft = dst_ap->elevation_ft + 5000.0;
-        c.visibility_sm = 3.0;
-        c.turbulence_intensity = 0.70;
-        c.precipitation = true;
-        c.downdraft_fpm = 1050.0;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "ktvl_mountain_imc") {
-        WeatherCell c;
-        c.name = "TahoeMountainImc";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 18.0;
-        c.wind = wind;
-        c.oat_sl_c = spec->oat_c + 12.0;
-        c.dewpoint_sl_c = spec->oat_c + 11.2;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 460.0;
-        c.cloud_top_msl_ft = dst_ap->elevation_ft + 4200.0;
-        c.visibility_sm = 1.6;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "kccr_vor_imc") {
-        WeatherCell c;
-        c.name = "ConcordStratusImc";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 18.0;
-        c.wind = wind;
-        c.oat_sl_c = spec->oat_c;
-        c.dewpoint_sl_c = spec->oat_c - 0.6;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 680.0;
-        c.cloud_top_msl_ft = dst_ap->elevation_ft + 3800.0;
-        c.visibility_sm = 1.8;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "khaf_below_minimums_fog") {
-        WeatherCell c;
-        c.name = "HalfMoonBayDenseFog";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 14.0;
-        c.wind = wind;
-        c.oat_sl_c = 12.0;
-        c.dewpoint_sl_c = 11.9;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 100.0;
-        c.cloud_top_msl_ft = dst_ap->elevation_ft + 2800.0;
-        c.visibility_sm = 0.25;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->weather_profile == "sierra_freezing_imc_icing") {
-        WeatherCell c;
-        c.name = "SierraFreezingStratusIcing";
-        c.center_lat_deg = dep_ap->ref_lat_deg;
-        c.center_lon_deg = dep_ap->ref_lon_deg;
-        c.radius_nm = 24.0;
-        c.wind = wind;
-        c.oat_sl_c = spec->oat_c;
-        c.dewpoint_sl_c = spec->oat_c - 0.4;
-        c.cloud_base_msl_ft = 5200.0;
-        c.cloud_top_msl_ft = 9600.0;
-        c.visibility_sm = 1.4;
-        c.precipitation = true;
-        weather_cells.push_back(std::move(c));
-    } else if (spec->force_ils_approach || spec->weather_profile == "san_jose_imc") {
-        WeatherCell c;
-        c.name = "SanJoseMarineLayer";
-        c.center_lat_deg = dst_ap->ref_lat_deg;
-        c.center_lon_deg = dst_ap->ref_lon_deg;
-        c.radius_nm = 22.0;
-        c.wind = wind;
-        c.oat_sl_c = spec->oat_c;
-        c.dewpoint_sl_c = spec->oat_c - 0.5;
-        c.cloud_base_msl_ft = dst_ap->elevation_ft + 450.0;
-        c.cloud_top_msl_ft = dst_ap->elevation_ft + 3400.0;
-        c.visibility_sm = 1.5;
-        weather_cells.push_back(std::move(c));
-    }
-
     world_ = std::make_unique<WorldModel>(WorldModel::norcal(
         spec->departure_icao,
         wind,
-        std::move(weather_cells),
+        {},
         spec->oat_c,
         std::min(spec->oat_c - 3.0, 9.0),
         29.92,
         spec->turbulence_intensity,
-        spec->wet_runway,
+        spec->surface_contamination,
         spec->seed,
         data_dir_));
+    apply_scenario_weather_profile(*world_, *spec, wind, *dep_ap, *dst_ap);
+
+    base_oat_c_ = world_->oat_c;
+    base_dewpoint_c_ = world_->dewpoint_c;
+    base_turbulence_ = world_->turbulence_intensity;
+    base_surface_contam_ = world_->surface_contamination;
+    base_vertical_profile_ = world_->vertical_profile;
+    base_surface_overrides_ = world_->airport_surface_overrides;
 
     const auto* w_dep_ap = world_->chart_world().get_airport(spec->departure_icao);
     const auto* w_dst_ap = world_->chart_world().get_airport(spec->destination_icao);
@@ -2019,7 +2345,8 @@ bool SimSession::inject_chaos_locked(const std::string& chaos_type) {
         c.cloud_top_msl_ft = dst_ap->elevation_ft + 5200.0;
         c.visibility_sm = 3.0;
         c.turbulence_intensity = 0.75;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.80;
         c.downdraft_fpm = 1050.0;
         cells.push_back(std::move(c));
         sim_->invalidate_metar_cache();
@@ -2070,7 +2397,8 @@ bool SimSession::inject_chaos_locked(const std::string& chaos_type) {
         c.cloud_base_msl_ft = std::max(1200.0, sim_->truth().alt_msl_ft - 1200.0);
         c.cloud_top_msl_ft = sim_->truth().alt_msl_ft + 3000.0;
         c.visibility_sm = 1.5;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
         cells.push_back(std::move(c));
         sim_->invalidate_metar_cache();
         examiner_->emergency_mode = true;
@@ -2081,10 +2409,10 @@ bool SimSession::inject_chaos_locked(const std::string& chaos_type) {
         examiner_->allow_fuel_imbalance = true;
         server_events_.push_back("CHAOS_INJECTED_FUEL_LEAK_LEFT");
     } else if (key == "wet_runway") {
-        f.force_wet_runway = true;
-        world_->surface_wet = true;
-        if (adapter_.on_wet_runway) {
-            adapter_.on_wet_runway(true);
+        f.force_surface_contamination = chart::SurfaceContamination::WET;
+        world_->surface_contamination = chart::SurfaceContamination::WET;
+        if (adapter_.on_surface_contamination) {
+            adapter_.on_surface_contamination(chart::SurfaceContamination::WET);
         }
         server_events_.push_back("CHAOS_INJECTED_WET_RUNWAY");
     } else if (key == "enroute_traffic_conflict") {
@@ -2147,6 +2475,129 @@ bool SimSession::inject_chaos_locked(const std::string& chaos_type) {
         f.fcc_faults.lane_fault_mode[2] = static_cast<uint8_t>(FCC_FAULT_FREEZE);
         f.fcc_faults.lane_fault_param[2] = 0.0f;
         server_events_.push_back("CHAOS_INJECTED_FAULT_FCC_LANE_C");
+    } else if (key == "thunderstorm_cell") {
+        const auto& t = sim_->truth();
+        const double hdg = (t.groundspeed_kt >= 15.0) ? t.track_true_deg : t.heading_true_deg;
+        const auto [ue, un] = chart::heading_to_unit_en(hdg);
+        const double spawn_m = 9.0 * chart::M_PER_NM;
+        const auto ts_ll = chart::enu_to_latlon(spawn_m * ue, spawn_m * un, t.lat_deg, t.lon_deg);
+        auto& cells = world_->weather_cells;
+        cells.erase(
+            std::remove_if(cells.begin(), cells.end(),
+                           [](const WeatherCell& c) { return c.name == "ChaosThunderstormCell"; }),
+            cells.end());
+        WeatherCell c;
+        c.name = "ChaosThunderstormCell";
+        c.center_lat_deg = ts_ll.lat_deg;
+        c.center_lon_deg = ts_ll.lon_deg;
+        c.radius_nm = 4.5;
+        c.spawn_sim_time_s = t.sim_time_s;
+        c.drift_heading_true_deg = chart::wrap_360(hdg + 90.0);
+        c.drift_speed_kt = 16.0;
+        c.wind = WindModel(chart::wrap_360(hdg + 180.0), 22.0, 9.0, 0.0, 0.0, 1301);
+        c.oat_sl_c = 18.0;
+        c.dewpoint_sl_c = 16.8;
+        c.cloud_base_msl_ft = 2400.0;
+        c.cloud_top_msl_ft = 28000.0;
+        c.visibility_sm = 0.75;
+        c.turbulence_intensity = 0.84;
+        c.precip_type = chart::PrecipType::THUNDERSTORM_HAIL;
+        c.precip_rate_norm = 0.92;
+        c.nexrad_dbz = 54.0;
+        c.is_convective = true;
+        c.updraft_core_fpm = 950.0;
+        c.downdraft_fpm = 1150.0;
+        c.outflow_gust_kt = 18.0;
+        c.lightning_intensity = 0.90;
+        cells.push_back(std::move(c));
+        sim_->invalidate_metar_cache();
+        chaos_thunderstorm_active_ = true;
+        examiner_->emergency_mode = true;
+        server_events_.push_back("CHAOS_INJECTED_THUNDERSTORM_CELL_54DBZ");
+    } else if (key == "freezing_rain") {
+        const auto& t = sim_->truth();
+        const double h_cur = std::max(2500.0, t.alt_msl_ft);
+        world_->vertical_profile.layers = {
+            AtmosphericLayer{0.0, 0.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{std::max(1000.0, h_cur - 1500.0), -6.5, std::nullopt, std::nullopt},
+            AtmosphericLayer{h_cur, -7.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{h_cur + 1800.0, 8.5, std::nullopt, std::nullopt},
+            AtmosphericLayer{h_cur + 4800.0, 0.0, std::nullopt, std::nullopt},
+        };
+        auto& cells = world_->weather_cells;
+        cells.erase(
+            std::remove_if(cells.begin(), cells.end(),
+                           [](const WeatherCell& c) { return c.name == "ChaosFreezingRain"; }),
+            cells.end());
+        WeatherCell c;
+        c.name = "ChaosFreezingRain";
+        c.center_lat_deg = t.lat_deg;
+        c.center_lon_deg = t.lon_deg;
+        c.radius_nm = 16.0;
+        c.wind = world_->wind;
+        c.oat_sl_c = std::max(4.0, (h_cur / 1000.0) * 1.98 + 1.5);
+        c.dewpoint_sl_c = c.oat_sl_c - 0.3;
+        c.cloud_base_msl_ft = std::max(1000.0, h_cur - 1400.0);
+        c.cloud_top_msl_ft = h_cur + 3600.0;
+        c.visibility_sm = 1.4;
+        c.turbulence_intensity = 0.25;
+        c.precip_type = chart::PrecipType::FREEZING_RAIN;
+        c.precip_rate_norm = 0.72;
+        cells.push_back(std::move(c));
+        sim_->set_airframe_ice_fraction(std::max(sim_->airframe_ice_fraction(), 0.16));
+        sim_->invalidate_metar_cache();
+        chaos_freezing_rain_active_ = true;
+        examiner_->emergency_mode = true;
+        server_events_.push_back("CHAOS_INJECTED_FREEZING_RAIN_INVERSION");
+    } else if (key == "blizzard_snow_runway") {
+        const auto* dst_ap = resolve_dst_ap();
+        auto& cells = world_->weather_cells;
+        cells.erase(
+            std::remove_if(cells.begin(), cells.end(),
+                           [](const WeatherCell& c) { return c.name == "ChaosBlizzardSnow"; }),
+            cells.end());
+        WeatherCell c;
+        c.name = "ChaosBlizzardSnow";
+        c.center_lat_deg = dst_ap->ref_lat_deg;
+        c.center_lon_deg = dst_ap->ref_lon_deg;
+        c.radius_nm = 18.0;
+        c.wind = world_->wind;
+        c.oat_sl_c = -8.0 + 0.0019812 * dst_ap->elevation_ft;
+        c.dewpoint_sl_c = c.oat_sl_c - 0.6;
+        c.cloud_base_msl_ft = dst_ap->elevation_ft + 520.0;
+        c.cloud_top_msl_ft = dst_ap->elevation_ft + 5200.0;
+        c.visibility_sm = 1.2;
+        c.turbulence_intensity = 0.30;
+        c.precip_type = chart::PrecipType::SNOW;
+        c.precip_rate_norm = 0.65;
+        cells.push_back(std::move(c));
+        world_->surface_contamination = chart::SurfaceContamination::COMPACTED_SNOW;
+        world_->airport_surface_overrides[dst_ap->icao] = chart::SurfaceContamination::COMPACTED_SNOW;
+        f.force_surface_contamination = chart::SurfaceContamination::COMPACTED_SNOW;
+        if (adapter_.on_surface_contamination) {
+            adapter_.on_surface_contamination(chart::SurfaceContamination::COMPACTED_SNOW);
+        }
+        sim_->invalidate_metar_cache();
+        chaos_blizzard_active_ = true;
+        server_events_.push_back("CHAOS_INJECTED_BLIZZARD_SNOW_" + dst_ap->icao);
+    } else if (key == "extreme_heatwave") {
+        world_->oat_c = 44.0;
+        world_->dewpoint_c = 11.0;
+        world_->turbulence_intensity = std::max(world_->turbulence_intensity, 0.30);
+        sim_->invalidate_metar_cache();
+        chaos_heatwave_active_ = true;
+        server_events_.push_back("CHAOS_INJECTED_EXTREME_HEATWAVE_44C");
+    } else if (key == "arctic_deep_freeze") {
+        world_->oat_c = -20.0;
+        world_->dewpoint_c = -24.0;
+        world_->surface_contamination = chart::SurfaceContamination::ICE;
+        f.force_surface_contamination = chart::SurfaceContamination::ICE;
+        if (adapter_.on_surface_contamination) {
+            adapter_.on_surface_contamination(chart::SurfaceContamination::ICE);
+        }
+        sim_->invalidate_metar_cache();
+        chaos_arctic_freeze_active_ = true;
+        server_events_.push_back("CHAOS_INJECTED_ARCTIC_DEEP_FREEZE_M20C");
     } else if (key == "clear_faults") {
         clear_faults_locked();
     } else {
@@ -2163,9 +2614,14 @@ void SimSession::clear_faults() {
 void SimSession::clear_faults_locked() {
     auto& f = sim_->faults_mut();
     f.clear_faults();
-    world_->surface_wet = false;
-    if (adapter_.on_wet_runway) {
-        adapter_.on_wet_runway(false);
+    world_->oat_c = base_oat_c_;
+    world_->dewpoint_c = base_dewpoint_c_;
+    world_->turbulence_intensity = base_turbulence_;
+    world_->surface_contamination = base_surface_contam_;
+    world_->vertical_profile = base_vertical_profile_;
+    world_->airport_surface_overrides = base_surface_overrides_;
+    if (adapter_.on_surface_contamination) {
+        adapter_.on_surface_contamination(base_surface_contam_);
     }
     sim_->set_airframe_ice_fraction(0.0);
     atc_->deny_bravo_transition = false;
@@ -2177,7 +2633,8 @@ void SimSession::clear_faults_locked() {
     cells.erase(
         std::remove_if(cells.begin(), cells.end(), [](const WeatherCell& c) {
             return c.name == "ChaosCoastalFog" || c.name == "ChaosMicroburst" ||
-                   c.name == "ChaosFreezingCloud";
+                   c.name == "ChaosFreezingCloud" || c.name == "ChaosThunderstormCell" ||
+                   c.name == "ChaosFreezingRain" || c.name == "ChaosBlizzardSnow";
         }),
         cells.end());
     world_->wind = base_wind_;
@@ -2185,6 +2642,11 @@ void SimSession::clear_faults_locked() {
     chaos_fog_active_ = false;
     chaos_microburst_active_ = false;
     chaos_crosswind_gale_active_ = false;
+    chaos_thunderstorm_active_ = false;
+    chaos_freezing_rain_active_ = false;
+    chaos_blizzard_active_ = false;
+    chaos_heatwave_active_ = false;
+    chaos_arctic_freeze_active_ = false;
     auto& acs = atc_->traffic.aircraft;
     acs.erase(
         std::remove_if(acs.begin(), acs.end(), [](const TrafficAircraft& ac) {
@@ -2497,7 +2959,10 @@ std::uint32_t SimSession::active_faults_mask() const noexcept {
     if (atc_->deny_bravo_transition) m |= (1u << 14);
     if (f.force_airframe_icing_rate > 0.0 || sim_->airframe_ice_fraction() > 0.08) m |= (1u << 15);
     if (f.fuel_leak_side.has_value() && f.fuel_leak_rate_gph > 0.0) m |= (1u << 16);
-    if (f.force_wet_runway || world_->surface_wet) m |= (1u << 17);
+    if (f.force_surface_contamination.value_or(world_->surface_contamination) !=
+        chart::SurfaceContamination::DRY) {
+        m |= (1u << 17);
+    }
     for (const auto& ac : atc_->traffic.aircraft) {
         if (ac.active && ac.icao_hex == "A88888") { m |= (1u << 18); break; }
     }
@@ -2508,6 +2973,21 @@ std::uint32_t SimSession::active_faults_mask() const noexcept {
     if (f.fcc_faults.lane_fault_mode[0] != FCC_FAULT_NONE) m |= (1u << 21);
     if (f.fcc_faults.lane_fault_mode[1] != FCC_FAULT_NONE) m |= (1u << 22);
     if (f.fcc_faults.lane_fault_mode[2] != FCC_FAULT_NONE) m |= (1u << 23);
+    bool has_ts = chaos_thunderstorm_active_;
+    if (!has_ts) {
+        for (const auto& c : world_->weather_cells) {
+            if (c.is_convective && c.effective_nexrad_dbz() >= 48.0) { has_ts = true; break; }
+        }
+    }
+    if (has_ts) m |= (1u << 24);
+    if (chaos_freezing_rain_active_ || sim_->truth().env.precip_type == chart::PrecipType::FREEZING_RAIN) {
+        m |= (1u << 25);
+    }
+    if (chaos_blizzard_active_ || sim_->truth().env.precip_type == chart::PrecipType::SNOW) {
+        m |= (1u << 26);
+    }
+    if (chaos_heatwave_active_ || world_->oat_c >= 38.0) m |= (1u << 27);
+    if (chaos_arctic_freeze_active_ || world_->oat_c <= -12.0) m |= (1u << 28);
     return m;
 }
 
@@ -2571,7 +3051,6 @@ std::vector<std::uint8_t> SimSession::build_lsfb_frame(bool force_full_tlv, bool
     uint32_t tf = 0u;
     if (t.weight_on_wheels) tf |= LSFB_TRUTH_WOW;
     if (paused_) tf |= LSFB_TRUTH_PAUSED;
-    if (t.env.surface_wet) tf |= LSFB_TRUTH_SURFACE_WET;
     if (t.prop_windmilling) tf |= LSFB_TRUTH_PROP_WINDMILLING;
     tf |= (static_cast<uint32_t>(surface_enum(t.env.surface_type)) << LSFB_TRUTH_RWY_SURFACE_SHIFT) &
           LSFB_TRUTH_RWY_SURFACE_MASK;
@@ -2745,6 +3224,21 @@ std::vector<std::uint8_t> SimSession::build_lsfb_frame(bool force_full_tlv, bool
     hdr.min_airborne_traffic_sep_nm = static_cast<float>(m.min_airborne_traffic_sep_nm);
     hdr.min_ground_traffic_sep_m = static_cast<float>(m.min_ground_traffic_sep_m);
 
+    const double sigma_da = std::clamp(t.air_density_slug_ft3 / 0.0023769, 0.35, 1.25);
+    const double da_ft = std::max(0.0, (1.0 - std::pow(sigma_da, 1.0 / 4.256)) / 6.8756e-6);
+    hdr.precip_rate_norm = static_cast<float>(t.env.precip_rate_norm);
+    hdr.nexrad_dbz = static_cast<float>(t.env.nexrad_dbz);
+    hdr.turbulence_intensity = static_cast<float>(t.env.turbulence_intensity);
+    hdr.convective_vertical_fpm = static_cast<float>(t.env.convective_vertical_fpm);
+    hdr.lightning_intensity = static_cast<float>(t.env.lightning_intensity);
+    hdr.gear_static_friction = static_cast<float>(t.gear_static_friction);
+    hdr.density_altitude_ft = static_cast<float>(da_ft);
+    hdr.precip_type = static_cast<uint8_t>(t.env.precip_type);
+    hdr.surface_contamination = static_cast<uint8_t>(t.env.surface_contamination);
+    hdr.runway_rcc = t.env.runway_rcc;
+    hdr.isa_delta_t_c = static_cast<int8_t>(
+        std::clamp(std::lround(t.env.isa_delta_t_c.value_or(0.0)), -120L, 120L));
+
     // Build TLV tail
     chart::BinaryWriter tail;
 
@@ -2767,20 +3261,32 @@ std::vector<std::uint8_t> SimSession::build_lsfb_frame(bool force_full_tlv, bool
             tail, LSFB_TAG_GLIDE_RING, hdr.glide_pts, chart::pack_glide_ring_tlv(p.glide_footprint_ring));
     }
 
-    // 3. Clouds
+    // 3. Clouds (advected spatio-temporal position + NEXRAD/hydrometeor state)
     std::vector<LsfbCloudEntry_t> clouds;
     clouds.reserve(world_->weather_cells.size());
     for (const auto& c : world_->weather_cells) {
         LsfbCloudEntry_t ce{};
         std::memset(ce.name, 0, sizeof(ce.name));
         std::memcpy(ce.name, c.name.data(), std::min(sizeof(ce.name), c.name.size()));
-        ce.center_lat_deg = static_cast<float>(c.center_lat_deg);
-        ce.center_lon_deg = static_cast<float>(c.center_lon_deg);
+        const auto c_pos = c.position_at(t.sim_time_s);
+        ce.center_lat_deg = static_cast<float>(c_pos.lat_deg);
+        ce.center_lon_deg = static_cast<float>(c_pos.lon_deg);
         ce.radius_nm = static_cast<float>(c.radius_nm);
         ce.cloud_base_msl_ft = static_cast<float>(c.cloud_base_msl_ft);
         ce.cloud_top_msl_ft = static_cast<float>(c.cloud_top_msl_ft);
         ce.visibility_sm = static_cast<float>(c.visibility_sm);
-        ce.precipitation = c.precipitation ? 1u : 0u;
+        ce.drift_heading_deg = static_cast<float>(c.drift_heading_true_deg);
+        ce.drift_speed_kt = static_cast<float>(c.drift_speed_kt);
+        ce.nexrad_dbz = static_cast<float>(c.effective_nexrad_dbz());
+        ce.precip_rate_norm = static_cast<float>(c.precip_rate_norm);
+        ce.lightning_intensity = static_cast<float>(c.lightning_intensity);
+        ce.precip_type = static_cast<uint8_t>(c.precip_type);
+        ce.is_convective = c.is_convective ? 1u : 0u;
+        ce.hail_likely =
+            ((c.precip_type == chart::PrecipType::THUNDERSTORM_HAIL) ||
+             (c.is_convective && ce.nexrad_dbz >= 52.0f))
+                ? 1u
+                : 0u;
         clouds.push_back(ce);
     }
     hdr.cloud_cnt = static_cast<uint8_t>(std::min<std::size_t>(255u, clouds.size()));

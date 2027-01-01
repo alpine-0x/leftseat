@@ -20,6 +20,7 @@ inline std::uint8_t phase_string_to_enum(const std::string& phase) {
         {"EngineStart", 1},
         {"FloodedStartRecovery", 2},
         {"PostStartCheck", 3},
+        {"ColdOilWarmup", 3},
         {"TaxiToRunup", 4},
         {"RunupDiagnostics", 5},
         {"PlugBurnoff", 6},
@@ -41,6 +42,7 @@ inline std::uint8_t phase_string_to_enum(const std::string& phase) {
         {"EngineOutGlide", 22},
         {"WaterDitching", 23},
         {"WeatherDiversion", 24},
+        {"ConvectiveStormEscape", 24},
         {"AirframeIcingEscape", 25},
         {"TrafficAvoidance", 26},
         {"RadarVectors", 27},
@@ -121,8 +123,14 @@ inline pilot::AvionicsSensorInput to_avionics_sensor_input(const sim::Instrument
         fm.oat_c = s.fisb_metar->oat_c;
         fm.dewpoint_c = s.fisb_metar->dewpoint_c;
         fm.altimeter_inhg = s.fisb_metar->altimeter_inhg;
+        fm.precip_type = s.fisb_metar->precip_type;
+        fm.precip_rate_mm_hr = s.fisb_metar->precip_rate_mm_hr;
+        fm.runway_rcc = s.fisb_metar->runway_rcc;
+        fm.surface_contamination = s.fisb_metar->surface_contamination;
+        fm.thunderstorm_vicinity = s.fisb_metar->thunderstorm_vicinity;
         in.fisb_metar = std::move(fm);
     }
+    in.fisb_nexrad_cells = s.fisb_nexrad_cells;
     in.radio_rx = s.radio_rx;
 
     in.weight_on_wheels = s.weight_on_wheels;
@@ -287,7 +295,7 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
             cfg.initial_fuel_right_gal = 18.0;
         }
         cfg.field_ops_mode = spec.field_ops_mode;
-        cfg.wet_runway = spec.wet_runway;
+        cfg.surface_contamination = spec.surface_contamination;
         if (spec.wind_from_true_deg.has_value() && spec.wind_speed_kt > 0.1) {
             const auto [vn_fps, ve_fps] =
                 chart::wind_from_to_ne_fps(*spec.wind_from_true_deg, spec.wind_speed_kt);
@@ -370,10 +378,11 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
         const_cast<pilot::RadioClient&>(pilot->radio()).mutable_state().bravo_denied_icaos.clear();
     };
 
-    adapter.on_wet_runway = [holder](bool wet) {
+    adapter.on_surface_contamination = [holder](chart::SurfaceContamination contam) {
         auto pilot = *holder;
         if (!pilot) return;
-        pilot->mutable_blackboard().wet_runway_active = wet;
+        pilot->mutable_blackboard().surface_contamination = contam;
+        pilot->mutable_blackboard().runway_rcc = chart::surface_contamination_rcc(contam);
     };
 
     adapter.on_clear_radar_vector = [holder]() {

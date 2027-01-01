@@ -108,7 +108,7 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     double dewpoint_c = std::min(oat_c - 3.0, 9.0);
     double altim_inhg = spec->altimeter_inhg.value_or(29.92);
     double turb = base_scen->turbulence_intensity;
-    bool wet_rwy = base_scen->wet_runway;
+    chart::SurfaceContamination surface_contam = base_scen->surface_contamination;
     bool emergency_mode = base_scen->emergency_mode;
     bool enforce_airspace = base_scen->enforce_airspace;
     bool deny_bravo = base_scen->deny_bravo_transition;
@@ -168,7 +168,16 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     }
 
     sim::WorldModel ref_world = sim::WorldModel::norcal(
-        dep_icao, sim::WindModel::calm(), {}, oat_c, dewpoint_c, altim_inhg, 0.0, false, spec->seed, ddir);
+        dep_icao,
+        sim::WindModel::calm(),
+        {},
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        spec->seed,
+        ddir);
     const auto* dep_ap_ref = ref_world.chart_world().get_airport(dep_icao);
     const auto* dst_ap_ref = ref_world.chart_world().get_airport(dst_icao);
     const auto dep_rwy_ref = dep_ap_ref->get_runway_by_end(dep_rwy);
@@ -272,7 +281,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 5000.0;
         c.visibility_sm = 3.0;
         c.turbulence_intensity = 0.70;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.75;
         c.downdraft_fpm = 1150.0;
         weather_cells.push_back(std::move(c));
     } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
@@ -323,7 +333,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         c.cloud_base_msl_ft = 5200.0;
         c.cloud_top_msl_ft = 9600.0;
         c.visibility_sm = 1.4;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
         weather_cells.push_back(std::move(c));
     } else if (force_ils || base_scen->weather_profile == "san_jose_imc") {
         sim::WeatherCell c;
@@ -353,8 +364,21 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         weather_cells.push_back(std::move(c));
     }
 
+    const bool used_custom_replay_wx = !weather_cells.empty();
     sim::WorldModel world = sim::WorldModel::norcal(
-        dep_icao, wind, std::move(weather_cells), oat_c, dewpoint_c, altim_inhg, turb, wet_rwy, spec->seed, ddir);
+        dep_icao,
+        wind,
+        std::move(weather_cells),
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        turb,
+        surface_contam,
+        spec->seed,
+        ddir);
+    if (!used_custom_replay_wx) {
+        sim::apply_scenario_weather_profile(world, *base_scen, wind, *dep_ap_ref, *dst_ap_ref);
+    }
 
     const auto* w_dep_ap = world.chart_world().get_airport(dep_icao);
     const auto* w_dst_ap = world.chart_world().get_airport(dst_icao);
@@ -411,14 +435,20 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         init_faults.vacuum_pump_failed = true;
     }
 
+    const chart::WeightAndBalanceConfig wb_cfg =
+        base_scen->weight_balance.value_or(chart::WeightAndBalanceConfig{});
+    const double init_fuel_l =
+        base_scen->initial_fuel_left_gal.value_or(start_airborne ? 18.0 : 20.0);
+    const double init_fuel_r =
+        base_scen->initial_fuel_right_gal.value_or(start_airborne ? 18.0 : 20.0);
     sim::C172PSimulation sim_obj(
         nullptr,
         &init_faults,
         spec->seed,
         1.0,
         false,
-        start_airborne ? 18.0 : 20.0,
-        start_airborne ? 18.0 : 20.0,
+        init_fuel_l,
+        init_fuel_r,
         &world,
         "PARK_1",
         std::nullopt,
@@ -426,7 +456,7 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         std::nullopt,
         &atc,
         nullptr,
-        nullptr,
+        &wb_cfg,
         adir);
 
     auto dest_pt = [](double lat, double lon, double brg_deg, double dist_m) {
@@ -538,7 +568,9 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             ias0 = 92.0;
         }
 
-        sim_obj.reset_airborne(lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0, spec->seed, 18.0, 18.0);
+        sim_obj.reset_airborne(
+            lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0,
+            spec->seed, init_fuel_l, init_fuel_r, &wb_cfg);
     }
 
     pilot::executive::PilotConfig pcfg;
@@ -569,8 +601,11 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     pcfg.avoid_class_b = base_scen->avoid_class_b;
     pcfg.pattern_entry_mode = base_scen->pattern_entry_mode;
     pcfg.hold_at_iaf_circuits = base_scen->hold_at_iaf_circuits;
+    pcfg.weight_balance = wb_cfg;
+    pcfg.initial_fuel_left_gal = init_fuel_l;
+    pcfg.initial_fuel_right_gal = init_fuel_r;
     pcfg.field_ops_mode = base_scen->field_ops_mode;
-    pcfg.wet_runway = wet_rwy;
+    pcfg.surface_contamination = surface_contam;
     if (sid == "sierra_lee_wave_and_ridge_lift") {
         const auto [vn, ve] = chart::wind_from_to_ne_fps(270.0, 26.0);
         pcfg.wind_east_mps = ve * chart::M_PER_FT;

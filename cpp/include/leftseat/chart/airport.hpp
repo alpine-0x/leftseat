@@ -17,6 +17,46 @@
 
 namespace leftseat::chart {
 
+enum class PrecipType : std::uint8_t {
+    NONE = 0,
+    DRIZZLE = 1,
+    RAIN = 2,
+    HEAVY_RAIN = 3,
+    SNOW = 4,
+    SLEET = 5,
+    FREEZING_RAIN = 6,
+    THUNDERSTORM_HAIL = 7,
+};
+
+[[nodiscard]] const char* precip_type_to_string(PrecipType t) noexcept;
+
+enum class SurfaceContamination : std::uint8_t {
+    DRY = 0,             // RCC 6
+    WET = 1,             // RCC 5
+    STANDING_WATER = 2,  // RCC 2 - Hydroplaning hazard
+    SLUSH = 3,           // RCC 2 - High drag + low braking
+    COMPACTED_SNOW = 4,  // RCC 3
+    DRY_SNOW = 5,        // RCC 3
+    ICE = 6,             // RCC 1
+    WET_ICE = 7,         // RCC 0 - Nil braking
+};
+
+[[nodiscard]] constexpr std::uint8_t surface_contamination_rcc(SurfaceContamination c) noexcept {
+    switch (c) {
+        case SurfaceContamination::DRY: return 6;
+        case SurfaceContamination::WET: return 5;
+        case SurfaceContamination::COMPACTED_SNOW:
+        case SurfaceContamination::DRY_SNOW: return 3;
+        case SurfaceContamination::STANDING_WATER:
+        case SurfaceContamination::SLUSH: return 2;
+        case SurfaceContamination::ICE: return 1;
+        case SurfaceContamination::WET_ICE: return 0;
+    }
+    return 6;
+}
+
+[[nodiscard]] const char* surface_contamination_to_string(SurfaceContamination c) noexcept;
+
 struct SurfaceFrictionProfile {
     std::string surface_key;
     double rolling_friction = 0.020;
@@ -24,10 +64,14 @@ struct SurfaceFrictionProfile {
     double dynamic_friction = 0.50;
     double bumpiness = 0.0;
     bool is_soft_unpaved = false;
+    std::uint8_t rcc_code = 6;
 };
 
 [[nodiscard]] SurfaceFrictionProfile resolve_surface_friction(
-    const std::string& surface, bool wet = false);
+    const std::string& surface,
+    SurfaceContamination contam = SurfaceContamination::DRY,
+    double groundspeed_kt = 0.0,
+    double tire_pressure_psi = 30.0);
 
 enum class NodeType : std::uint8_t {
     PARKING = 0,

@@ -348,6 +348,18 @@ void CheckrideExaminer::update(
         std::max(metrics.max_airframe_ice_fraction, truth.airframe_ice_fraction);
     metrics.max_gross_weight_lbs = std::max(metrics.max_gross_weight_lbs, truth.gross_weight_lbs);
     metrics.final_fuel_imbalance_gal = std::abs(truth.fuel_left_gal - truth.fuel_right_gal);
+    metrics.min_oat_c = std::min(metrics.min_oat_c, truth.env.oat_c);
+    metrics.max_oat_c = std::max(metrics.max_oat_c, truth.env.oat_c);
+    metrics.max_nexrad_dbz_encountered =
+        std::max(metrics.max_nexrad_dbz_encountered, truth.env.nexrad_dbz);
+    if (truth.weight_on_wheels) {
+        metrics.min_surface_static_friction =
+            std::min(metrics.min_surface_static_friction, truth.gear_static_friction);
+    }
+    if (truth.engine_running) {
+        metrics.max_cht_f = std::max(metrics.max_cht_f, truth.cht_f);
+        metrics.max_oil_temp_f = std::max(metrics.max_oil_temp_f, truth.oil_temp_f);
+    }
     if (truth.airframe_ice_fraction >= 0.85) {
         severe_ice_s_ += dt;
         if (severe_ice_s_ >= 1.0) {
@@ -362,6 +374,95 @@ void CheckrideExaminer::update(
         }
     } else {
         severe_ice_s_ = 0.0;
+    }
+
+    // 2c. Phase 13: Engine thermal limits, cold-oil abuse, convective core & severe turbulence Va audit
+    if (truth.engine_running && truth.cht_f > CHT_REDLINE_F) {
+        cht_redline_s_ += dt;
+        if (cht_redline_s_ >= 1.0) {
+            add_violation(
+                "ENGINE_CHT_REDLINE_EXCEEDED",
+                "FAIL",
+                t,
+                "Cylinder head temperature " + fmt_f(truth.cht_f, 1) +
+                    " F exceeded 500 F redline",
+                truth.cht_f,
+                CHT_REDLINE_F);
+        }
+    } else {
+        cht_redline_s_ = 0.0;
+    }
+
+    if (truth.engine_running && truth.oil_temp_f > OIL_TEMP_REDLINE_F) {
+        oil_temp_redline_s_ += dt;
+        if (oil_temp_redline_s_ >= 1.0) {
+            add_violation(
+                "ENGINE_OIL_TEMP_REDLINE_EXCEEDED",
+                "FAIL",
+                t,
+                "Engine oil temperature " + fmt_f(truth.oil_temp_f, 1) +
+                    " F exceeded 245 F redline",
+                truth.oil_temp_f,
+                OIL_TEMP_REDLINE_F);
+        }
+    } else {
+        oil_temp_redline_s_ = 0.0;
+    }
+
+    if (truth.engine_running &&
+        (truth.weight_on_wheels || actuators.throttle > 0.35f) &&
+        truth.oil_temp_f < COLD_OIL_MIN_TEMP_F &&
+        (truth.rpm > COLD_OIL_MAX_RPM || truth.oil_pressure_psi > COLD_OIL_MAX_PSI)) {
+        cold_oil_abuse_s_ += dt;
+        if (cold_oil_abuse_s_ >= 2.0) {
+            add_violation(
+                "COLD_OIL_RPM_ABUSE",
+                "FAIL",
+                t,
+                "High RPM/pressure (" + fmt_f(truth.rpm, 0) + " RPM, " +
+                    fmt_f(truth.oil_pressure_psi, 0) + " psi) while oil cold (" +
+                    fmt_f(truth.oil_temp_f, 1) + " F < 65 F)",
+                truth.oil_temp_f,
+                COLD_OIL_MIN_TEMP_F);
+        }
+    } else {
+        cold_oil_abuse_s_ = 0.0;
+    }
+
+    if (!truth.weight_on_wheels && truth.env.nexrad_dbz >= CONVECTIVE_CORE_DBZ) {
+        convective_core_s_ += dt;
+        if (convective_core_s_ >= 2.0) {
+            add_violation(
+                "CONVECTIVE_CORE_PENETRATION",
+                "FAIL",
+                t,
+                "Penetrated hazardous convective core (" + fmt_f(truth.env.nexrad_dbz, 1) +
+                    " dBZ >= 50 dBZ)",
+                truth.env.nexrad_dbz,
+                CONVECTIVE_CORE_DBZ);
+        }
+    } else {
+        convective_core_s_ = 0.0;
+    }
+
+    const double va_limit_kt = std::min(
+        99.0,
+        88.5 * std::sqrt(std::clamp(truth.gross_weight_lbs / 1920.0, 1.0, 1.5625)));
+    if (!truth.weight_on_wheels && truth.env.turbulence_intensity >= 0.75 &&
+        ias > (va_limit_kt + 6.0)) {
+        turb_va_exceed_s_ += dt;
+        if (turb_va_exceed_s_ >= 3.0) {
+            add_violation(
+                "TURBULENCE_VA_EXCEEDED",
+                "FAIL",
+                t,
+                "Airspeed " + fmt_f(ias, 1) + " KIAS exceeded Va (" + fmt_f(va_limit_kt, 1) +
+                    " KIAS + 6 kt) in severe turbulence",
+                ias,
+                va_limit_kt + 6.0);
+        }
+    } else {
+        turb_va_exceed_s_ = 0.0;
     }
 
     const double clean_gross_lbs =
@@ -503,6 +604,7 @@ void CheckrideExaminer::update(
     // 3c. Ground-Truth CFIT Audit
     if ((metrics.max_alt_agl_ft >= 50.0 || metrics.took_off) &&
         (truth.alt_agl_ft <= 1.0 || truth.weight_on_wheels) &&
+        pilot_phase != "PostStartCheck" && pilot_phase != "ColdOilWarmup" &&
         pilot_phase != "TaxiToRunup" && pilot_phase != "HoldShort" &&
         pilot_phase != "TaxiToParking" && pilot_phase != "ShutdownAndSecure") {
         if (!is_on_any_airport_surface(truth.lat_deg, truth.lon_deg)) {
@@ -990,8 +1092,15 @@ void CheckrideExaminer::update(
 
     // 7. Cruise / Level Pattern Precision Audit
     const bool in_vector_or_avoid =
-        (pilot_phase == "RadarVectors" || pilot_phase == "TrafficAvoidance") ||
+        (pilot_phase == "RadarVectors" || pilot_phase == "TrafficAvoidance" ||
+         pilot_phase == "ConvectiveStormEscape") ||
         (atc_ != nullptr && atc_->radar_vector_stage != "NONE");
+    const bool in_convective_or_thermal_turb =
+        (truth.env.turbulence_intensity >= 0.45) ||
+        (std::abs(truth.env.convective_vertical_fpm) >= 120.0) ||
+        (truth.env.nexrad_dbz >= 35.0) ||
+        (truth.env.oat_c >= 24.0 && truth.alt_agl_ft < 2800.0) ||
+        (truth.env.isa_delta_t_c.value_or(0.0) >= 20.0);
     if (pilot_phase == "CruiseNavigation" && !in_vector_or_avoid && !truth.weight_on_wheels &&
         !emergency_mode && metrics.max_airframe_ice_fraction < 0.12) {
         if (!cruise_entered_t_.has_value()) {
@@ -999,16 +1108,28 @@ void CheckrideExaminer::update(
         } else if ((t - *cruise_entered_t_) >= 4.0) {
             ++metrics.cruise_samples;
             if (cruise_alt_msl_ft_.has_value()) {
+                auto isa_alt_from_inhg = [](double p_inhg) noexcept -> double {
+                    const double p_clamp = std::clamp(p_inhg, 2.0, 35.0);
+                    return 145442.16 * (1.0 - std::pow(p_clamp / 29.92126, 0.190263));
+                };
+                const double true_static_inhg = truth.static_pressure_psf / 70.7262;
+                const double indicated_baro_ft =
+                    isa_alt_from_inhg(true_static_inhg) -
+                    isa_alt_from_inhg(static_cast<double>(actuators.kollsman_inhg));
                 const double isa_dt = truth.env.isa_delta_t_c.value_or(0.0);
                 const double baro_shift_ft = (*cruise_alt_msl_ft_) * (isa_dt / 288.15);
-                const double alt_err = std::min(
+                const double alt_err = std::min({
                     std::abs(truth.alt_msl_ft - *cruise_alt_msl_ft_),
-                    std::abs((truth.alt_msl_ft - baro_shift_ft) - *cruise_alt_msl_ft_));
+                    std::abs(indicated_baro_ft - *cruise_alt_msl_ft_),
+                    std::abs((truth.alt_msl_ft - baro_shift_ft) - *cruise_alt_msl_ft_),
+                });
                 metrics.cruise_max_alt_err_ft = std::max(metrics.cruise_max_alt_err_ft, alt_err);
-                const double alt_lim =
-                    (std::abs(truth.env.orographic_vertical_fpm) >= 80.0)
-                        ? (MAX_CRUISE_ALT_ERR_FT + 100.0)
-                        : MAX_CRUISE_ALT_ERR_FT;
+                double alt_lim = MAX_CRUISE_ALT_ERR_FT;
+                if (in_convective_or_thermal_turb) {
+                    alt_lim += 120.0;
+                } else if (std::abs(truth.env.orographic_vertical_fpm) >= 80.0) {
+                    alt_lim += 100.0;
+                }
                 if (alt_err > alt_lim) {
                     add_violation(
                         "CRUISE_ALTITUDE_DEVIATION",
@@ -1023,7 +1144,11 @@ void CheckrideExaminer::update(
             if (cruise_ias_kt_.has_value()) {
                 const double ias_err = std::abs(truth.ias_true_kt - *cruise_ias_kt_);
                 metrics.cruise_max_ias_err_kt = std::max(metrics.cruise_max_ias_err_kt, ias_err);
-                if (ias_err > MAX_CRUISE_IAS_ERR_KT) {
+                const bool va_or_cooling_ias_reduced =
+                    (in_convective_or_thermal_turb || truth.cht_f >= 425.0 ||
+                     truth.oil_temp_f >= 215.0) &&
+                    (truth.ias_true_kt <= *cruise_ias_kt_ + MAX_CRUISE_IAS_ERR_KT);
+                if (!va_or_cooling_ias_reduced && ias_err > MAX_CRUISE_IAS_ERR_KT) {
                     add_violation(
                         "CRUISE_AIRSPEED_DEVIATION",
                         "FAIL",

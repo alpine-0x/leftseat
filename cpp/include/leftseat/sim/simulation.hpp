@@ -118,9 +118,15 @@ public:
         double max_sim_seconds = 240.0,
         CheckrideExaminer* examiner = nullptr);
 
-    void invalidate_metar_cache() noexcept {
+    void invalidate_metar_cache() {
         metar_cached_.reset();
         metar_cache_t_ = -10.0;
+        nexrad_cached_.clear();
+        nexrad_cache_t_ = -20.0;
+        if (sensors_.avionics_powered) {
+            sensors_.fisb_metar = current_metar();
+            sensors_.fisb_nexrad_cells = current_nexrad();
+        }
     }
 
     [[nodiscard]] double physics_dt() const noexcept { return physics_dt_; }
@@ -146,6 +152,7 @@ public:
 
 private:
     std::optional<FisbMetar> current_metar();
+    const std::vector<FisbNexradCell>& current_nexrad();
     void step_atc_and_nav(
         double dt,
         bool avionics_powered,
@@ -169,6 +176,8 @@ private:
     std::optional<chart::RadioMessage> pending_radio_tx_;
     double metar_cache_t_ = -10.0;
     std::optional<FisbMetar> metar_cached_;
+    double nexrad_cache_t_ = -20.0;
+    std::vector<FisbNexradCell> nexrad_cached_;
 
     EnvironmentState env_{};
     FaultConfig faults_{};

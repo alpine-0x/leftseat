@@ -71,6 +71,12 @@ export function MindViewPanel({
       label: `GND TRAFFIC YIELD${pilot.traffic_threat_callsign ? ` (${pilot.traffic_threat_callsign})` : ""}`,
       cls: "flag-amber",
     },
+    pilot.storm_avoidance_active && { label: "4D NEXRAD STORM AVOID", cls: "flag-red" },
+    pilot.turbulence_va_mode_active && { label: "SEVERE TURB Va MODE", cls: "flag-amber" },
+    pilot.cold_temp_corr_active && { label: "AIM 7-3-1 COLD ALT CORR", cls: "flag-cyan" },
+    pilot.thermal_cooling_climb_active && { label: "CHT/OIL COOLING CLIMB", cls: "flag-amber" },
+    pilot.antiskid_active && { label: "TALPA ANTI-SKID BRAKING", cls: "flag-cyan" },
+    pilot.cold_warmup_hold_active && { label: "COLD OIL WARMUP HOLD", cls: "flag-cyan" },
   ].filter(Boolean) as { label: string; cls: string }[];
 
   return (

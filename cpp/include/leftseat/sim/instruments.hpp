@@ -89,6 +89,7 @@ struct InstrumentOutput {
 
     std::vector<LsfbAdsbEntry_t> adsb_targets;
     std::optional<FisbMetar> fisb_metar;
+    std::vector<FisbNexradCell> fisb_nexrad_cells;
     std::vector<chart::RadioMessage> radio_rx;
 
     bool weight_on_wheels = true;
@@ -129,7 +130,8 @@ public:
         const std::optional<FisbMetar>& fisb_metar = std::nullopt,
         const NavAidInputs& nav = {},
         const std::vector<chart::RadioMessage>& radio_rx = {},
-        double weight_scale_factor = 1.0);
+        double weight_scale_factor = 1.0,
+        const std::vector<FisbNexradCell>& fisb_nexrad_cells = {});
 
 private:
     double gauss(double sigma);
@@ -139,6 +141,12 @@ private:
     double noise_scale_ = 1.0;
 
     double pitot_ice_fraction_ = 0.0;
+    double static_port_ice_fraction_ = 0.0;
+    std::array<double, MAX_ADAHRS_CHANNELS> adahrs_pitot_ice_{};
+    std::array<std::optional<double>, MAX_ADAHRS_CHANNELS> adahrs_trapped_pitot_psf_{};
+    double nz_lpf_ = 1.0;
+    double nz_gust_var_ = 0.0;
+    bool severe_turb_latched_ = false;
     std::optional<double> trapped_pitot_psf_;
     std::optional<double> trapped_static_psf_;
     std::optional<double> prev_pressure_alt_ft_;

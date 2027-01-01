@@ -31,8 +31,8 @@ C172PSimulation::C172PSimulation(
       weight_balance_(weight_balance ? *weight_balance : chart::WeightAndBalanceConfig{}),
       faults_(faults_in ? *faults_in : FaultConfig{}),
       jsb_(physics_dt_, aircraft_root_dir),
-      electrical_(faults_.battery_initial_soc, 0.0),
-      engine_(fuel_left_gal, fuel_right_gal, env_in ? env_in->oat_c : 15.0),
+      electrical_(faults_.battery_initial_soc, 0.0, env_in ? env_in->oat_c : (world ? world->oat_c : 15.0)),
+      engine_(fuel_left_gal, fuel_right_gal, env_in ? env_in->oat_c : (world ? world->oat_c : 15.0)),
       instruments_(seed, noise_scale) {
     if (env_in) {
         env_ = *env_in;
@@ -91,6 +91,19 @@ std::optional<FisbMetar> C172PSimulation::current_metar() {
         metar_cached_ = world_->metar(std::nullopt, truth_.lat_deg, truth_.lon_deg, t);
     }
     return metar_cached_;
+}
+
+const std::vector<FisbNexradCell>& C172PSimulation::current_nexrad() {
+    if (!world_) {
+        nexrad_cached_.clear();
+        return nexrad_cached_;
+    }
+    const double t = truth_.sim_time_s;
+    if (nexrad_cache_t_ < -10.0 || std::abs(t - nexrad_cache_t_) >= 10.0) {
+        nexrad_cache_t_ = t;
+        nexrad_cached_ = world_->sample_fisb_nexrad(t);
+    }
+    return nexrad_cached_;
 }
 
 void C172PSimulation::step_atc_and_nav(
@@ -175,11 +188,30 @@ std::optional<double> C172PSimulation::effective_trim_override() {
 void C172PSimulation::step_airframe_icing(double dt) noexcept {
     double accretion = 0.0;
     if (!truth_.weight_on_wheels && env_.visible_moisture &&
-        (-18.0 <= env_.oat_c && env_.oat_c <= 0.5)) {
-        const double z = (env_.oat_c + 6.0) / 5.5;
-        const double f_slw = std::exp(-0.5 * z * z);
-        const double lwc_rate = env_.precipitation ? 0.0043 : 0.0012;
-        accretion += lwc_rate * f_slw;
+        (-20.0 <= env_.oat_c && env_.oat_c <= 0.5)) {
+        if (env_.precip_type == PrecipType::FREEZING_RAIN) {
+            const double z = (env_.oat_c + 2.5) / 5.5;
+            const double f_glaze = std::max(0.45, std::exp(-0.5 * z * z));
+            const double r = std::clamp(env_.precip_rate_norm, 0.25, 1.0);
+            accretion += (2.6 * 0.0015) * r * f_glaze;
+        } else if (env_.precip_type == PrecipType::SNOW || env_.precip_type == PrecipType::SLEET) {
+            if (env_.oat_c >= -8.0) {
+                const double z = (env_.oat_c + 1.5) / 3.2;
+                const double f_wet_snow = std::exp(-0.5 * z * z);
+                const double r = std::clamp(env_.precip_rate_norm, 0.20, 1.0);
+                accretion += (0.8 * 0.0043) * r * f_wet_snow;
+            }
+        } else {
+            const double z = (env_.oat_c + 6.0) / 5.5;
+            const double f_slw = std::exp(-0.5 * z * z);
+            const bool has_precip =
+                (env_.precip_type != PrecipType::NONE && env_.precip_rate_norm > 0.05);
+            const double lwc_rate =
+                has_precip
+                    ? (0.0018 + 0.0025 * std::clamp(env_.precip_rate_norm, 0.0, 1.0))
+                    : 0.0012;
+            accretion += lwc_rate * f_slw;
+        }
     }
     if (faults_.force_airframe_icing_rate > 0.0 && !truth_.weight_on_wheels && env_.oat_c <= 0.5) {
         accretion += faults_.force_airframe_icing_rate;
@@ -257,13 +289,14 @@ InstrumentOutput C172PSimulation::reset(
     if (faults_in) {
         faults_ = *faults_in;
     }
-    if (faults_.force_wet_runway) {
-        env_.surface_wet = true;
+    if (faults_.force_surface_contamination.has_value()) {
+        env_.surface_contamination = *faults_.force_surface_contamination;
+        env_.runway_rcc = chart::surface_contamination_rcc(env_.surface_contamination);
     }
     airframe_ice_fraction_ = std::clamp(faults_.initial_airframe_ice, 0.0, 1.0);
 
     cockpit_actuator_bus_cold_and_dark(&actuators_);
-    electrical_.reset(faults_.battery_initial_soc, 0.0);
+    electrical_.reset(faults_.battery_initial_soc, 0.0, env_.oat_c);
     engine_.reset(fuel_left_gal, fuel_right_gal, env_.oat_c, &faults_, warm_start);
 
     const bool has_wind =
@@ -295,7 +328,8 @@ InstrumentOutput C172PSimulation::reset(
         current_metar(),
         NavAidInputs{},
         {},
-        weight_scale_factor());
+        weight_scale_factor(),
+        current_nexrad());
     return sensors_;
 }
 
@@ -321,8 +355,9 @@ InstrumentOutput C172PSimulation::reset_airborne(
         env_ = world_->sample_env(
             0.0, std::max(0.0, alt_msl_ft - terr_ft), lat_deg, lon_deg, alt_msl_ft, ias_kt);
     }
-    if (faults_.force_wet_runway) {
-        env_.surface_wet = true;
+    if (faults_.force_surface_contamination.has_value()) {
+        env_.surface_contamination = *faults_.force_surface_contamination;
+        env_.runway_rcc = chart::surface_contamination_rcc(env_.surface_contamination);
     }
     airframe_ice_fraction_ = std::clamp(faults_.initial_airframe_ice, 0.0, 1.0);
     invalidate_metar_cache();
@@ -345,7 +380,7 @@ InstrumentOutput C172PSimulation::reset_airborne(
     actuators_.strobe_lights = 1u;
     actuators_.kollsman_inhg = static_cast<float>(env_.static_pressure_inhg);
 
-    electrical_.reset(faults_.battery_initial_soc, flaps_deg);
+    electrical_.reset(faults_.battery_initial_soc, flaps_deg, env_.oat_c);
     engine_.reset(fuel_left_gal, fuel_right_gal, env_.oat_c, &faults_, true);
     engine_.set_airborne_warm_state(throttle);
 
@@ -369,7 +404,7 @@ InstrumentOutput C172PSimulation::reset_airborne(
     instruments_.reset(seed, mag_hdg);
     instruments_.set_airborne_warm_state();
 
-    const auto elec_out = electrical_.step(physics_dt_, actuators_, engine_.rpm(), faults_);
+    const auto elec_out = electrical_.step(physics_dt_, actuators_, engine_.rpm(), faults_, env_.oat_c);
     const auto eng_out = engine_.step(
         physics_dt_,
         actuators_,
@@ -392,7 +427,8 @@ InstrumentOutput C172PSimulation::reset_airborne(
         current_metar(),
         NavAidInputs{},
         {},
-        weight_scale_factor());
+        weight_scale_factor(),
+        current_nexrad());
     return sensors_;
 }
 
@@ -423,12 +459,13 @@ InstrumentOutput C172PSimulation::step_physics(
             truth_.alt_msl_ft,
             truth_.tas_kt);
     }
-    if (faults_.force_wet_runway) {
-        env_.surface_wet = true;
+    if (faults_.force_surface_contamination.has_value()) {
+        env_.surface_contamination = *faults_.force_surface_contamination;
+        env_.runway_rcc = chart::surface_contamination_rcc(env_.surface_contamination);
     }
     step_airframe_icing(physics_dt_);
 
-    const auto elec_out = electrical_.step(physics_dt_, actuators_, engine_.rpm(), faults_);
+    const auto elec_out = electrical_.step(physics_dt_, actuators_, engine_.rpm(), faults_, env_.oat_c);
     const auto eng_out = engine_.step(
         physics_dt_,
         actuators_,
@@ -469,7 +506,8 @@ InstrumentOutput C172PSimulation::step_physics(
             current_metar(),
             nav,
             rx,
-            weight_scale_factor());
+            weight_scale_factor(),
+            current_nexrad());
     }
     return sensors_;
 }
@@ -495,12 +533,13 @@ InstrumentOutput C172PSimulation::step_pilot_tick(
             truth_.alt_msl_ft,
             truth_.tas_kt);
     }
-    if (faults_.force_wet_runway) {
-        env_.surface_wet = true;
+    if (faults_.force_surface_contamination.has_value()) {
+        env_.surface_contamination = *faults_.force_surface_contamination;
+        env_.runway_rcc = chart::surface_contamination_rcc(env_.surface_contamination);
     }
     step_airframe_icing(pilot_dt_);
 
-    const auto elec_out = electrical_.step(pilot_dt_, actuators_, engine_.rpm(), faults_);
+    const auto elec_out = electrical_.step(pilot_dt_, actuators_, engine_.rpm(), faults_, env_.oat_c);
     const auto eng_out = engine_.step(
         pilot_dt_,
         actuators_,
@@ -545,7 +584,8 @@ InstrumentOutput C172PSimulation::step_pilot_tick(
         current_metar(),
         nav,
         rx,
-        weight_scale_factor());
+        weight_scale_factor(),
+        current_nexrad());
 
     if (examiner) {
         examiner->update(

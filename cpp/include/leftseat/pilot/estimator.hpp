@@ -84,6 +84,8 @@ struct EstimatedState {
     double flaps_deg = 0.0;
     double rpm = 0.0;
     double oil_pressure_psi = 0.0;
+    double oil_temp_f = 59.0;
+    double cht_f = 59.0;
     double egt_f = 59.0;
     double fuel_left_gal = 20.0;
     double fuel_right_gal = 20.0;
@@ -128,6 +130,9 @@ struct EstimatedState {
     bool airframe_icing_suspected = false;
     double estimated_drag_penalty_kt = 0.0;
     bool mountain_downdraft_active = false;
+    double normal_g = 1.0;
+    double turbulence_g_rms = 0.0;
+    bool severe_turbulence_detected = false;
     double weight_scale_factor = 1.0;
 
     // Wind estimate
@@ -253,6 +258,10 @@ private:
     bool mountain_downdraft_active_ = false;
     double downdraft_detect_s_ = 0.0;
     double downdraft_clear_s_ = 0.0;
+    double turb_g_mean_ = 1.0;
+    double turb_g_var_ = 0.0;
+    bool severe_turb_detected_ = false;
+    double severe_turb_hold_s_ = 0.0;
 };
 
 }  // namespace leftseat::pilot

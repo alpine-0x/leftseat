@@ -106,8 +106,14 @@ Status PrimeEngineNode::tick(PilotBlackboard& bb) {
         const double cht_f = bb.sensors.cht_f;
         const double oat_c = bb.sensors.oat_c;
         int base = 1;
-        if (cht_f >= 120.0) {
+        if (cht_f >= 95.0) {
             base = 0;
+        } else if (oat_c <= -15.0) {
+            base = 6;
+        } else if (oat_c <= -7.0) {
+            base = 5;
+        } else if (oat_c <= -1.0) {
+            base = 4;
         } else if (oat_c <= 5.0) {
             base = 3;
         } else if (oat_c <= 22.0) {
@@ -194,7 +200,9 @@ Status NormalCrankNode::tick(PilotBlackboard& bb) {
             last_status = Status::RUNNING;
             return Status::RUNNING;
         }
-        if (now - t0 >= max_crank_s) {
+        const double eff_max_crank_s =
+            (bb.sensors.oat_c < 0.0) ? std::max(max_crank_s, 7.5) : max_crank_s;
+        if (now - t0 >= eff_max_crank_s) {
             bb.actuators.bus.magneto_switch = MAG_BOTH;
             bb.log_event("NORMAL_START_NO_CATCH");
             reset();
@@ -411,6 +419,87 @@ void PostStartOilPressureCheck::reset() {
     start_t_.reset();
     green_since_.reset();
     stall_since_.reset();
+}
+
+ColdOilWarmupNode::ColdOilWarmupNode(
+    std::string name_in,
+    double min_oil_temp_f_in,
+    double max_oil_pressure_psi_in,
+    double timeout_s_in)
+    : BTNode(std::move(name_in)),
+      min_oil_temp_f(min_oil_temp_f_in),
+      max_oil_pressure_psi(max_oil_pressure_psi_in),
+      timeout_s(timeout_s_in) {}
+
+Status ColdOilWarmupNode::tick(PilotBlackboard& bb) {
+    bb.actuators.guidance.direct_surface_override = 1;
+    const double now = bb.sensors.sim_time_s;
+    const bool warm_ok =
+        (bb.sensors.oil_temp_f >= min_oil_temp_f) &&
+        (bb.sensors.oil_pressure_psi <= max_oil_pressure_psi);
+    if (!start_t_.has_value()) {
+        if (warm_ok) {
+            bb.cold_warmup_hold_active = false;
+            reset();
+            last_status = Status::SUCCESS;
+            return Status::SUCCESS;
+        }
+        start_t_ = now;
+        stall_since_.reset();
+        holding_logged_ = true;
+        bb.cold_warmup_hold_active = true;
+        bb.phase = "ColdOilWarmup";
+        bb.active_checklist = "ColdOilWarmup";
+        bb.actuators.bus.parking_brake = 1;
+        bb.log_event("COLD_OIL_WARMUP_HOLD_1000RPM");
+    }
+
+    if (engine_stalled_cue(bb)) {
+        if (!stall_since_.has_value()) {
+            stall_since_ = now;
+        } else if (now - *stall_since_ >= 0.35) {
+            bb.cold_warmup_hold_active = false;
+            bb.engine_stall_detected = true;
+            bb.abort_reason = "POST_START_ENGINE_STALL";
+            bb.outcome = "ABORTED_ENGINE_STALL";
+            bb.phase = "EmergencyShutdown";
+            bb.log_event("COLD_OIL_WARMUP_ENGINE_STALL_ABORT");
+            reset();
+            last_status = Status::FAILURE;
+            return Status::FAILURE;
+        }
+        last_status = Status::RUNNING;
+        return Status::RUNNING;
+    }
+    stall_since_.reset();
+
+    bb.cold_warmup_hold_active = true;
+    bb.actuators.bus.parking_brake = 1;
+    const double err = 1000.0 - bb.sensors.tach_rpm;
+    bb.actuators.bus.throttle = static_cast<float>(std::max(
+        0.06,
+        std::min(
+            0.38,
+            static_cast<double>(bb.actuators.bus.throttle) +
+                std::max(-0.22, std::min(0.22, err * 0.00045)) * bb.dt)));
+
+    if (warm_ok || (now - *start_t_ >= timeout_s)) {
+        bb.cold_warmup_hold_active = false;
+        bb.log_event("COLD_OIL_WARMUP_COMPLETE");
+        reset();
+        last_status = Status::SUCCESS;
+        return Status::SUCCESS;
+    }
+
+    last_status = Status::RUNNING;
+    return Status::RUNNING;
+}
+
+void ColdOilWarmupNode::reset() {
+    BTNode::reset();
+    start_t_.reset();
+    stall_since_.reset();
+    holding_logged_ = false;
 }
 
 WaitEngineRunningNode::WaitEngineRunningNode(std::string name_in, double duration_s_in)
@@ -1151,6 +1240,7 @@ BTNodePtr build_post_start_tree() {
                     std::make_shared<PostStartOilPressureCheck>("VerifyOilPressure", 26.0),
                     enable_avionics,
                     std::make_shared<WaitEngineRunningNode>("WaitAvionicsAndGyros", 2.0),
+                    std::make_shared<ColdOilWarmupNode>("PostStartColdOilWarmup", 55.0, 94.0, 110.0),
                 },
                 true),
             build_shutdown_tree("PostStartAbortShutdown"),
@@ -1290,6 +1380,7 @@ BTNodePtr build_runup_tree() {
     auto runup_sequence = std::make_shared<Sequence>(
         "RunupDiagnostics",
         std::vector<BTNodePtr>{
+            std::make_shared<ColdOilWarmupNode>("RunupColdOilWarmup", 75.0, 92.0, 95.0),
             enter_runup,
             std::make_shared<Selector>(
                 "Set1700OrSuspectCarbIce",

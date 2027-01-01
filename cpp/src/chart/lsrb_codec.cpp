@@ -227,7 +227,7 @@ std::vector<std::uint8_t> pack_glide_ring_tlv(const std::vector<LatLon>& ring) {
 
 std::vector<std::uint8_t> pack_clouds_tlv(const std::vector<LsfbCloudEntry_t>& clouds) {
     BinaryWriter w;
-    w.reserve(clouds.size() * 44u);
+    w.reserve(clouds.size() * LSFB_CLOUD_ENTRY_BYTES);
     for (const auto& c : clouds) {
         w.write_bytes(c.name, sizeof(c.name));
         w.write_f32(c.center_lat_deg);
@@ -236,7 +236,15 @@ std::vector<std::uint8_t> pack_clouds_tlv(const std::vector<LsfbCloudEntry_t>& c
         w.write_f32(c.cloud_base_msl_ft);
         w.write_f32(c.cloud_top_msl_ft);
         w.write_f32(c.visibility_sm);
-        w.write_u32(c.precipitation);
+        w.write_f32(c.precip_rate_norm);
+        w.write_f32(c.nexrad_dbz);
+        w.write_f32(c.drift_heading_deg);
+        w.write_f32(c.drift_speed_kt);
+        w.write_f32(c.lightning_intensity);
+        w.write_u8(c.precip_type);
+        w.write_u8(c.is_convective);
+        w.write_u8(c.hail_likely);
+        w.write_u8(c._pad);
     }
     return w.take();
 }
@@ -325,10 +333,10 @@ std::vector<std::uint8_t> pack_lsfb_frame(
     const std::vector<std::uint8_t>& tlv_tail) {
     hdr.tail_bytes = static_cast<std::uint16_t>(
         std::min<std::size_t>(tlv_tail.size(), std::numeric_limits<std::uint16_t>::max()));
-    std::vector<std::uint8_t> out(512u + hdr.tail_bytes);
+    std::vector<std::uint8_t> out(LSFB_HEADER_BYTES + hdr.tail_bytes);
     lsfb_header_pack(&hdr, out.data());
     if (hdr.tail_bytes > 0u) {
-        std::memcpy(out.data() + 512u, tlv_tail.data(), hdr.tail_bytes);
+        std::memcpy(out.data() + LSFB_HEADER_BYTES, tlv_tail.data(), hdr.tail_bytes);
     }
     return out;
 }

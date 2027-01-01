@@ -101,7 +101,7 @@ int main(void) {
     CockpitActuatorBus_t act;
     LsfbHeader_t lsfb;
     LscbCommand_t lscb;
-    uint8_t lsfb_buf[512];
+    uint8_t lsfb_buf[LSFB_HEADER_BYTES];
     uint8_t lscb_buf[64];
     int tick;
 

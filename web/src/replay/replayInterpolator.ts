@@ -1,4 +1,8 @@
-import type { AdsbTargetSnapshot, FlightTelemetryFrame } from "../types/telemetry";
+import type {
+  AdsbTargetSnapshot,
+  FlightTelemetryFrame,
+  WeatherCloudSnapshot,
+} from "../types/telemetry";
 
 export interface FrameBracket {
   indexA: number;
@@ -83,8 +87,32 @@ function interpolateAdsbTargets(
   });
 }
 
+function interpolateWeatherClouds(
+  cloudsA: readonly WeatherCloudSnapshot[],
+  cloudsB: readonly WeatherCloudSnapshot[],
+  alpha: number
+): WeatherCloudSnapshot[] {
+  if (cloudsA.length === 0) return [];
+  const mapB = new Map<string, WeatherCloudSnapshot>();
+  for (const cb of cloudsB) {
+    mapB.set(cb.name, cb);
+  }
+  return cloudsA.map((ca) => {
+    const cb = mapB.get(ca.name);
+    if (!cb) return ca;
+    return {
+      ...ca,
+      center_lat_deg: lerp(ca.center_lat_deg, cb.center_lat_deg, alpha),
+      center_lon_deg: lerp(ca.center_lon_deg, cb.center_lon_deg, alpha),
+      precip_rate_norm: lerp(ca.precip_rate_norm, cb.precip_rate_norm, alpha),
+      nexrad_dbz: lerp(ca.nexrad_dbz, cb.nexrad_dbz, alpha),
+      lightning_intensity: lerp(ca.lightning_intensity, cb.lightning_intensity, alpha),
+    };
+  });
+}
+
 /**
- * Smoothly interpolate continuous pose, cockpit gauges, control surfaces, and ADS-B traffic
+ * Smoothly interpolate continuous pose, cockpit gauges, control surfaces, weather, and ADS-B traffic
  * between adjacent recorded keyframes for buttery 60 FPS replay playback while preserving
  * exact discrete switches, checklists, events, radio logs, and Checkride Examiner snapshots.
  */
@@ -131,6 +159,17 @@ export function interpolateTelemetryFrame(
       frameB.orographic_vertical_fpm,
       alpha
     ),
+    precip_rate_norm: lerp(frameA.precip_rate_norm, frameB.precip_rate_norm, alpha),
+    nexrad_dbz: lerp(frameA.nexrad_dbz, frameB.nexrad_dbz, alpha),
+    turbulence_intensity: lerp(frameA.turbulence_intensity, frameB.turbulence_intensity, alpha),
+    convective_vertical_fpm: lerp(
+      frameA.convective_vertical_fpm,
+      frameB.convective_vertical_fpm,
+      alpha
+    ),
+    lightning_intensity: lerp(frameA.lightning_intensity, frameB.lightning_intensity, alpha),
+    gear_static_friction: lerp(frameA.gear_static_friction, frameB.gear_static_friction, alpha),
+    density_altitude_ft: lerp(frameA.density_altitude_ft, frameB.density_altitude_ft, alpha),
     fd_pitch_deg:
       frameA.fd_pitch_deg !== undefined && frameB.fd_pitch_deg !== undefined
         ? lerp(frameA.fd_pitch_deg, frameB.fd_pitch_deg, alpha)
@@ -294,6 +333,7 @@ export function interpolateTelemetryFrame(
       },
     },
     adsb_targets: interpolateAdsbTargets(frameA.adsb_targets, frameB.adsb_targets, alpha),
+    weather_clouds: interpolateWeatherClouds(frameA.weather_clouds, frameB.weather_clouds, alpha),
   };
 }
 

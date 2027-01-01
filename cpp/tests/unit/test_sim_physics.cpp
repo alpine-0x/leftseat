@@ -364,7 +364,16 @@ LS_TEST(instruments_vacuum_pitot_static_and_adahrs_flags) {
 
 LS_TEST(mountain_wave_lee_135x_downdraft_in_norcal_world) {
     WorldModel world = WorldModel::norcal(
-        "KPAO", WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, leftseat::test::data_dir());
+        "KPAO",
+        WindModel::calm(),
+        {},
+        15.0,
+        8.0,
+        29.92,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        42,
+        leftseat::test::data_dir());
     LS_CHECK(world.terrain_ptr() != nullptr);
 
     // Find a steep mountain slope in NorCal terrain (Santa Cruz Mtns / Diablo / Sierra grid)
@@ -444,6 +453,162 @@ LS_TEST(structural_icing_airframe_ice_pointmass5_and_weight_cg_shift) {
     LS_CHECK_NEAR(sim.truth().gross_weight_lbs - w0, 65.0, 2.0);
     LS_CHECK_MSG(std::abs(sim.truth().cg_x_in - cg0) > 0.005,
                  "AirframeIce pointmass[5] must shift CG");
+}
+
+LS_TEST(phase13_cold_battery_thermodynamics_fzra_inversion_and_nexrad) {
+    // 1. Cold-soaked battery internal resistance k_R(-20 C) ~= 2.9x sags cranking voltage well below +20 C
+    {
+        ElectricalSystem bat_warm(1.0);
+        ElectricalSystem bat_arctic(1.0);
+        bat_warm.reset(1.0, 0.0, 20.0);
+        bat_arctic.reset(1.0, 0.0, -20.0);
+
+        CockpitActuatorBus_t crank_act{};
+        cockpit_actuator_bus_cold_and_dark(&crank_act);
+        crank_act.master_bat = 1u;
+        crank_act.magneto_switch = MAG_START;
+        FaultConfig no_faults{};
+
+        const auto out_warm = bat_warm.step(0.05, crank_act, 120.0, no_faults, 20.0);
+        const auto out_arctic = bat_arctic.step(0.05, crank_act, 120.0, no_faults, -20.0);
+        LS_CHECK(out_arctic.bus_voltage_v < out_warm.bus_voltage_v - 3.5);
+        LS_CHECK(out_arctic.bus_voltage_v >= 12.0);
+    }
+
+    // 2. Sub-zero (-20 C) O-320 requires cold priming & exhibits slow oil-gallery prime + high cold viscosity PSI,
+    //    while +44 C hot-day full-power climb exceeds 450 F CHT without rich cooling climb
+    {
+        FaultConfig no_faults{};
+        EnvironmentState cold_env{};
+        cold_env.oat_c = -20.0;
+        cold_env.dewpoint_c = -24.0;
+        cold_env.relative_humidity = 0.65;
+
+        LycomingO320Engine eng_cold(18.0, 18.0, -20.0);
+        CockpitActuatorBus_t act{};
+        cockpit_actuator_bus_cold_and_dark(&act);
+        act.master_bat = 1u;
+        act.fuel_selector = FUEL_SEL_BOTH;
+        act.mixture = 1.0f;
+        act.throttle = 0.16f;
+        act.primer_locked = 0u;
+        act.primer_stroke_count = 6u;
+        act.magneto_switch = MAG_START;
+
+        ElectricalOutput elec{};
+        elec.bus_voltage_v = 17.5;
+        elec.starter_engaged = true;
+        elec.starter_power_factor = 0.72;
+        for (int i = 0; i < 180; ++i) {
+            if (eng_cold.running()) {
+                act.magneto_switch = MAG_BOTH;
+                act.primer_locked = 1u;
+                elec.starter_engaged = false;
+                elec.starter_power_factor = 0.0;
+                elec.bus_voltage_v = 27.8;
+            }
+            (void)eng_cold.step(0.05, act, elec, cold_env, no_faults, 0.0, 0.00268, 0.0);
+        }
+        LS_CHECK_MSG(eng_cold.running(), "-20 C O-320 must start reliably with 6 primer strokes");
+
+        EnvironmentState hot_env{};
+        hot_env.oat_c = 44.0;
+        hot_env.dewpoint_c = 10.0;
+        LycomingO320Engine eng_hot(18.0, 18.0, 44.0);
+        eng_hot.reset(18.0, 18.0, 44.0, &no_faults, true);
+        eng_hot.set_airborne_warm_state(1.0);
+        cockpit_actuator_bus_cold_and_dark(&act);
+        act.master_bat = 1u;
+        act.master_alt = 1u;
+        act.fuel_selector = FUEL_SEL_BOTH;
+        act.magneto_switch = MAG_BOTH;
+        act.throttle = 1.0f;
+        act.mixture = 0.65f;  // leaned slow climb on +44 C day -> hot CHT
+        elec.starter_engaged = false;
+        elec.bus_voltage_v = 28.0;
+        for (int i = 0; i < 1800; ++i) {
+            (void)eng_hot.step(0.1, act, elec, hot_env, no_faults, 62.0, 0.00195, 0.0);
+        }
+        const double hot_lean_cht = eng_hot.last_output().cht_f;
+        LS_CHECK_MSG(hot_lean_cht > 460.0, "+44 C slow leaned climb must drive uncapped CHT > 460 F");
+
+        // Rich mixture + faster cooling airspeed cools CHT significantly
+        act.mixture = 1.0f;
+        act.throttle = 0.90f;
+        for (int i = 0; i < 1200; ++i) {
+            (void)eng_hot.step(0.1, act, elec, hot_env, no_faults, 96.0, 0.00195, 0.0);
+        }
+        LS_CHECK(eng_hot.last_output().cht_f < hot_lean_cht - 45.0);
+    }
+
+    // 3. Warm-nose VerticalAtmosphereProfile inversion -> FREEZING_RAIN + advecting convective NEXRAD cell
+    {
+        WorldModel world = WorldModel::norcal(
+            "KPVF",
+            WindModel::calm(),
+            {},
+            10.5,
+            6.0,
+            29.92,
+            0.0,
+            chart::SurfaceContamination::DRY,
+            1302,
+            leftseat::test::data_dir());
+        world.vertical_profile.layers = {
+            AtmosphericLayer{0.0, 0.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{6500.0, -5.5, std::nullopt, std::nullopt},
+            AtmosphericLayer{9000.0, 7.0, std::nullopt, std::nullopt},
+            AtmosphericLayer{12000.0, 0.0, std::nullopt, std::nullopt},
+        };
+        const auto* kpvf = world.chart_world().get_airport("KPVF");
+        LS_CHECK(kpvf != nullptr);
+
+        WeatherCell fzra;
+        fzra.name = "WarmNoseFzra";
+        fzra.center_lat_deg = kpvf->ref_lat_deg;
+        fzra.center_lon_deg = kpvf->ref_lon_deg;
+        fzra.radius_nm = 16.0;
+        fzra.oat_sl_c = 15.5;
+        fzra.dewpoint_sl_c = 15.1;
+        fzra.cloud_base_msl_ft = 5000.0;
+        fzra.cloud_top_msl_ft = 10500.0;
+        fzra.visibility_sm = 1.5;
+        fzra.precip_type = chart::PrecipType::RAIN;  // column phase classifier upgrades to FREEZING_RAIN!
+        fzra.precip_rate_norm = 0.70;
+        world.add_weather_cell(fzra);
+
+        const auto env_fz = world.sample_env(0.0, 4000.0, kpvf->ref_lat_deg, kpvf->ref_lon_deg, 7000.0, 88.0);
+        LS_CHECK(env_fz.oat_c < -1.0);
+        LS_CHECK_EQ(static_cast<int>(env_fz.precip_type), static_cast<int>(chart::PrecipType::FREEZING_RAIN));
+
+        WeatherCell ts;
+        ts.name = "MovingSquall";
+        ts.center_lat_deg = 38.10;
+        ts.center_lon_deg = -121.65;
+        ts.radius_nm = 6.0;
+        ts.drift_heading_true_deg = 90.0;
+        ts.drift_speed_kt = 18.0;
+        ts.is_convective = true;
+        ts.nexrad_dbz = 55.0;
+        ts.precip_type = chart::PrecipType::THUNDERSTORM_HAIL;
+        ts.precip_rate_norm = 0.90;
+        ts.cloud_top_msl_ft = 28000.0;
+        world.add_weather_cell(ts);
+
+        const auto p0 = ts.position_at(0.0);
+        const auto p600 = ts.position_at(600.0);  // 10 min @ 18 kt east = 3.0 NM east
+        LS_CHECK_NEAR(chart::distance_m(p0.lat_deg, p0.lon_deg, p600.lat_deg, p600.lon_deg) / chart::M_PER_NM, 3.0, 0.05);
+        const auto nex = world.sample_fisb_nexrad(600.0);
+        LS_CHECK(nex.size() >= 2u);
+        bool saw_hail_ts = false;
+        for (const auto& nx : nex) {
+            if (nx.convective && nx.hail_likely && nx.max_dbz >= 54.0) {
+                saw_hail_ts = true;
+                LS_CHECK_NEAR(nx.center_lon_deg, p600.lon_deg, 1e-4);
+            }
+        }
+        LS_CHECK(saw_hail_ts);
+    }
 }
 
 }  // namespace

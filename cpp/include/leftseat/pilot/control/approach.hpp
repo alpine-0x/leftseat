@@ -25,6 +25,7 @@ struct ApproachStatus {
     std::optional<std::string> go_around_reason;
     bool exit_ready = false;
     bool go_around_complete = false;
+    bool antiskid_active = false;
 };
 
 class ApproachAndLandingController {
@@ -44,9 +45,10 @@ public:
         L1LateralController& lateral,
         double approach_mixture = 1.0,
         const std::string& field_ops_mode = "NORMAL",
-        bool wet_runway = false);
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     [[nodiscard]] const std::string& subphase() const noexcept { return subphase_; }
+    [[nodiscard]] bool antiskid_active() const noexcept { return antiskid_active_; }
 
     void reset() noexcept;
 
@@ -73,7 +75,7 @@ public:
     const chart::RunwayThreshold& opp;
     double approach_mixture = 1.0;
     std::string field_ops_mode = "NORMAL";
-    bool wet_runway = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
 private:
     [[nodiscard]] bool runway_occupied(const std::vector<LsfbAdsbEntry_t>& adsb_targets) const;
@@ -140,6 +142,7 @@ private:
     double xwind_limit_s_ = 0.0;
     double flare_balloon_s_ = 0.0;
     bool no_flap_landing_ = false;
+    bool antiskid_active_ = false;
     double pp_cross_int_ = 0.0;
 };
 

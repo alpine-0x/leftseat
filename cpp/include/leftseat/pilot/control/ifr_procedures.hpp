@@ -33,6 +33,7 @@ struct IfrProcedureStatus {
     std::string holding_entry_type;
     bool exit_ready = false;
     bool rnav_gps_lost = false;
+    bool cold_alt_correction_active = false;
     std::optional<ApproachStatus> approach_status;
     std::optional<HoldingStatus> holding_status;
 };
@@ -46,7 +47,8 @@ public:
         L1LateralController& lateral,
         double approach_mixture = 1.0,
         int hold_at_iaf_circuits = 0,
-        int missed_hold_circuits = 1);
+        int missed_hold_circuits = 1,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     [[nodiscard]] const std::string& subphase() const noexcept { return subphase_; }
 
@@ -67,6 +69,7 @@ public:
     double approach_mixture = 1.0;
     int hold_at_iaf_circuits = 0;
     int missed_hold_circuits = 1;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
     std::string active_mode;
     bool downgraded_to_lnav = false;

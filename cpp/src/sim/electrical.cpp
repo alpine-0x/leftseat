@@ -5,12 +5,15 @@
 
 namespace leftseat::sim {
 
-ElectricalSystem::ElectricalSystem(double initial_soc, double initial_flaps_deg) {
-    reset(initial_soc, initial_flaps_deg);
+ElectricalSystem::ElectricalSystem(
+    double initial_soc, double initial_flaps_deg, double ambient_oat_c) {
+    reset(initial_soc, initial_flaps_deg, ambient_oat_c);
 }
 
-void ElectricalSystem::reset(double initial_soc, double initial_flaps_deg) {
+void ElectricalSystem::reset(
+    double initial_soc, double initial_flaps_deg, double ambient_oat_c) {
     battery_soc_ = std::clamp(initial_soc, 0.0, 1.0);
+    battery_temp_c_ = std::clamp(ambient_oat_c, -45.0, 65.0);
     flaps_deg_ = std::clamp(initial_flaps_deg, 0.0, 30.0);
     overvoltage_relay_tripped_ = false;
     avionics_on_during_crank_events_ = 0;
@@ -32,10 +35,21 @@ double ElectricalSystem::battery_ocv() const noexcept {
     return 21.0 + 4.4 * soc;
 }
 
+double ElectricalSystem::temp_resistance_factor() const noexcept {
+    if (battery_temp_c_ < 10.0) {
+        const double d = 15.0 - battery_temp_c_;
+        return 1.0 + 0.032 * d + 0.0006 * d * d;
+    }
+    if (battery_temp_c_ <= 30.0) {
+        return 1.0;
+    }
+    return std::max(0.88, 1.0 - 0.004 * (battery_temp_c_ - 30.0));
+}
+
 double ElectricalSystem::battery_r_int() const noexcept {
     const double soc = battery_soc_;
     const double d = 1.0 - soc;
-    return BATTERY_INTERNAL_OHMS_NOMINAL * (1.0 + 2.5 * d * d);
+    return BATTERY_INTERNAL_OHMS_NOMINAL * (1.0 + 2.5 * d * d) * temp_resistance_factor();
 }
 
 double ElectricalSystem::alternator_max_current(double engine_rpm) const noexcept {
@@ -53,7 +67,11 @@ ElectricalOutput ElectricalSystem::step(
     double dt,
     const CockpitActuatorBus_t& actuators,
     double engine_rpm,
-    const FaultConfig& faults) {
+    const FaultConfig& faults,
+    double ambient_oat_c) {
+    const double cowl_ambient_c =
+        std::clamp(ambient_oat_c + ((engine_rpm > 500.0) ? 8.0 : 0.0), -45.0, 75.0);
+    battery_temp_c_ += ((cowl_ambient_c - battery_temp_c_) / 900.0) * std::max(0.0, dt);
     const bool master_alt = actuators.master_alt != 0;
     const bool master_bat = actuators.master_bat != 0;
     const bool avionics_master = actuators.avionics_master != 0;
@@ -160,9 +178,18 @@ ElectricalOutput ElectricalSystem::step(
         }
     }
 
+    const double k_r = temp_resistance_factor();
+    const double eff_cap_ah =
+        (battery_current_a < 0.0)
+            ? (BATTERY_CAPACITY_AH / std::clamp(std::sqrt(k_r), 0.94, 1.85))
+            : BATTERY_CAPACITY_AH;
     const double eff = (battery_current_a > 0.0) ? 0.92 : 1.0;
-    const double dsoc = (battery_current_a * eff * dt) / (BATTERY_CAPACITY_AH * 3600.0);
+    const double dsoc = (battery_current_a * eff * dt) / (eff_cap_ah * 3600.0);
     battery_soc_ = std::clamp(battery_soc_ + dsoc, 0.0, 1.0);
+    battery_temp_c_ = std::clamp(
+        battery_temp_c_ + 0.0012 * (battery_current_a * battery_current_a) * r_int * std::max(0.0, dt),
+        -45.0,
+        75.0);
 
     const bool avionics_powered = avionics_master && (v_bus >= 18.0);
     const bool turn_coord_powered = (v_bus >= 14.0);

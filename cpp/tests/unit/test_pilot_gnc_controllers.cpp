@@ -76,8 +76,8 @@ LS_TEST(dead_stick_glide_effective_ld_headwind_and_flare) {
     // 2. DeadStickGlideController headwind vs tailwind excess altitude sensitivity
     pilot::control::TECSController tecs;
     pilot::control::L1LateralController lat;
-    pilot::control::DeadStickGlideController glide_hw(tecs, lat, 2500.0, false);
-    pilot::control::DeadStickGlideController glide_tw(tecs, lat, 2500.0, false);
+    pilot::control::DeadStickGlideController glide_hw(tecs, lat, 2500.0, chart::SurfaceContamination::DRY);
+    pilot::control::DeadStickGlideController glide_tw(tecs, lat, 2500.0, chart::SurfaceContamination::DRY);
 
     chart::GlideCandidate site{};
     site.site_id = "KPAO_31";
@@ -108,7 +108,7 @@ LS_TEST(dead_stick_glide_effective_ld_headwind_and_flare) {
     LS_CHECK(st_tw.height_excess_ft > st_hw.height_excess_ft);
 
     // 3. High-key orbit, final glide + forward slip + flap mgmt (icing cap <= 10 deg), flare, and rollout
-    pilot::control::DeadStickGlideController glide(tecs, lat, 3200.0, true);
+    pilot::control::DeadStickGlideController glide(tecs, lat, 3200.0, chart::SurfaceContamination::WET);
     auto [orbit_lat, orbit_lon] = chart::enu_to_latlon(-2600.0 * ue, -2600.0 * un, site.lat_deg, site.lon_deg);
     auto est = make_est_base(orbit_lat, orbit_lon, 3200.0, 323.0, 68.0);
     auto ctrl = pilot::PilotControlState::cold_and_dark();
@@ -382,7 +382,8 @@ LS_TEST(takeoff_landing_taxi_and_mixture_controllers) {
     LS_CHECK(ts.complete);
 
     // 2. ApproachAndLandingController: FINAL -> stabilized gate -> FLARE -> ROLLOUT -> EXIT_READY
-    pilot::control::ApproachAndLandingController app_ctrl(kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+    pilot::control::ApproachAndLandingController app_ctrl(
+        kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
     const auto [ue, un] = chart::heading_to_unit_en(rwy_ref.thr.heading_true_deg);
     const auto [f_lat, f_lon] = chart::enu_to_latlon(-1200.0 * ue, -1200.0 * un, rwy_ref.thr.lat_deg, rwy_ref.thr.lon_deg);
     est = make_est_base(f_lat, f_lon, 250.0, rwy_ref.thr.heading_true_deg, 65.0);
@@ -494,7 +495,7 @@ LS_TEST(gnc_controllers_deep_edge_and_failure_coverage) {
 
     // 1. DeadStickGlideController: high-key orbit, forward-slip, icing flap limit, allow_flaps=false, high-DA flare, wet & dry rollout
     {
-        pilot::control::DeadStickGlideController glide(tecs, lat, 3500.0, true);
+        pilot::control::DeadStickGlideController glide(tecs, lat, 3500.0, chart::SurfaceContamination::WET);
         glide.is_efato = true;
         chart::GlideCandidate tgt{};
         tgt.site_id = "KPAO_31";
@@ -622,7 +623,8 @@ LS_TEST(gnc_controllers_deep_edge_and_failure_coverage) {
         };
 
         // Windshear escape
-        pilot::control::ApproachAndLandingController a_ws(*kpao, "31", tecs, lat, 1.0, "SHORT_FIELD", true);
+        pilot::control::ApproachAndLandingController a_ws(
+            *kpao, "31", tecs, lat, 1.0, "SHORT_FIELD", chart::SurfaceContamination::WET);
         auto e_ws = make_app_est(-600.0, 0.0, 120.0);
         e_ws.stall_warning = true;
         e_ws.vsi_fpm = -1300.0;
@@ -632,13 +634,15 @@ LS_TEST(gnc_controllers_deep_edge_and_failure_coverage) {
         LS_CHECK_EQ(a_ws.subphase(), "GO_AROUND");
 
         // Long float balked landing
-        pilot::control::ApproachAndLandingController a_lf(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+        pilot::control::ApproachAndLandingController a_lf(
+            *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
         auto e_lf = make_app_est(500.0, 0.0, 20.0);
         auto st_lf = a_lf.step(e_lf, ctrl, 0.05, {}, true, false);
         LS_CHECK_EQ(st_lf.subphase, "GO_AROUND");
 
         // Excessive crosswind limit go-around
-        pilot::control::ApproachAndLandingController a_xw(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+        pilot::control::ApproachAndLandingController a_xw(
+            *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
         auto e_xw = make_app_est(-400.0, 0.0, 100.0);
         e_xw.wind_east_mps = 12.0 * un;
         e_xw.wind_north_mps = -12.0 * ue;
@@ -648,7 +652,8 @@ LS_TEST(gnc_controllers_deep_edge_and_failure_coverage) {
         LS_CHECK_EQ(a_xw.subphase(), "GO_AROUND");
 
         // Runway occupied ADS-B go-around
-        pilot::control::ApproachAndLandingController a_occ(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+        pilot::control::ApproachAndLandingController a_occ(
+            *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
         LsfbAdsbEntry_t rwy_tgt{};
         std::memcpy(rwy_tgt.callsign, "TRAFFIC", 7u);
         rwy_tgt.lat_deg = rwy_ref.thr.lat_deg;
@@ -660,7 +665,8 @@ LS_TEST(gnc_controllers_deep_edge_and_failure_coverage) {
         LS_CHECK_EQ(st_occ.subphase, "GO_AROUND");
 
         // No-flap + icing final step
-        pilot::control::ApproachAndLandingController a_nf(*kpao, "31", tecs, lat, 1.0, "SHORT_FIELD", true);
+        pilot::control::ApproachAndLandingController a_nf(
+            *kpao, "31", tecs, lat, 1.0, "SHORT_FIELD", chart::SurfaceContamination::WET);
         auto e_nf = make_app_est(-900.0, 0.0, 190.0);
         e_nf.flaps_inoperable = true;
         e_nf.flaps_deg = 0.0;
@@ -925,7 +931,8 @@ LS_TEST(ifr_procedures_holding_ils_and_approach_full_cycles) {
     const double rn31 = -ue31;
 
         // OFF_GLIDESLOPE go-around
-        pilot::control::ApproachAndLandingController app_gs(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+        pilot::control::ApproachAndLandingController app_gs(
+            *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
         const auto [g_lat, g_lon] = chart::enu_to_latlon(-200.0 * ue31, -200.0 * un31, rwy31.thr.lat_deg, rwy31.thr.lon_deg);
         auto e_gs = make_est_base(g_lat, g_lon, rwy31.thr.elevation_ft + 240.0, rwy31.thr.heading_true_deg, 65.0);
         {
@@ -938,14 +945,16 @@ LS_TEST(ifr_procedures_holding_ils_and_approach_full_cycles) {
         LS_CHECK_EQ(s_gs.subphase, "GO_AROUND");
 
         // BALKED_LANDING_GUST (roll_deg > 18 at low AGL)
-        pilot::control::ApproachAndLandingController app_bk(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+        pilot::control::ApproachAndLandingController app_bk(
+            *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
         e_gs.wheel_agl_ft = 100.0;
         e_gs.roll_deg = 22.0;
         auto s_bk = app_bk.step(e_gs, ctrl, 0.05, {}, true, false);
         LS_CHECK_EQ(s_bk.subphase, "GO_AROUND");
 
         // SOFT_FIELD + partial-panel + strong crosswind + stall warning in FLARE & full ROLLOUT
-        pilot::control::ApproachAndLandingController app_sf(*kpao, "31", tecs, lat, 1.0, "SOFT_FIELD", false);
+        pilot::control::ApproachAndLandingController app_sf(
+            *kpao, "31", tecs, lat, 1.0, "SOFT_FIELD", chart::SurfaceContamination::DRY);
         const auto [fl_lat, fl_lon] = chart::enu_to_latlon(-20.0 * ue31 + 2.0 * re31, -20.0 * un31 + 2.0 * rn31, rwy31.thr.lat_deg, rwy31.thr.lon_deg);
         auto e_sf = make_est_base(fl_lat, fl_lon, rwy31.thr.elevation_ft + 18.0, rwy31.thr.heading_true_deg, 62.0);
         {
@@ -1012,8 +1021,10 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
         };
 
         // Whitespace trim & invalid mode normalization -> "NORMAL"
-        pilot::control::ApproachAndLandingController a_trim(*kpao, "31", tecs, lat, 1.0, "  normal ", false);
-        pilot::control::ApproachAndLandingController a_inv(*kpao, "31", tecs, lat, 1.0, "GRAVEL_UNKNOWN", false);
+        pilot::control::ApproachAndLandingController a_trim(
+            *kpao, "31", tecs, lat, 1.0, "  normal ", chart::SurfaceContamination::DRY);
+        pilot::control::ApproachAndLandingController a_inv(
+            *kpao, "31", tecs, lat, 1.0, "GRAVEL_UNKNOWN", chart::SurfaceContamination::DRY);
         LS_CHECK_EQ(a_trim.subphase(), "FINAL");
         LS_CHECK_EQ(a_inv.subphase(), "FINAL");
 
@@ -1027,17 +1038,20 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
         far_gnd.lon_deg = kpao->ref_lon_deg + 0.05;
         far_gnd.alt_msl_ft = static_cast<float>(rwy31.thr.elevation_ft);
         {
-            pilot::control::ApproachAndLandingController ac(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+            pilot::control::ApproachAndLandingController ac(
+                *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
             auto ec = mk_est(-600.0, 28.0, 110.0, 65.0);
             LS_CHECK_EQ(ac.step(ec, ctrl, 0.05, {high_air, far_gnd}, true, false).subphase, "GO_AROUND");  // cross > 22
         }
         {
-            pilot::control::ApproachAndLandingController ac(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+            pilot::control::ApproachAndLandingController ac(
+                *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
             auto ec = mk_est(-500.0, 0.0, 95.0, 48.0);
             LS_CHECK_EQ(ac.step(ec, ctrl, 0.05, {}, true, false).subphase, "GO_AROUND");  // slow < 54
         }
         {
-            pilot::control::ApproachAndLandingController ac(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+            pilot::control::ApproachAndLandingController ac(
+                *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
             auto ec = mk_est(-500.0, 0.0, 95.0, 102.0);
             ec.flaps_inoperable = true;
             ec.flaps_deg = 0.0;
@@ -1045,7 +1059,8 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
             LS_CHECK_EQ(ac.step(ec, ctrl, 0.05, {}, true, false).subphase, "GO_AROUND");  // no-flap + icing fast > max_gate_ias
         }
         {
-            pilot::control::ApproachAndLandingController ac(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+            pilot::control::ApproachAndLandingController ac(
+                *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
             auto ec = mk_est(-500.0, 0.0, 210.0, 65.0);
             ec.roll_deg = 22.0;  // hit stabilized gate roll > 18 check (wheel_agl > 200 skips line 254, wait <= 220 gate checks 150)
             ec.wheel_agl_ft = 205.0;
@@ -1055,7 +1070,8 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
 
         // WIND_SHEAR_ESCAPE full go-around climb until done == true
         {
-            pilot::control::ApproachAndLandingController aws(*kpao, "31", tecs, lat, 1.0, "NORMAL", false);
+            pilot::control::ApproachAndLandingController aws(
+                *kpao, "31", tecs, lat, 1.0, "NORMAL", chart::SurfaceContamination::DRY);
             auto ew = mk_est(-600.0, 0.0, 120.0, 50.0);
             ew.stall_warning = true;
             ew.flaps_deg = 20.0;
@@ -1079,7 +1095,14 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
         // SHORT_FIELD wet rollout & NORMAL no-flap tailwind flare -> wet/dry rollout -> EXIT_READY
         for (const std::string& mode : {std::string("SHORT_FIELD"), std::string("NORMAL")}) {
             const bool is_short = (mode == "SHORT_FIELD");
-            pilot::control::ApproachAndLandingController app(*kpao, "31", tecs, lat, 1.0, mode, is_short);
+            pilot::control::ApproachAndLandingController app(
+                *kpao,
+                "31",
+                tecs,
+                lat,
+                1.0,
+                mode,
+                is_short ? chart::SurfaceContamination::WET : chart::SurfaceContamination::DRY);
             auto ef = mk_est(-20.0, 0.0, 15.0, 62.0);
             if (!is_short) {
                 ef.flaps_inoperable = true;
@@ -1196,7 +1219,7 @@ LS_TEST(approach_ifr_ils_glide_branch_matrix) {
 
     // 4. DeadStickGlideController: WATER_DITCHING / FORWARD_CORRIDOR / radar_alt_valid=false / EFATO / high-key orbit exit
     {
-        pilot::control::DeadStickGlideController gd(tecs, lat, 3000.0, false);
+        pilot::control::DeadStickGlideController gd(tecs, lat, 3000.0, chart::SurfaceContamination::DRY);
         chart::GlideCandidate ditch{};
         ditch.site_id = "BAY_DITCH";
         ditch.site_type = "WATER_DITCHING";
@@ -1486,7 +1509,7 @@ LS_TEST(tecs_mixture_glide_highkey_branch_sweep) {
 
     // 3. glide.cpp: HIGH_KEY_ORBIT sustained entry & exit + close aim (<10m) + radar_alt_valid=true flare + WOW at high AGL
     {
-        pilot::control::DeadStickGlideController g_hi(tecs, lat, 3200.0, false);
+        pilot::control::DeadStickGlideController g_hi(tecs, lat, 3200.0, chart::SurfaceContamination::DRY);
         chart::GlideCandidate site{};
         site.site_id = "KPAO_31";
         site.site_type = "RUNWAY";
@@ -1767,7 +1790,7 @@ LS_TEST(gnc_ils_ifr_glide_approach_exhaustive) {
         field.heading_true_deg = rwy31.thr.heading_true_deg;
         field.length_ft = 2400.0;
 
-        pilot::control::DeadStickGlideController g(tecs, lat, 3000.0, true);
+        pilot::control::DeadStickGlideController g(tecs, lat, 3000.0, chart::SurfaceContamination::WET);
         const auto [f1_lat, f1_lon] = chart::enu_to_latlon(-1500.0 * ue31, -1500.0 * un31, field.lat_deg, field.lon_deg);
         auto e = make_est_base(f1_lat, f1_lon, 1100.0, field.heading_true_deg, 72.0);
         e.wheel_agl_ft = 1096.0;
@@ -1902,7 +1925,8 @@ LS_TEST(glide_rollout_wet_and_ifr_lpv_lnav_vdp_mcdc) {
     {
         pilot::control::TECSController tecs;
         pilot::control::L1LateralController lat;
-        pilot::control::DeadStickGlideController g(tecs, lat, rwy18.thr.elevation_ft + 500.0, true);
+        pilot::control::DeadStickGlideController g(
+            tecs, lat, rwy18.thr.elevation_ft + 500.0, chart::SurfaceContamination::WET);
         chart::GlideCandidate site{};
         site.site_id = "KTVL_18";
         site.site_type = "RUNWAY";
@@ -2141,8 +2165,9 @@ LS_TEST(approach_rollout_variants_and_ils_flap_holding_vor_mcdc) {
     // 1. approach.cpp rollout modes: SHORT_FIELD, SOFT_FIELD, wet_runway, no_flap_landing
     for (int mode = 0; mode < 4; ++mode) {
         const std::string fmode = (mode == 0) ? "SHORT_FIELD" : ((mode == 1) ? "SOFT_FIELD" : "NORMAL");
-        const bool wet = (mode == 2);
-        pilot::control::ApproachAndLandingController app(*kpao, "31", tecs, lat, 1.0, fmode, wet);
+        const auto contam =
+            (mode == 2) ? chart::SurfaceContamination::WET : chart::SurfaceContamination::DRY;
+        pilot::control::ApproachAndLandingController app(*kpao, "31", tecs, lat, 1.0, fmode, contam);
         const auto [ptd_lat, ptd_lon] = chart::enu_to_latlon(150.0 * u31.east_m, 150.0 * u31.north_m, rwy31.thr.lat_deg, rwy31.thr.lon_deg);
         auto e = make_est_base(ptd_lat, ptd_lon, rwy31.thr.elevation_ft + 4.4, rwy31.thr.heading_true_deg, 50.0);
         const auto en = kpao->latlon_to_enu(ptd_lat, ptd_lon);
@@ -2249,7 +2274,7 @@ LS_TEST(approach_rollout_variants_and_ils_flap_holding_vor_mcdc) {
     // 4. glide.cpp: FORWARD_CORRIDOR, WATER_DITCHING, and EFATO <400ft branches
     {
         for (const char* stype : {"FORWARD_CORRIDOR", "WATER_DITCHING"}) {
-            pilot::control::DeadStickGlideController g(tecs, lat, 300.0, false);
+            pilot::control::DeadStickGlideController g(tecs, lat, 300.0, chart::SurfaceContamination::DRY);
             chart::GlideCandidate site{};
             site.site_id = stype;
             site.site_type = stype;
@@ -2263,6 +2288,187 @@ LS_TEST(approach_rollout_variants_and_ils_flap_holding_vor_mcdc) {
             e.wheel_agl_ft = 280.0;
             (void)g.step(e, ctrl, 0.1, site, false);
         }
+    }
+}
+
+LS_TEST(phase13_contaminated_runway_antiskid_slush_takeoff_and_cold_temp_ifr) {
+    const auto world = chart::ChartWorld::load_norcal(leftseat::test::data_dir());
+    const auto* kpao = world.get_airport("KPAO");
+    const auto* ktvl = world.get_airport("KTVL");
+    LS_CHECK(kpao != nullptr && ktvl != nullptr);
+    const auto rwy31 = kpao->get_runway_by_end("31");
+    const auto u31 = chart::heading_to_unit_en(rwy31.thr.heading_true_deg);
+
+    pilot::control::TECSController tecs;
+    pilot::control::L1LateralController lat;
+    auto ctrl = pilot::PilotControlState::cold_and_dark();
+
+    // 1. STANDING_WATER rollout above Horne Vp (56 kt > 50.1 kt): aerodynamic braking + hydroplaning anti-skid
+    {
+        pilot::control::ApproachAndLandingController app_sw(
+            *kpao, "31", tecs, lat, 1.0, "SHORT_FIELD", chart::SurfaceContamination::STANDING_WATER);
+        const auto [lat_ro, lon_ro] =
+            chart::enu_to_latlon(110.0 * u31.east_m, 110.0 * u31.north_m, rwy31.thr.lat_deg, rwy31.thr.lon_deg);
+        auto e = make_est_base(lat_ro, lon_ro, rwy31.thr.elevation_ft, rwy31.thr.heading_true_deg, 56.0);
+        { const auto en = kpao->latlon_to_enu(lat_ro, lon_ro); e.east_m = en.east_m; e.north_m = en.north_m; }
+        e.weight_on_wheels = true;
+        e.wheel_agl_ft = 0.0;
+        e.groundspeed_kt = 56.0;
+        const auto st_hp = app_sw.step(e, ctrl, 0.05);
+        LS_CHECK_EQ(st_hp.subphase, "ROLLOUT");
+        LS_CHECK(st_hp.antiskid_active);
+        LS_CHECK(ctrl.bus.left_brake <= 0.15f);  // capped during hydroplaning above Vp
+        LS_CHECK(ctrl.bus.elevator >= 0.30f);    // aerodynamic aft-stick braking
+
+        // ICE rollout at 32 kt engages TALPA anti-skid brake modulation
+        app_sw.surface_contamination = chart::SurfaceContamination::ICE;
+        e.groundspeed_kt = 32.0;
+        e.ias_kt = 32.0;
+        const auto st_ice = app_sw.step(e, ctrl, 0.05);
+        LS_CHECK(st_ice.antiskid_active);
+        LS_CHECK(ctrl.bus.left_brake <= 0.25f);
+    }
+
+    // 2. StanleyTaxiController scales straight & turn speed targets down on ICE vs DRY
+    {
+        const auto route = kpao->route_a_star("PARK_1", "HOLD_31", false);
+        pilot::control::StanleyTaxiController tx_dry(
+            *kpao, route, std::nullopt, 7.2, 2.8, true, false, chart::SurfaceContamination::DRY);
+        pilot::control::StanleyTaxiController tx_ice(
+            *kpao, route, std::nullopt, 7.2, 2.8, true, false, chart::SurfaceContamination::ICE);
+        const double hdg = chart::bearing_deg(route[0].lat_deg, route[0].lon_deg, route[1].lat_deg, route[1].lon_deg);
+        auto e = make_est_base(route[0].lat_deg, route[0].lon_deg, kpao->elevation_ft, hdg, 3.0);
+        { const auto en = kpao->latlon_to_enu(route[0].lat_deg, route[0].lon_deg); e.east_m = en.east_m; e.north_m = en.north_m; }
+        e.weight_on_wheels = true;
+        e.wheel_agl_ft = 0.0;
+        e.groundspeed_kt = 3.0;
+        const auto s_dry = tx_dry.step(e, ctrl, 0.1);
+        const auto s_ice = tx_ice.step(e, ctrl, 0.1);
+        LS_CHECK(s_ice.target_speed_kt < s_dry.target_speed_kt);
+    }
+
+    // 3. TakeoffController on SLUSH auto-selects SOFT_FIELD nosewheel relief & aborts on deep-slush deceleration
+    {
+        pilot::control::TakeoffController to_slush(
+            *kpao, "31", tecs, lat, 400.0, 1.0, 50.0, "AUTO", 1.0, chart::SurfaceContamination::SLUSH);
+        auto e = make_est_base(rwy31.thr.lat_deg, rwy31.thr.lon_deg, rwy31.thr.elevation_ft, rwy31.thr.heading_true_deg, 18.0);
+        { const auto en = kpao->latlon_to_enu(e.lat_deg, e.lon_deg); e.east_m = en.east_m; e.north_m = en.north_m; }
+        e.weight_on_wheels = true;
+        e.wheel_agl_ft = 0.0;
+        e.groundspeed_kt = 18.0;
+        e.rpm = 2350.0;
+        e.oil_pressure_psi = 75.0;
+        e.engine_audible_firing = true;
+        e.sim_time_s = 1.0;
+        (void)to_slush.step(e, ctrl, 0.1);
+        LS_CHECK(ctrl.bus.elevator > 0.20f);  // soft-field nosewheel relief
+    }
+
+        // 4. InstrumentProcedureController applies AIM 7-3-1 cold-temp correction at -18 C
+    {
+        const auto* ktvl_proc = world.procedures.get("KTVL_RNAV_18");
+        LS_CHECK(ktvl_proc != nullptr);
+        if (ktvl_proc != nullptr) {
+            pilot::control::InstrumentProcedureController ipc(
+                *ktvl, *ktvl_proc, tecs, lat, 1.0, 0, 1, chart::SurfaceContamination::COMPACTED_SNOW);
+            const auto& iaf = ktvl_proc->iaf_fixes.front();
+            auto e = make_est_base(iaf.lat_deg, iaf.lon_deg, iaf.min_alt_msl_ft, ktvl_proc->final_course_true_deg, 85.0);
+            { const auto en = ktvl->latlon_to_enu(e.lat_deg, e.lon_deg); e.east_m = en.east_m; e.north_m = en.north_m; }
+            e.oat_c = -18.0;
+            const auto st = ipc.step(e, ctrl, 0.1);
+            LS_CHECK(st.cold_alt_correction_active);
+            e.gps_valid = false;
+            const auto st_ng = ipc.step(e, ctrl, 0.1);
+            LS_CHECK(st_ng.cold_alt_correction_active);
+        }
+    }
+
+    // 5. Partial-panel contaminated/icing flare & decrab + SLUSH/STANDING_WATER takeoff roll anomaly checks
+    {
+        const auto* ksjc = world.get_airport("KSJC");
+        LS_CHECK(ksjc != nullptr);
+        const auto rwy30l = ksjc->get_runway_by_end("30L");
+        const auto u30 = chart::heading_to_unit_en(rwy30l.thr.heading_true_deg);
+        const double r30e = u30.north_m;
+        const double r30n = -u30.east_m;
+
+        for (const auto contam : {
+                 chart::SurfaceContamination::COMPACTED_SNOW,
+                 chart::SurfaceContamination::SLUSH,
+                 chart::SurfaceContamination::DRY_SNOW,
+                 chart::SurfaceContamination::WET_ICE}) {
+            const auto route_sjc = ksjc->route_a_star("PARK_1", "HOLD_30L", false);
+            pilot::control::StanleyTaxiController tx_c(
+                *ksjc, route_sjc, std::nullopt, 7.2, 2.8, true, false, contam);
+            const double h_tx = chart::bearing_deg(
+                route_sjc[0].lat_deg, route_sjc[0].lon_deg, route_sjc[1].lat_deg, route_sjc[1].lon_deg);
+            auto et = make_est_base(route_sjc[0].lat_deg, route_sjc[0].lon_deg, ksjc->elevation_ft, h_tx, 0.2);
+            { const auto en = ksjc->latlon_to_enu(et.lat_deg, et.lon_deg); et.east_m = en.east_m; et.north_m = en.north_m; }
+            et.weight_on_wheels = true;
+            et.wheel_agl_ft = 0.0;
+            et.groundspeed_kt = 0.2;
+            (void)tx_c.step(et, ctrl, 0.1);
+            et.valid_position = false;
+            et.groundspeed_kt = 6.5;
+            (void)tx_c.step(et, ctrl, 0.1);
+        }
+
+        // Partial-panel + COMPACTED_SNOW + icing flare & decrab (both calm and 9 kt crosswind)
+        for (double xw_mps : {1.0, 5.5}) {
+            pilot::control::ApproachAndLandingController app_pp(
+                *ksjc, "30L", tecs, lat, 1.0, "SHORT_FIELD", chart::SurfaceContamination::COMPACTED_SNOW);
+            const auto [lat_f, lon_f] = chart::enu_to_latlon(
+                -45.0 * u30.east_m + 1.5 * r30e, -45.0 * u30.north_m + 1.5 * r30n,
+                rwy30l.thr.lat_deg, rwy30l.thr.lon_deg);
+            auto ep = make_est_base(lat_f, lon_f, rwy30l.thr.elevation_ft + 29.0, rwy30l.thr.heading_true_deg + 4.0, 68.0);
+            { const auto en = ksjc->latlon_to_enu(lat_f, lon_f); ep.east_m = en.east_m; ep.north_m = en.north_m; }
+            ep.partial_panel_active = true;
+            ep.airframe_icing_suspected = true;
+            ep.flaps_deg = 10.0;
+            ep.wheel_agl_ft = 29.0;
+            ep.flare_vs_fpm = -380.0;
+            ep.vsi_fpm = -380.0;
+            ep.wind_east_mps = xw_mps * r30e;
+            ep.wind_north_mps = xw_mps * r30n;
+            (void)app_pp.step(ep, ctrl, 0.1);
+            LS_CHECK_EQ(app_pp.subphase(), "FLARE");
+            for (double h_agl : {22.0, 9.0, 4.0, 1.0}) {
+                ep.wheel_agl_ft = h_agl;
+                ep.alt_msl_ft = rwy30l.thr.elevation_ft + h_agl;
+                const auto st_f = app_pp.step(ep, ctrl, 0.1);
+                LS_CHECK_EQ(st_f.subphase, "FLARE");
+            }
+        }
+
+        // Contaminated slush takeoff roll anomaly abort on KSJC 30L (3,353 m runway)
+        pilot::control::TakeoffController to_abort(
+            *ksjc, "30L", tecs, lat, 400.0, 1.0, 50.0, "SHORT_FIELD", 1.0, chart::SurfaceContamination::SLUSH);
+        to_abort.reset();
+        auto ea = make_est_base(rwy30l.thr.lat_deg, rwy30l.thr.lon_deg, rwy30l.thr.elevation_ft, rwy30l.thr.heading_true_deg, 0.0);
+        { const auto en = ksjc->latlon_to_enu(ea.lat_deg, ea.lon_deg); ea.east_m = en.east_m; ea.north_m = en.north_m; }
+        ea.weight_on_wheels = true;
+        ea.wheel_agl_ft = 0.0;
+        ea.rpm = 2380.0;
+        ea.oil_pressure_psi = 75.0;
+        ea.engine_audible_firing = true;
+        ea.sim_time_s = 0.0;
+        for (int k = 0; k < 12; ++k) {
+            ea.sim_time_s += 0.25;
+            (void)to_abort.step(ea, ctrl, 0.25);
+        }
+        // Move past 52% of 3,353 m runway (~1,900 m) with IAS stuck at 26 kt (< 33 kt)
+        const auto [lat_mid, lon_mid] = chart::enu_to_latlon(
+            1950.0 * u30.east_m, 1950.0 * u30.north_m, rwy30l.thr.lat_deg, rwy30l.thr.lon_deg);
+        ea.lat_deg = lat_mid;
+        ea.lon_deg = lon_mid;
+        { const auto en = ksjc->latlon_to_enu(lat_mid, lon_mid); ea.east_m = en.east_m; ea.north_m = en.north_m; }
+        ea.ias_kt = 26.0;
+        ea.groundspeed_kt = 26.0;
+        for (int k = 0; k < 8; ++k) {
+            ea.sim_time_s += 0.25;
+            (void)to_abort.step(ea, ctrl, 0.25);
+        }
+        LS_CHECK_EQ(to_abort.subphase(), "ABORT_ROLL");
     }
 }
 

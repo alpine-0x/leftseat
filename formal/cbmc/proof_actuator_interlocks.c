@@ -39,6 +39,9 @@ static void make_nondet_guidance(FccGuidanceCmd_t *g, uint8_t manual_mode) {
     g->esp_enabled = nondet_u8() & 1u;
     g->starter_crank = nondet_u8() & 1u;
     g->avionics_master = nondet_u8() & 1u;
+    g->pitot_heat = nondet_u8() & 1u;
+    g->icing_suspected = nondet_u8() & 1u;
+    g->turbulence_mode = nondet_u8() & 1u;
     g->master_bat = nondet_u8() & 1u;
     g->master_alt = nondet_u8() & 1u;
     g->magneto_switch = nondet_u8();
@@ -125,6 +128,23 @@ static void check_interlocks(
         __CPROVER_assert(out->flaps_detent_deg <= 10u, "ias > 85 => flaps <= 10");
     }
 
+    if ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u ||
+        guidance->icing_suspected != 0u) {
+        __CPROVER_assert(out->flaps_detent_deg <= (uint8_t)FCC_ICE_MAX_FLAPS_DEG,
+                         "ice_active => POH tailplane-ice flap lockout <= 10 deg");
+    }
+
+    if ((sensors->discrete_flags & ADAHRS_DISC_WOW) == 0u &&
+        guidance->starter_crank == 0u &&
+        guidance->magneto_switch != (uint8_t)MAG_START &&
+        (sensors->discrete_flags & ADAHRS_DISC_STARTER_CRANK) == 0u &&
+        ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u || guidance->icing_suspected != 0u) &&
+        isfinite(sensors->oat_c) &&
+        sensors->oat_c >= -ADAHRS_OAT_ABS_MAX_C &&
+        sensors->oat_c <= FCC_PITOT_HEAT_AUTO_OAT_C) {
+        __CPROVER_assert(out->pitot_heat == 1u, "airborne cold icing => auto pitot_heat == 1");
+    }
+
     if (isfinite(sensors->normal_g) && sensors->normal_g >= FCC_G_LIM_POS) {
         __CPROVER_assert(out->elevator <= 0.0f, "normal_g >= 3.5 => elevator <= 0");
     }
@@ -168,6 +188,10 @@ int main(void) {
         LEFTSEAT_CBMC_COVER_GOAL(manual_mode == 1u && out.esp_currently_intervening == 1u);
         LEFTSEAT_CBMC_COVER_GOAL(out.starter_crank_lockout == 1u);
         LEFTSEAT_CBMC_COVER_GOAL(out.flaps_detent_deg == 10u && isfinite(sensors.ias_kt) && sensors.ias_kt > FCC_VFE_FULL_KIAS);
+        LEFTSEAT_CBMC_COVER_GOAL(guidance.icing_suspected == 1u && guidance.flaps_detent_deg >= 20u &&
+                                 isfinite(sensors.ias_kt) && sensors.ias_kt <= FCC_VFE_FULL_KIAS &&
+                                 out.flaps_detent_deg == 10u);
+        LEFTSEAT_CBMC_COVER_GOAL(guidance.pitot_heat == 0u && out.pitot_heat == 1u);
     } else if (scenario == 1u) {
         /* Scenario 1: ESP restoring direction & combined <= 0.35 authority cap under simultaneous roll+pitch+speed excursions */
         FccActuatorState_t act_state;

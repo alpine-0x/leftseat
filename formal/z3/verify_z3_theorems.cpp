@@ -2,6 +2,7 @@
 
 #include "leftseat/chart/terrain.hpp"
 #include "leftseat/chart/weight_balance.hpp"
+#include "leftseat/fcc/fcc.h"
 #include "leftseat/fcc/fcc_spec_constants.h"
 #include "leftseat/pilot/control/traffic_avoidance.hpp"
 #include "leftseat/pilot/gnc_spec_constants.hpp"
@@ -1034,12 +1035,185 @@ void prove_theorem_8_ieee754_fp_primitives(z3::context &ctx) {
     }
 }
 
+/* Theorem 9: All-Weather Speed Envelope Compatibility, Icing Flap Lockout & Auto Pitot Heat
+ * Proves:
+ *  (9a) QF_NRA across all w in [1.0, 1.25], ice in {false, true}, and flap detents delta_f
+ *       (with ice => delta_f <= FCC_ICE_MAX_FLAPS_DEG = 10 deg):
+ *         V_ESP(delta_f, w, ice) < V_FCC(delta_f, w, ice) < V_MON(delta_f, w, ice) < Va(w)
+ *       and for delta_f <= 10 deg, Va(w) < Vfe(delta_f), while across all delta_f in [0, 30]
+ *       (with ice => delta_f <= 10 deg), V_FCC(delta_f, w, ice) < min(Va(w), V_flap_cap(delta_f)) < Vfe(delta_f).
+ *  (9b) QF_FP bit-precise Float32 icing flap lockout, Va(w) turbulence cap, and airborne cold-ice
+ *       auto pitot_heat interlock + differential cross-check against compiled fcc_step().
+ */
+void prove_theorem_9_all_weather_envelope(z3::context &ctx) {
+    // Part 9a: QF_NRA speed envelope separation across all weights, flaps & icing states
+    {
+        z3::solver s(ctx, "QF_NRA");
+
+        z3::expr delta_f = ctx.real_const("delta_f");
+        z3::expr w = ctx.real_const("w");
+        z3::expr ice = ctx.bool_const("ice");
+
+        const z3::expr vs_clean = real_from_double(ctx, static_cast<double>(FCC_C172_VS_CLEAN_KIAS));
+        const z3::expr vs_delta = real_from_double(ctx, static_cast<double>(FCC_C172_VS_FLAP_DELTA_KIAS));
+        const z3::expr esp_k = real_from_double(ctx, static_cast<double>(FCC_ESP_VS_SCALE));
+        const z3::expr fcc_k = real_from_double(ctx, static_cast<double>(FCC_NORMAL_VS_SCALE));
+        const z3::expr mon_k = real_from_double(ctx, static_cast<double>(FCC_MON_VS_SCALE));
+        const z3::expr ice_m = real_from_double(ctx, static_cast<double>(FCC_ICE_MARGIN_KIAS));
+        const z3::expr va_ref = real_from_double(ctx, static_cast<double>(FCC_C172_VA_REF_KIAS));
+        const z3::expr va_max = real_from_double(ctx, static_cast<double>(FCC_C172_VA_MAX_KIAS));
+        const z3::expr vfe_10 = real_from_double(ctx, static_cast<double>(FCC_VFE_10_KIAS));
+        const z3::expr vfe_full = real_from_double(ctx, static_cast<double>(FCC_VFE_FULL_KIAS));
+
+        z3::expr vs = (vs_clean - vs_delta * (delta_f / ctx.real_val(30))) * w;
+        z3::expr margin = z3::ite(ice, ice_m, ctx.real_val(0));
+        z3::expr v_esp = esp_k * vs + margin;
+        z3::expr v_fcc = fcc_k * vs + margin;
+        z3::expr v_mon = mon_k * vs + margin;
+        z3::expr va_raw = va_ref * w;
+        z3::expr va = z3::ite(va_raw > va_max, va_max, va_raw);
+        z3::expr vfe = z3::ite(delta_f > ctx.real_val(10), vfe_full, vfe_10);
+        z3::expr v_flap_cap = z3::ite(
+            delta_f > ctx.real_val(10), ctx.real_val(80),
+            z3::ite(delta_f > ctx.real_val(2), ctx.real_val(104), ctx.real_val(145))
+        );
+        z3::expr v_turb_max = z3::ite(va < v_flap_cap, va, v_flap_cap);
+
+        z3::expr ok =
+            (v_esp < v_fcc) &&
+            (v_fcc < v_mon) &&
+            (v_mon < va) &&
+            (v_fcc < v_turb_max) &&
+            (v_turb_max < vfe) &&
+            z3::implies(delta_f <= ctx.real_val(static_cast<int>(FCC_ICE_MAX_FLAPS_DEG)), va < vfe);
+
+        require_non_vacuous_unsat(
+            s,
+            "Theorem 9a: All-weather Vmin(flaps,w,ice) < Va(w) < Vfe(flaps) envelope separation",
+            [&](z3::solver &sv) {
+                sv.add(delta_f >= 0 && delta_f <= 30);
+                sv.add(w >= real_from_double(ctx, FCC_WEIGHT_SCALE_NORM_MIN) &&
+                       w <= real_from_double(ctx, FCC_WEIGHT_SCALE_NORM_MAX));
+                sv.add(z3::implies(ice, delta_f <= ctx.real_val(static_cast<int>(FCC_ICE_MAX_FLAPS_DEG))));
+            },
+            !ok
+        );
+    }
+
+    // Part 9b: QF_FP bit-precise Float32 Va(w) & airborne cold-ice auto pitot_heat + fcc_step differential
+    {
+        z3::solver s(ctx, "QF_FP");
+        z3::sort f32 = ctx.fpa_sort(8, 24);
+
+        z3::expr w_in = ctx.constant("w_in", f32);
+        z3::expr oat_in = ctx.constant("oat_in", f32);
+        z3::expr ice = ctx.bool_const("ice");
+        z3::expr wow = ctx.bool_const("wow");
+        z3::expr crank = ctx.bool_const("crank");
+        z3::expr pitot_req = ctx.bool_const("pitot_req");
+        z3::expr flaps_req = ctx.int_const("flaps_req");
+
+        auto fp_is_finite = [](const z3::expr &e) { return !e.mk_is_nan() && !e.mk_is_inf(); };
+        auto fp_finite_clamped = [&](const z3::expr &x, const z3::expr &lo, const z3::expr &hi, const z3::expr &fb) {
+            return z3::ite(!fp_is_finite(x), fb, z3::ite(x < lo, lo, z3::ite(x > hi, hi, x)));
+        };
+
+        z3::expr w_safe = fp_finite_clamped(
+            w_in,
+            fp32_val(ctx, FCC_WEIGHT_SCALE_NORM_MIN),
+            fp32_val(ctx, FCC_WEIGHT_SCALE_NORM_MAX),
+            fp32_val(ctx, 1.0f));
+        z3::expr oat_safe = fp_finite_clamped(
+            oat_in,
+            fp32_val(ctx, -ADAHRS_OAT_ABS_MAX_C),
+            fp32_val(ctx, ADAHRS_OAT_ABS_MAX_C),
+            fp32_val(ctx, 15.0f));
+        z3::expr v_min = fp32_val(ctx, FCC_NORMAL_VS_SCALE) * fp32_val(ctx, FCC_C172_VS_CLEAN_KIAS) * w_safe +
+                         z3::ite(ice, fp32_val(ctx, FCC_ICE_MARGIN_KIAS), fp32_val(ctx, 0.0f));
+        z3::expr va_raw = fp32_val(ctx, FCC_C172_VA_REF_KIAS) * w_safe;
+        z3::expr va_kt = fp_finite_clamped(va_raw, v_min, fp32_val(ctx, FCC_C172_VA_MAX_KIAS), v_min);
+
+        z3::expr snapped_flaps = z3::ite(
+            flaps_req <= 5, ctx.int_val(0),
+            z3::ite(flaps_req <= 15, ctx.int_val(10),
+                    z3::ite(flaps_req <= 25, ctx.int_val(20), ctx.int_val(30)))
+        );
+        z3::expr ice_locked_flaps = z3::ite(
+            ice && snapped_flaps > static_cast<int>(FCC_ICE_MAX_FLAPS_DEG),
+            ctx.int_val(static_cast<int>(FCC_ICE_MAX_FLAPS_DEG)),
+            snapped_flaps
+        );
+        z3::expr pitot_out = pitot_req || (!wow && !crank && ice && (oat_safe <= fp32_val(ctx, FCC_PITOT_HEAT_AUTO_OAT_C)));
+
+        z3::expr violated =
+            !fp_is_finite(va_kt) ||
+            (v_min >= va_kt) ||
+            (va_kt >= fp32_val(ctx, FCC_VFE_10_KIAS)) ||
+            (ice && ice_locked_flaps > static_cast<int>(FCC_ICE_MAX_FLAPS_DEG)) ||
+            (!wow && !crank && ice && fp_is_finite(oat_in) &&
+             oat_in >= fp32_val(ctx, -ADAHRS_OAT_ABS_MAX_C) &&
+             oat_in <= fp32_val(ctx, FCC_PITOT_HEAT_AUTO_OAT_C) && !pitot_out);
+
+        require_non_vacuous_unsat(
+            s,
+            "Theorem 9b: IEEE-754 QF_FP Va(w), tailplane-ice flap lockout & cold-ice auto pitot_heat",
+            [&](z3::solver &sv) {
+                sv.add(w_in == w_in || w_in.mk_is_nan());
+                sv.add(oat_in == oat_in || oat_in.mk_is_nan());
+                sv.add(flaps_req >= 0 && flaps_req <= 255);
+            },
+            violated
+        );
+    }
+
+    // Differential cross-check against compiled fcc_step()
+    {
+        FccState_t fcc{};
+        TriplexAdahrsBus_t bus{};
+        FccGuidanceCmd_t guid{};
+        FccFaultInjectionBus_t faults{};
+        CockpitActuatorBus_t act{};
+
+        fcc_init(&fcc);
+        fcc_fault_injection_bus_init(&faults);
+        triplex_adahrs_bus_init(&bus);
+        for (int i = 0; i < MAX_ADAHRS_CHANNELS; ++i) {
+            bus.ch[i].ias_kt.value = 72.0f;
+            bus.ch[i].tas_kt.value = 74.0f;
+            bus.ch[i].alt_msl_ft.value = 4500.0f;
+            bus.ch[i].oat_c.value = -3.0f;
+            bus.ch[i].normal_g.value = 1.0f;
+            bus.ch[i].channel_healthy = 1u;
+        }
+        bus.discrete_flags = ADAHRS_DISC_VAC_OK | ADAHRS_DISC_GPS_VALID | ADAHRS_DISC_ICE_SUSPECTED |
+                             ADAHRS_DISC_SEVERE_TURB;
+        bus.weight_scale_factor = 1.0f;
+
+        fcc_guidance_cmd_init(&guid);
+        guid.ap_engaged = 1u;
+        guid.lat_mode = GFC_LAT_HDG;
+        guid.vert_mode = GFC_VERT_ALT;
+        guid.target_ias_kt = 115.0f;
+        guid.target_alt_ft = 4500.0f;
+        guid.flaps_detent_deg = 30u;
+        guid.pitot_heat = 0u;
+
+        fcc_step(&fcc, &bus, &guid, &faults, FCC_DT_NOMINAL_S, &act);
+        require_diff(act.flaps_detent_deg <= FCC_ICE_MAX_FLAPS_DEG,
+                     "fcc_step enforces <= 10 deg flap lockout when ice_active");
+        require_diff(act.pitot_heat == 1u,
+                     "fcc_step auto-enables pitot_heat when airborne in cold icing");
+        require_diff(std::abs(fcc.last_voted_output.effective_target_ias_kt - FCC_C172_VA_REF_KIAS) < 1e-3f,
+                     "fcc_step caps effective_target_ias_kt at Va(w) in severe turbulence");
+    }
+}
+
 }  // namespace
 
 int main() {
     z3::context ctx;
     ctx.set_rounding_mode(z3::RNE);
-    std::cout << "Running LeftSeat DO-333 Z3 SMT Theorem Verification (Theorems 1-8)...\n";
+    std::cout << "Running LeftSeat DO-333 Z3 SMT Theorem Verification (Theorems 1-9)...\n";
     prove_theorem_1_voter_hysteresis(ctx);
     prove_theorem_2_tecs_priority_dominance(ctx);
     prove_theorem_3_efato_energy_soundness(ctx);
@@ -1048,6 +1222,7 @@ int main() {
     prove_theorem_6_interlock_dominance(ctx);
     prove_theorem_7_wb_and_stall_hierarchy(ctx);
     prove_theorem_8_ieee754_fp_primitives(ctx);
-    std::cout << "All 8 Z3 formal theorems (Theorem 1 .. Theorem 8) VERIFIED.\n";
+    prove_theorem_9_all_weather_envelope(ctx);
+    std::cout << "All 9 Z3 formal theorems (Theorem 1 .. Theorem 9) VERIFIED.\n";
     return 0;
 }

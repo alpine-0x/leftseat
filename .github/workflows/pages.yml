@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Export LSRB v4 Replays, Build WASM & Bundle Pages Console
+    name: Export LSRB v5 Replays, Build WASM & Bundle Pages Console
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -33,7 +33,7 @@ jobs:
             -DLEFTSEAT_BUILD_TESTS=OFF -DLEFTSEAT_ENABLE_FORMAL=OFF
           cmake --build build-export --target leftseat_export --parallel
 
-      - name: Generate and verify all 30 LSRB v4 .flightreplay.bin.gz recordings
+      - name: Generate and verify all 36 LSRB v5 .flightreplay.bin.gz recordings
         run: ./build-export/cpp/apps/leftseat_export --output-dir web/public/replays --verify
 
       - name: Set up Emscripten SDK

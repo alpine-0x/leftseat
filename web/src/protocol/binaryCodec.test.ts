@@ -131,8 +131,8 @@ function buildSampleLsfbFrame(opts: {
 
   // truth_flags: bit7=passed, bit20=fd_active, phase=11 (CruiseNavigation)
   v.setUint32(0x0a0, (1 << 7) | (1 << 20) | (11 << 21), true);
-  // active_faults_mask: bit21 = fault_fcc_lane_a
-  v.setUint32(0x0a4, 1 << 21, true);
+  // active_faults_mask: bit21 = fault_fcc_lane_a, bit24 = thunderstorm_cell_active, bit26 = blizzard_snow_active
+  v.setUint32(0x0a4, (1 << 21) | (1 << 24) | (1 << 26), true);
 
   v.setFloat32(0x0a8, 101.0, true); // inst_ias_kt
   v.setFloat32(0x0ac, 3500.0, true); // inst_altimeter_ft
@@ -147,8 +147,8 @@ function buildSampleLsfbFrame(opts: {
     true
   );
 
-  // pilot_flags_hi: bit17 esp_intervening
-  v.setUint32(0x1ac, 1 << 17, true);
+  // pilot_flags_hi: bit17 esp_intervening, bit18 storm_avoidance, bit19 turb_va, bit20 cold_corr, bit22 antiskid
+  v.setUint32(0x1ac, (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 22), true);
 
   hdr[0x1b0] = 1; // DEGRADED_DUPLEX
   hdr[0x1b1] = 1; // LANE B
@@ -163,6 +163,19 @@ function buildSampleLsfbFrame(opts: {
   hdr.set(new TextEncoder().encode("KHAF"), 0x1c4);
   hdr[0x1d4] = 1; // NCT_PENINSULA
   hdr[0x1d5] = 0 | (2 << 2) | (0 << 4); // ch0=NO, ch1=FT, ch2=NO
+
+  // 0x200..0x21F (32 B Phase 13 All-Weather & Surface State Block)
+  v.setFloat32(0x200, 0.82, true); // precip_rate_norm
+  v.setFloat32(0x204, 54.0, true); // nexrad_dbz
+  v.setFloat32(0x208, 0.65, true); // turbulence_intensity
+  v.setFloat32(0x20c, 720.0, true); // convective_vertical_fpm
+  v.setFloat32(0x210, 0.85, true); // lightning_intensity
+  v.setFloat32(0x214, 0.28, true); // gear_static_friction
+  v.setFloat32(0x218, 6400.0, true); // density_altitude_ft
+  hdr[0x21c] = 7; // THUNDERSTORM_HAIL
+  hdr[0x21d] = 4; // COMPACTED_SNOW
+  hdr[0x21e] = 3; // RCC 3
+  v.setInt8(0x21f, -12); // isa_delta_t_c
 
   if (!opts.includeTlv) {
     return hdr;
@@ -200,16 +213,24 @@ function buildSampleLsfbFrame(opts: {
   appendTlv(LSFB_TAG_GLIDE_RING, 3, glide.toUint8Array());
   hdr[0x1fa] = 3;
 
-  // TAG_CLOUDS (44 B)
+  // TAG_CLOUDS (64 B LsfbCloudEntry_t)
   const cloud = new BufBuilder();
   cloud.fixedAscii("STRATUS_1", 16);
   cloud.f32(37.47);
   cloud.f32(-122.4);
   cloud.f32(2.5);
   cloud.f32(400);
-  cloud.f32(1800);
+  cloud.f32(18000);
   cloud.f32(0.5);
-  cloud.u32(1);
+  cloud.f32(0.88); // precip_rate_norm
+  cloud.f32(54.0); // nexrad_dbz
+  cloud.f32(85.0); // drift_heading_deg
+  cloud.f32(18.0); // drift_speed_kt
+  cloud.f32(0.90); // lightning_intensity
+  cloud.u8(7); // THUNDERSTORM_HAIL
+  cloud.u8(1); // is_convective
+  cloud.u8(1); // hail_likely
+  cloud.u8(0); // _pad
   appendTlv(LSFB_TAG_CLOUDS, 1, cloud.toUint8Array());
   hdr[0x1fb] = 1;
 
@@ -449,6 +470,21 @@ describe("binaryCodec", () => {
     expect(store.liveFrame.adsb_targets[0].threat_level).toBe("TA");
     expect(store.liveFrame.glide_footprint_ring.length).toBe(3);
     expect(store.liveFrame.weather_clouds[0].name).toBe("STRATUS_1");
+    expect(store.liveFrame.weather_clouds[0].precip_type).toBe("THUNDERSTORM_HAIL");
+    expect(store.liveFrame.weather_clouds[0].nexrad_dbz).toBeCloseTo(54.0, 3);
+    expect(store.liveFrame.weather_clouds[0].is_convective).toBe(true);
+    expect(store.liveFrame.weather_clouds[0].hail_likely).toBe(true);
+    expect(store.liveFrame.precip_type).toBe("THUNDERSTORM_HAIL");
+    expect(store.liveFrame.surface_contamination).toBe("COMPACTED_SNOW");
+    expect(store.liveFrame.surface_wet).toBe(true);
+    expect(store.liveFrame.runway_rcc).toBe(3);
+    expect(store.liveFrame.isa_delta_t_c).toBe(-12);
+    expect(store.liveFrame.pilot.storm_avoidance_active).toBe(true);
+    expect(store.liveFrame.pilot.turbulence_va_mode_active).toBe(true);
+    expect(store.liveFrame.pilot.cold_temp_corr_active).toBe(true);
+    expect(store.liveFrame.pilot.antiskid_active).toBe(true);
+    expect(store.liveFrame.active_faults.thunderstorm_cell_active).toBe(true);
+    expect(store.liveFrame.active_faults.blizzard_snow_active).toBe(true);
     expect(store.liveFrame.events).toEqual(["LANE_A_ISOLATED"]);
     expect(store.liveFrame.radio_log[0].intent).toBe("SECTOR_CHECK_IN");
     expect(store.liveFrame.pilot.bt_active_path).toEqual(["Mission", "Cruise"]);
@@ -755,6 +791,11 @@ describe("binaryCodec", () => {
     expect(fullCmd[0x07]).toBe(0);
     expect(fullCmd[0x31]).toBe(0xff);
     expect(fullCmd[0x32]).toBe(0xff);
+
+    const wxChaosCmd = encodeLscbCommand({ chaos: "thunderstorm_cell" });
+    expect(wxChaosCmd[0x35]).toBe(24);
+    const fzChaosCmd = encodeLscbCommand({ chaos: "arctic_deep_freeze" });
+    expect(fzChaosCmd[0x35]).toBe(28);
 
     // Out-of-range LSFB enum indices fall back safely to default strings
     const weirdLsfb = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });

@@ -8,12 +8,36 @@ import type {
   FlightTelemetryFrame,
   InstrumentsSnapshot,
   PilotMindSnapshot,
+  PrecipType,
   RadioLogSnapshot,
   SensorVoterSnapshot,
+  SurfaceContamination,
   TouchdownSnapshot,
   WeatherCloudSnapshot,
   WorldData,
 } from "../types/telemetry";
+
+export const PRECIP_TYPE_NAMES: readonly PrecipType[] = [
+  "NONE",
+  "DRIZZLE",
+  "RAIN",
+  "HEAVY_RAIN",
+  "SNOW",
+  "SLEET",
+  "FREEZING_RAIN",
+  "THUNDERSTORM_HAIL",
+];
+
+export const SURFACE_CONTAM_NAMES: readonly SurfaceContamination[] = [
+  "DRY",
+  "WET",
+  "STANDING_WATER",
+  "SLUSH",
+  "COMPACTED_SNOW",
+  "DRY_SNOW",
+  "ICE",
+  "WET_ICE",
+];
 
 export const MAX_TRAIL_POINTS = 1200;
 export const MAX_ADSB_TARGETS = 64;
@@ -137,7 +161,17 @@ export const S = {
   MIN_AIR_SEP_NM: 100,
   MIN_GND_SEP_M: 101,
 
-  COUNT: 102,
+  // Phase 13 All-Weather scalars
+  PRECIP_RATE: 102,
+  NEXRAD_DBZ: 103,
+  TURB_INTENSITY: 104,
+  CONVECTIVE_FPM: 105,
+  LIGHTNING_INTENSITY: 106,
+  GEAR_STATIC_MU: 107,
+  DENSITY_ALT_FT: 108,
+  ISA_DELTA_T_C: 109,
+
+  COUNT: 110,
 } as const;
 
 export const U = {
@@ -176,8 +210,11 @@ export const U = {
   VIOLATION_CNT: 32,
   RUNWAY_SURFACE: 33,
   PHASE_ENUM: 34,
+  PRECIP_TYPE: 35,
+  SURFACE_CONTAM: 36,
+  RUNWAY_RCC: 37,
 
-  COUNT: 35,
+  COUNT: 38,
 } as const;
 
 function createDefaultInstruments(): InstrumentsSnapshot {
@@ -377,6 +414,12 @@ function createDefaultPilot(): PilotMindSnapshot {
     traffic_cpa_time_s: null,
     traffic_avoidance_active: false,
     ground_traffic_yield_active: false,
+    storm_avoidance_active: false,
+    turbulence_va_mode_active: false,
+    cold_temp_corr_active: false,
+    thermal_cooling_climb_active: false,
+    antiskid_active: false,
+    cold_warmup_hold_active: false,
     voter: createDefaultVoter(),
     fcc: createDefaultFcc(),
   };
@@ -441,6 +484,11 @@ function createDefaultActiveFaults(): ActiveFaultsSnapshot {
     fault_fcc_lane_a: false,
     fault_fcc_lane_b: false,
     fault_fcc_lane_c: false,
+    thunderstorm_cell_active: false,
+    freezing_rain_active: false,
+    blizzard_snow_active: false,
+    extreme_heatwave_active: false,
+    arctic_deep_freeze_active: false,
   };
 }
 
@@ -480,6 +528,17 @@ export function createReusableTelemetryFrame(): FlightTelemetryFrame {
     orographic_vertical_fpm: 0,
     runway_surface: "ASPHALT",
     surface_wet: false,
+    precip_type: "NONE",
+    precip_rate_norm: 0,
+    nexrad_dbz: 0,
+    turbulence_intensity: 0,
+    convective_vertical_fpm: 0,
+    lightning_intensity: 0,
+    surface_contamination: "DRY",
+    runway_rcc: 6,
+    gear_static_friction: 0.8,
+    density_altitude_ft: 0,
+    isa_delta_t_c: 0,
     prop_windmilling: false,
     fd_pitch_deg: 0,
     fd_roll_deg: 0,
@@ -553,6 +612,14 @@ export class TelemetryStore {
     cloud_top_msl_ft: 0,
     visibility_sm: 10,
     precipitation: false,
+    precip_type: "NONE",
+    precip_rate_norm: 0,
+    nexrad_dbz: 0,
+    drift_heading_deg: 0,
+    drift_speed_kt: 0,
+    lightning_intensity: 0,
+    is_convective: false,
+    hail_likely: false,
   }));
   cloudCount = 0;
   cloudVersion = 0;
@@ -591,9 +658,11 @@ export class TelemetryStore {
     this.scalars[S.MAX_LOAD_G] = 1;
     this.scalars[S.MIN_AIR_SEP_NM] = -1;
     this.scalars[S.MIN_GND_SEP_M] = -1;
+    this.scalars[S.GEAR_STATIC_MU] = 0.8;
     this.uints[U.SQUAWK_CODE] = 1200;
     this.uints[U.LANE_HEALTH_MASK] = 0x0f;
     this.uints[U.ADAHRS_HEALTH_MASK] = 0x07;
+    this.uints[U.RUNWAY_RCC] = 6;
     this.liveFrame.events = this.eventsLog;
     this.liveFrame.radio_log = this.radioLog;
     this.liveFrame.checkride.touchdowns = this.touchdowns;
@@ -709,6 +778,24 @@ export class TelemetryStore {
     s[S.ALPHA_DEG] = frame.alpha_deg;
     s[S.RPM] = frame.rpm;
     s[S.AIRFRAME_ICE] = frame.airframe_ice_fraction;
+    s[S.OROGRAPHIC_FPM] = frame.orographic_vertical_fpm;
+    s[S.VISIBILITY_SM] = frame.visibility_sm;
+    s[S.CEILING_AGL_FT] = frame.ceiling_agl_ft;
+    s[S.WIND_FROM_DEG] = frame.wind_from_deg;
+    s[S.WIND_SPEED_KT] = frame.wind_speed_kt;
+    s[S.PRECIP_RATE] = frame.precip_rate_norm;
+    s[S.NEXRAD_DBZ] = frame.nexrad_dbz;
+    s[S.TURB_INTENSITY] = frame.turbulence_intensity;
+    s[S.CONVECTIVE_FPM] = frame.convective_vertical_fpm;
+    s[S.LIGHTNING_INTENSITY] = frame.lightning_intensity;
+    s[S.GEAR_STATIC_MU] = frame.gear_static_friction;
+    s[S.DENSITY_ALT_FT] = frame.density_altitude_ft;
+    s[S.ISA_DELTA_T_C] = frame.isa_delta_t_c;
+    const pIdx = PRECIP_TYPE_NAMES.indexOf(frame.precip_type);
+    this.uints[U.PRECIP_TYPE] = pIdx >= 0 ? pIdx : 0;
+    const scIdx = SURFACE_CONTAM_NAMES.indexOf(frame.surface_contamination);
+    this.uints[U.SURFACE_CONTAM] = scIdx >= 0 ? scIdx : 0;
+    this.uints[U.RUNWAY_RCC] = frame.runway_rcc;
     s[S.TIME_WARP] = frame.time_warp;
     s[S.FD_PITCH_DEG] = frame.fd_pitch_deg ?? frame.pilot.fcc?.fd_pitch_deg ?? 0;
     s[S.FD_ROLL_DEG] = frame.fd_roll_deg ?? frame.pilot.fcc?.fd_roll_deg ?? 0;
@@ -775,6 +862,17 @@ export class TelemetryStore {
     this.liveFrame.orographic_vertical_fpm = frame.orographic_vertical_fpm;
     this.liveFrame.runway_surface = frame.runway_surface;
     this.liveFrame.surface_wet = frame.surface_wet;
+    this.liveFrame.precip_type = frame.precip_type;
+    this.liveFrame.precip_rate_norm = frame.precip_rate_norm;
+    this.liveFrame.nexrad_dbz = frame.nexrad_dbz;
+    this.liveFrame.turbulence_intensity = frame.turbulence_intensity;
+    this.liveFrame.convective_vertical_fpm = frame.convective_vertical_fpm;
+    this.liveFrame.lightning_intensity = frame.lightning_intensity;
+    this.liveFrame.surface_contamination = frame.surface_contamination;
+    this.liveFrame.runway_rcc = frame.runway_rcc;
+    this.liveFrame.gear_static_friction = frame.gear_static_friction;
+    this.liveFrame.density_altitude_ft = frame.density_altitude_ft;
+    this.liveFrame.isa_delta_t_c = frame.isa_delta_t_c;
     this.liveFrame.prop_windmilling = frame.prop_windmilling;
     this.liveFrame.fd_pitch_deg = s[S.FD_PITCH_DEG];
     this.liveFrame.fd_roll_deg = s[S.FD_ROLL_DEG];
@@ -832,6 +930,14 @@ export class TelemetryStore {
       dst.cloud_top_msl_ft = src.cloud_top_msl_ft;
       dst.visibility_sm = src.visibility_sm;
       dst.precipitation = src.precipitation;
+      dst.precip_type = src.precip_type;
+      dst.precip_rate_norm = src.precip_rate_norm;
+      dst.nexrad_dbz = src.nexrad_dbz;
+      dst.drift_heading_deg = src.drift_heading_deg;
+      dst.drift_speed_kt = src.drift_speed_kt;
+      dst.lightning_intensity = src.lightning_intensity;
+      dst.is_convective = src.is_convective;
+      dst.hail_likely = src.hail_likely;
     }
     this.cloudCount = cLen;
     this.cloudVersion++;
@@ -876,11 +982,15 @@ export class TelemetryStore {
       (this.uints[U.TRUTH_FLAGS] & 0xfe000003) ^
       this.uints[U.ACTIVE_FAULTS_MASK] ^
       (this.uints[U.PILOT_FLAGS_LO] & 1) ^
+      ((this.uints[U.PILOT_FLAGS_HI] >>> 18) << 1) ^
       (this.uints[U.FCC_REDUNDANCY_MODE] << 4) ^
       (this.uints[U.ACTIVE_LANE] << 6) ^
       (this.uints[U.GFC_LAT_MODE] << 8) ^
       (this.uints[U.GFC_VERT_MODE] << 12) ^
-      (this.uints[U.TAIL_BYTES] << 16);
+      (this.uints[U.TAIL_BYTES] << 16) ^
+      (this.uints[U.PRECIP_TYPE] << 21) ^
+      (this.uints[U.SURFACE_CONTAM] << 24) ^
+      (this.uints[U.RUNWAY_RCC] << 27);
 
     const forceNotify =
       !this.hasFrame || scenarioChanged || discreteKey !== this.lastDiscreteKey;

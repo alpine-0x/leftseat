@@ -278,7 +278,7 @@ EngineOutput LycomingO320Engine::step(
     // 5. Priming, flooding & cranking/starting thermodynamics
     const double cht_c = f_to_c(cht_f_);
     const double t_eff_c = 0.65 * cht_c + 0.35 * env.oat_c;
-    const double eta_vap = std::clamp(0.24 + 0.0085 * t_eff_c, 0.18, 0.75);
+    const double eta_vap = std::clamp(0.24 + 0.0085 * t_eff_c, 0.10, 0.75);
 
     const double crank_airflow = std::max(0.35, 0.85 + 2.55 * u_thr);
     const double crank_airflow_eff = std::pow(crank_airflow, 0.45);
@@ -392,14 +392,19 @@ EngineOutput LycomingO320Engine::step(
         }
 
         // 7. Starter torque, propeller load torque & RPM integration
+        const double cold_start_frac =
+            (oil_temp_f_ < 50.0) ? std::clamp((50.0 - oil_temp_f_) / 55.0, 0.0, 1.0) : 0.0;
         double starter_torque = 0.0;
         if (elec.starter_engaged && rpm_ < 320.0) {
-            starter_torque = 28.0 * elec.starter_power_factor * std::max(0.0, 1.0 - rpm_ / 320.0);
+            const double starter_gain = 28.0 + 30.0 * cold_start_frac;
+            starter_torque = starter_gain * elec.starter_power_factor * std::max(0.0, 1.0 - rpm_ / 310.0);
         }
 
         const double advance_unload = std::max(0.68, 1.0 - 0.0023 * std::max(0.0, tas_kt));
         const double prop_torque = 5.85e-5 * density_ratio * advance_unload * (rpm_ * rpm_);
-        const double friction_torque = (rpm_ > 5.0) ? (4.5 + 0.006 * rpm_) : 0.0;
+        const double cold_viscous_drag = (rpm_ > 5.0) ? (4.0 * cold_start_frac) : 0.0;
+        const double friction_torque =
+            (rpm_ > 5.0) ? (4.5 + 0.006 * rpm_ + cold_viscous_drag) : 0.0;
 
         const double v_eas_kt = std::max(0.0, tas_kt) * std::sqrt(density_ratio);
         double windmill_torque = 0.0;
@@ -475,14 +480,18 @@ EngineOutput LycomingO320Engine::step(
         egt_f_ += ((egt_target_f - egt_f_) / tau_egt) * dt;
     }
 
-    const double airflow_cooling = 1.0 + 0.012 * std::max(0.0, tas_kt) + 0.00018 * rpm_;
+    const double v_eas_cool_kt = std::max(0.0, tas_kt) * std::sqrt(density_ratio);
+    const double airflow_cooling = 1.0 + 0.015 * v_eas_cool_kt + 0.00022 * rpm_;
     {
         double cht_target_f = ambient_f;
         double tau_cht = 120.0;
         if (running_) {
-            const double lean_heat = 1.0 + 0.12 * std::max(0.0, 1.15 - phi_run);
-            cht_target_f = ambient_f + (165.0 + 235.0 * (bhp / MAX_BHP)) * lean_heat /
-                                           (0.75 + 0.25 * airflow_cooling);
+            const double lean_heat = 1.0 + 0.24 * std::max(0.0, 1.15 - phi_run);
+            const double rich_cool = 1.0 + 0.18 * std::clamp(phi_run - 1.15, 0.0, 0.65);
+            const double hot_day_factor = 1.0 + 0.0065 * std::max(0.0, ambient_f - 85.0);
+            cht_target_f =
+                ambient_f + (205.0 + 340.0 * (bhp / MAX_BHP)) * lean_heat * hot_day_factor /
+                                (rich_cool * (0.65 + 0.35 * airflow_cooling));
             tau_cht = 40.0;
         }
         cht_f_ += ((cht_target_f - cht_f_) / tau_cht) * dt;
@@ -492,9 +501,15 @@ EngineOutput LycomingO320Engine::step(
         double oil_temp_target_f = ambient_f;
         double tau_oil = 160.0;
         if (running_) {
-            oil_temp_target_f =
-                std::min(245.0, ambient_f + 0.58 * (cht_f_ - ambient_f) + 25.0 * (bhp / MAX_BHP));
-            tau_oil = 85.0;
+            const double oil_cooler_flow = 0.78 + 0.14 * airflow_cooling;
+            const double oil_raw =
+                ambient_f + (0.34 * (cht_f_ - ambient_f) + 20.0 * (bhp / MAX_BHP)) / oil_cooler_flow;
+            // Vernatherm oil-cooler bypass valve closes below ~175F to accelerate cold-oil warmup
+            const double vernatherm_boost =
+                30.0 * std::clamp((175.0 - oil_raw) / 55.0, 0.0, 1.0) *
+                std::clamp((cht_f_ - ambient_f) / 130.0, 0.0, 1.0);
+            oil_temp_target_f = oil_raw + vernatherm_boost;
+            tau_oil = (oil_temp_f_ < 155.0) ? 30.0 : 80.0;
         }
         oil_temp_f_ += ((oil_temp_target_f - oil_temp_f_) / tau_oil) * dt;
     }
@@ -505,10 +520,19 @@ EngineOutput LycomingO320Engine::step(
             target_oil_psi = 3.0 * std::min(1.0, rpm_ / 1000.0);
             oil_gallery_prime_ = 0.0;
         } else if (rpm_ > 150.0) {
-            oil_gallery_prime_ = std::min(1.0, oil_gallery_prime_ + (dt / 3.5));
+            const double cold_oil_frac = std::clamp((50.0 - oil_temp_f_) / 55.0, 0.0, 1.0);
+            const double prime_tau_s = 3.5 + 5.0 * cold_oil_frac;  // 3.5s warm -> 8.5s sub-zero
+            oil_gallery_prime_ = std::min(1.0, oil_gallery_prime_ + (dt / prime_tau_s));
             const double rpm_psi_factor = std::clamp((rpm_ - 120.0) / 850.0, 0.0, 1.0);
-            const double viscosity_factor =
-                std::clamp(1.25 - 0.0028 * std::max(0.0, oil_temp_f_ - 60.0), 0.72, 1.28);
+            double viscosity_factor =
+                (oil_temp_f_ >= 60.0)
+                    ? std::clamp(1.25 - 0.0028 * (oil_temp_f_ - 60.0), 0.72, 1.28)
+                    : std::clamp(1.25 + 0.30 * ((60.0 - oil_temp_f_) / 65.0), 1.25, 1.55);
+            if (viscosity_factor > 1.25) {
+                const double high_rpm_overpress =
+                    0.18 + 0.82 * std::clamp((rpm_ - 950.0) / 650.0, 0.0, 1.0);
+                viscosity_factor = 1.25 + (viscosity_factor - 1.25) * high_rpm_overpress;
+            }
             target_oil_psi = 70.0 * rpm_psi_factor * viscosity_factor * oil_gallery_prime_;
         } else {
             oil_gallery_prime_ = std::max(0.0, oil_gallery_prime_ - dt / 15.0);
@@ -526,6 +550,13 @@ EngineOutput LycomingO320Engine::step(
         }
         if (phi_run < 0.72) {
             roughness += 0.25 * (0.72 - phi_run) / 0.10;
+        }
+        if (env.oat_c >= 36.0 && cht_f_ >= 160.0 && fuel_flow_gph < 4.2) {
+            const double vapor_f =
+                std::clamp((env.oat_c - 35.0) / 10.0, 0.0, 1.0) *
+                std::clamp((4.2 - fuel_flow_gph) / 2.2, 0.0, 1.0) *
+                (1.0 - 0.55 * std::clamp(phi_run - 1.15, 0.0, 0.60));
+            roughness += 0.22 * vapor_f;
         }
         roughness = std::clamp(roughness, 0.0, 1.0);
     }

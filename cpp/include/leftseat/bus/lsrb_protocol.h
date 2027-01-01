@@ -10,7 +10,9 @@
 extern "C" {
 #endif
 
-#define LSRB_PROTOCOL_VERSION 4u
+#define LSRB_PROTOCOL_VERSION 5u
+#define LSFB_HEADER_BYTES     544u
+#define LSFB_CLOUD_ENTRY_BYTES 64u
 
 /* Magic bytes */
 #define LSFB_MAGIC_0 'L'
@@ -53,10 +55,9 @@ typedef enum {
     LSFB_TAG_CHECKRIDE_FULL    = 7
 } LsfbTlvTag_t;
 
-/* LSFB truth_flags bit positions */
+/* LSFB truth_flags bit positions (bit 2 reserved; LSRB v5 uses surface_contamination) */
 #define LSFB_TRUTH_WOW                  (1u << 0)
 #define LSFB_TRUTH_PAUSED               (1u << 1)
-#define LSFB_TRUTH_SURFACE_WET          (1u << 2)
 #define LSFB_TRUTH_PROP_WINDMILLING     (1u << 3)
 #define LSFB_TRUTH_RWY_SURFACE_SHIFT    4u
 #define LSFB_TRUTH_RWY_SURFACE_MASK     (0x7u << 4)
@@ -86,6 +87,28 @@ typedef enum {
     LSFB_SURF_HIGHWAY  = 5,
     LSFB_SURF_WATER    = 6
 } LsfbRunwaySurface_t;
+
+typedef enum {
+    LSFB_PRECIP_NONE              = 0,
+    LSFB_PRECIP_DRIZZLE           = 1,
+    LSFB_PRECIP_RAIN              = 2,
+    LSFB_PRECIP_HEAVY_RAIN        = 3,
+    LSFB_PRECIP_SNOW              = 4,
+    LSFB_PRECIP_SLEET             = 5,
+    LSFB_PRECIP_FREEZING_RAIN     = 6,
+    LSFB_PRECIP_THUNDERSTORM_HAIL = 7
+} LsfbPrecipType_t;
+
+typedef enum {
+    LSFB_CONTAM_DRY            = 0, /* RCC 6 */
+    LSFB_CONTAM_WET            = 1, /* RCC 5 */
+    LSFB_CONTAM_STANDING_WATER = 2, /* RCC 2 - Hydroplaning hazard */
+    LSFB_CONTAM_SLUSH          = 3, /* RCC 2 - High drag + low braking */
+    LSFB_CONTAM_COMPACTED_SNOW = 4, /* RCC 3 */
+    LSFB_CONTAM_DRY_SNOW       = 5, /* RCC 3 */
+    LSFB_CONTAM_ICE            = 6, /* RCC 1 */
+    LSFB_CONTAM_WET_ICE_NIL    = 7  /* RCC 0 - Nil braking */
+} LsfbSurfaceContam_t;
 
 /* LSFB inst_flags bit positions */
 #define LSFB_INST_AVIONICS_PWR     (1u << 0)
@@ -176,6 +199,12 @@ typedef enum {
 #define LSFB_PILOT_HI_TRAFFIC_ALERT_SHIFT 15u
 #define LSFB_PILOT_HI_TRAFFIC_ALERT_MASK  (0x3u << 15)
 #define LSFB_PILOT_HI_ESP_INTERVENING    (1u << 17)
+#define LSFB_PILOT_HI_STORM_AVOID        (1u << 18)
+#define LSFB_PILOT_HI_TURB_VA_MODE       (1u << 19)
+#define LSFB_PILOT_HI_COLD_ALT_CORR      (1u << 20)
+#define LSFB_PILOT_HI_THERMAL_CLIMB      (1u << 21)
+#define LSFB_PILOT_HI_ANTISKID_ACTIVE    (1u << 22)
+#define LSFB_PILOT_HI_COLD_WARMUP_HOLD   (1u << 23)
 
 /* LSCB command opcodes */
 typedef enum {
@@ -221,7 +250,7 @@ typedef enum {
 #define LSCB_CHAOS_CLEAR_FAULTS   ((uint8_t)255u)
 #endif
 
-/* 512-byte exact fixed-stride LSFB telemetry frame header */
+/* 544-byte exact fixed-stride LSFB v5 telemetry frame header */
 typedef struct {
     /* 0x000..0x007 (8 B) */
     char     magic[4];
@@ -399,9 +428,22 @@ typedef struct {
     uint8_t  radio_cnt;
     uint8_t  touchdown_cnt;
     uint8_t  violation_cnt;
+
+    /* 0x200..0x21F (32 B: LSRB v5 Weather, Surface & Thermal Telemetry) */
+    float    precip_rate_norm;         /* [0.0, 1.0] */
+    float    nexrad_dbz;               /* [0.0, 65.0] */
+    float    turbulence_intensity;     /* [0.0, 1.0] */
+    float    convective_vertical_fpm;  /* Storm/thermal vertical airmass fpm */
+    float    lightning_intensity;      /* [0.0, 1.0] */
+    float    gear_static_friction;     /* Effective tire mu (incl. hydroplaning/ice) */
+    float    density_altitude_ft;      /* Live density altitude ft */
+    uint8_t  precip_type;              /* LsfbPrecipType_t */
+    uint8_t  surface_contamination;    /* LsfbSurfaceContam_t */
+    uint8_t  runway_rcc;               /* FAA Runway Condition Code 0..6 */
+    int8_t   isa_delta_t_c;            /* Clamped ISA temperature deviation C */
 } LsfbHeader_t;
 
-static_assert(sizeof(LsfbHeader_t) == 512, "LsfbHeader_t must be exactly 512 bytes");
+static_assert(sizeof(LsfbHeader_t) == 544, "LsfbHeader_t must be exactly 544 bytes");
 static_assert(offsetof(LsfbHeader_t, sim_time_s) == 0x008, "LsfbHeader_t sim_time_s offset");
 static_assert(offsetof(LsfbHeader_t, alt_msl_ft) == 0x020, "LsfbHeader_t alt_msl_ft offset");
 static_assert(offsetof(LsfbHeader_t, bus_voltage_v) == 0x060, "LsfbHeader_t bus_voltage_v offset");
@@ -418,6 +460,8 @@ static_assert(offsetof(LsfbHeader_t, scenario_index) == 0x1B8, "LsfbHeader_t sce
 static_assert(offsetof(LsfbHeader_t, dep_icao) == 0x1C0, "LsfbHeader_t dep_icao offset");
 static_assert(offsetof(LsfbHeader_t, max_ias_kt) == 0x1D8, "LsfbHeader_t max_ias_kt offset");
 static_assert(offsetof(LsfbHeader_t, adsb_count) == 0x1F8, "LsfbHeader_t adsb_count offset");
+static_assert(offsetof(LsfbHeader_t, precip_rate_norm) == 0x200, "LsfbHeader_t precip_rate_norm offset");
+static_assert(offsetof(LsfbHeader_t, precip_type) == 0x21C, "LsfbHeader_t precip_type offset");
 
 /* 64-byte exact LSCB client command frame */
 typedef struct {
@@ -504,7 +548,7 @@ typedef struct {
 
 static_assert(sizeof(LsfbGlidePoint_t) == 8, "LsfbGlidePoint_t must be 8 bytes");
 
-/* TLV Payload Entry: TAG_CLOUDS (44 B) */
+/* TLV Payload Entry: TAG_CLOUDS (64 B) */
 typedef struct {
     char     name[16];
     float    center_lat_deg;
@@ -513,10 +557,18 @@ typedef struct {
     float    cloud_base_msl_ft;
     float    cloud_top_msl_ft;
     float    visibility_sm;
-    uint32_t precipitation;
+    float    precip_rate_norm;
+    float    nexrad_dbz;
+    float    drift_heading_deg;
+    float    drift_speed_kt;
+    float    lightning_intensity;
+    uint8_t  precip_type;
+    uint8_t  is_convective;
+    uint8_t  hail_likely;
+    uint8_t  _pad;
 } LsfbCloudEntry_t;
 
-static_assert(sizeof(LsfbCloudEntry_t) == 44, "LsfbCloudEntry_t must be 44 bytes");
+static_assert(sizeof(LsfbCloudEntry_t) == 64, "LsfbCloudEntry_t must be 64 bytes");
 
 /* TLV Payload Entry: TAG_CHECKRIDE_FULL Touchdown (32 B) */
 typedef struct {
@@ -752,10 +804,22 @@ static inline double lsrb_read_f64_le(const uint8_t *src) {
     return v;
 }
 
+static inline void lsrb_write_i8(uint8_t *dst, int8_t v) {
+    uint8_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    dst[0] = u;
+}
+
+static inline int8_t lsrb_read_i8(const uint8_t *src) {
+    int8_t v = 0;
+    memcpy(&v, src, sizeof(v));
+    return v;
+}
+
 /* Struct-level little-endian init/pack/unpack helpers (implemented in bus_helpers.c) */
 void lsfb_header_init(LsfbHeader_t *hdr);
-void lsfb_header_pack(const LsfbHeader_t *hdr, uint8_t out_512[512]);
-int  lsfb_header_unpack(const uint8_t in_512[512], LsfbHeader_t *out_hdr);
+void lsfb_header_pack(const LsfbHeader_t *hdr, uint8_t out_544[544]);
+int  lsfb_header_unpack(const uint8_t in_544[544], LsfbHeader_t *out_hdr);
 
 void lscb_command_init(LscbCommand_t *cmd);
 void lscb_command_pack(const LscbCommand_t *cmd, uint8_t out_64[64]);

@@ -53,6 +53,24 @@ SGPropertyNode* require_node(JSBSim::FGPropertyManager* pm, const char* path) {
     return node;
 }
 
+double liquid_rain_aero_rate(const EnvironmentState& env) noexcept {
+    const double r = std::clamp(env.precip_rate_norm, 0.0, 1.0);
+    switch (env.precip_type) {
+        case PrecipType::DRIZZLE:
+            return 0.25 * r;
+        case PrecipType::RAIN:
+        case PrecipType::HEAVY_RAIN:
+        case PrecipType::FREEZING_RAIN:
+        case PrecipType::THUNDERSTORM_HAIL:
+            return r;
+        case PrecipType::NONE:
+        case PrecipType::SNOW:
+        case PrecipType::SLEET:
+            return 0.0;
+    }
+    return 0.0;
+}
+
 }  // namespace
 
 JSBSimBridge::JSBSimBridge(
@@ -165,15 +183,23 @@ void JSBSimBridge::apply_weight_balance(
 }
 
 void JSBSimBridge::apply_surface_friction(
-    const std::string& surface_type, bool surface_wet) {
-    if (has_surface_sig_ && last_surface_type_ == surface_type && last_surface_wet_ == surface_wet) {
+    const std::string& surface_type,
+    chart::SurfaceContamination contam,
+    double groundspeed_kt) {
+    const bool dynamic_hydro =
+        (contam == chart::SurfaceContamination::STANDING_WATER ||
+         contam == chart::SurfaceContamination::SLUSH);
+    if (has_surface_sig_ && last_surface_type_ == surface_type &&
+        last_surface_contam_ == contam &&
+        (!dynamic_hydro || std::abs(groundspeed_kt - last_surface_gs_kt_) < 0.25)) {
         return;
     }
     has_surface_sig_ = true;
     last_surface_type_ = surface_type;
-    last_surface_wet_ = surface_wet;
+    last_surface_contam_ = contam;
+    last_surface_gs_kt_ = groundspeed_kt;
 
-    const auto prof = chart::resolve_surface_friction(surface_type, surface_wet);
+    const auto prof = chart::resolve_surface_friction(surface_type, contam, groundspeed_kt);
     cur_rolling_friction_ = prof.rolling_friction;
     cur_static_friction_ = prof.static_friction;
     for (const auto& gn : gear_nodes_) {
@@ -262,13 +288,14 @@ SimTruthState JSBSimBridge::reset_parked(
     apply_weight_balance(weight_balance, airframe_ice_fraction);
 
     const double ice_f = std::clamp(airframe_ice_fraction, 0.0, 1.0);
-    n_ice_cl_->setDoubleValue(1.0 - 0.28 * ice_f);
-    n_ice_cd_->setDoubleValue(0.023 * ice_f);
+    const double r_rain = env ? liquid_rain_aero_rate(*env) : 0.0;
+    n_ice_cl_->setDoubleValue(std::max(0.50, 1.0 - 0.28 * ice_f - 0.016 * r_rain));
+    n_ice_cd_->setDoubleValue(0.023 * ice_f + 0.0020 * r_rain);
     n_extra_drag_->setDoubleValue(0.0);
     if (env) {
-        apply_surface_friction(env->surface_type, env->surface_wet);
+        apply_surface_friction(env->surface_type, env->surface_contamination, 0.0);
     } else {
-        apply_surface_friction("ASPHALT", false);
+        apply_surface_friction("ASPHALT", chart::SurfaceContamination::DRY, 0.0);
     }
 
     n_mag_->setDoubleValue(0.0);
@@ -349,13 +376,14 @@ SimTruthState JSBSimBridge::reset_airborne(
     apply_weight_balance(weight_balance, airframe_ice_fraction);
 
     const double ice_f = std::clamp(airframe_ice_fraction, 0.0, 1.0);
-    n_ice_cl_->setDoubleValue(1.0 - 0.28 * ice_f);
-    n_ice_cd_->setDoubleValue(0.023 * ice_f);
+    const double r_rain = env ? liquid_rain_aero_rate(*env) : 0.0;
+    n_ice_cl_->setDoubleValue(std::max(0.50, 1.0 - 0.28 * ice_f - 0.016 * r_rain));
+    n_ice_cd_->setDoubleValue(0.023 * ice_f + 0.0020 * r_rain);
     n_extra_drag_->setDoubleValue(0.0);
     if (env) {
-        apply_surface_friction(env->surface_type, env->surface_wet);
+        apply_surface_friction(env->surface_type, env->surface_contamination, ias_kt);
     } else {
-        apply_surface_friction("ASPHALT", false);
+        apply_surface_friction("ASPHALT", chart::SurfaceContamination::DRY, ias_kt);
     }
 
     n_lbrk_->setDoubleValue(0.0);
@@ -385,11 +413,14 @@ std::optional<SimTruthState> JSBSimBridge::step(
     std::optional<double> trim_override,
     double airframe_ice_fraction) {
     apply_environment(env);
-    apply_surface_friction(env.surface_type, env.surface_wet);
+    const double cur_gs_kt =
+        std::hypot(n_vn_->getDoubleValue(), n_ve_->getDoubleValue()) * FPS_TO_KT;
+    apply_surface_friction(env.surface_type, env.surface_contamination, cur_gs_kt);
 
     const double ice_f = std::clamp(airframe_ice_fraction, 0.0, 1.0);
-    n_ice_cl_->setDoubleValue(1.0 - 0.28 * ice_f);
-    n_ice_cd_->setDoubleValue(0.023 * ice_f);
+    const double r_rain = liquid_rain_aero_rate(env);
+    n_ice_cl_->setDoubleValue(std::max(0.50, 1.0 - 0.28 * ice_f - 0.016 * r_rain));
+    n_ice_cd_->setDoubleValue(0.023 * ice_f + 0.0020 * r_rain);
     n_pm_wts_[5]->setDoubleValue(65.0 * ice_f);
 
     double extra_drag = engine.prop_drag_lbs;
@@ -501,6 +532,24 @@ SimTruthState JSBSimBridge::read_truth(const EnvironmentState& env) const {
     truth.gear_static_friction = cur_static_friction_;
     truth.env = env;
     return truth;
+}
+
+double liquid_rain_aero_rate(const EnvironmentState& env) noexcept {
+    const double r = std::clamp(env.precip_rate_norm, 0.0, 1.0);
+    switch (env.precip_type) {
+        case PrecipType::DRIZZLE:
+            return 0.25 * r;
+        case PrecipType::RAIN:
+        case PrecipType::HEAVY_RAIN:
+        case PrecipType::FREEZING_RAIN:
+        case PrecipType::THUNDERSTORM_HAIL:
+            return r;
+        case PrecipType::NONE:
+        case PrecipType::SNOW:
+        case PrecipType::SLEET:
+            return 0.0;
+    }
+    return 0.0;
 }
 
 }  // namespace leftseat::sim

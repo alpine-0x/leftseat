@@ -3,6 +3,7 @@
 #include "leftseat/bus/actuator_bus.h"
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/fcc/gfc_modes.h"
 
@@ -24,6 +25,11 @@ struct FisbMetar {
     double oat_c = 15.0;
     double dewpoint_c = 5.0;
     double altimeter_inhg = 29.92;
+    chart::PrecipType precip_type = chart::PrecipType::NONE;
+    double precip_rate_mm_hr = 0.0;
+    std::uint8_t runway_rcc = 6;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    bool thunderstorm_vicinity = false;
 };
 
 struct AvionicsSensorInput {
@@ -97,6 +103,7 @@ struct AvionicsSensorInput {
     double dme_nm = 0.0;
     std::vector<LsfbAdsbEntry_t> adsb_targets;
     std::optional<FisbMetar> fisb_metar;
+    std::vector<chart::FisbNexradCell> fisb_nexrad_cells;
     std::vector<chart::RadioMessage> radio_rx;
 
     // Physical airframe / pneumatic / visual pilot cues

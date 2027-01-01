@@ -134,24 +134,26 @@ LS_TEST(all_25_airports_and_surface_friction_profiles) {
     LS_CHECK_EQ(frazier->runways.at("23/05").surface, "TURF");
 
     // Surface friction exact parity: 0.020/0.80/0.50, 0.048/0.55/0.38, 0.058/0.52/0.36
-    const auto asph_dry = resolve_surface_friction("ASPHALT", false);
+    const auto asph_dry = resolve_surface_friction("ASPHALT", SurfaceContamination::DRY);
     LS_CHECK_NEAR(asph_dry.rolling_friction, 0.020, 1e-6);
     LS_CHECK_NEAR(asph_dry.static_friction, 0.80, 1e-6);
     LS_CHECK_NEAR(asph_dry.dynamic_friction, 0.50, 1e-6);
     LS_CHECK_NEAR(asph_dry.bumpiness, 0.00, 1e-6);
+    LS_CHECK_EQ(asph_dry.rcc_code, 6u);
 
-    const auto asph_wet = resolve_surface_friction("CONCRETE", true);
+    const auto asph_wet = resolve_surface_friction("CONCRETE", SurfaceContamination::WET);
     LS_CHECK_NEAR(asph_wet.rolling_friction, 0.024, 1e-6);
     LS_CHECK_NEAR(asph_wet.static_friction, 0.42, 1e-6);
     LS_CHECK_NEAR(asph_wet.dynamic_friction, 0.28, 1e-6);
+    LS_CHECK_EQ(asph_wet.rcc_code, 5u);
 
-    const auto grav_dry = resolve_surface_friction("GRAVEL", false);
+    const auto grav_dry = resolve_surface_friction("GRAVEL", SurfaceContamination::DRY);
     LS_CHECK_NEAR(grav_dry.rolling_friction, 0.048, 1e-6);
     LS_CHECK_NEAR(grav_dry.static_friction, 0.55, 1e-6);
     LS_CHECK_NEAR(grav_dry.dynamic_friction, 0.38, 1e-6);
     LS_CHECK_NEAR(grav_dry.bumpiness, 0.04, 1e-6);
 
-    const auto turf_dry = resolve_surface_friction("TURF", false);
+    const auto turf_dry = resolve_surface_friction("TURF", SurfaceContamination::DRY);
     LS_CHECK_NEAR(turf_dry.rolling_friction, 0.058, 1e-6);
     LS_CHECK_NEAR(turf_dry.static_friction, 0.52, 1e-6);
     LS_CHECK_NEAR(turf_dry.dynamic_friction, 0.36, 1e-6);
@@ -392,6 +394,72 @@ LS_TEST(obstacles_194_obb_airspace_18_procedures_33_tracon_8_and_wb) {
     const auto rep_bag = bag_cfg.evaluate(15.0, 15.0);
     LS_CHECK(!rep_bag.within_normal_envelope);
     LS_CHECK(rep_bag.violation_reason.has_value());
+}
+
+LS_TEST(talpa_rcam_surface_contamination_and_horne_hydroplaning) {
+    // 1. FAA TALPA Runway Condition Codes (RCC 6..0) & enum string round-trips
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::DRY), 6u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::WET), 5u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::COMPACTED_SNOW), 3u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::DRY_SNOW), 3u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::STANDING_WATER), 2u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::SLUSH), 2u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::ICE), 1u);
+    LS_CHECK_EQ(surface_contamination_rcc(SurfaceContamination::WET_ICE), 0u);
+
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::NONE)), "NONE");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::DRIZZLE)), "DRIZZLE");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::RAIN)), "RAIN");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::HEAVY_RAIN)), "HEAVY_RAIN");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::SNOW)), "SNOW");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::SLEET)), "SLEET");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::FREEZING_RAIN)), "FREEZING_RAIN");
+    LS_CHECK_EQ(std::string(precip_type_to_string(PrecipType::THUNDERSTORM_HAIL)), "THUNDERSTORM_HAIL");
+
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::DRY)), "DRY");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::WET)), "WET");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::STANDING_WATER)), "STANDING_WATER");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::SLUSH)), "SLUSH");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::COMPACTED_SNOW)), "COMPACTED_SNOW");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::DRY_SNOW)), "DRY_SNOW");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::ICE)), "ICE");
+    LS_CHECK_EQ(std::string(surface_contamination_to_string(SurfaceContamination::WET_ICE)), "WET_ICE");
+
+    // 2. Horne dynamic tire hydroplaning on STANDING_WATER & SLUSH (Vp = 9 * sqrt(31) ~= 50.11 kt)
+    const auto sw_low = resolve_surface_friction("ASPHALT", SurfaceContamination::STANDING_WATER, 20.0, 31.0);
+    const auto sw_mid = resolve_surface_friction("ASPHALT", SurfaceContamination::STANDING_WATER, 50.5, 31.0);
+    const auto sw_high = resolve_surface_friction("ASPHALT", SurfaceContamination::STANDING_WATER, 62.0, 31.0);
+    LS_CHECK_NEAR(sw_low.static_friction, 0.34, 1e-6);
+    LS_CHECK(sw_mid.static_friction < sw_low.static_friction);
+    LS_CHECK_NEAR(sw_high.static_friction, 0.05, 1e-6);
+    LS_CHECK_NEAR(sw_high.dynamic_friction, 0.04, 1e-6);
+
+    const auto slush_hp = resolve_surface_friction("CONCRETE", SurfaceContamination::SLUSH, 60.0, 31.0);
+    LS_CHECK_NEAR(slush_hp.static_friction, 0.05, 1e-6);
+    LS_CHECK(slush_hp.rolling_friction >= 0.065);
+
+    // 3. Monotonic slipperiness across all surface types & all 8 contamination states
+    for (const char* surf : {"ASPHALT", "CONCRETE", "GRAVEL", "DIRT", "TURF", "GRASS"}) {
+        for (const auto contam : {
+                 SurfaceContamination::DRY,
+                 SurfaceContamination::WET,
+                 SurfaceContamination::STANDING_WATER,
+                 SurfaceContamination::SLUSH,
+                 SurfaceContamination::COMPACTED_SNOW,
+                 SurfaceContamination::DRY_SNOW,
+                 SurfaceContamination::ICE,
+                 SurfaceContamination::WET_ICE}) {
+            const auto p_lo = resolve_surface_friction(surf, contam, 12.0, 31.0);
+            const auto p_hi = resolve_surface_friction(surf, contam, 58.0, 31.0);
+            LS_CHECK(p_lo.static_friction >= p_hi.static_friction);
+        }
+        const auto p_snow = resolve_surface_friction(surf, SurfaceContamination::COMPACTED_SNOW, 35.0);
+        const auto p_ice = resolve_surface_friction(surf, SurfaceContamination::ICE, 35.0);
+        const auto p_wice = resolve_surface_friction(surf, SurfaceContamination::WET_ICE, 35.0);
+        LS_CHECK(p_snow.static_friction > p_ice.static_friction);
+        LS_CHECK(p_ice.static_friction > p_wice.static_friction);
+        LS_CHECK_EQ(p_wice.rcc_code, 0u);
+    }
 }
 
 int main() {

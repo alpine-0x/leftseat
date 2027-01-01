@@ -121,10 +121,19 @@ struct PilotBlackboard {
     bool mountain_wave_escape_active = false;
     bool fuel_balance_active = false;
     std::string field_ops_mode = "NORMAL";  // "NORMAL" | "SHORT_FIELD" | "SOFT_FIELD"
-    bool wet_runway_active = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    std::uint8_t runway_rcc = 6;
     bool wb_within_envelope = true;
     double gross_weight_lbs = 1920.0;
     double cg_x_in = 42.41;
+
+    // Phase 13 All-Weather Modeling & Stress diagnostics
+    bool storm_avoidance_active = false;
+    bool turbulence_va_mode_active = false;
+    bool cold_alt_correction_active = false;
+    bool thermal_climb_active = false;
+    bool antiskid_active = false;
+    bool cold_warmup_hold_active = false;
 
     // Phase 11 Multi-Sector TRACON ATC, Radar Vectors, Explicit Taxi & FAR 91.113 Traffic
     std::string active_tracon_sector;

@@ -85,7 +85,7 @@ struct ScenarioSpec {
     std::optional<double> initial_fuel_left_gal;
     std::optional<double> initial_fuel_right_gal;
     std::string field_ops_mode = "AUTO";
-    bool wet_runway = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
     std::optional<double> wind_from_true_deg;
     double wind_speed_kt = 0.0;
     bool allow_fuel_imbalance = false;
@@ -141,7 +141,19 @@ enum class ChaosFaultId : std::uint8_t {
     FAULT_FCC_LANE_A         = 21,
     FAULT_FCC_LANE_B         = 22,
     FAULT_FCC_LANE_C         = 23,
+    THUNDERSTORM_CELL        = 24,
+    FREEZING_RAIN            = 25,
+    BLIZZARD_SNOW_RUNWAY     = 26,
+    EXTREME_HEATWAVE         = 27,
+    ARCTIC_DEEP_FREEZE       = 28,
 };
+
+void apply_scenario_weather_profile(
+    WorldModel& world,
+    const ScenarioSpec& spec,
+    const WindModel& wind,
+    const chart::Airport& dep_ap,
+    const chart::Airport& dst_ap);
 
 [[nodiscard]] const std::vector<ScenarioSpec>& all_live_scenarios();
 [[nodiscard]] const ScenarioSpec* find_live_scenario(const std::string& scenario_id);
@@ -265,7 +277,7 @@ struct PilotSessionAdapter {
     // Optional notifications for pilot state sync on chaos events
     std::function<void(const std::string& icao)> on_bravo_denied;
     std::function<void()> on_bravo_cleared;
-    std::function<void(bool wet)> on_wet_runway;
+    std::function<void(chart::SurfaceContamination contam)> on_surface_contamination;
     std::function<void()> on_clear_radar_vector;
 };
 
@@ -345,8 +357,19 @@ private:
     bool chaos_fog_active_ = false;
     bool chaos_microburst_active_ = false;
     bool chaos_crosswind_gale_active_ = false;
+    bool chaos_thunderstorm_active_ = false;
+    bool chaos_freezing_rain_active_ = false;
+    bool chaos_blizzard_active_ = false;
+    bool chaos_heatwave_active_ = false;
+    bool chaos_arctic_freeze_active_ = false;
     bool timed_trigger_fired_ = false;
     WindModel base_wind_;
+    double base_oat_c_ = 15.0;
+    double base_dewpoint_c_ = 8.0;
+    double base_turbulence_ = 0.0;
+    chart::SurfaceContamination base_surface_contam_ = chart::SurfaceContamination::DRY;
+    VerticalAtmosphereProfile base_vertical_profile_;
+    std::unordered_map<std::string, chart::SurfaceContamination> base_surface_overrides_;
 
     std::unique_ptr<WorldModel> world_;
     std::unique_ptr<AtcEngine> atc_;

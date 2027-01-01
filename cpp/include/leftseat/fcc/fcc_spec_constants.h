@@ -62,11 +62,17 @@ extern "C" {
 #define FCC_MON_G_LIM_NEG               (-1.00f)
 #define FCC_MON_PITCH_HOLD_DEG          1.5f
 
-/* Actuator Interlocks & Servo Limits */
+/* Actuator Interlocks, Weather Envelope & Servo Limits */
 #define FCC_G_LIM_POS                   3.50f
 #define FCC_G_LIM_NEG                   (-1.20f)
 #define FCC_VFE_10_KIAS                 110.0f
 #define FCC_VFE_FULL_KIAS               85.0f
+#define FCC_ICE_MARGIN_KIAS             8.0f
+#define FCC_ICE_MAX_FLAPS_DEG           10u
+#define FCC_C172_VA_REF_KIAS            88.5f
+#define FCC_C172_VA_MAX_KIAS            99.0f
+#define FCC_TURB_ALT_KP_FPM_PER_FT      4.5f
+#define FCC_PITOT_HEAT_AUTO_OAT_C       4.0f
 #define FCC_ESP_MAX_AUTHORITY           0.35f
 #define FCC_ESP_MAX_BANK_DEG            45.0f
 #define FCC_ESP_MAX_PITCH_DEG           20.0f

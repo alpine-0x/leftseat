@@ -38,25 +38,148 @@ std::filesystem::path resolve_airports_dir(const std::filesystem::path& data_dir
 
 }  // namespace
 
-SurfaceFrictionProfile resolve_surface_friction(const std::string& surface, bool wet) {
+const char* precip_type_to_string(PrecipType t) noexcept {
+    switch (t) {
+        case PrecipType::NONE: return "NONE";
+        case PrecipType::DRIZZLE: return "DRIZZLE";
+        case PrecipType::RAIN: return "RAIN";
+        case PrecipType::HEAVY_RAIN: return "HEAVY_RAIN";
+        case PrecipType::SNOW: return "SNOW";
+        case PrecipType::SLEET: return "SLEET";
+        case PrecipType::FREEZING_RAIN: return "FREEZING_RAIN";
+        case PrecipType::THUNDERSTORM_HAIL: return "THUNDERSTORM_HAIL";
+    }
+    return "NONE";
+}
+
+const char* surface_contamination_to_string(SurfaceContamination c) noexcept {
+    switch (c) {
+        case SurfaceContamination::DRY: return "DRY";
+        case SurfaceContamination::WET: return "WET";
+        case SurfaceContamination::STANDING_WATER: return "STANDING_WATER";
+        case SurfaceContamination::SLUSH: return "SLUSH";
+        case SurfaceContamination::COMPACTED_SNOW: return "COMPACTED_SNOW";
+        case SurfaceContamination::DRY_SNOW: return "DRY_SNOW";
+        case SurfaceContamination::ICE: return "ICE";
+        case SurfaceContamination::WET_ICE: return "WET_ICE";
+    }
+    return "DRY";
+}
+
+SurfaceFrictionProfile resolve_surface_friction(
+    const std::string& surface,
+    SurfaceContamination contam,
+    double groundspeed_kt,
+    double tire_pressure_psi) {
     const std::string s = surface.empty() ? std::string("ASPHALT") : trim_upper(surface);
+    const std::string c_str = surface_contamination_to_string(contam);
+    const std::uint8_t rcc = surface_contamination_rcc(contam);
+
     if (s == "TURF" || s == "GRASS" || s == "PASTURE" || s == "MEADOW" || s == "AG_FIELD") {
-        if (wet) {
-            return {s + "_WET", 0.078, 0.34, 0.24, 0.04, true};
+        switch (contam) {
+            case SurfaceContamination::DRY:
+                return {s + "_DRY", 0.058, 0.52, 0.36, 0.03, true, rcc};
+            case SurfaceContamination::WET:
+                return {s + "_WET", 0.078, 0.34, 0.24, 0.04, true, rcc};
+            case SurfaceContamination::STANDING_WATER:
+                return {s + "_STANDING_WATER", 0.105, 0.24, 0.16, 0.05, true, rcc};
+            case SurfaceContamination::SLUSH:
+                return {s + "_SLUSH", 0.115, 0.20, 0.14, 0.05, true, rcc};
+            case SurfaceContamination::COMPACTED_SNOW:
+                return {s + "_COMPACTED_SNOW", 0.072, 0.26, 0.18, 0.04, true, rcc};
+            case SurfaceContamination::DRY_SNOW:
+                return {s + "_DRY_SNOW", 0.092, 0.24, 0.17, 0.045, true, rcc};
+            case SurfaceContamination::ICE:
+                return {s + "_ICE", 0.045, 0.12, 0.08, 0.035, true, rcc};
+            case SurfaceContamination::WET_ICE:
+                return {s + "_WET_ICE", 0.042, 0.06, 0.04, 0.035, true, rcc};
         }
-        return {s + "_DRY", 0.058, 0.52, 0.36, 0.03, true};
     }
     if (s == "GRAVEL" || s == "DIRT" || s == "DIRT_LEVEE") {
-        if (wet) {
-            return {s + "_WET", 0.064, 0.36, 0.25, 0.04, true};
+        switch (contam) {
+            case SurfaceContamination::DRY:
+                return {s + "_DRY", 0.048, 0.55, 0.38, 0.04, true, rcc};
+            case SurfaceContamination::WET:
+                return {s + "_WET", 0.064, 0.36, 0.25, 0.04, true, rcc};
+            case SurfaceContamination::STANDING_WATER:
+                return {s + "_STANDING_WATER", 0.088, 0.25, 0.17, 0.05, true, rcc};
+            case SurfaceContamination::SLUSH:
+                return {s + "_SLUSH", 0.098, 0.21, 0.15, 0.05, true, rcc};
+            case SurfaceContamination::COMPACTED_SNOW:
+                return {s + "_COMPACTED_SNOW", 0.060, 0.27, 0.19, 0.04, true, rcc};
+            case SurfaceContamination::DRY_SNOW:
+                return {s + "_DRY_SNOW", 0.078, 0.25, 0.18, 0.045, true, rcc};
+            case SurfaceContamination::ICE:
+                return {s + "_ICE", 0.038, 0.12, 0.08, 0.04, true, rcc};
+            case SurfaceContamination::WET_ICE:
+                return {s + "_WET_ICE", 0.035, 0.06, 0.04, 0.04, true, rcc};
         }
-        return {s + "_DRY", 0.048, 0.55, 0.38, 0.04, true};
     }
-    // Paved surfaces: ASPHALT, CONCRETE, HIGHWAY
-    if (wet) {
-        return {s + "_WET", 0.024, 0.42, 0.28, 0.00, false};
+
+    // Paved surfaces: ASPHALT, CONCRETE, HIGHWAY (with Horne dynamic tire hydroplaning)
+    double roll_mu = 0.020;
+    double stat_mu = 0.80;
+    double dyn_mu = 0.50;
+    double bump = 0.00;
+    switch (contam) {
+        case SurfaceContamination::DRY:
+            roll_mu = 0.020;
+            stat_mu = 0.80;
+            dyn_mu = 0.50;
+            break;
+        case SurfaceContamination::WET:
+            roll_mu = 0.024;
+            stat_mu = 0.42;
+            dyn_mu = 0.28;
+            break;
+        case SurfaceContamination::STANDING_WATER:
+            roll_mu = 0.038;
+            stat_mu = 0.34;
+            dyn_mu = 0.22;
+            bump = 0.005;
+            break;
+        case SurfaceContamination::SLUSH:
+            roll_mu = 0.068;
+            stat_mu = 0.22;
+            dyn_mu = 0.15;
+            bump = 0.010;
+            break;
+        case SurfaceContamination::COMPACTED_SNOW:
+            roll_mu = 0.034;
+            stat_mu = 0.28;
+            dyn_mu = 0.20;
+            bump = 0.015;
+            break;
+        case SurfaceContamination::DRY_SNOW:
+            roll_mu = 0.052;
+            stat_mu = 0.26;
+            dyn_mu = 0.18;
+            bump = 0.020;
+            break;
+        case SurfaceContamination::ICE:
+            roll_mu = 0.018;
+            stat_mu = 0.12;
+            dyn_mu = 0.08;
+            bump = 0.005;
+            break;
+        case SurfaceContamination::WET_ICE:
+            roll_mu = 0.016;
+            stat_mu = 0.06;
+            dyn_mu = 0.04;
+            bump = 0.005;
+            break;
     }
-    return {s + "_DRY", 0.020, 0.80, 0.50, 0.00, false};
+
+    if (contam == SurfaceContamination::STANDING_WATER || contam == SurfaceContamination::SLUSH) {
+        const double p_psi = std::max(10.0, tire_pressure_psi);
+        const double vp_kt = 9.0 * std::sqrt(p_psi);
+        const double vg_kt = std::max(0.0, groundspeed_kt);
+        const double f_hydro = std::clamp((vg_kt - 0.72 * vp_kt) / (0.38 * vp_kt), 0.0, 1.0);
+        stat_mu = (1.0 - f_hydro) * stat_mu + f_hydro * 0.05;
+        dyn_mu = (1.0 - f_hydro) * dyn_mu + f_hydro * 0.04;
+    }
+
+    return {s + "_" + c_str, roll_mu, stat_mu, dyn_mu, bump, false, rcc};
 }
 
 const char* node_type_to_string(NodeType t) noexcept {

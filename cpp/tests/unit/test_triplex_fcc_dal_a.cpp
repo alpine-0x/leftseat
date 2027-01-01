@@ -404,6 +404,56 @@ LS_TEST(esp_combined_authority_cap_and_adahrs_alpha_nan_ssm) {
     LS_CHECK(std::isfinite(out.alpha_deg));
 }
 
+LS_TEST(phase13_fcc_weather_va_cap_icing_margin_and_flap_lockout) {
+    FccState_t fcc{};
+    fcc_init(&fcc);
+    FccFaultInjectionBus_t faults{};
+    fcc_fault_injection_bus_init(&faults);
+
+    // 1. Severe turbulence caps effective_target_ias_kt to Va(w) and softens altitude hold VS command
+    TriplexAdahrsBus_t bus = make_healthy_adahrs_bus();
+    bus.weight_scale_factor = 1.0f;
+    for (int ch = 0; ch < MAX_ADAHRS_CHANNELS; ++ch) {
+        bus.ch[ch].alt_msl_ft.value = 3440.0f;
+    }
+    FccGuidanceCmd_t guid = make_cruise_guidance();
+    guid.vert_mode = static_cast<uint8_t>(GFC_VERT_ALT);
+    guid.has_target_alt = 1u;
+    guid.target_alt_ft = 3500.0f;
+    guid.target_ias_kt = 112.0f;
+
+    CockpitActuatorBus_t act_calm{};
+    fcc_step(&fcc, &bus, &guid, &faults, 1.0f / 60.0f, &act_calm);
+    const float vs_calm = fcc.last_voted_output.vs_cmd_fpm;
+    LS_CHECK_NEAR(fcc.last_voted_output.effective_target_ias_kt, 112.0f, 1e-3f);
+
+    fcc_init(&fcc);
+    bus.discrete_flags |= ADAHRS_DISC_SEVERE_TURB;
+    CockpitActuatorBus_t act_turb{};
+    fcc_step(&fcc, &bus, &guid, &faults, 1.0f / 60.0f, &act_turb);
+    LS_CHECK_NEAR(fcc.last_voted_output.effective_target_ias_kt, FCC_C172_VA_REF_KIAS, 1e-3f);
+    LS_CHECK(fcc.last_voted_output.vs_cmd_fpm < vs_calm);
+
+    // 2. Airframe icing enforces <= 10 deg flap lockout, +8 kt stall floor, and airborne auto pitot_heat
+    fcc_init(&fcc);
+    bus = make_healthy_adahrs_bus();
+    bus.discrete_flags |= ADAHRS_DISC_ICE_SUSPECTED;
+    for (int ch = 0; ch < MAX_ADAHRS_CHANNELS; ++ch) {
+        bus.ch[ch].ias_kt.value = 72.0f;
+        bus.ch[ch].oat_c.value = -3.0f;
+    }
+    guid = make_cruise_guidance();
+    guid.flaps_detent_deg = 30u;
+    guid.pitot_heat = 0u;
+    guid.target_ias_kt = 54.0f;
+
+    CockpitActuatorBus_t act_ice{};
+    fcc_step(&fcc, &bus, &guid, &faults, 1.0f / 60.0f, &act_ice);
+    LS_CHECK_EQ(act_ice.flaps_detent_deg, 10u);
+    LS_CHECK_EQ(act_ice.pitot_heat, 1u);
+    LS_CHECK(fcc.last_voted_output.effective_target_ias_kt >= 65.5f);
+}
+
 }  // namespace
 
 int main() {

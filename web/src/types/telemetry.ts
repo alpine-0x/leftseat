@@ -1,5 +1,25 @@
 export type ArincSsm = "NO" | "NCD" | "FT" | "FW";
 
+export type PrecipType =
+  | "NONE"
+  | "DRIZZLE"
+  | "RAIN"
+  | "HEAVY_RAIN"
+  | "SNOW"
+  | "SLEET"
+  | "FREEZING_RAIN"
+  | "THUNDERSTORM_HAIL";
+
+export type SurfaceContamination =
+  | "DRY"
+  | "WET"
+  | "STANDING_WATER"
+  | "SLUSH"
+  | "COMPACTED_SNOW"
+  | "DRY_SNOW"
+  | "ICE"
+  | "WET_ICE";
+
 export type FccRedundancyMode = "TRIPLEX" | "DEGRADED_DUPLEX" | "SIMPLEX_MON";
 export type FccActiveLane = "A" | "B" | "C" | "MON";
 
@@ -194,6 +214,12 @@ export interface PilotMindSnapshot {
   traffic_cpa_time_s: number | null;
   traffic_avoidance_active: boolean;
   ground_traffic_yield_active: boolean;
+  storm_avoidance_active?: boolean;
+  turbulence_va_mode_active?: boolean;
+  cold_temp_corr_active?: boolean;
+  thermal_cooling_climb_active?: boolean;
+  antiskid_active?: boolean;
+  cold_warmup_hold_active?: boolean;
   voter: SensorVoterSnapshot;
   fcc?: FccStatusSnapshot;
 }
@@ -230,6 +256,14 @@ export interface WeatherCloudSnapshot {
   cloud_top_msl_ft: number;
   visibility_sm: number;
   precipitation: boolean;
+  precip_rate_norm: number;
+  nexrad_dbz: number;
+  drift_heading_deg: number;
+  drift_speed_kt: number;
+  lightning_intensity: number;
+  precip_type: PrecipType;
+  is_convective: boolean;
+  hail_likely: boolean;
 }
 
 export interface CheckrideViolationSnapshot {
@@ -307,6 +341,11 @@ export interface ActiveFaultsSnapshot {
   fault_fcc_lane_a?: boolean;
   fault_fcc_lane_b?: boolean;
   fault_fcc_lane_c?: boolean;
+  thunderstorm_cell_active?: boolean;
+  freezing_rain_active?: boolean;
+  blizzard_snow_active?: boolean;
+  extreme_heatwave_active?: boolean;
+  arctic_deep_freeze_active?: boolean;
 }
 
 export interface FlightTelemetryFrame {
@@ -344,6 +383,17 @@ export interface FlightTelemetryFrame {
   orographic_vertical_fpm: number;
   runway_surface: string;
   surface_wet: boolean;
+  surface_contamination: SurfaceContamination;
+  runway_rcc: number;
+  precip_type: PrecipType;
+  precip_rate_norm: number;
+  nexrad_dbz: number;
+  turbulence_intensity: number;
+  convective_vertical_fpm: number;
+  lightning_intensity: number;
+  gear_static_friction: number;
+  density_altitude_ft: number;
+  isa_delta_t_c: number;
   prop_windmilling: boolean;
   fd_pitch_deg?: number;
   fd_roll_deg?: number;
@@ -616,4 +666,9 @@ export type ChaosType =
   | "fault_fcc_lane_a"
   | "fault_fcc_lane_b"
   | "fault_fcc_lane_c"
+  | "thunderstorm_cell"
+  | "freezing_rain"
+  | "blizzard_snow_runway"
+  | "extreme_heatwave"
+  | "arctic_deep_freeze"
   | "clear_faults";

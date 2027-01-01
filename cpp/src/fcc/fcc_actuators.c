@@ -70,11 +70,14 @@ void fcc_actuators_apply(
     float pitch_deg = 0.0f;
     float flaps_pos = 0.0f;
     float w_scale = 1.0f;
+    float oat_c = 15.0f;
     uint8_t wow = 0u;
     uint8_t is_manual = 0u;
     uint8_t esp_intervening = 0u;
     uint8_t crank = 0u;
     uint8_t flaps_req = 0u;
+    uint8_t ice_active = 0u;
+    uint8_t turb_active = 0u;
 
     float dt_safe;
     float q_scale;
@@ -94,10 +97,23 @@ void fcc_actuators_apply(
         pitch_deg = act_finite_clamped(sensors->pitch_deg, -90.0f, 90.0f, 0.0f);
         flaps_pos = act_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
         w_scale = act_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
+        oat_c = act_finite_clamped(sensors->oat_c, -ADAHRS_OAT_ABS_MAX_C, ADAHRS_OAT_ABS_MAX_C, 15.0f);
         wow = ((sensors->discrete_flags & ADAHRS_DISC_WOW) != 0u) ? 1u : 0u;
+        if ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) {
+            ice_active = 1u;
+        }
+        if ((sensors->discrete_flags & ADAHRS_DISC_SEVERE_TURB) != 0u) {
+            turb_active = 1u;
+        }
     }
 
     if (guidance != NULL) {
+        if (guidance->icing_suspected != 0u) {
+            ice_active = 1u;
+        }
+        if (guidance->turbulence_mode != 0u) {
+            turb_active = 1u;
+        }
         is_manual = (guidance->control_mode_manual != 0u || guidance->direct_surface_override != 0u) ? 1u : 0u;
         if (is_manual != 0u) {
             ail = act_finite_clamped(guidance->direct_aileron, -1.0f, 1.0f, 0.0f);
@@ -123,7 +139,9 @@ void fcc_actuators_apply(
     /* 1. Manual-mode toggleable Garmin ESP (<= 0.35 authority restoring nudge) */
     if (is_manual != 0u && guidance->esp_enabled != 0u && wow == 0u) {
         float vs_kt = FCC_C172_VS_CLEAN_KIAS - FCC_C172_VS_FLAP_DELTA_KIAS * (flaps_pos / 30.0f);
-        float esp_vmin = FCC_ESP_VS_SCALE * vs_kt * w_scale;
+        float esp_vmin = FCC_ESP_VS_SCALE * vs_kt * w_scale + ((ice_active != 0u) ? FCC_ICE_MARGIN_KIAS : 0.0f);
+        float va_kt = act_clampf(FCC_C172_VA_REF_KIAS * w_scale, esp_vmin, FCC_C172_VA_MAX_KIAS);
+        float esp_vmax = (turb_active != 0u) ? (va_kt + 4.0f) : FCC_ESP_VMAX_KIAS;
         float esp_ele_nudge = 0.0f;
 
         if (roll_deg > FCC_ESP_MAX_BANK_DEG) {
@@ -147,8 +165,8 @@ void fcc_actuators_apply(
         if (ias_safe < esp_vmin) {
             esp_ele_nudge += act_clampf(-0.030f * (esp_vmin - ias_safe), -FCC_ESP_MAX_AUTHORITY, 0.0f);
             esp_intervening = 1u;
-        } else if (ias_safe > FCC_ESP_VMAX_KIAS) {
-            esp_ele_nudge += act_clampf(0.030f * (ias_safe - FCC_ESP_VMAX_KIAS), 0.0f, FCC_ESP_MAX_AUTHORITY);
+        } else if (ias_safe > esp_vmax) {
+            esp_ele_nudge += act_clampf(0.030f * (ias_safe - esp_vmax), 0.0f, FCC_ESP_MAX_AUTHORITY);
             esp_intervening = 1u;
         }
 
@@ -247,7 +265,10 @@ void fcc_actuators_apply(
         out->dg_sync_heading_deg = guidance->dg_sync_heading_deg;
     }
 
-    /* 5. Vfe Flap Overspeed Lockout (>85 KIAS -> <=10 deg; >110 KIAS -> 0 deg) */
+    /* 5. POH Tailplane-Ice Flap Lockout (<=10 deg) & Vfe Flap Overspeed Lockout */
+    if (ice_active != 0u && flaps_req > (uint8_t)FCC_ICE_MAX_FLAPS_DEG) {
+        flaps_req = (uint8_t)FCC_ICE_MAX_FLAPS_DEG;
+    }
     if (sensors != NULL) {
         if (!isfinite(ias_raw) || ias_raw > FCC_VFE_10_KIAS) {
             flaps_req = 0u;
@@ -257,7 +278,7 @@ void fcc_actuators_apply(
     }
     out->flaps_detent_deg = flaps_req;
 
-    /* 6. Starter-crank avionics_master lockout */
+    /* 6. Starter-crank avionics_master lockout & airborne cold-ice auto pitot_heat */
     if (guidance != NULL) {
         if (guidance->starter_crank != 0u || guidance->magneto_switch == (uint8_t)MAG_START) {
             crank = 1u;
@@ -272,6 +293,11 @@ void fcc_actuators_apply(
     } else {
         out->avionics_master = (guidance != NULL && guidance->avionics_master != 0u) ? 1u : 0u;
         out->starter_crank_lockout = 0u;
+    }
+    if (wow == 0u && crank == 0u) {
+        if (ice_active != 0u && oat_c <= FCC_PITOT_HEAT_AUTO_OAT_C) {
+            out->pitot_heat = 1u;
+        }
     }
 
     /* 7. Global isfinite & travel-stop barrier */

@@ -141,10 +141,22 @@ std::uint32_t compute_faults_mask(
     if (f.waas_lpv_degraded) m |= (1u << 13);
     if (f.force_airframe_icing_rate > 0.0 || sim.airframe_ice_fraction() > 0.08) m |= (1u << 15);
     if (f.fuel_leak_side.has_value() && f.fuel_leak_rate_gph > 0.0) m |= (1u << 16);
-    if (f.force_wet_runway || world.surface_wet) m |= (1u << 17);
+    if (f.force_surface_contamination.value_or(world.surface_contamination) !=
+        chart::SurfaceContamination::DRY) {
+        m |= (1u << 17);
+    }
     if (f.fcc_faults.lane_fault_mode[0] != FCC_FAULT_NONE) m |= (1u << 21);
     if (f.fcc_faults.lane_fault_mode[1] != FCC_FAULT_NONE) m |= (1u << 22);
     if (f.fcc_faults.lane_fault_mode[2] != FCC_FAULT_NONE) m |= (1u << 23);
+    if (std::any_of(world.weather_cells.begin(), world.weather_cells.end(), [](const auto& c) {
+            return c.is_convective && c.effective_nexrad_dbz() >= 48.0;
+        })) {
+        m |= (1u << 24);
+    }
+    if (sim.truth().env.precip_type == chart::PrecipType::FREEZING_RAIN) m |= (1u << 25);
+    if (sim.truth().env.precip_type == chart::PrecipType::SNOW) m |= (1u << 26);
+    if (world.oat_c >= 38.0) m |= (1u << 27);
+    if (world.oat_c <= -12.0) m |= (1u << 28);
     return m;
 }
 
@@ -188,6 +200,11 @@ struct RecordedStateSnapshot {
     bool mtn_wave = false;
     bool fuel_balance = false;
     bool radar_vectors = false;
+    bool storm_avoid = false;
+    bool cold_warmup = false;
+    bool thermal_cooling = false;
+    bool cold_temp_corr = false;
+    bool antiskid = false;
     bool has_assigned_taxi = false;
     std::vector<std::string> assigned_taxi_route;
     std::vector<std::string> events;
@@ -386,6 +403,24 @@ std::vector<chart::LsrbHighlight> extract_highlights(
         if (fr.adahrs_health_mask != 0x07u) {
             add_once("adahrs_iso", t, "ADAHRS Channel Isolated", HL_WARNING);
         }
+        if (fr.storm_avoid || evs.count("ENROUTE_NEXRAD_CONVECTIVE_REROUTE")) {
+            add_once("nexrad_reroute", t, "4D FIS-B NEXRAD Storm Reroute", HL_WARNING);
+        }
+        if (fr.cold_warmup || evs.count("COLD_OIL_WARMUP_HOLD_STARTED")) {
+            add_once("cold_oil_warmup", t, "1000 RPM Cold-Oil Warmup Hold", HL_MILESTONE);
+        }
+        if (evs.count("COLD_OIL_WARMUP_COMPLETE")) {
+            add_once("cold_oil_warm_ok", t, "Oil Warmed >= 75 F (Run-Up Ready)", HL_RECOVERY);
+        }
+        if (fr.thermal_cooling || evs.count("THERMAL_COOLING_CLIMB_ENGAGED")) {
+            add_once("thermal_cooling", t, "Thermal CHT/Oil Cooling Climb", HL_WARNING);
+        }
+        if (fr.cold_temp_corr) {
+            add_once("cold_temp_corr", t, "AIM 7-3-1 Cold-Temp Alt Correction", HL_MILESTONE);
+        }
+        if (fr.antiskid && fr.weight_on_wheels && has_touched_down) {
+            add_once("antiskid_rollout", t, "TALPA Anti-Skid Braking Active", HL_RECOVERY);
+        }
 
         if (fr.touchdowns.size() > prev_td_count) {
             const auto& td = fr.touchdowns.back();
@@ -525,7 +560,6 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
 
     uint32_t tf = 0u;
     if (t.weight_on_wheels) tf |= LSFB_TRUTH_WOW;
-    if (t.env.surface_wet) tf |= LSFB_TRUTH_SURFACE_WET;
     if (t.prop_windmilling) tf |= LSFB_TRUTH_PROP_WINDMILLING;
     tf |= (static_cast<uint32_t>(surface_enum(t.env.surface_type)) << LSFB_TRUTH_RWY_SURFACE_SHIFT) &
           LSFB_TRUTH_RWY_SURFACE_MASK;
@@ -688,6 +722,21 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     hdr.min_airborne_traffic_sep_nm = static_cast<float>(m.min_airborne_traffic_sep_nm);
     hdr.min_ground_traffic_sep_m = static_cast<float>(m.min_ground_traffic_sep_m);
 
+    const double sigma_da = std::clamp(t.air_density_slug_ft3 / 0.0023769, 0.35, 1.25);
+    const double da_ft = std::max(0.0, (1.0 - std::pow(sigma_da, 1.0 / 4.256)) / 6.8756e-6);
+    hdr.precip_rate_norm = static_cast<float>(t.env.precip_rate_norm);
+    hdr.nexrad_dbz = static_cast<float>(t.env.nexrad_dbz);
+    hdr.turbulence_intensity = static_cast<float>(t.env.turbulence_intensity);
+    hdr.convective_vertical_fpm = static_cast<float>(t.env.convective_vertical_fpm);
+    hdr.lightning_intensity = static_cast<float>(t.env.lightning_intensity);
+    hdr.gear_static_friction = static_cast<float>(t.gear_static_friction);
+    hdr.density_altitude_ft = static_cast<float>(da_ft);
+    hdr.precip_type = static_cast<uint8_t>(t.env.precip_type);
+    hdr.surface_contamination = static_cast<uint8_t>(t.env.surface_contamination);
+    hdr.runway_rcc = t.env.runway_rcc;
+    hdr.isa_delta_t_c = static_cast<int8_t>(
+        std::clamp(std::lround(t.env.isa_delta_t_c.value_or(0.0)), -120L, 120L));
+
     chart::BinaryWriter tail;
 
     // 1. ADS-B
@@ -712,19 +761,31 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
             tail, LSFB_TAG_GLIDE_RING, hdr.glide_pts, chart::pack_glide_ring_tlv(p.glide_footprint_ring));
     }
 
-    // 3. Clouds
+    // 3. Clouds (advected spatio-temporal position + NEXRAD/hydrometeor state)
     std::vector<LsfbCloudEntry_t> clouds;
     for (const auto& c : world.weather_cells) {
         LsfbCloudEntry_t ce{};
         std::memset(ce.name, 0, sizeof(ce.name));
         std::memcpy(ce.name, c.name.data(), std::min(sizeof(ce.name), c.name.size()));
-        ce.center_lat_deg = static_cast<float>(c.center_lat_deg);
-        ce.center_lon_deg = static_cast<float>(c.center_lon_deg);
+        const auto c_pos = c.position_at(t.sim_time_s);
+        ce.center_lat_deg = static_cast<float>(c_pos.lat_deg);
+        ce.center_lon_deg = static_cast<float>(c_pos.lon_deg);
         ce.radius_nm = static_cast<float>(c.radius_nm);
         ce.cloud_base_msl_ft = static_cast<float>(c.cloud_base_msl_ft);
         ce.cloud_top_msl_ft = static_cast<float>(c.cloud_top_msl_ft);
         ce.visibility_sm = static_cast<float>(c.visibility_sm);
-        ce.precipitation = c.precipitation ? 1u : 0u;
+        ce.drift_heading_deg = static_cast<float>(c.drift_heading_true_deg);
+        ce.drift_speed_kt = static_cast<float>(c.drift_speed_kt);
+        ce.nexrad_dbz = static_cast<float>(c.effective_nexrad_dbz());
+        ce.precip_rate_norm = static_cast<float>(c.precip_rate_norm);
+        ce.lightning_intensity = static_cast<float>(c.lightning_intensity);
+        ce.precip_type = static_cast<uint8_t>(c.precip_type);
+        ce.is_convective = c.is_convective ? 1u : 0u;
+        ce.hail_likely =
+            ((c.precip_type == chart::PrecipType::THUNDERSTORM_HAIL) ||
+             (c.is_convective && ce.nexrad_dbz >= 52.0f))
+                ? 1u
+                : 0u;
         clouds.push_back(ce);
     }
     hdr.cloud_cnt = static_cast<uint8_t>(std::min<std::size_t>(255u, clouds.size()));
@@ -872,6 +933,11 @@ RecordedStateSnapshot capture_snapshot(
     sn.mtn_wave = bb.mountain_wave_escape_active;
     sn.fuel_balance = bb.fuel_balance_active;
     sn.radar_vectors = bb.radar_vectors_active;
+    sn.storm_avoid = bb.storm_avoidance_active;
+    sn.cold_warmup = bb.cold_warmup_hold_active;
+    sn.thermal_cooling = bb.thermal_climb_active;
+    sn.cold_temp_corr = bb.cold_alt_correction_active;
+    sn.antiskid = bb.antiskid_active;
     sn.assigned_taxi_route = bb.assigned_taxi_route;
     sn.events = bb.events;
     sn.events.insert(sn.events.end(), server_events.begin(), server_events.end());
@@ -906,7 +972,7 @@ ExportJobResult run_curated_replay_export(
     double dewpoint_c = std::min(oat_c - 3.0, 9.0);
     double altim_inhg = spec.altimeter_inhg.value_or(29.92);
     double turb = base_scen->turbulence_intensity;
-    bool wet_rwy = base_scen->wet_runway;
+    chart::SurfaceContamination surface_contam = base_scen->surface_contamination;
     bool emergency_mode = base_scen->emergency_mode;
     bool enforce_airspace = base_scen->enforce_airspace;
     bool deny_bravo = base_scen->deny_bravo_transition;
@@ -964,7 +1030,16 @@ ExportJobResult run_curated_replay_export(
     }
 
     sim::WorldModel ref_world = sim::WorldModel::norcal(
-        dep_icao, sim::WindModel::calm(), {}, oat_c, dewpoint_c, altim_inhg, 0.0, false, spec.seed, data_dir);
+        dep_icao,
+        sim::WindModel::calm(),
+        {},
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        spec.seed,
+        data_dir);
     const auto* dep_ap_ref = ref_world.chart_world().get_airport(dep_icao);
     const auto* dst_ap_ref = ref_world.chart_world().get_airport(dst_icao);
     const auto dep_rwy_ref = dep_ap_ref->get_runway_by_end(dep_rwy);
@@ -1067,7 +1142,8 @@ ExportJobResult run_curated_replay_export(
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 5000.0;
         c.visibility_sm = 3.0;
         c.turbulence_intensity = 0.70;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.75;
         c.downdraft_fpm = 1150.0;
         weather_cells.push_back(std::move(c));
     } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
@@ -1118,7 +1194,8 @@ ExportJobResult run_curated_replay_export(
         c.cloud_base_msl_ft = 5200.0;
         c.cloud_top_msl_ft = 9600.0;
         c.visibility_sm = 1.4;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
         weather_cells.push_back(std::move(c));
     } else if (force_ils || base_scen->weather_profile == "san_jose_imc") {
         sim::WeatherCell c;
@@ -1148,8 +1225,21 @@ ExportJobResult run_curated_replay_export(
         weather_cells.push_back(std::move(c));
     }
 
+    const bool used_custom_replay_wx = !weather_cells.empty();
     sim::WorldModel world = sim::WorldModel::norcal(
-        dep_icao, wind, std::move(weather_cells), oat_c, dewpoint_c, altim_inhg, turb, wet_rwy, spec.seed, data_dir);
+        dep_icao,
+        wind,
+        std::move(weather_cells),
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        turb,
+        surface_contam,
+        spec.seed,
+        data_dir);
+    if (!used_custom_replay_wx) {
+        sim::apply_scenario_weather_profile(world, *base_scen, wind, *dep_ap_ref, *dst_ap_ref);
+    }
 
     const auto* w_dep_ap = world.chart_world().get_airport(dep_icao);
     const auto* w_dst_ap = world.chart_world().get_airport(dst_icao);
@@ -1203,6 +1293,12 @@ ExportJobResult run_curated_replay_export(
         init_faults.initial_fouling_right = 0.80;
     }
 
+    const chart::WeightAndBalanceConfig wb_cfg =
+        base_scen->weight_balance.value_or(chart::WeightAndBalanceConfig{});
+    const double init_fuel_l =
+        base_scen->initial_fuel_left_gal.value_or(start_airborne ? 18.0 : 20.0);
+    const double init_fuel_r =
+        base_scen->initial_fuel_right_gal.value_or(start_airborne ? 18.0 : 20.0);
     const fs::path aircraft_dir = data_dir.empty() ? fs::path{} : (data_dir / "aircraft");
     sim::C172PSimulation sim_obj(
         nullptr,
@@ -1210,8 +1306,8 @@ ExportJobResult run_curated_replay_export(
         spec.seed,
         1.0,
         false,
-        start_airborne ? 18.0 : 20.0,
-        start_airborne ? 18.0 : 20.0,
+        init_fuel_l,
+        init_fuel_r,
         &world,
         "PARK_1",
         std::nullopt,
@@ -1219,7 +1315,7 @@ ExportJobResult run_curated_replay_export(
         std::nullopt,
         &atc,
         nullptr,
-        nullptr,
+        &wb_cfg,
         aircraft_dir);
 
     auto dest_pt = [](double lat, double lon, double brg_deg, double dist_m) {
@@ -1320,7 +1416,9 @@ ExportJobResult run_curated_replay_export(
             ias0 = 92.0;
         }
 
-        sim_obj.reset_airborne(lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0, spec.seed, 18.0, 18.0);
+        sim_obj.reset_airborne(
+            lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0,
+            spec.seed, init_fuel_l, init_fuel_r, &wb_cfg);
     }
 
     pilot::executive::PilotConfig pcfg;
@@ -1351,8 +1449,11 @@ ExportJobResult run_curated_replay_export(
     pcfg.avoid_class_b = base_scen->avoid_class_b;
     pcfg.pattern_entry_mode = base_scen->pattern_entry_mode;
     pcfg.hold_at_iaf_circuits = base_scen->hold_at_iaf_circuits;
+    pcfg.weight_balance = wb_cfg;
+    pcfg.initial_fuel_left_gal = init_fuel_l;
+    pcfg.initial_fuel_right_gal = init_fuel_r;
     pcfg.field_ops_mode = base_scen->field_ops_mode;
-    pcfg.wet_runway = wet_rwy;
+    pcfg.surface_contamination = surface_contam;
     if (sid == "sierra_lee_wave_and_ridge_lift") {
         const auto [vn, ve] = chart::wind_from_to_ne_fps(270.0, 26.0);
         pcfg.wind_east_mps = ve * chart::M_PER_FT;
@@ -1770,7 +1871,17 @@ int main(int argc, char** argv) {
         }
 
         // Warm up shared ChartWorld cache once before spawning worker threads
-        (void)sim::WorldModel::norcal("KPAO", sim::WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, data_dir);
+        (void)sim::WorldModel::norcal(
+            "KPAO",
+            sim::WindModel::calm(),
+            {},
+            15.0,
+            8.0,
+            29.92,
+            0.0,
+            chart::SurfaceContamination::DRY,
+            42,
+            data_dir);
 
         std::vector<std::optional<ExportJobResult>> results(jobs.size());
         std::atomic<std::size_t> next_idx{0};

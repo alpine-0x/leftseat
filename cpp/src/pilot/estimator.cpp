@@ -239,6 +239,10 @@ void StateEstimator::reset() {
     mountain_downdraft_active_ = false;
     downdraft_detect_s_ = 0.0;
     downdraft_clear_s_ = 0.0;
+    turb_g_mean_ = 1.0;
+    turb_g_var_ = 0.0;
+    severe_turb_detected_ = false;
+    severe_turb_hold_s_ = 0.0;
 }
 
 double StateEstimator::air_density_ratio(double alt_msl_ft, double oat_c) noexcept {
@@ -282,6 +286,8 @@ const EstimatedState& StateEstimator::update(
     st.flaps_deg = finite_or(sensors.flaps_position_deg, 0.0);
     st.rpm = finite_or(sensors.tach_rpm, 0.0);
     st.oil_pressure_psi = finite_or(sensors.oil_pressure_psi, 0.0);
+    st.oil_temp_f = finite_or(sensors.oil_temp_f, 59.0);
+    st.cht_f = finite_or(sensors.cht_f, 59.0);
     st.egt_f = finite_or(sensors.egt_f, 59.0);
     st.fuel_left_gal = finite_or(sensors.fuel_left_gal, 0.0);
     st.fuel_right_gal = finite_or(sensors.fuel_right_gal, 0.0);
@@ -331,6 +337,16 @@ const EstimatedState& StateEstimator::update(
         airborne_s_ = 0.0;
     }
 
+    const double h_g_est =
+        sensors.gps_valid ? std::max(0.0, finite_or(sensors.gps_alt_msl_ft, airport_.elevation_ft))
+                          : std::max(0.0, meas_alt_ft);
+    const double t_isa_est_k = std::max(216.65, 288.15 - 0.0019812 * h_g_est);
+    const double t_oat_est_k = std::max(200.0, meas_oat_c + 273.15);
+    const double h_above_ref_ft = std::max(0.0, h_g_est - airport_.elevation_ft);
+    const double expected_non_isa_ft = h_above_ref_ft * ((t_isa_est_k - t_oat_est_k) / t_oat_est_k);
+    const double non_isa_gate_ft =
+        300.0 + std::abs(h_g_est * ((t_isa_est_k - t_oat_est_k) / t_oat_est_k));
+
     // 1. Responsive altitude & vertical speed (baro alpha-beta + 10 Hz WAAS GPS + radar alt)
     if (!initialized_) {
         baro_alt_ft_ = meas_alt_ft;
@@ -341,7 +357,8 @@ const EstimatedState& StateEstimator::update(
         if (sensors.sim_time_s <= 0.10 && std::abs(resid_baro) > 50.0) {
             baro_alt_ft_ = meas_alt_ft;
             baro_vs_fps_ = 0.0;
-            if (sensors.gps_valid && std::abs(meas_alt_ft - sensors.gps_alt_msl_ft) < 300.0) {
+            if (sensors.gps_valid &&
+                std::abs((meas_alt_ft - sensors.gps_alt_msl_ft) - expected_non_isa_ft) < non_isa_gate_ft) {
                 baro_gps_bias_ft_ = meas_alt_ft - sensors.gps_alt_msl_ft;
             }
         } else {
@@ -366,7 +383,8 @@ const EstimatedState& StateEstimator::update(
             gps_vs_fps_ = static_port_blocked_ ? 0.0 : baro_vs_fps_;
             last_gps_alt_meas_ = sensors.gps_alt_msl_ft;
             gps_alt_last_t_ = sensors.sim_time_s;
-            if ((!static_port_blocked_) && std::abs(meas_alt_ft - sensors.gps_alt_msl_ft) < 300.0) {
+            if ((!static_port_blocked_) &&
+                std::abs((meas_alt_ft - sensors.gps_alt_msl_ft) - expected_non_isa_ft) < non_isa_gate_ft) {
                 baro_gps_bias_ft_ = meas_alt_ft - sensors.gps_alt_msl_ft;
             }
         } else {
@@ -388,7 +406,7 @@ const EstimatedState& StateEstimator::update(
             if (sensors.weight_on_wheels && sensors.gps_groundspeed_kt < 15.0) {
                 baro_gps_bias_ft_ += (dt / (2.0 + dt)) * (bias_meas - baro_gps_bias_ft_);
             } else if (baro_tracking_gps) {
-                baro_gps_bias_ft_ += (dt / (8.0 + dt)) * (bias_meas - baro_gps_bias_ft_);
+                baro_gps_bias_ft_ += (dt / (4.0 + dt)) * (bias_meas - baro_gps_bias_ft_);
             } else if (
                 std::abs(resid_bias) < 8.0 &&
                 std::abs(baro_vs_fps_ - gps_vs_fps_) < 0.8 &&
@@ -465,13 +483,18 @@ const EstimatedState& StateEstimator::update(
         static_recover_s_ = 0.0;
     }
 
+    const bool use_non_isa_bias =
+        sensors.gps_valid &&
+        (std::abs(baro_gps_bias_ft_) > 260.0 ||
+         (h_above_ref_ft > 2500.0 && std::abs(expected_non_isa_ft) > 140.0 &&
+          std::abs(baro_gps_bias_ft_) > 90.0));
     st.static_port_blocked = static_port_blocked_ || (voted_adahrs && voted_adahrs->static_port_blocked != 0u);
     if (st.static_port_blocked && sensors.gps_valid) {
         st.alt_msl_ft = gps_alt_ft_;
         st.vsi_fpm = gps_vs_fps_ * 60.0;
         st.vs_mps = gps_vs_fps_ * chart::M_PER_FT;
     } else {
-        const double non_isa_bias_ft = (std::abs(baro_gps_bias_ft_) > 260.0) ? baro_gps_bias_ft_ : 0.0;
+        const double non_isa_bias_ft = use_non_isa_bias ? baro_gps_bias_ft_ : 0.0;
         st.alt_msl_ft = baro_alt_ft_ - non_isa_bias_ft;
         st.vsi_fpm = baro_vs_fps_ * 60.0;
         st.vs_mps = baro_vs_fps_ * chart::M_PER_FT;
@@ -502,7 +525,7 @@ const EstimatedState& StateEstimator::update(
             st.wheel_agl_ft = std::max(0.0, gps_alt_ft_ - airport_.elevation_ft - resting_rad_alt_ft_);
             st.flare_vs_fpm = gps_vs_fps_ * 60.0;
         } else {
-            const double non_isa_bias_ft = (std::abs(baro_gps_bias_ft_) > 260.0) ? baro_gps_bias_ft_ : 0.0;
+            const double non_isa_bias_ft = use_non_isa_bias ? baro_gps_bias_ft_ : 0.0;
             st.wheel_agl_ft = std::max(0.0, (baro_alt_ft_ - non_isa_bias_ft) - airport_.elevation_ft - resting_rad_alt_ft_);
             st.flare_vs_fpm = baro_vs_fps_ * 60.0;
         }
@@ -1008,10 +1031,15 @@ const EstimatedState& StateEstimator::update(
         wind_north_mps_ = vn_fps * chart::M_PER_FT;
         wind_east_mps_ = ve_fps * chart::M_PER_FT;
         wind_initialized_ = true;
-    } else if (sensors.fisb_metar.has_value() && sensors.weight_on_wheels) {
+    } else if (
+        sensors.fisb_metar.has_value() &&
+        (sensors.weight_on_wheels ||
+         ((vacuum_gyro_failed_ || st.pitot_blocked || st.static_port_blocked) &&
+          st.wheel_agl_ft < 2500.0))) {
         const auto [vn_fps, ve_fps] = chart::wind_from_to_ne_fps(
             sensors.fisb_metar->wind_dir_deg, sensors.fisb_metar->wind_speed_kt);
-        const double a_w = dt / (1.0 + dt);
+        const double tau_w = sensors.weight_on_wheels ? 1.0 : 8.0;
+        const double a_w = dt / (tau_w + dt);
         wind_north_mps_ += a_w * (vn_fps * chart::M_PER_FT - wind_north_mps_);
         wind_east_mps_ += a_w * (ve_fps * chart::M_PER_FT - wind_east_mps_);
     } else if (
@@ -1116,8 +1144,54 @@ const EstimatedState& StateEstimator::update(
         }
     }
 
+    const bool adahrs_ice_disc =
+        (st.oat_c <= 2.5) && (!sensors.weight_on_wheels) &&
+        ((voted_adahrs != nullptr && (voted_adahrs->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) ||
+         (sensors.has_adahrs && (sensors.adahrs.discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u));
+    if (adahrs_ice_disc) {
+        airframe_icing_suspected_ = true;
+        airframe_ice_clear_s_ = 0.0;
+    }
     st.airframe_icing_suspected = airframe_icing_suspected_;
     st.estimated_drag_penalty_kt = std::max(0.0, drag_deficit_ema_kt_);
+
+    // 9. Zero-Cheat Severe Turbulence High-Pass Accelerometer & ADAHRS Discrete Voter
+    double meas_normal_g = 1.0;
+    if (voted_adahrs != nullptr) {
+        meas_normal_g = finite_or(static_cast<double>(voted_adahrs->normal_g), 1.0);
+    } else if (sensors.has_adahrs) {
+        meas_normal_g = finite_or(static_cast<double>(sensors.adahrs.ch[0].normal_g.value), 1.0);
+    }
+    st.normal_g = meas_normal_g;
+    if (!sensors.weight_on_wheels) {
+        turb_g_mean_ += (dt / (1.8 + dt)) * (meas_normal_g - turb_g_mean_);
+        const double g_hp = meas_normal_g - turb_g_mean_;
+        turb_g_var_ += (dt / (2.2 + dt)) * ((g_hp * g_hp) - turb_g_var_);
+        st.turbulence_g_rms = std::sqrt(std::max(0.0, turb_g_var_));
+        const bool adahrs_turb_disc =
+            (voted_adahrs != nullptr && (voted_adahrs->discrete_flags & ADAHRS_DISC_SEVERE_TURB) != 0u) ||
+            (sensors.has_adahrs && (sensors.adahrs.discrete_flags & ADAHRS_DISC_SEVERE_TURB) != 0u);
+        if (adahrs_turb_disc || st.turbulence_g_rms >= 0.34) {
+            severe_turb_detected_ = true;
+            severe_turb_hold_s_ = 6.0;
+        } else if (severe_turb_detected_) {
+            if (st.turbulence_g_rms < 0.20) {
+                severe_turb_hold_s_ = std::max(0.0, severe_turb_hold_s_ - dt);
+                if (severe_turb_hold_s_ <= 0.0) {
+                    severe_turb_detected_ = false;
+                }
+            } else {
+                severe_turb_hold_s_ = std::max(severe_turb_hold_s_, 2.0);
+            }
+        }
+    } else {
+        turb_g_mean_ = 1.0;
+        turb_g_var_ = 0.0;
+        severe_turb_detected_ = false;
+        severe_turb_hold_s_ = 0.0;
+        st.turbulence_g_rms = 0.0;
+    }
+    st.severe_turbulence_detected = severe_turb_detected_;
 
     // 8. Zero-Cheat Severe Mountain Lee-Wave Downdraft Voter
     if ((!sensors.weight_on_wheels) && airborne_s_ >= 4.0) {
