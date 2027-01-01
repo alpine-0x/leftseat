@@ -1,7 +1,12 @@
 #include "leftseat/fcc/fcc.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 #include <stddef.h>
 #include <string.h>
+
+_Static_assert(FCC_FAULT_MAX_LANES == MAX_FCC_LANES, "FCC fault bus lane count must match MAX_FCC_LANES");
+_Static_assert(FCC_MAX_LANES == MAX_FCC_LANES, "FCC_MAX_LANES must match MAX_FCC_LANES");
+_Static_assert(FCC_ADAHRS_CHANNELS == MAX_ADAHRS_CHANNELS, "FCC_ADAHRS_CHANNELS must match MAX_ADAHRS_CHANNELS");
 
 void fcc_guidance_cmd_init(FccGuidanceCmd_t *cmd) {
     if (cmd == NULL) {

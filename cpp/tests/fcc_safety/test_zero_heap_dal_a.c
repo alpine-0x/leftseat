@@ -17,10 +17,15 @@
 static volatile int g_trap_active = 0;
 static volatile uint64_t g_dal_a_alloc_calls = 0u;
 
-extern void *__real_malloc(size_t size);
-extern void *__real_calloc(size_t nmemb, size_t size);
-extern void *__real_realloc(void *ptr, size_t size);
-extern void __real_free(void *ptr);
+extern void *__real_malloc(size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+extern void *__real_calloc(size_t nmemb, size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+extern void *__real_realloc(void *ptr, size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+extern void __real_free(void *ptr); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+void *__wrap_malloc(size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+void *__wrap_calloc(size_t nmemb, size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+void *__wrap_realloc(void *ptr, size_t size); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+void __wrap_free(void *ptr); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
 void *__wrap_malloc(size_t size) {
     if (g_trap_active) {
@@ -113,14 +118,14 @@ int main(void) {
     lsfb_header_pack(&lsfb, lsfb_buf);
     if (lsfb_header_unpack(lsfb_buf, &lsfb) != 0) {
         g_trap_active = 0;
-        fprintf(stderr, "lsfb_header_unpack failed\n");
+        (void)fprintf(stderr, "lsfb_header_unpack failed\n");
         return 1;
     }
     lscb_command_init(&lscb);
     lscb_command_pack(&lscb, lscb_buf);
     if (lscb_command_unpack(lscb_buf, &lscb) != 0) {
         g_trap_active = 0;
-        fprintf(stderr, "lscb_command_unpack failed\n");
+        (void)fprintf(stderr, "lscb_command_unpack failed\n");
         return 1;
     }
 
@@ -140,13 +145,13 @@ int main(void) {
         if (act.flaps_detent_deg > 10u) {
             /* 95 KIAS > 85 KIAS Vfe30 must clamp flaps <= 10 */
             g_trap_active = 0;
-            fprintf(stderr, "Vfe30 interlock failed\n");
+            (void)fprintf(stderr, "Vfe30 interlock failed\n");
             return 1;
         }
     }
     if (fcc.mvs.redundancy_mode != (uint8_t)FCC_REDUNDANCY_TRIPLEX) {
         g_trap_active = 0;
-        fprintf(stderr, "Expected TRIPLEX mode\n");
+        (void)fprintf(stderr, "Expected TRIPLEX mode\n");
         return 1;
     }
 
@@ -157,7 +162,7 @@ int main(void) {
     }
     if (fcc.mvs.redundancy_mode != (uint8_t)FCC_REDUNDANCY_DEGRADED_DUPLEX) {
         g_trap_active = 0;
-        fprintf(stderr, "Expected DEGRADED_DUPLEX after Lane A hardover\n");
+        (void)fprintf(stderr, "Expected DEGRADED_DUPLEX after Lane A hardover\n");
         return 1;
     }
 
@@ -167,7 +172,7 @@ int main(void) {
     if (fcc.mvs.redundancy_mode != (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON ||
         fcc.mvs.active_lane != (uint8_t)FCC_LANE_MON_SIMPLEX) {
         g_trap_active = 0;
-        fprintf(stderr, "Expected SIMPLEX_MON after dual fault\n");
+        (void)fprintf(stderr, "Expected SIMPLEX_MON after dual fault\n");
         return 1;
     }
 
@@ -178,7 +183,7 @@ int main(void) {
     fcc_step(&fcc, &bus, &guidance, &faults, 1.0f / 60.0f, &act);
     if (fcc.last_sensors.partial_panel != 1u || !isfinite(act.elevator) || !isfinite(act.aileron)) {
         g_trap_active = 0;
-        fprintf(stderr, "Expected finite partial-panel fallback\n");
+        (void)fprintf(stderr, "Expected finite partial-panel fallback\n");
         return 1;
     }
 
@@ -197,14 +202,14 @@ int main(void) {
     if (act.avionics_master != 0u || act.flaps_detent_deg != 0u ||
         act.elevator > 0.0f || act.esp_currently_intervening != 1u) {
         g_trap_active = 0;
-        fprintf(stderr, "Manual safety interlocks/ESP failed\n");
+        (void)fprintf(stderr, "Manual safety interlocks/ESP failed\n");
         return 1;
     }
 
     g_trap_active = 0;
 
     if (g_dal_a_alloc_calls != 0u) {
-        fprintf(stderr, "[FAIL] Zero-heap violation: %llu allocator calls detected!\n",
+        (void)fprintf(stderr, "[FAIL] Zero-heap violation: %llu allocator calls detected!\n",
                 (unsigned long long)g_dal_a_alloc_calls);
         return 1;
     }

@@ -7,37 +7,98 @@ on:
     branches: [main]
 
 jobs:
-  cpp-formal-and-checkrides:
-    name: C11 DAL-A, Formal Proofs (CBMC + Z3), Checkrides & Sanitizers
+  static-analysis:
+    name: Static Analysis, MISRA C:2012 & Stack/Symbol Audits
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CMake, Ninja, CBMC, Z3, and zlib
+      - name: Install clang-tidy-19, clang-19, cppcheck, Z3, and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build cbmc z3 libz3-dev zlib1g-dev
+          sudo apt-get install -y clang-tidy-19 clang-19 cppcheck python3 cmake ninja-build zlib1g-dev libz3-dev
 
-      - name: Configure and build Release suite
+      - name: Run multi-tool static analysis and .su stack/symbol audit
+        env:
+          LEFTSEAT_REQUIRE_STACK_USAGE: "1"
+        run: ./scripts/run_static_analysis.sh
+
+  formal-and-traceability:
+    name: Requirements Traceability, CBMC 6.6.0 & Z3 4.13.3 Proofs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CMake, Ninja, CBMC, Z3, zlib, and Python3
         run: |
-          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-release --parallel
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build cbmc z3 libz3-dev zlib1g-dev python3
 
-      - name: Run Release CTest (Formal Proofs, Boundaries, Unit & Checkride Suites)
-        run: ctest --test-dir build-release --output-on-failure --parallel
-
-      - name: Configure and build ASan/UBSan suite
+      - name: Configure and build Release formal suite
         run: |
-          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          cmake --build build-asan --parallel
+          PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
+          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$PROJECT_CACHE_DIR/build-release" --parallel
 
-      - name: Run ASan/UBSan CTest
+      - name: Run traceability, Z3 theorems, CBMC proofs, and vacuity checks
         run: |
-          ctest --test-dir build-asan --output-on-failure --parallel \
-            -R "test_zero_|verify_z3_theorems|test_chart_world|test_sim_physics|test_triplex_fcc_dal_a|test_lsrb_binary_protocol"
+          PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
+          ctest --test-dir "$PROJECT_CACHE_DIR/build-release" \
+            -R "verify_requirements_traceability|verify_z3_theorems|proof_|vacuity_" \
+            --output-on-failure
+
+  release-and-sanitizers:
+    name: Release Unit/Fuzz/Checkrides & ASan/UBSan/FloatDivByZero
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CMake, Ninja, Z3, zlib, and Python3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build z3 libz3-dev zlib1g-dev python3
+
+      - name: Configure, build, and run Release CTest suite
+        run: |
+          PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
+          cmake -S . -B "$PROJECT_CACHE_DIR/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$PROJECT_CACHE_DIR/build-release" --parallel
+          ctest --test-dir "$PROJECT_CACHE_DIR/build-release" --output-on-failure --parallel
+
+      - name: Configure, build, and run ASan/UBSan/Float-Div-By-Zero CTest suite
+        run: |
+          PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
+          cmake -S . -B "$PROJECT_CACHE_DIR/build-asan" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined,float-divide-by-zero -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,float-divide-by-zero -fno-omit-frame-pointer"
+          cmake --build "$PROJECT_CACHE_DIR/build-asan" --parallel
+          ctest --test-dir "$PROJECT_CACHE_DIR/build-asan" -E "proof_|vacuity_" --output-on-failure --parallel
+
+  coverage-mcdc:
+    name: Clang 19 MC/DC & DAL-B/C Coverage Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19, LLVM 19, CMake, Ninja, Z3, zlib, and Python3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 llvm-19 cmake ninja-build zlib1g-dev libz3-dev python3
+
+      - name: Run Clang 19 MC/DC coverage suite and threshold gates
+        run: ./scripts/run_coverage_mcdc.sh
+
+      - name: Upload MC/DC coverage JSON artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcdc-coverage-report
+          path: ~/.cache/projects/leftseat-4d5ba97d/build-mcdc/coverage_mcdc.json
+          if-no-files-found: warn
 
   wasm-and-web-console:
     name: Emscripten WASM & Zero-GC 3D Web Console
@@ -46,10 +107,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Ninja
+      - name: Install Ninja and CMake
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build
+          sudo apt-get install -y ninja-build cmake
 
       - name: Set up Emscripten SDK
         uses: mymindstorm/setup-emsdk@v14
@@ -58,8 +119,9 @@ jobs:
 
       - name: Build leftseat_wasm (Emscripten Worker)
         run: |
-          emcmake cmake -S . -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-wasm --target leftseat_wasm --parallel
+          PROJECT_CACHE_DIR="$HOME/.cache/projects/leftseat-4d5ba97d"
+          emcmake cmake -S . -B "$PROJECT_CACHE_DIR/build-wasm" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$PROJECT_CACHE_DIR/build-wasm" --target leftseat_wasm --parallel
           test -f web/public/wasm/leftseat_wasm.js
           test -f web/public/wasm/leftseat_wasm.wasm
           test ! -f web/public/wasm/leftseat_wasm.data
@@ -75,9 +137,9 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: Run Vitest suite
+      - name: Run Vitest suite with V8 coverage thresholds
         working-directory: web
-        run: npm test
+        run: npm run test:coverage
 
       - name: Typecheck & build Live Console bundle
         working-directory: web

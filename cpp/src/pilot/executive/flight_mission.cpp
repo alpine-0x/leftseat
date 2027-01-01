@@ -51,13 +51,23 @@ std::string replace_spaces(std::string s, char repl) {
 
 std::string fmt_double(const char* fmt, double val) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), fmt, val);
+    if (std::strcmp(fmt, "%.2f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%.2f", val);
+    } else {
+        (void)std::snprintf(buf, sizeof(buf), "%.0f", val);
+    }
     return std::string(buf);
 }
 
 std::string fmt_int(const char* fmt, int val) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), fmt, val);
+    if (std::strcmp(fmt, "%03d") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%03d", val);
+    } else if (std::strcmp(fmt, "%04d") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%04d", val);
+    } else {
+        (void)std::snprintf(buf, sizeof(buf), "%d", val);
+    }
     return std::string(buf);
 }
 
@@ -273,8 +283,8 @@ Status AtcTaxiClearanceNode::tick(PilotBlackboard& bb) {
 
     const std::string icao = upper_copy(airport_.icao);
     if (radio_->state().taxi_cleared_airports.count(icao) > 0) {
-        if (radio_->state().last_altimeter_inhg.has_value()) {
-            bb.actuators.bus.kollsman_inhg = static_cast<float>(*radio_->state().last_altimeter_inhg);
+        if (const auto alt_opt = radio_->state().last_altimeter_inhg; alt_opt.has_value()) {
+            bb.actuators.bus.kollsman_inhg = static_cast<float>(*alt_opt);
         }
         std::vector<std::string> assigned_route;
         if (const auto it = radio_->state().assigned_taxi_routes.find(icao);
@@ -949,8 +959,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             radio_->state().bravo_denied_icaos.begin(), radio_->state().bravo_denied_icaos.end());
         std::sort(sorted_denied.begin(), sorted_denied.end());
         for (const auto& denied_icao : sorted_denied) {
-            if (rerouted_bravo_icaos_.count(denied_icao) == 0) {
-                rerouted_bravo_icaos_.insert(denied_icao);
+            if (rerouted_bravo_icaos_.insert(denied_icao).second) {
                 avoid_class_b_ = true;
                 std::vector<RouteWaypoint> term_wps;
                 for (const auto& w : waypoints_) {
@@ -1254,12 +1263,15 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         (dist_to_wp_m > 50.0)
             ? chart::bearing_deg(ac_lat, ac_lon, wp->lat_deg, wp->lon_deg)
             : est.heading_true_deg;
-    const bool vec_active = use_atc_ && radio_ != nullptr && radio_->state().radar_vector_active &&
-                            radio_->state().vector_heading_mag_deg.has_value();
+    const std::optional<double> vec_hdg_mag =
+        (use_atc_ && radio_ != nullptr && radio_->state().radar_vector_active)
+            ? radio_->state().vector_heading_mag_deg
+            : std::nullopt;
+    const bool vec_active = vec_hdg_mag.has_value();
     const std::optional<double> vec_hdg_true =
-        vec_active
+        vec_hdg_mag.has_value()
             ? std::optional<double>(chart::wrap_360(
-                  *radio_->state().vector_heading_mag_deg + estimator_.airport().mag_variation_deg))
+                  *vec_hdg_mag + estimator_.airport().mag_variation_deg))
             : std::nullopt;
 
     const auto avoid_cmd = traffic_supervisor_.step(
@@ -2219,7 +2231,8 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
                             bb.active_taxi_route.push_back(n.id);
                         }
                     }
-                } catch (const std::exception&) {
+                } catch (const std::exception& exc) {
+                    (void)exc;
                 }
             }
         }
@@ -2272,7 +2285,8 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
                         speed_cap_kt = 3.2;
                         bb.log_event("ARRIVAL_TAXI_REROUTE_AVOID_" + advice.head_on_blocked_edge);
                     }
-                } catch (const std::exception&) {
+                } catch (const std::exception& exc) {
+                    (void)exc;
                 }
             }
         }
@@ -2739,7 +2753,7 @@ BTNodePtr build_phase2_flight_mission_tree(
             std::vector<BTNodePtr>{
                 std::make_shared<Condition>(
                     "MissedHoldEstablished",
-                    [](PilotBlackboard& bb) {
+                    [](const PilotBlackboard& bb) {
                         return bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED";
                     }),
                 std::make_shared<Sequence>(
@@ -2768,7 +2782,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                     std::vector<BTNodePtr>{
                         std::make_shared<Condition>(
                             "IsVectoredIls",
-                            [](PilotBlackboard& bb) { return bb.ils_approach_active; }),
+                            [](const PilotBlackboard& bb) { return bb.ils_approach_active; }),
                         std::make_shared<VectoredIlsApproachNode>(
                             "VectoredIlsApproach",
                             dest_airport,
@@ -2924,7 +2938,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                                         std::vector<BTNodePtr>{
                                             std::make_shared<Condition>(
                                                 "IsAbortedTakeoff",
-                                                [](PilotBlackboard& bb) {
+                                                [](const PilotBlackboard& bb) {
                                                     return bb.outcome == "ABORTED_TAKEOFF";
                                                 }),
                                             build_shutdown_tree("AbortedTakeoffShutdown"),
@@ -2932,7 +2946,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                                         true),
                                     std::make_shared<Condition>(
                                         "DivertedMaxGoArounds",
-                                        [](PilotBlackboard& bb) {
+                                        [](const PilotBlackboard& bb) {
                                             return bb.outcome == "DIVERTED_MAX_GO_AROUNDS";
                                         }),
                                 },
@@ -2964,7 +2978,8 @@ std::map<std::string, chart::Airport> build_initial_catalog(
     } else if (cfg.terrain != nullptr || dst_ap.icao != dep_ap.icao) {
         try {
             cat = chart::load_norcal_airports();
-        } catch (const std::exception&) {
+        } catch (const std::exception& exc) {
+            (void)exc;
         }
     }
     cat[dep_ap.icao] = dep_ap;
@@ -3733,7 +3748,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
             std::vector<BTNodePtr>{
                 std::make_shared<Condition>(
                     "AirborneMissedHoldEstablished",
-                    [](PilotBlackboard& bb) {
+                    [](const PilotBlackboard& bb) {
                         return bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED";
                     }),
                 std::make_shared<Sequence>(
@@ -3762,7 +3777,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
                     std::vector<BTNodePtr>{
                         std::make_shared<Condition>(
                             "IsAirborneVectoredIls",
-                            [](PilotBlackboard& bb) { return bb.ils_approach_active; }),
+                            [](const PilotBlackboard& bb) { return bb.ils_approach_active; }),
                         std::make_shared<VectoredIlsApproachNode>(
                             "VectoredIlsApproach",
                             destination_airport,
@@ -4625,7 +4640,7 @@ PilotStepOutput GateToGatePilot::step(
     if (active_emergency_node_) {
         const Status em_status = active_emergency_node_->tick(bb_);
         if (em_status != Status::RUNNING) {
-            auto* eng_out = dynamic_cast<EngineOutEmergencyNode*>(active_emergency_node_.get());
+            const auto* eng_out = dynamic_cast<const EngineOutEmergencyNode*>(active_emergency_node_.get());
             if (em_status == Status::SUCCESS && eng_out != nullptr &&
                 eng_out->recovered_via_restart() && (!bb_.flight_completed)) {
                 bb_.engine_failure_detected = false;
@@ -4638,8 +4653,8 @@ PilotStepOutput GateToGatePilot::step(
                     auto resumed = std::move(suspended_emergency_node_);
                     suspended_emergency_node_.reset();
                     active_emergency_node_ = std::move(resumed);
-                    if (auto* wx_div =
-                            dynamic_cast<WeatherDiversionAndIlsNode*>(active_emergency_node_.get())) {
+                    if (const auto* wx_div =
+                            dynamic_cast<const WeatherDiversionAndIlsNode*>(active_emergency_node_.get())) {
                         estimator_.set_reference_airport(wx_div->diversion.alternate_airport);
                         bb_.phase = "WeatherDiversion";
                     }
@@ -4662,7 +4677,7 @@ PilotStepOutput GateToGatePilot::step(
             enable_emergencies && has_been_airborne_ &&
             airframe_icing_supervisor_.update(est, bb_, destination_airport);
         if (const auto warm_div_ap = airframe_icing_supervisor_.consume_warm_diversion_airport();
-            warm_div_ap.has_value() && (!active_emergency_node_) && est.valid_position) {
+            warm_div_ap.has_value() && est.valid_position) {
             trigger_warm_valley_diversion(est, *warm_div_ap);
             ice_escape_active = true;
         }

@@ -32,6 +32,7 @@ leftseat_apply_cpp20_flags(test_zero_cheat_boundary)
 
 target_compile_definitions(test_zero_cheat_boundary PRIVATE
     LEFTSEAT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    LEFTSEAT_CMAKE_BINARY_DIR="${CMAKE_BINARY_DIR}"
     LEFTSEAT_BUS_LIB="$<TARGET_FILE:leftseat_bus>"
     LEFTSEAT_FCC_LIB="$<TARGET_FILE:leftseat_fcc_dal_a>"
     LEFTSEAT_PILOT_LIB="${CMAKE_BINARY_DIR}/cpp/src/pilot/libleftseat_pilot.a"

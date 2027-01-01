@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 export default defineConfig({
@@ -27,5 +27,21 @@ export default defineConfig({
     outDir: "dist",
     sourcemap: false,
     chunkSizeWarningLimit: 1200,
+  },
+  test: {
+    coverage: {
+      provider: "v8",
+      include: [
+        "src/protocol/**/*.ts",
+        "src/replay/**/*.ts",
+        "src/store/**/*.ts",
+        "src/scene3d/geo3d.ts",
+      ],
+      exclude: ["**/*.test.ts"],
+      thresholds: {
+        lines: 85,
+        branches: 80,
+      },
+    },
   },
 });

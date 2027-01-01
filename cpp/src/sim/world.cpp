@@ -53,6 +53,7 @@ const chart::ChartWorld& cached_norcal_chart_world(const std::filesystem::path& 
 
 WindModel::WindModel() : WindModel(0.0, 0.0, 0.0, 0.0, 0.0, 42) {}
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 WindModel::WindModel(
     double wind_from_true_deg_in,
     double speed_kt_in,
@@ -60,6 +61,7 @@ WindModel::WindModel(
     double dir_var_deg_in,
     double vertical_gust_fps_in,
     std::uint64_t seed_in)
+// NOLINTEND(bugprone-easily-swappable-parameters)
     : wind_from_true_deg(wind_from_true_deg_in),
       speed_kt(speed_kt_in),
       gust_kt(gust_kt_in),
@@ -197,6 +199,7 @@ WindSample WeatherCell::wind_ne_down_fps(
     return {vn, ve, vd};
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 WorldModel::WorldModel(
     const chart::Airport& airport,
     const WindModel& wind_in,
@@ -213,6 +216,7 @@ WorldModel::WorldModel(
     bool surface_wet_in,
     std::uint64_t seed,
     bool has_terrain)
+// NOLINTEND(bugprone-easily-swappable-parameters)
     : wind(wind_in),
       weather_cells(std::move(weather_cells_in)),
       turbulence_intensity(turbulence_intensity_in),
@@ -665,6 +669,7 @@ FisbMetar WorldModel::metar(
     };
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 bool WorldModel::compute_runway_in_sight(
     double lat_deg,
     double lon_deg,
@@ -672,6 +677,7 @@ bool WorldModel::compute_runway_in_sight(
     double heading_true_deg,
     const EnvironmentState& env,
     bool weight_on_wheels) const {
+// NOLINTEND(bugprone-easily-swappable-parameters)
     if (weight_on_wheels) {
         return env.visibility_sm >= 0.2;
     }

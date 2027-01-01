@@ -8,7 +8,12 @@ import {
   interpolateTelemetryFrame,
   lerpAngleDeg,
 } from "./replayInterpolator";
-import { decodeReplayArrayBuffer, resolveReplayAssetUrl } from "./replayLoader";
+import {
+  decodeReplayArrayBuffer,
+  fetchReplayArchive,
+  fetchReplayManifest,
+  resolveReplayAssetUrl,
+} from "./replayLoader";
 
 function makeFrame(
   t: number,
@@ -506,5 +511,91 @@ describe("replayLoader (LSRB v4)", () => {
 
     await expect(decodeReplayArrayBuffer(new ArrayBuffer(0))).rejects.toThrow(/empty/i);
     await expect(decodeReplayArrayBuffer(new Uint8Array(64).buffer)).rejects.toThrow(/magic/i);
+
+    // Corrupt gzip payload (valid gzip magic 0x1f 0x8b followed by garbage)
+    const corruptGz = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+    await expect(decodeReplayArrayBuffer(corruptGz.buffer)).rejects.toThrow();
+  });
+
+  it("handles replayInterpolator and buildTrailUpToTime edge cases cleanly", () => {
+    // Empty & identical timestamps in findFrameBracket / buildTrailUpToTime
+    expect(buildTrailUpToTime([], 5.0)).toEqual([]);
+    const f0 = makeFrame(10.0, {
+      fd_pitch_deg: undefined,
+      fd_roll_deg: undefined,
+      instruments: { ...makeFrame(10.0).instruments, gps_valid: false, radar_alt_valid: false },
+      pilot: {
+        ...makeFrame(10.0).pilot,
+        traffic_cpa_nm: null,
+        traffic_cpa_time_s: null,
+      },
+    });
+    const f1 = makeFrame(10.0, {
+      adsb_targets: [],
+    });
+    expect(findFrameBracket([f0], 10.0)).toEqual({ indexA: 0, indexB: 0, alpha: 0 });
+    expect(findFrameBracket([f0, f1], 10.0)).toEqual({ indexA: 0, indexB: 0, alpha: 0 });
+
+    // Duplicate timestamps with midpoint search
+    const dupFrames = [makeFrame(0), makeFrame(2), makeFrame(2), makeFrame(5)];
+    const br = findFrameBracket(dupFrames, 2.0);
+    expect(br.alpha).toBe(0);
+
+    // alpha boundary returns exact frameA / frameB
+    expect(interpolateTelemetryFrame(f0, f1, 0.0)).toBe(f0);
+    expect(interpolateTelemetryFrame(f0, f1, 1.0)).toBe(f1);
+
+    // Midpoint with missing optional fields and unmatched ADS-B targets
+    const mid = interpolateTelemetryFrame(f0, f1, 0.5);
+    expect(mid.fd_pitch_deg).toBeUndefined();
+    expect(mid.instruments.gps_groundspeed_kt).toBe(f0.instruments.gps_groundspeed_kt);
+    expect(mid.adsb_targets.length).toBe(1);
+
+    // Stride downsampling on buildTrailUpToTime
+    const many = Array.from({ length: 10 }, (_, idx) => makeFrame(idx));
+    const sampled = buildTrailUpToTime(many, 8.5, 3);
+    expect(sampled.length).toBeLessThanOrEqual(5);
+    expect(sampled[sampled.length - 1][2]).toBeCloseTo(185, 5);
+
+    // Non-finite simTimeS & NaN frame timestamps must stay finite without propagating NaNs
+    const nanBracket = findFrameBracket([makeFrame(0), makeFrame(10)], Number.NaN);
+    expect(nanBracket).toEqual({ indexA: 0, indexB: 0, alpha: 0 });
+    expect(Number.isFinite(nanBracket.alpha)).toBe(true);
+
+    const nanFrameA = makeFrame(Number.NaN);
+    const nanFrameB = makeFrame(10.0);
+    const nanMidBracket = findFrameBracket([makeFrame(0), nanFrameA, nanFrameB], 5.0);
+    expect(Number.isFinite(nanMidBracket.alpha)).toBe(true);
+    const interpOnNan = interpolateTelemetryFrame(f0, f1, Number.NaN);
+    expect(Number.isFinite(interpOnNan.sim_time_s)).toBe(true);
+    expect(Number.isFinite(interpOnNan.lat_deg)).toBe(true);
+  });
+
+  it("handles fetchReplayManifest and fetchReplayArchive HTTP failures and binary responses", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const raw = buildMinimalBinaryLsrb("fetch_ok");
+      globalThis.fetch = (async () =>
+        new Response(null, { status: 404, statusText: "Not Found" })) as typeof fetch;
+      await expect(fetchReplayManifest("/")).rejects.toThrow(/404/);
+      await expect(fetchReplayArchive("missing.bin.gz", "/")).rejects.toThrow(/404/);
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("manifest.bin")) {
+          const mb = new Uint8Array(16);
+          mb.set(new TextEncoder().encode("LSMN"), 0);
+          new DataView(mb.buffer).setUint16(4, LSRB_PROTOCOL_VERSION, true);
+          return new Response(mb.buffer, { status: 200 });
+        }
+        return new Response(raw.buffer as ArrayBuffer, { status: 200 });
+      }) as typeof fetch;
+      const mf = await fetchReplayManifest("/");
+      expect(mf.format_version).toBe(`${LSRB_PROTOCOL_VERSION}.0`);
+      const arch = await fetchReplayArchive("fetch_ok.flightreplay.bin.gz", "/");
+      expect(arch.meta.id).toBe("fetch_ok");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -82,7 +82,7 @@ void BinaryWriter::patch_u32(std::size_t offset, std::uint32_t v) {
 }
 
 void BinaryReader::require(std::size_t n) const {
-    if (pos_ + n > size_) {
+    if (n > size_ - pos_) {
         throw std::out_of_range("BinaryReader unexpected EOF");
     }
 }

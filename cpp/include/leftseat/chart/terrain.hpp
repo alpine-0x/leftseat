@@ -2,6 +2,7 @@
 
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/pilot/gnc_spec_constants.hpp"
 
 #include <array>
 #include <cstddef>
@@ -162,6 +163,20 @@ private:
 // 36-Azimuth Glide Ring & Emergency Site Scorer
 // ---------------------------------------------------------------------------
 
+struct GlidePolarParams {
+    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD;
+    double best_glide_ias_kt = leftseat::pilot::spec::BEST_GLIDE_IAS_KT;
+    double flaps_deg = 0.0;
+};
+
+[[nodiscard]] double compute_effective_glide_ratio(
+    double bearing_true_deg,
+    double wind_east_mps,
+    double wind_north_mps,
+    double alt_msl_ft,
+    double oat_c,
+    const GlidePolarParams& polar) noexcept;
+
 [[nodiscard]] double compute_effective_glide_ratio(
     double bearing_true_deg,
     double wind_east_mps,
@@ -169,16 +184,23 @@ private:
     double alt_msl_ft = 1500.0,
     double oat_c = 15.0,
     double flaps_deg = 0.0,
-    double base_clean_ld = 8.4,
-    double best_glide_ias_kt = 65.0) noexcept;
+    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD,
+    double best_glide_ias_kt = leftseat::pilot::spec::BEST_GLIDE_IAS_KT) noexcept;
+
+[[nodiscard]] double compute_turn_altitude_loss_ft(
+    double turn_angle_deg,
+    double alt_msl_ft,
+    double oat_c,
+    double bank_deg,
+    const GlidePolarParams& polar) noexcept;
 
 [[nodiscard]] double compute_turn_altitude_loss_ft(
     double turn_angle_deg,
     double alt_msl_ft = 1500.0,
     double oat_c = 15.0,
     double bank_deg = 30.0,
-    double best_glide_ias_kt = 65.0,
-    double base_clean_ld = 8.4) noexcept;
+    double best_glide_ias_kt = leftseat::pilot::spec::BEST_GLIDE_IAS_KT,
+    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD) noexcept;
 
 [[nodiscard]] std::array<LatLon, 36> compute_glide_ring(
     const TerrainGrid* terrain,
@@ -194,7 +216,7 @@ private:
     bool prop_windmilling = false,
     double weight_scale_factor = 1.0,
     bool airframe_icing_suspected = false,
-    double base_seized_ld = 8.8,
+    double base_seized_ld = leftseat::pilot::spec::SEIZED_PROP_LD,
     double fallback_ground_elev_ft = 0.0);
 
 struct GlideCandidate {
@@ -245,19 +267,19 @@ struct GlideSolution {
     bool prop_windmilling = false,
     double weight_scale_factor = 1.0,
     bool airframe_icing_suspected = false,
-    double base_clean_ld = 8.4);
+    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD);
 
 class GlideFootprintSolver {
 public:
     static constexpr double UPDATE_INTERVAL_S = 0.5;
-    static constexpr double EFATO_LOW_AGL_FT = 700.0;
-    static constexpr double TURNBACK_RESERVE_FT = 150.0;
+    static constexpr double EFATO_LOW_AGL_FT = leftseat::pilot::spec::EFATO_LOW_AGL_FT;
+    static constexpr double TURNBACK_RESERVE_FT = leftseat::pilot::spec::TURNBACK_RESERVE_FT;
 
-    GlideFootprintSolver(
+    explicit GlideFootprintSolver(
         const std::map<std::string, Airport>* airports,
         const TerrainGrid* terrain = nullptr,
         const ObstacleCatalog* obstacles = nullptr,
-        double base_clean_ld = 8.4) noexcept;
+        double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD) noexcept;
 
     void reset() noexcept;
 

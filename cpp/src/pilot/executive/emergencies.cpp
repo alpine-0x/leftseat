@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace leftseat::pilot::executive {
 
@@ -20,7 +21,13 @@ std::string upper_copy(std::string s) {
 
 std::string fmt_fmt(const char* fmt, double val) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), fmt, val);
+    if (std::strcmp(fmt, "%+.0f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%+.0f", val);
+    } else if (std::strcmp(fmt, "%.2f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%.2f", val);
+    } else {
+        (void)std::snprintf(buf, sizeof(buf), "%.0f", val);
+    }
     return std::string(buf);
 }
 
@@ -50,7 +57,7 @@ Status EngineRestartChecklistNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
-    const double elapsed = now - *t0_;
+    const double elapsed = now - t0_.value_or(now);
 
     if (sen.engine_audible_firing && sen.tach_rpm >= 950.0) {
         ok_s_ += bb.dt;
@@ -242,7 +249,11 @@ Status EngineOutEmergencyNode::tick(PilotBlackboard& bb) {
         }
     }
 
-    double h_above_tgt_ft = std::max(0.0, est.alt_msl_ft - committed_target_->elevation_ft);
+    if (!committed_target_.has_value()) {
+        return Status::FAILURE;
+    }
+    chart::GlideCandidate cur_target = *committed_target_;
+    double h_above_tgt_ft = std::max(0.0, est.alt_msl_ft - cur_target.elevation_ft);
     if (est.radar_alt_valid && est.wheel_agl_ft < 250.0) {
         h_above_tgt_ft = est.wheel_agl_ft;
     }
@@ -268,32 +279,34 @@ Status EngineOutEmergencyNode::tick(PilotBlackboard& bb) {
 
         bool cur_still_ok = false;
         for (const auto& cand : sol.candidates) {
-            if (cand.site_id == committed_target_->site_id) {
+            if (cand.site_id == cur_target.site_id) {
+                cur_target = cand;
                 committed_target_ = cand;
                 cur_still_ok = cand.reachable && cand.height_margin_ft >= 20.0;
                 break;
             }
         }
         if ((!cur_still_ok) &&
-            (committed_target_->site_type == "RUNWAY" ||
-             committed_target_->site_type == "EMERGENCY_FIELD")) {
+            (cur_target.site_type == "RUNWAY" ||
+             cur_target.site_type == "EMERGENCY_FIELD")) {
             const double d_cur_m = chart::distance_m(
-                est.lat_deg, est.lon_deg, committed_target_->lat_deg, committed_target_->lon_deg);
-            const double rwy_len_m = committed_target_->length_ft * 0.3048;
+                est.lat_deg, est.lon_deg, cur_target.lat_deg, cur_target.lon_deg);
+            const double rwy_len_m = cur_target.length_ft * 0.3048;
             if (d_cur_m < std::max(4000.0, rwy_len_m + 1200.0) && h_above_tgt_ft > 150.0) {
                 cur_still_ok = true;
             }
         }
         bool should_switch = !cur_still_ok;
-        if (cur_still_ok && committed_target_->site_type == "EMERGENCY_FIELD") {
+        if (cur_still_ok && cur_target.site_type == "EMERGENCY_FIELD") {
             should_switch = (sol.best_candidate.site_type == "RUNWAY") &&
                             sol.best_candidate.reachable &&
-                            (sol.best_candidate.score > committed_target_->score + 120.0);
-        } else if (cur_still_ok && committed_target_->site_type != "RUNWAY") {
-            should_switch = (sol.best_candidate.score > committed_target_->score + 260.0);
+                            (sol.best_candidate.score > cur_target.score + 120.0);
+        } else if (cur_still_ok && cur_target.site_type != "RUNWAY") {
+            should_switch = (sol.best_candidate.score > cur_target.score + 260.0);
         }
         if (should_switch) {
-            committed_target_ = sol.best_candidate;
+            cur_target = sol.best_candidate;
+            committed_target_ = cur_target;
             bb.emergency_landing_site_id = sol.best_candidate.site_id;
             if (sol.best_candidate.site_type == "WATER_DITCHING") {
                 bb.water_ditching_active = true;
@@ -313,7 +326,7 @@ Status EngineOutEmergencyNode::tick(PilotBlackboard& bb) {
         }
     }
 
-    const auto& target = *committed_target_;
+    const auto& target = cur_target;
 
     const auto g_st = glide_ctrl_->step(
         est,

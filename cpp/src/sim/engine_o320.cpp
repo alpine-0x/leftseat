@@ -317,7 +317,6 @@ EngineOutput LycomingO320Engine::step(
     const bool fuel_starved = !fuel_in_bowl;
 
     bool audible_firing = false;
-    double combustion_torque = 0.0;
     double bhp = 0.0;
     double fuel_flow_gph = 0.0;
 
@@ -325,6 +324,7 @@ EngineOutput LycomingO320Engine::step(
         running_ = false;
         rpm_ = std::max(0.0, rpm_ - 2500.0 * dt);
     } else {
+        double combustion_torque = 0.0;
         if (!running_) {
             const bool cranking_fast_enough = rpm_ >= 95.0;
             const bool windmill_relight =

@@ -15,6 +15,7 @@ bool engine_stalled_cue(const PilotBlackboard& bb) noexcept {
 
 }  // namespace
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 SetTargetRpm::SetTargetRpm(
     std::string name_in,
     double target_rpm_in,
@@ -24,6 +25,7 @@ SetTargetRpm::SetTargetRpm(
     double min_throttle_in,
     double max_throttle_in,
     bool fail_on_stall_in)
+// NOLINTEND(bugprone-easily-swappable-parameters)
     : BTNode(std::move(name_in)),
       target_rpm(target_rpm_in),
       tolerance_rpm(tolerance_rpm_in),
@@ -126,8 +128,12 @@ Status PrimeEngineNode::tick(PilotBlackboard& bb) {
         bb.log_event("PRIMING_" + std::to_string(*target_strokes_) + "_STROKES");
     }
 
-    if (strokes_given_ < *target_strokes_) {
-        if (now - *last_stroke_t_ >= 0.35) {
+    if (!last_stroke_t_.has_value()) {
+        last_stroke_t_ = now;
+    }
+    const int target_strokes = target_strokes_.value_or(0);
+    if (strokes_given_ < target_strokes) {
+        if (now - last_stroke_t_.value() >= 0.35) {
             bb.actuators.bus.primer_stroke_count += 1;
             strokes_given_ += 1;
             bb.priming_strokes_done += 1;
@@ -137,7 +143,7 @@ Status PrimeEngineNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
-    if (now - *last_stroke_t_ < 0.25) {
+    if (now - last_stroke_t_.value() < 0.25) {
         last_status = Status::RUNNING;
         return Status::RUNNING;
     }
@@ -178,6 +184,7 @@ Status NormalCrankNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
+    const double t0 = t0_.value_or(now);
     if (phase_ == "CRANKING") {
         if (bb.sensors.tach_rpm >= 520.0) {
             bb.actuators.bus.magneto_switch = MAG_BOTH;
@@ -187,7 +194,7 @@ Status NormalCrankNode::tick(PilotBlackboard& bb) {
             last_status = Status::RUNNING;
             return Status::RUNNING;
         }
-        if (now - *t0_ >= max_crank_s) {
+        if (now - t0 >= max_crank_s) {
             bb.actuators.bus.magneto_switch = MAG_BOTH;
             bb.log_event("NORMAL_START_NO_CATCH");
             reset();
@@ -198,7 +205,7 @@ Status NormalCrankNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
-    if (now - *t0_ >= 1.2) {
+    if (now - t0 >= 1.2) {
         if (bb.sensors.tach_rpm >= 600.0 && bb.sensors.engine_audible_firing) {
             bb.log_event("ENGINE_STARTED");
             reset();
@@ -285,7 +292,7 @@ Status FloodedStartRecoveryNode::tick(PilotBlackboard& bb) {
             last_status = Status::RUNNING;
             return Status::RUNNING;
         }
-        if (now - *t0_ >= 2.5) {
+        if (now - t0_.value_or(now) >= 2.5) {
             if (purge_cycles_ < 3) {
                 bb.actuators.bus.mixture = 0.0f;
                 bb.actuators.bus.throttle = 1.0f;
@@ -499,14 +506,16 @@ Status CarbHeatRunupCheckNode::tick(PilotBlackboard& bb) {
     rpm_ema_ += alpha * (rpm - rpm_ema_);
     rough_ema_ += (bb.dt / (0.15 + bb.dt)) * (rough - rough_ema_);
 
-    if (now - *rate_sample_t_ >= 0.5) {
-        rpm_rate_s_ = std::abs(rpm_ema_ - rate_sample_rpm_) / std::max(now - *rate_sample_t_, 1e-4);
+    const double rate_sample_t = rate_sample_t_.value_or(now);
+    if (now - rate_sample_t >= 0.5) {
+        rpm_rate_s_ = std::abs(rpm_ema_ - rate_sample_rpm_) / std::max(now - rate_sample_t, 1e-4);
         rate_sample_t_ = now;
         rate_sample_rpm_ = rpm_ema_;
     }
 
+    const double t0 = t0_.value_or(now);
     if (stage_ == "HEAT_ON") {
-        const double elapsed = now - *t0_;
+        const double elapsed = now - t0;
         if (elapsed >= 0.8) {
             min_ch_rpm_ = std::min(min_ch_rpm_, rpm_ema_);
         }
@@ -554,7 +563,7 @@ Status CarbHeatRunupCheckNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
-    if (now - *t0_ >= 2.5) {
+    if (now - t0 >= 2.5) {
         bb.carb_heat_post_rpm = rpm_ema_;
         if (bb.carb_heat_post_rpm > bb.carb_heat_pre_rpm + 35.0) {
             bb.carb_ice_detected = true;
@@ -632,7 +641,7 @@ Status MagnetoRunupCheckNode::tick(PilotBlackboard& bb) {
     rpm_ema_ += alpha * (rpm - rpm_ema_);
     rough_ema_ += (bb.dt / (0.15 + bb.dt)) * (rough - rough_ema_);
 
-    const double elapsed = now - *t0_;
+    const double elapsed = now - t0_.value_or(now);
 
     if (stage_ == "SAMPLE_BASE") {
         if (const auto st = check_both_stall(bb, now, 0.35)) {
@@ -806,6 +815,7 @@ Status PlugBurnoffNode::tick(PilotBlackboard& bb) {
     egt_ema_ += (bb.dt / (0.35 + bb.dt)) * (egt - egt_ema_);
     rpm_ema_ += (bb.dt / (0.25 + bb.dt)) * (rpm - rpm_ema_);
 
+    const double t0 = t0_.value_or(now);
     if (stage_ == "SET_2100") {
         const double err = 2100.0 - rpm_ema_;
         bb.actuators.bus.throttle = static_cast<float>(std::max(
@@ -814,7 +824,7 @@ Status PlugBurnoffNode::tick(PilotBlackboard& bb) {
                 0.95,
                 static_cast<double>(bb.actuators.bus.throttle) +
                     std::max(-0.40, std::min(0.40, err * 0.0007)) * bb.dt)));
-        if (std::abs(err) <= 45.0 || (now - *t0_ >= 6.0)) {
+        if (std::abs(err) <= 45.0 || (now - t0 >= 6.0)) {
             stage_ = "LEAN_TO_PEAK_EGT";
             t0_ = now;
             last_step_t_ = now;
@@ -838,7 +848,7 @@ Status PlugBurnoffNode::tick(PilotBlackboard& bb) {
             peak_mixture_ = static_cast<double>(bb.actuators.bus.mixture);
         }
 
-        if (now - *last_step_t_ >= 0.75) {
+        if (now - last_step_t_.value_or(now) >= 0.75) {
             last_step_t_ = now;
             if ((peak_egt_ - egt_ema_) >= 12.0 || bb.actuators.bus.mixture <= 0.40f || rpm_ema_ < 1800.0) {
                 bb.actuators.bus.mixture = static_cast<float>(std::min(1.0, peak_mixture_ + 0.02));
@@ -862,7 +872,7 @@ Status PlugBurnoffNode::tick(PilotBlackboard& bb) {
                 0.95,
                 static_cast<double>(bb.actuators.bus.throttle) +
                     std::max(-0.25, std::min(0.25, err * 0.0004)) * bb.dt)));
-        if (now - *t0_ >= burn_duration_s) {
+        if (now - t0 >= burn_duration_s) {
             bb.actuators.bus.mixture = 1.0f;
             t0_ = now;
             stage_ = "ENRICH_RECOVER";
@@ -873,7 +883,7 @@ Status PlugBurnoffNode::tick(PilotBlackboard& bb) {
     }
 
     bb.actuators.bus.mixture = 1.0f;
-    if (now - *t0_ >= 1.5) {
+    if (now - t0 >= 1.5) {
         bb.phase = "RunupDiagnostics";
         reset();
         last_status = Status::SUCCESS;
@@ -1054,7 +1064,7 @@ BTNodePtr build_cold_start_tree(int extra_prime_strokes) {
 
     auto check_bus_fuel = std::make_shared<Condition>(
         "VerifyBusAndFuel",
-        [](PilotBlackboard& bb) {
+        [](const PilotBlackboard& bb) {
             return bb.sensors.bus_voltage_v >= 21.0 &&
                    (bb.sensors.fuel_left_gal + bb.sensors.fuel_right_gal) > 2.0;
         });
@@ -1171,7 +1181,7 @@ BTNodePtr build_runup_tree() {
 
     auto can_burnoff = std::make_shared<Condition>(
         "EligibleForPlugBurnoff",
-        [](PilotBlackboard& bb) {
+        [](const PilotBlackboard& bb) {
             return bb.burnoff_attempts == 0 && !bb.engine_stall_detected &&
                    !bb.left_mag_dead_detected && !bb.right_mag_dead_detected;
         });
@@ -1188,7 +1198,7 @@ BTNodePtr build_runup_tree() {
 
     auto verify_gauges = std::make_shared<Condition>(
         "VerifyVacuumOilVolts",
-        [](PilotBlackboard& bb) {
+        [](const PilotBlackboard& bb) {
             return bb.sensors.oil_pressure_psi >= 25.0 &&
                    bb.sensors.vacuum_inhg >= 4.2 &&
                    bb.sensors.bus_voltage_v >= 26.0;
@@ -1225,7 +1235,7 @@ BTNodePtr build_runup_tree() {
                 "PersistentMagFaultAbort",
                 std::vector<BTNodePtr>{
                     std::make_shared<Condition>(
-                        "NotEngineStall", [](PilotBlackboard& bb) { return !bb.engine_stall_detected; }),
+                        "NotEngineStall", [](const PilotBlackboard& bb) { return !bb.engine_stall_detected; }),
                     mark_mag_abort,
                     build_shutdown_tree("MagAbortShutdown"),
                 },
@@ -1290,7 +1300,7 @@ BTNodePtr build_runup_tree() {
                         std::vector<BTNodePtr>{
                             std::make_shared<Condition>(
                                 "EngineNotStalled",
-                                [](PilotBlackboard& bb) { return !bb.engine_stall_detected; }),
+                                [](const PilotBlackboard& bb) { return !bb.engine_stall_detected; }),
                             std::make_shared<Action>(
                                 "LowPowerSuspectCarbIce",
                                 [](PilotBlackboard& bb) {
@@ -1332,7 +1342,7 @@ BTNodePtr build_runup_tree() {
 }
 
 BTNodePtr build_phase1_ground_mission_tree(int extra_prime_strokes, bool shutdown_after_runup) {
-    auto should_shutdown = [shutdown_after_runup](PilotBlackboard& bb) {
+    auto should_shutdown = [shutdown_after_runup](const PilotBlackboard& bb) {
         return bb.shutdown_after_runup || shutdown_after_runup;
     };
 

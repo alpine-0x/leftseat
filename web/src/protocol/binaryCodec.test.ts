@@ -630,4 +630,443 @@ describe("binaryCodec", () => {
     expect(dv.getFloat32(0x38, true)).toBeCloseTo(1.0, 5);
     expect(dv.getUint32(0x3c, true)).toBe(99);
   });
+
+  it("rejects malformed/truncated LSFB, LSWB, LSRB, LSMN headers and overflowing TLV tails safely", async () => {
+    const store = new TelemetryStore();
+
+    // Truncated & bad-magic LSFB
+    expect(() => decodeLsfbFrame(new Uint8Array(100), store)).toThrow(/too small/i);
+    expect(() => decodeLsfbFrame(new Uint8Array(LSFB_HEADER_BYTES), store)).toThrow(/magic/i);
+
+    // Overflowing TLV byte_len, unknown TLV tag, truncated events/radio/paths/checkride
+    const badTlvFrame = buildSampleLsfbFrame({ simTimeS: 5.0, keyframe: true, includeTlv: false });
+    const dv = new DataView(badTlvFrame.buffer);
+    const tail = new BufBuilder();
+    // 1. Unknown tag with valid length (skipped safely)
+    tail.u16(999);
+    tail.u16(1);
+    tail.u32(4);
+    tail.u32(0xdeadbeef);
+    // 2. Truncated PATHS_AND_STRINGS
+    tail.u16(LSFB_TAG_PATHS_AND_STRINGS);
+    tail.u16(1);
+    tail.u32(5);
+    tail.u16(200); // string length > remaining payload -> clamped safely
+    tail.u8(65);
+    tail.u8(66);
+    tail.u8(67);
+    // 3. Overflowing byte_len beyond frame size
+    tail.u16(LSFB_TAG_EVENTS);
+    tail.u16(2);
+    tail.u32(0x00ffffff);
+    tail.u16(100);
+    tail.u8(90);
+
+    const tailBytes = tail.toUint8Array();
+    dv.setUint16(0x1d6, tailBytes.length, true);
+    const combined = new Uint8Array(LSFB_HEADER_BYTES + tailBytes.length);
+    combined.set(badTlvFrame, 0);
+    combined.set(tailBytes, LSFB_HEADER_BYTES);
+    expect(decodeLsfbFrame(combined, store)).toBe(combined.length);
+
+    // Truncated & bad-magic LSWB / LSRB / LSMN
+    expect(() => decodeLswbWorld(new Uint8Array(32))).toThrow(/too small/i);
+    expect(() => decodeLswbWorld(new Uint8Array(200))).toThrow(/magic/i);
+    expect(() => decodeLsmnManifest(new Uint8Array(8))).toThrow(/too small/i);
+    expect(() => decodeLsmnManifest(new Uint8Array(32))).toThrow(/magic/i);
+
+    await expect(decodeLsrbArchive(new Uint8Array(16))).rejects.toThrow(/too small/i);
+    const badMagicLsrb = new Uint8Array(64);
+    await expect(decodeLsrbArchive(badMagicLsrb)).rejects.toThrow(/magic/i);
+
+    // LSRB with frame_count == 0 rejected
+    const zeroFrames = new Uint8Array(48);
+    zeroFrames.set(new TextEncoder().encode("LSRB"), 0);
+    new DataView(zeroFrames.buffer).setUint16(4, LSRB_PROTOCOL_VERSION, true);
+    await expect(decodeLsrbArchive(zeroFrames)).rejects.toThrow(/zero telemetry frames/i);
+
+    // LSRB with truncated world block rejected cleanly (meta_bytes=20 for 10 empty str16)
+    const truncWorld = new Uint8Array(256);
+    truncWorld.set(new TextEncoder().encode("LSRB"), 0);
+    const tv = new DataView(truncWorld.buffer);
+    tv.setUint16(4, LSRB_PROTOCOL_VERSION, true);
+    tv.setUint32(20, 1, true); // frame_count = 1
+    tv.setUint16(36, 20, true); // meta_bytes = 20 (10 empty uint16 lengths)
+    tv.setUint16(38, 0, true); // highlights_count = 0
+    tv.setUint32(40, 200, true); // world_bytes exceeds buffer (48 + 20 + 200 > 256)
+    await expect(decodeLsrbArchive(truncWorld)).rejects.toThrow(/world block exceeds/i);
+
+    // encodeLscbCommand buffer size check + NaN analog fallbacks + numeric enums
+    expect(() => encodeLscbCommand({}, new Uint8Array(16))).toThrow(/at least 64 bytes/i);
+    const nanCmd = encodeLscbCommand({
+      control_mode: 0,
+      aileron: Number.NaN,
+      throttle: Number.POSITIVE_INFINITY,
+      fuel_selector: "LEFT",
+      magneto_switch: "START",
+      chaos: 5,
+      flaps_detent_deg: 20,
+      primer_stroke_count: 3,
+      takeover: true,
+    });
+    const ndv = new DataView(nanCmd.buffer);
+    expect(nanCmd[0x05]).toBe(0);
+    expect(ndv.getInt16(0x10, true)).toBe(LSCB_ANALOG_UNCHANGED_I16);
+    expect(ndv.getUint16(0x1c, true)).toBe(LSCB_ANALOG_UNCHANGED_U16);
+    expect(nanCmd[0x30]).toBe(20);
+    expect(nanCmd[0x31]).toBe(1);
+    expect(nanCmd[0x32]).toBe(4);
+    expect(nanCmd[0x33]).toBe(3);
+    expect(nanCmd[0x34]).toBe(1);
+    expect(nanCmd[0x35]).toBe(5);
+
+    // Exercise all LSCB switches, remaining analog channels, unknown enum fallback, and out-of-range LSFB enums
+    const fullCmd = encodeLscbCommand({
+      control_mode: "AUTONOMOUS",
+      paused: true,
+      esp_enabled: false,
+      rudder: -0.5,
+      elevator_trim: 0.25,
+      left_brake: 0.2,
+      right_brake: 0.3,
+      mixture: 0.75,
+      nav_freq_mhz: 114.1,
+      obs_deg: -45,
+      fuel_selector: "UNKNOWN_SEL",
+      magneto_switch: "UNKNOWN_MAG",
+      chaos: "carb_ice",
+      switches: {
+        parking_brake: true,
+        master_bat: false,
+        master_alt: true,
+        avionics_master: true,
+        pitot_heat: true,
+        carb_heat: false,
+        beacon_light: true,
+        nav_lights: false,
+        strobe_lights: true,
+        taxi_light: false,
+        landing_light: true,
+        primer_locked: false,
+      },
+    });
+    expect(fullCmd[0x05]).toBe(0);
+    expect(fullCmd[0x06]).toBe(1);
+    expect(fullCmd[0x07]).toBe(0);
+    expect(fullCmd[0x31]).toBe(0xff);
+    expect(fullCmd[0x32]).toBe(0xff);
+
+    // Out-of-range LSFB enum indices fall back safely to default strings
+    const weirdLsfb = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });
+    weirdLsfb[0x1b0] = 99;
+    weirdLsfb[0x1b1] = 99;
+    weirdLsfb[0x1b4] = 99;
+    weirdLsfb[0x1b5] = 99;
+    weirdLsfb[0x1b6] = 99;
+    weirdLsfb[0x1b7] = 99;
+    weirdLsfb[0x1d4] = 99;
+    const wStore = new TelemetryStore();
+    decodeLsfbFrame(weirdLsfb, wStore);
+    expect(wStore.liveFrame.pilot.fcc?.redundancy_mode).toBe("TRIPLEX");
+    expect(wStore.liveFrame.pilot.fcc?.active_lane).toBe("A");
+    expect(wStore.liveFrame.pilot.active_tracon_sector).toBe("");
+  });
+
+  it("decodes LSWB worlds containing PAPI, ILS, taxiway nodes/edges, obstacles, airspace, TRACON, and IFR procedures", () => {
+    const w = new BufBuilder();
+    w.fixedAscii("LSWB", 4);
+    w.u16(LSRB_PROTOCOL_VERSION);
+    w.u16(9);
+    w.f64(37.6);
+    w.f64(-122.3);
+    w.f32(13);
+    w.fixedAscii("KSFO", 4);
+
+    const dirOff = LSWB_HEADER_BYTES;
+    for (let i = 0; i < 9; i++) {
+      w.u32(0);
+      w.u32(0);
+    }
+    const dir: { off: number; cnt: number }[] = [];
+    const begin = (cnt: number) => dir.push({ off: w.length, cnt });
+
+    // 0: airports (1 with PAPI + ILS + 2 nodes + 1 edge)
+    begin(1);
+    w.fixedAscii("KSFO", 4);
+    w.str16("San Francisco");
+    w.f64(37.6188);
+    w.f64(-122.3754);
+    w.f32(13);
+    w.f32(13);
+    w.f32(1000);
+    w.u8(1);
+    w.str8("B");
+    for (let k = 0; k < 5; k++) {
+      w.u8(1);
+      w.f32(120.5);
+    }
+    w.u16(1);
+    w.str8("10L/28R");
+    w.f32(11870);
+    w.f32(200);
+    w.str8("ASPHALT");
+    for (let end = 0; end < 2; end++) {
+      w.str8(end === 0 ? "10L" : "28R");
+      w.f64(37.61);
+      w.f64(-122.37);
+      w.f32(13);
+      w.f32(293);
+      w.f32(280);
+      w.f32(0);
+      w.u8(end);
+      w.u8(1); // hasPapi
+      w.f64(37.611);
+      w.f64(-122.371);
+      w.f32(3.0);
+      w.u8(0);
+      w.f32(300);
+      w.u8(1); // hasIls
+      w.str8("ISFO");
+      w.f32(111.7);
+      w.f32(293);
+      w.f32(280);
+      w.f32(3.0);
+      w.f64(37.62);
+      w.f64(-122.38);
+      w.f64(37.61);
+      w.f64(-122.37);
+      w.f32(13);
+      w.f32(18);
+    }
+    w.u16(2); // nodes
+    w.str8("N1");
+    w.u8(0);
+    w.f64(37.61);
+    w.f64(-122.37);
+    w.u8(1);
+    w.f32(90);
+    w.str8("Gate");
+    w.str8("");
+    w.str8("N2");
+    w.u8(3);
+    w.f64(37.62);
+    w.f64(-122.38);
+    w.u8(0);
+    w.str8("Hold");
+    w.str8("28R");
+    w.u16(1); // edges
+    w.str8("N1");
+    w.str8("N2");
+    w.str8("A");
+    w.f32(15);
+    w.f32(12);
+    w.u8(2);
+
+    begin(0); // 1: emergency fields
+    begin(0); // 2: terrain patches
+
+    // 3: obstacles (1)
+    begin(1);
+    w.str8("OBS1");
+    w.str8("TOWER");
+    w.str16("SFO Tower");
+    w.f64(37.619);
+    w.f64(-122.376);
+    w.f32(13);
+    w.f32(190);
+    w.f32(14);
+    w.f32(14);
+    w.f32(298);
+    w.u8(1);
+    w.str8("KSFO");
+
+    // 4: airspace (1 polygon)
+    begin(1);
+    w.str8("SFO_B");
+    w.str16("SFO Class B");
+    w.u8(0);
+    w.str8("KSFO");
+    w.f32(0);
+    w.f32(10000);
+    w.u8(1);
+    w.f64(37.6188);
+    w.f64(-122.3754);
+    w.f32(0);
+    w.f32(10);
+    w.u8(0);
+    w.u8(0);
+    w.u16(3);
+    w.f64(37.6);
+    w.f64(-122.4);
+    w.f64(37.7);
+    w.f64(-122.4);
+    w.f64(37.65);
+    w.f64(-122.3);
+
+    // 5: tracon_sectors (1)
+    begin(1);
+    w.str8("NCT_PENINSULA");
+    w.str16("NorCal Peninsula");
+    w.str8("NORCAL APPROACH");
+    w.u8(0);
+    w.f32(135.65);
+    w.u8(1);
+    w.f32(120.9);
+    w.u8(1);
+    w.str8("KSFO");
+    w.u16(3);
+    w.f64(37.4);
+    w.f64(-122.5);
+    w.f64(37.8);
+    w.f64(-122.5);
+    w.f64(37.6);
+    w.f64(-122.1);
+    w.f32(2500);
+    w.u8(1);
+    w.f64(37.6);
+    w.f64(-122.35);
+
+    // 6: procedure (1)
+    begin(1);
+    w.str16("KSFO_RNAV_28R");
+    w.fixedAscii("KSFO", 4);
+    w.str8("28R");
+    w.u8(1);
+    w.str16("RNAV (GPS) RWY 28R");
+    w.f32(293);
+    w.f32(280);
+    w.f32(3.0);
+    w.u8(1);
+    w.f32(213);
+    w.u8(0);
+    w.f32(0.75);
+    w.str8("");
+    w.u8(0);
+    w.u8(1);
+    // iaf_fixes (1)
+    w.u16(1);
+    w.str8("CEPIN");
+    w.f64(37.5);
+    w.f64(-122.2);
+    w.str8("IAF");
+    w.f32(3000);
+    w.u8(0);
+    // final_legs (1)
+    w.u16(1);
+    w.str8("RW28R");
+    w.f64(37.61);
+    w.f64(-122.37);
+    w.str8("MAP");
+    w.f32(213);
+    w.u8(1);
+    w.f32(0.0);
+    // missed_hold
+    w.str8("MAHP");
+    w.f64(37.7);
+    w.f64(-122.5);
+    w.f32(293);
+    w.f32(280);
+    w.u8(0);
+    w.f32(60);
+    w.u8(1);
+    w.f32(4.0);
+    w.f32(3000);
+    w.u8(0);
+    w.str8("");
+    w.u8(0);
+    // hasIafHold = 0
+    w.u8(0);
+
+    begin(0); // 7: flight_plan
+    begin(0); // 8: scenario_catalog
+
+    for (let i = 0; i < 9; i++) {
+      w.patchU32(dirOff + i * 8, dir[i].off);
+      w.patchU32(dirOff + i * 8 + 4, dir[i].cnt);
+    }
+    const world = decodeLswbWorld(w.toUint8Array());
+    expect(world.airports[0].runways[0].end_b.ils?.ident).toBe("ISFO");
+    expect(world.obstacles.length).toBe(1);
+    expect(world.airspace[0].polygon_latlon?.length).toBe(3);
+    expect(world.tracon_sectors?.[0].id).toBe("NCT_PENINSULA");
+    expect(world.procedure?.id).toBe("KSFO_RNAV_28R");
+  });
+
+  it("throws explicit bounds errors on truncated LSWB terrain maskLen and str16/str8 fields", () => {
+    // Craft a 148-byte LSWB v4 payload with 1 terrain patch claiming maskLen = 99999
+    const makeLswbHeader = (b: BufBuilder) => {
+      b.fixedAscii("LSWB", 4);
+      b.u16(LSRB_PROTOCOL_VERSION);
+      b.u16(1);
+      b.f64(37.4611);
+      b.f64(-122.115);
+      b.f32(4.4);
+      b.fixedAscii("KPAO", 4);
+    };
+
+    const w = new BufBuilder();
+    makeLswbHeader(w);
+    const dirOff = w.length;
+    for (let i = 0; i < 9; i++) {
+      w.u32(0);
+      w.u32(0);
+    }
+    const patchOff = w.length; // 104
+    w.str8(""); // 1 B (105)
+    w.u8(0); // 1 B (106)
+    w.f64(37.4);
+    w.f64(37.5);
+    w.f64(-122.2);
+    w.f64(-122.1); // 32 B (138)
+    w.u16(0); // n_lat (140)
+    w.u16(0); // n_lon (142)
+    w.u32(99999); // overflowing maskLen! (146)
+    while (w.length < 148) {
+      w.u8(0);
+    }
+    const bytes = w.toUint8Array();
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < 9; i++) {
+      dv.setUint32(dirOff + i * 8, i === 2 ? patchOff : bytes.length, true);
+      dv.setUint32(dirOff + i * 8 + 4, i === 2 ? 1 : 0, true);
+    }
+    expect(bytes.length).toBe(148);
+    expect(() => decodeLswbWorld(bytes)).toThrow(/out of bounds|subBytes/i);
+
+    // Truncated str8 in section 0 (via str8 after fixedAscii icao) and truncated str16 (airport name)
+    const truncStr8 = new BufBuilder();
+    makeLswbHeader(truncStr8);
+    const dir8 = truncStr8.length;
+    for (let i = 0; i < 9; i++) {
+      truncStr8.u32(0);
+      truncStr8.u32(0);
+    }
+    const apOff8 = truncStr8.length;
+    truncStr8.u8(50); // patch id str8 in section 2 claiming 50 bytes when 0 left!
+    const b8 = truncStr8.toUint8Array();
+    const dv8 = new DataView(b8.buffer, b8.byteOffset, b8.byteLength);
+    for (let i = 0; i < 9; i++) {
+      dv8.setUint32(dir8 + i * 8, i === 2 ? apOff8 : b8.length, true);
+      dv8.setUint32(dir8 + i * 8 + 4, i === 2 ? 1 : 0, true);
+    }
+    expect(() => decodeLswbWorld(b8)).toThrow(/out of bounds|str8/i);
+
+    const truncStr16 = new BufBuilder();
+    makeLswbHeader(truncStr16);
+    const dir16 = truncStr16.length;
+    for (let i = 0; i < 9; i++) {
+      truncStr16.u32(0);
+      truncStr16.u32(0);
+    }
+    const apOff16 = truncStr16.length;
+    truncStr16.fixedAscii("KPAO", 4);
+    truncStr16.u16(500); // airport name str16 claiming 500 bytes when 0 left!
+    const b16 = truncStr16.toUint8Array();
+    const dv16 = new DataView(b16.buffer, b16.byteOffset, b16.byteLength);
+    for (let i = 0; i < 9; i++) {
+      dv16.setUint32(dir16 + i * 8, i === 0 ? apOff16 : b16.length, true);
+      dv16.setUint32(dir16 + i * 8 + 4, i === 0 ? 1 : 0, true);
+    }
+    expect(() => decodeLswbWorld(b16)).toThrow(/out of bounds|str16/i);
+  });
 });

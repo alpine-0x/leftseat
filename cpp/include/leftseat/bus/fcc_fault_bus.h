@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+#define FCC_FAULT_MAX_LANES 3
+
 typedef enum {
     FCC_FAULT_NONE         = 0,
     FCC_FAULT_HARDOVER_POS = 1,
@@ -21,9 +23,9 @@ typedef enum {
 
 /* Explicit hardware fault-injection bus (only legal fault entry into FCC) */
 typedef struct {
-    uint8_t lane_fault_mode[MAX_ADAHRS_CHANNELS];
+    uint8_t lane_fault_mode[FCC_FAULT_MAX_LANES];
     uint8_t _pad0;
-    float   lane_fault_param[MAX_ADAHRS_CHANNELS];
+    float   lane_fault_param[FCC_FAULT_MAX_LANES];
     uint8_t adahrs_ssm_override[MAX_ADAHRS_CHANNELS]; /* 0xFF = no override, 0..3 = Arinc429Ssm_t */
     uint8_t adahrs_inject_nan[MAX_ADAHRS_CHANNELS];   /* 1 = inject NaN into channel */
     uint8_t _pad1[2];

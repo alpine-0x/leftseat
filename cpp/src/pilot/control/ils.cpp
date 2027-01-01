@@ -7,6 +7,7 @@
 
 namespace leftseat::pilot::control {
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 IlsApproachController::IlsApproachController(
     const chart::Airport& airport_in,
     const std::string& runway_end_id_in,
@@ -17,6 +18,7 @@ IlsApproachController::IlsApproachController(
     double iaf_lon_deg_in,
     double iaf_alt_msl_ft_in,
     double approach_mixture_in)
+// NOLINTEND(bugprone-easily-swappable-parameters)
     : airport(airport_in),
       runway_end_id(runway_end_id_in),
       ils(ils_in),
@@ -200,10 +202,8 @@ IlsApproachStatus IlsApproachController::step(
     }
 
     if (subphase_ == "LOC_CAPTURE") {
-        if (est.ils_valid && std::abs(est.ils_loc_dots) <= 1.2 && hdg_diff_to_crs <= 28.0) {
-            loc_captured_ = true;
-            subphase_ = "ILS_TRACK";
-        } else if (along_m > -4500.0 && std::abs(cross_m) < 400.0 && hdg_diff_to_crs <= 45.0) {
+        if ((est.ils_valid && std::abs(est.ils_loc_dots) <= 1.2 && hdg_diff_to_crs <= 28.0) ||
+            (along_m > -4500.0 && std::abs(cross_m) < 400.0 && hdg_diff_to_crs <= 45.0)) {
             loc_captured_ = true;
             subphase_ = "ILS_TRACK";
         }

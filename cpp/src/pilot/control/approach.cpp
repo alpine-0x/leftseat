@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace leftseat::pilot::control {
 
@@ -29,7 +30,15 @@ std::string normalize_field_ops(std::string mode) {
 
 std::string fmt_signed_double(const char* fmt, double v) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), fmt, v);
+    if (std::strcmp(fmt, "%+.1f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%+.1f", v);
+    } else if (std::strcmp(fmt, "%+.0f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%+.0f", v);
+    } else if (std::strcmp(fmt, "%.1f") == 0) {
+        (void)std::snprintf(buf, sizeof(buf), "%.1f", v);
+    } else {
+        (void)std::snprintf(buf, sizeof(buf), "%.0f", v);
+    }
     return std::string(buf);
 }
 
@@ -306,9 +315,7 @@ ApproachStatus ApproachAndLandingController::step(
     }
     if (subphase_ == "FINAL" && can_command_flaps) {
         int max_landing_flaps = 30;
-        if (est.airframe_icing_suspected) {
-            max_landing_flaps = 10;
-        } else if (w_cross_kt > 10.0) {
+        if (est.airframe_icing_suspected || w_cross_kt > 10.0) {
             max_landing_flaps = 10;
         } else if (w_cross_kt > 7.0) {
             max_landing_flaps = 20;

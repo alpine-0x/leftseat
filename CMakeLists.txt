@@ -28,6 +28,11 @@ include(Dependencies)
 leftseat_setup_jsbsim()
 leftseat_setup_nlohmann_json()
 
+if(NOT EMSCRIPTEN)
+    include(StaticAnalysis OPTIONAL)
+    include(CoverageMCDC OPTIONAL)
+endif()
+
 # M1 core Pure C11 targets (always built)
 add_subdirectory(cpp/src/bus)
 add_subdirectory(cpp/src/fcc)
@@ -52,6 +57,13 @@ endif()
 # Native-only tests & formal verification (excluded under Emscripten)
 if(NOT EMSCRIPTEN)
     if(LEFTSEAT_BUILD_TESTS)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(
+            NAME verify_requirements_traceability
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/verify_traceability.py"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/fcc_safety/CMakeLists.txt")
             add_subdirectory(cpp/tests/fcc_safety)
         endif()

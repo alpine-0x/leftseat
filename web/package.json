@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "build:pages": "VITE_HOSTING_MODE=pages tsc --noEmit && VITE_HOSTING_MODE=pages vite build",
     "preview": "vite preview --host",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
     "@react-three/drei": "^9.114.3",
@@ -24,6 +25,7 @@
     "@vitejs/plugin-react": "^4.3.3",
     "typescript": "^5.6.3",
     "vite": "^5.4.10",
-    "vitest": "^2.1.4"
+    "vitest": "^2.1.4",
+    "@vitest/coverage-v8": "^2.1.4"
   }
 }

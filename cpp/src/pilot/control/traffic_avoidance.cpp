@@ -2,6 +2,7 @@
 
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
+#include "leftseat/pilot/gnc_spec_constants.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -46,6 +47,7 @@ std::string upper_trim(std::string s) {
 
 }  // namespace
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 TrafficCpaAssessment compute_traffic_cpa(
     double own_lat_deg,
     double own_lon_deg,
@@ -54,6 +56,7 @@ TrafficCpaAssessment compute_traffic_cpa(
     double own_track_deg,
     double own_vs_fpm,
     const LsfbAdsbEntry_t& target) {
+// NOLINTEND(bugprone-easily-swappable-parameters)
     auto [re, rn] = chart::latlon_to_enu_m(target.lat_deg, target.lon_deg, own_lat_deg, own_lon_deg);
     const double range_m = std::hypot(re, rn);
     const double range_nm = range_m / chart::M_PER_NM;
@@ -87,14 +90,16 @@ TrafficCpaAssessment compute_traffic_cpa(
     const double track_diff_deg = chart::heading_diff_deg(target.track_deg, own_track_deg);
 
     std::string geometry = "NONE";
-    if (std::abs(std::abs(track_diff_deg) - 180.0) <= 28.0 && std::abs(rel_bearing_deg) <= 35.0) {
+    if (std::abs(std::abs(track_diff_deg) - 180.0) <= spec::HEAD_ON_TRACK_TOL_DEG &&
+        std::abs(rel_bearing_deg) <= spec::HEAD_ON_BRG_TOL_DEG) {
         geometry = "HEAD_ON";
-    } else if (std::abs(track_diff_deg) <= 60.0 && std::abs(rel_bearing_deg) <= 45.0 &&
-               own_gs_kt > (static_cast<double>(target.groundspeed_kt) + 3.0)) {
+    } else if (std::abs(track_diff_deg) <= spec::OVERTAKE_TRACK_TOL_DEG &&
+               std::abs(rel_bearing_deg) <= spec::OVERTAKE_BRG_TOL_DEG &&
+               own_gs_kt > (static_cast<double>(target.groundspeed_kt) + spec::OVERTAKE_GS_MARGIN_KT)) {
         geometry = "OVERTAKING";
-    } else if (rel_bearing_deg > 15.0 && rel_bearing_deg <= 125.0) {
+    } else if (rel_bearing_deg > spec::CROSS_MIN_BRG_DEG && rel_bearing_deg <= spec::CROSS_MAX_BRG_DEG) {
         geometry = "CROSSING_FROM_RIGHT";
-    } else if (rel_bearing_deg >= -125.0 && rel_bearing_deg < -15.0) {
+    } else if (rel_bearing_deg >= -spec::CROSS_MAX_BRG_DEG && rel_bearing_deg < -spec::CROSS_MIN_BRG_DEG) {
         geometry = "CROSSING_FROM_LEFT";
     }
 
@@ -207,26 +212,32 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         if (a.range_rate_mps > 2.0 && a.range_nm >= 0.70) {
             continue;
         }
-        if (a.geometry == "HEAD_ON" && a.t_cpa_s <= 60.0 && a.d_h_cpa_nm < 0.85 && a.d_v_cpa_ft < 550.0) {
-            trigger_cand = TriggerCand{&a, 38.0, 0.0, "HEAD_ON"};
+        if (a.geometry == "HEAD_ON" && a.t_cpa_s <= spec::HEAD_ON_TCPA_MAX_S &&
+            a.d_h_cpa_nm < spec::HEAD_ON_CPA_NM && a.d_v_cpa_ft < spec::HEAD_ON_DV_FT) {
+            trigger_cand = TriggerCand{&a, spec::HEAD_ON_OFFSET_DEG, spec::HEAD_ON_ALT_OFFSET_FT, "HEAD_ON"};
             break;
         }
-        if (a.geometry == "CROSSING_FROM_RIGHT" && a.t_cpa_s <= 65.0 && a.d_h_cpa_nm < 0.85 &&
-            a.d_v_cpa_ft < 550.0) {
-            trigger_cand = TriggerCand{&a, 42.0, 200.0, "CROSSING_FROM_RIGHT"};
+        if (a.geometry == "CROSSING_FROM_RIGHT" && a.t_cpa_s <= spec::CROSS_R_TCPA_MAX_S &&
+            a.d_h_cpa_nm < spec::CROSS_R_CPA_NM && a.d_v_cpa_ft < spec::CROSS_R_DV_FT) {
+            trigger_cand = TriggerCand{
+                &a, spec::CROSSING_RIGHT_OFFSET_DEG, spec::CROSSING_RIGHT_ALT_OFFSET_FT, "CROSSING_FROM_RIGHT"};
             break;
         }
-        if (a.geometry == "OVERTAKING" && a.t_cpa_s <= 65.0 && a.d_h_cpa_nm < 0.70 && a.d_v_cpa_ft < 500.0) {
-            trigger_cand = TriggerCand{&a, 32.0, 0.0, "OVERTAKING"};
+        if (a.geometry == "OVERTAKING" && a.t_cpa_s <= spec::OVERTAKE_TCPA_MAX_S &&
+            a.d_h_cpa_nm < spec::OVERTAKE_CPA_NM && a.d_v_cpa_ft < spec::OVERTAKE_DV_FT) {
+            trigger_cand = TriggerCand{&a, spec::OVERTAKING_OFFSET_DEG, spec::OVERTAKING_ALT_OFFSET_FT, "OVERTAKING"};
             break;
         }
-        if (a.geometry == "CROSSING_FROM_LEFT" && a.t_cpa_s <= 32.0 && a.d_h_cpa_nm < 0.55 &&
-            a.d_v_cpa_ft < 450.0) {
-            trigger_cand = TriggerCand{&a, 42.0, 250.0, "BLUNDER_RA"};
+        if (a.geometry == "CROSSING_FROM_LEFT" && a.t_cpa_s <= spec::BLUNDER_LEFT_TCPA_MAX_S &&
+            a.d_h_cpa_nm < spec::BLUNDER_LEFT_CPA_NM && a.d_v_cpa_ft < spec::BLUNDER_LEFT_DV_FT) {
+            trigger_cand = TriggerCand{
+                &a, spec::BLUNDER_LEFT_OFFSET_DEG, spec::BLUNDER_LEFT_ALT_OFFSET_FT, "BLUNDER_RA"};
             break;
         }
-        if (a.threat_level == "RA" && a.range_nm < 0.65 && a.vert_sep_ft < 400.0) {
-            trigger_cand = TriggerCand{&a, 40.0, 250.0, "BLUNDER_RA"};
+        if (a.threat_level == "RA" && a.range_nm < spec::BLUNDER_RA_RANGE_NM &&
+            a.vert_sep_ft < spec::BLUNDER_RA_VERT_FT) {
+            trigger_cand = TriggerCand{
+                &a, spec::BLUNDER_GENERIC_OFFSET_DEG, spec::BLUNDER_GENERIC_ALT_OFFSET_FT, "BLUNDER_RA"};
             break;
         }
     }
@@ -347,10 +358,11 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
     const auto own_enu = airport.latlon_to_enu(est.lat_deg, est.lon_deg);
     const double own_e = own_enu.east_m;
     const double own_n = own_enu.north_m;
-    const double e1 = pts[static_cast<std::size_t>(seg_idx)].east_m;
-    const double n1 = pts[static_cast<std::size_t>(seg_idx)].north_m;
-    const double e2 = pts[static_cast<std::size_t>(seg_idx + 1)].east_m;
-    const double n2 = pts[static_cast<std::size_t>(seg_idx + 1)].north_m;
+    const auto seg_u = static_cast<std::size_t>(seg_idx);
+    const double e1 = pts[seg_u].east_m;
+    const double n1 = pts[seg_u].north_m;
+    const double e2 = pts[seg_u + 1u].east_m;
+    const double n2 = pts[seg_u + 1u].north_m;
     const auto cur_proj = chart::project_onto_segment_m(own_e, own_n, e1, n1, e2, n2);
     const double own_along_cur = cur_proj.along_m;
     const double cur_seg_len = cur_proj.seg_len_m;
@@ -368,8 +380,8 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
     std::vector<LookaheadSeg> lookahead_segs;
     const double rem_cur = std::max(0.0, cur_seg_len - own_along_cur);
     const auto* cur_edge = airport.edge_between(
-        route_nodes[static_cast<std::size_t>(seg_idx)].id,
-        route_nodes[static_cast<std::size_t>(seg_idx + 1)].id);
+        route_nodes[seg_u].id,
+        route_nodes[seg_u + 1u].id);
     const std::string cur_ename = (cur_edge != nullptr) ? upper_trim(cur_edge->name) : "";
 
     double se = own_e;

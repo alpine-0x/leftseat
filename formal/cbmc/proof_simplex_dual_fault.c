@@ -1,40 +1,12 @@
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 
+#include "cbmc_math_contracts.h"
 #include "leftseat/bus/actuator_bus.h"
 #include "leftseat/fcc/fcc_actuators.h"
 #include "leftseat/fcc/fcc_mvs_simplex.h"
-
-#ifdef __CPROVER__
-extern uint8_t nondet_u8(void);
-extern float nondet_float(void);
-
-float fmodf(float x, float y) {
-    float r;
-    float ay;
-    float ar;
-    if (!__CPROVER_isfinitef(x) || !__CPROVER_isfinitef(y) || y == 0.0f) {
-        return 0.0f;
-    }
-    r = nondet_float();
-    __CPROVER_assume(__CPROVER_isfinitef(r));
-    ay = (y < 0.0f) ? -y : y;
-    ar = (r < 0.0f) ? -r : r;
-    __CPROVER_assume(ar < ay);
-    if (x >= 0.0f) {
-        __CPROVER_assume(r >= 0.0f);
-    } else {
-        __CPROVER_assume(r <= 0.0f);
-    }
-    return r;
-}
-#else
-#include <assert.h>
-#define __CPROVER_assume(x) do { if (!(x)) { return 0; } } while (0)
-#define __CPROVER_assert(x, msg) assert((x) && (msg))
-static uint8_t nondet_u8(void) { return 0u; }
-static float nondet_float(void) { return 0.0f; }
-#endif
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 static void init_valid_lane(
     FccControlSurfaceTarget_t *dst,
@@ -62,7 +34,7 @@ static void check_mon_envelope(
     const CockpitActuatorBus_t *act_out
 ) {
     __CPROVER_assert(mvs->redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON,
-                     "Dual fault promotes to FCC_REDUNDANCY_SIMPLEX_MON");
+                     "Promoted/latched in FCC_REDUNDANCY_SIMPLEX_MON");
     __CPROVER_assert(mvs->active_lane == (uint8_t)FCC_LANE_MON_SIMPLEX,
                      "Active lane is FCC_LANE_MON_SIMPLEX");
     __CPROVER_assert(voted->valid == 1u, "MON output valid");
@@ -73,7 +45,8 @@ static void check_mon_envelope(
                      "MON voted fields finite");
 
     /* Wings-level safe envelope (<= 15 deg bank) */
-    __CPROVER_assert(voted->roll_cmd_deg >= -15.0f && voted->roll_cmd_deg <= 15.0f,
+    __CPROVER_assert(voted->roll_cmd_deg >= -FCC_MON_MAX_BANK_DEG &&
+                     voted->roll_cmd_deg <= FCC_MON_MAX_BANK_DEG,
                      "MON wings-level bank command bounded [-15, 15]");
 
     /* 1.30 * Vs * weight_scale airspeed floor protection: [52.0, 76.375] KIAS */
@@ -104,10 +77,10 @@ static void check_mon_envelope(
                      isfinite(act_out->throttle) && act_out->throttle >= 0.0f && act_out->throttle <= 1.0f,
                      "MON actuator output finite and bounded");
 
-    if (sensors->normal_g >= 3.50f) {
+    if (sensors->normal_g >= FCC_G_LIM_POS) {
         __CPROVER_assert(act_out->elevator <= 0.0f, "MON enforces +3.5G limit");
     }
-    if (sensors->normal_g <= -1.20f) {
+    if (sensors->normal_g <= FCC_G_LIM_NEG) {
         __CPROVER_assert(act_out->elevator >= 0.0f, "MON enforces -1.2G limit");
     }
 }
@@ -124,7 +97,7 @@ int main(void) {
     uint8_t f0 = nondet_u8();
     uint8_t f1 = nondet_u8();
     uint8_t surv;
-    uint8_t mode = nondet_u8() & 1u; /* 0 = dual NaN/Inf, 1 = NaN + duplex divergence induction */
+    uint8_t mode = nondet_u8(); /* 0 = dual NaN/Inf, 1 = NaN + duplex induction, 2 = SIMPLEX_MON latch permanence */
 
     float ias_kt = nondet_float();
     float pitch_deg = nondet_float();
@@ -135,6 +108,7 @@ int main(void) {
     float w_scale = nondet_float();
     float tgt_bank = nondet_float();
 
+    __CPROVER_assume(mode < 3u);
     __CPROVER_assume(f0 < 3u && f1 < 3u && f0 != f1);
     surv = (uint8_t)(3u - f0 - f1);
     __CPROVER_assume(flaps_idx < 4u);
@@ -144,7 +118,7 @@ int main(void) {
     __CPROVER_assume(isfinite(pitch_deg) && pitch_deg >= -45.0f && pitch_deg <= 45.0f);
     __CPROVER_assume(isfinite(roll_deg) && roll_deg >= -90.0f && roll_deg <= 90.0f);
     __CPROVER_assume(isfinite(normal_g) && normal_g >= -3.0f && normal_g <= 5.0f);
-    __CPROVER_assume(isfinite(w_scale) && w_scale >= 1.0f && w_scale <= 1.25f);
+    __CPROVER_assume(isfinite(w_scale) && w_scale >= FCC_WEIGHT_SCALE_NORM_MIN && w_scale <= FCC_WEIGHT_SCALE_NORM_MAX);
     __CPROVER_assume(isfinite(tgt_bank) && tgt_bank >= -45.0f && tgt_bank <= 45.0f);
 
     sensors.ias_kt = ias_kt;
@@ -182,11 +156,8 @@ int main(void) {
         init_valid_lane(&lane_cmd[f1], 0.0f, bad1, 0.0f, 0.5f);
 
         fcc_mvs_simplex_step(&mvs, lane_cmd, &sensors, &guidance, &voted);
-    } else {
-        /* Inductive proof over all ticks k in [0, 14] for f0 NaN + f1 persistent divergence:
-         *  - On any tick k < 14: duplex_miscompare_ticks advances k -> k+1 and output stays finite.
-         *  - On tick k == 14 (15th tick): promotes to FCC_REDUNDANCY_SIMPLEX_MON & enforces MON envelope.
-         */
+    } else if (mode == 1u) {
+        /* Inductive proof over all ticks k in [0, 14] for f0 NaN + f1 persistent divergence */
         uint8_t k = nondet_u8();
         float bad0 = nondet_float();
         __CPROVER_assume(k < (uint8_t)FCC_MVS_TRIP_TICKS);
@@ -207,18 +178,48 @@ int main(void) {
                          isfinite(voted.aileron) && isfinite(voted.elevator) &&
                          isfinite(voted.rudder) && isfinite(voted.throttle),
                          "All ticks remain finite and valid");
+        LEFTSEAT_CBMC_COVER_GOAL(k == (uint8_t)(FCC_MVS_TRIP_TICKS - 1u));
+        LEFTSEAT_CBMC_COVER_GOAL(k == 0u);
+    } else {
+        /* Inductive proof of SIMPLEX_MON latch permanence: arbitrary healthy lanes cannot exit SIMPLEX_MON */
+        float h_ail = nondet_float();
+        float h_ele = nondet_float();
+        float h_rud = nondet_float();
+        float h_thr = nondet_float();
+        uint8_t i;
+        __CPROVER_assume(isfinite(h_ail) && h_ail >= -1.0f && h_ail <= 1.0f);
+        __CPROVER_assume(isfinite(h_ele) && h_ele >= -1.0f && h_ele <= 1.0f);
+        __CPROVER_assume(isfinite(h_rud) && h_rud >= -1.0f && h_rud <= 1.0f);
+        __CPROVER_assume(isfinite(h_thr) && h_thr >= 0.0f && h_thr <= 1.0f);
+
+        mvs.redundancy_mode = (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON;
+        mvs.active_lane = (uint8_t)FCC_LANE_MON_SIMPLEX;
+        for (i = 0u; i < (uint8_t)MAX_FCC_LANES; ++i) {
+            mvs.lane_healthy[i] = 1u;
+            init_valid_lane(&lane_cmd[i], h_ail, h_ele, h_rud, h_thr);
+        }
+
+        fcc_mvs_simplex_step(&mvs, lane_cmd, &sensors, &guidance, &voted);
+        __CPROVER_assert(mvs.redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON &&
+                         mvs.active_lane == (uint8_t)FCC_LANE_MON_SIMPLEX,
+                         "SIMPLEX_MON latch is permanent without explicit reset");
     }
 
-    fcc_actuators_apply(&act_state, &sensors, &guidance, &voted, 1.0f / 60.0f, &act_out);
+    fcc_actuators_apply(&act_state, &sensors, &guidance, &voted, FCC_DT_NOMINAL_S, &act_out);
     __CPROVER_assert(isfinite(act_out.aileron) && act_out.aileron >= -1.0f && act_out.aileron <= 1.0f &&
                      isfinite(act_out.elevator) && act_out.elevator >= -1.0f && act_out.elevator <= 1.0f &&
                      isfinite(act_out.rudder) && act_out.rudder >= -1.0f && act_out.rudder <= 1.0f &&
                      isfinite(act_out.throttle) && act_out.throttle >= 0.0f && act_out.throttle <= 1.0f,
                      "Actuator output always finite and bounded");
 
-    if (mvs.redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON || mode == 0u) {
+    if (mvs.redundancy_mode == (uint8_t)FCC_REDUNDANCY_SIMPLEX_MON || mode == 0u || mode == 2u) {
         check_mon_envelope(&mvs, &sensors, &guidance, &voted, &act_out);
     }
+
+    LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && voted.underspeed_active == 1u);
+    LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && voted.underspeed_active == 0u);
+    LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && guidance.engine_out == 1u);
+    LEFTSEAT_CBMC_COVER_GOAL(mode == 2u);
 
     return 0;
 }

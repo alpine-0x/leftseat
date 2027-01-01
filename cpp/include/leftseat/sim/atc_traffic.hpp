@@ -189,7 +189,7 @@ private:
 
 class AtcEngine {
 public:
-    AtcEngine(
+    explicit AtcEngine(
         WorldModel* world,
         TrafficManager traffic = TrafficManager(),
         std::string player_callsign = "N172LS",

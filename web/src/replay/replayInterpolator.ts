@@ -26,13 +26,13 @@ export function findFrameBracket(
   simTimeS: number
 ): FrameBracket {
   const n = frames.length;
-  if (n <= 1) {
+  if (n <= 1 || !Number.isFinite(simTimeS)) {
     return { indexA: 0, indexB: 0, alpha: 0 };
   }
-  if (simTimeS <= frames[0].sim_time_s) {
+  if (!Number.isFinite(frames[0].sim_time_s) || simTimeS <= frames[0].sim_time_s) {
     return { indexA: 0, indexB: 0, alpha: 0 };
   }
-  if (simTimeS >= frames[n - 1].sim_time_s) {
+  if (!Number.isFinite(frames[n - 1].sim_time_s) || simTimeS >= frames[n - 1].sim_time_s) {
     return { indexA: n - 1, indexB: n - 1, alpha: 0 };
   }
 
@@ -49,8 +49,12 @@ export function findFrameBracket(
 
   const t0 = frames[lo].sim_time_s;
   const t1 = frames[hi].sim_time_s;
+  if (!Number.isFinite(t0) || !Number.isFinite(t1)) {
+    return { indexA: lo, indexB: lo, alpha: 0 };
+  }
   const span = t1 - t0;
-  const alpha = span > 1e-6 ? Math.max(0, Math.min(1, (simTimeS - t0) / span)) : 0;
+  const rawAlpha = span > 1e-6 ? Math.max(0, Math.min(1, (simTimeS - t0) / span)) : 0;
+  const alpha = Number.isFinite(rawAlpha) ? rawAlpha : 0;
   return { indexA: lo, indexB: hi, alpha };
 }
 
@@ -89,7 +93,7 @@ export function interpolateTelemetryFrame(
   frameB: FlightTelemetryFrame,
   alpha: number
 ): FlightTelemetryFrame {
-  if (alpha <= 1e-4 || frameA === frameB) return frameA;
+  if (!Number.isFinite(alpha) || alpha <= 1e-4 || frameA === frameB) return frameA;
   if (alpha >= 1 - 1e-4) return frameB;
 
   return {

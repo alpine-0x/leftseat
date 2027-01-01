@@ -43,7 +43,7 @@ public:
     static constexpr double PRIMER_STROKE_GRAMS = 3.0;
     static constexpr double HEADER_CAPACITY_GAL = 0.012;
 
-    LycomingO320Engine(
+    explicit LycomingO320Engine(
         double initial_fuel_left_gal = 20.0,
         double initial_fuel_right_gal = 20.0,
         double ambient_c = 15.0);

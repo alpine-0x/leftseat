@@ -23,7 +23,7 @@ std::string to_upper(std::string s) {
 
 std::string fmt_f(double v, int prec) {
     char buf[48];
-    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    (void)std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
     return std::string(buf);
 }
 
@@ -322,9 +322,7 @@ void CheckrideExaminer::update(
             metrics.max_alpha_airborne_deg = std::max(metrics.max_alpha_airborne_deg, truth.alpha_deg);
             const double eff_stall_alpha =
                 STALL_ALPHA_DEG - 3.5 * std::clamp(truth.airframe_ice_fraction, 0.0, 1.0);
-            if (t < ignore_initial_stall_s_) {
-                stall_sustained_s_ = 0.0;
-            } else if (truth.alpha_deg >= eff_stall_alpha) {
+            if (t >= ignore_initial_stall_s_ && truth.alpha_deg >= eff_stall_alpha) {
                 stall_sustained_s_ += dt;
                 if (stall_sustained_s_ >= 0.35) {
                     add_violation(
@@ -775,7 +773,7 @@ void CheckrideExaminer::update(
                             rwy_un_ = u.north_m;
                             rwy_re_ = rwy_un_;
                             rwy_rn_ = -rwy_ue_;
-                            along_m = al_c;
+                            (void)al_c;
                             cross_m = cr_c;
                             break;
                         }

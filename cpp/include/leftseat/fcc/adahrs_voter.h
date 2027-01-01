@@ -5,13 +5,14 @@
 
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/fcc_fault_bus.h"
+#include "leftseat/fcc/fcc_spec_constants.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define ADAHRS_MISCOMPARE_TRIP_TICKS  15u /* 0.25 s at 60 Hz */
-#define ADAHRS_MISCOMPARE_CLEAR_TICKS 7u  /* H_clear = 0.5 * H_trip */
+#define ADAHRS_MISCOMPARE_TRIP_TICKS  FCC_ADAHRS_MISCOMPARE_TRIP_TICKS  /* 0.25 s at 60 Hz */
+#define ADAHRS_MISCOMPARE_CLEAR_TICKS FCC_ADAHRS_MISCOMPARE_CLEAR_TICKS /* H_clear = 0.5 * H_trip */
 
 typedef struct {
     uint8_t channel_latched_failed[MAX_ADAHRS_CHANNELS];

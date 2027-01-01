@@ -30,16 +30,16 @@ using namespace leftseat::chart;
 namespace {
 
 std::string to_upper(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::toupper(ch));
+    });
     return s;
 }
 
 std::string to_lower(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
     return s;
 }
 
@@ -396,11 +396,11 @@ synthesize_parallel_taxi_graph(
         nodes.emplace(n.id, std::move(n));
     }
 
-    auto mk_edge = [](std::string u, std::string v, std::string name, double max_spd,
+    auto mk_edge = [](std::string edge_u, std::string edge_v, std::string name, double max_spd,
                       double width_m = 12.0, bool bidir = true, bool is_rwy = false) {
         TaxiwayEdge e;
-        e.u = std::move(u);
-        e.v = std::move(v);
+        e.u = std::move(edge_u);
+        e.v = std::move(edge_v);
         e.name = std::move(name);
         e.width_m = width_m;
         e.max_speed_kt = max_spd;
@@ -960,53 +960,53 @@ void print_usage(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string apt_dat_path;
-    std::string nav_dat_path;
-    std::string icao;
-    std::string out_path;
-    double mag_var = 13.0;
-    double ramp_side = -1.0;
+    try {
+        std::string apt_dat_path;
+        std::string nav_dat_path;
+        std::string icao;
+        std::string out_path;
+        double mag_var = 13.0;
+        double ramp_side = -1.0;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto need_val = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
-                throw std::runtime_error(std::string("Missing value for ") + flag);
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            auto need_val = [&](const char* flag) -> std::string {
+                if (i + 1 >= argc) {
+                    throw std::runtime_error(std::string("Missing value for ") + flag);
+                }
+                return argv[++i];
+            };
+            if (arg == "-h" || arg == "--help") {
+                print_usage(argv[0]);
+                return 0;
+            } else if (arg == "--apt-dat") {
+                apt_dat_path = need_val("--apt-dat");
+            } else if (arg == "--nav-dat") {
+                nav_dat_path = need_val("--nav-dat");
+            } else if (arg == "--icao") {
+                icao = need_val("--icao");
+            } else if (arg == "--mag-var") {
+                mag_var = std::stod(need_val("--mag-var"));
+            } else if (arg == "--ramp-side") {
+                const std::string rs = to_lower(need_val("--ramp-side"));
+                ramp_side = (rs == "r" || rs == "right" || rs == "+1" || rs == "1") ? 1.0 : -1.0;
+            } else if (arg == "--out" || arg == "--output" || arg == "-o") {
+                out_path = need_val(arg.c_str());
+            } else if (arg == "--validate") {
+                // Validation always runs
+            } else {
+                std::cerr << "Unknown argument: " << arg << "\n";
+                print_usage(argv[0]);
+                return 2;
             }
-            return argv[++i];
-        };
-        if (arg == "-h" || arg == "--help") {
-            print_usage(argv[0]);
-            return 0;
-        } else if (arg == "--apt-dat") {
-            apt_dat_path = need_val("--apt-dat");
-        } else if (arg == "--nav-dat") {
-            nav_dat_path = need_val("--nav-dat");
-        } else if (arg == "--icao") {
-            icao = need_val("--icao");
-        } else if (arg == "--mag-var") {
-            mag_var = std::stod(need_val("--mag-var"));
-        } else if (arg == "--ramp-side") {
-            const std::string rs = to_lower(need_val("--ramp-side"));
-            ramp_side = (rs == "r" || rs == "right" || rs == "+1" || rs == "1") ? 1.0 : -1.0;
-        } else if (arg == "--out" || arg == "--output" || arg == "-o") {
-            out_path = need_val(arg.c_str());
-        } else if (arg == "--validate") {
-            // Validation always runs
-        } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
+        }
+
+        if (apt_dat_path.empty()) {
+            std::cerr << "Error: --apt-dat <path> is required\n";
             print_usage(argv[0]);
             return 2;
         }
-    }
 
-    if (apt_dat_path.empty()) {
-        std::cerr << "Error: --apt-dat <path> is required\n";
-        print_usage(argv[0]);
-        return 2;
-    }
-
-    try {
         const std::string apt_text = read_text_file(apt_dat_path);
         const std::string nav_text = nav_dat_path.empty() ? std::string{} : read_text_file(nav_dat_path);
 

@@ -31,19 +31,23 @@ std::string trim_upper(const std::string& s) {
     return upper_copy(s.substr(a, b - a));
 }
 
+std::size_t flat_2d(int i, int j, int nv) noexcept {
+    return static_cast<std::size_t>(i) * static_cast<std::size_t>(nv) + static_cast<std::size_t>(j);
+}
+
 std::vector<double> dilate_3x3_max(const std::vector<double>& arr, int nu, int nv) {
     std::vector<double> out(arr.size(), 0.0);
     for (int i = 0; i < nu; ++i) {
         for (int j = 0; j < nv; ++j) {
-            double mx = arr[static_cast<std::size_t>(i * nv + j)];
+            double mx = arr[flat_2d(i, j, nv)];
             for (int di = -1; di <= 1; ++di) {
                 const int ii = std::clamp(i + di, 0, nu - 1);
                 for (int dj = -1; dj <= 1; ++dj) {
                     const int jj = std::clamp(j + dj, 0, nv - 1);
-                    mx = std::max(mx, arr[static_cast<std::size_t>(ii * nv + jj)]);
+                    mx = std::max(mx, arr[flat_2d(ii, jj, nv)]);
                 }
             }
-            out[static_cast<std::size_t>(i * nv + j)] = mx;
+            out[flat_2d(i, j, nv)] = mx;
         }
     }
     return out;
@@ -262,7 +266,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     const double dv_m = v_vals[1] - v_vals[0];
 
     const auto [m_per_lat, m_per_lon] = chart::wgs84_deg_to_m_scales(start_lat_deg);
-    const std::size_t grid_n = static_cast<std::size_t>(nu * nv);
+    const std::size_t grid_n = static_cast<std::size_t>(nu) * static_cast<std::size_t>(nv);
     std::vector<double> lat_grid(grid_n, 0.0);
     std::vector<double> lon_grid(grid_n, 0.0);
     std::vector<double> terr_grid(grid_n, 0.0);
@@ -277,7 +281,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
             const double north_m = uu * un + vv * rn;
             const double lat = start_lat_deg + north_m / m_per_lat;
             const double lon = start_lon_deg + east_m / m_per_lon;
-            const std::size_t idx = static_cast<std::size_t>(i * nv + j);
+            const std::size_t idx = flat_2d(i, j, nv);
             lat_grid[idx] = lat;
             lon_grid[idx] = lon;
             if (terrain != nullptr) {
@@ -346,9 +350,14 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     }
 
     // Forbidden mask (nk * nu * nv)
-    std::vector<uint8_t> forb(static_cast<std::size_t>(nk * nu * nv), 0u);
+    const std::size_t total_nodes =
+        static_cast<std::size_t>(nk) * static_cast<std::size_t>(nu) * static_cast<std::size_t>(nv);
+    std::vector<uint8_t> forb(total_nodes, 0u);
     auto forb_idx = [&](int k, int i, int j) -> std::size_t {
-        return static_cast<std::size_t>((k * nu + i) * nv + j);
+        return (static_cast<std::size_t>(k) * static_cast<std::size_t>(nu) +
+                static_cast<std::size_t>(i)) *
+                   static_cast<std::size_t>(nv) +
+               static_cast<std::size_t>(j);
     };
 
     std::vector<const chart::AirspaceShelf*> active_shelves;
@@ -367,7 +376,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                                    : std::min(eff_min_clr_ft, std::max(800.0, eff_min_clr_ft - 350.0));
         for (int i = 0; i < nu; ++i) {
             for (int j = 0; j < nv; ++j) {
-                const std::size_t gidx = static_cast<std::size_t>(i * nv + j);
+                const std::size_t gidx = flat_2d(i, j, nv);
                 bool blocked = (terr_grid[gidx] + eff_clr) > alt_k;
                 if (!blocked && !active_shelves.empty()) {
                     const double lat = lat_grid[gidx];
@@ -443,7 +452,6 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     const double goal_u = u_vals[static_cast<std::size_t>(gi)];
     const double goal_v = v_vals[static_cast<std::size_t>(gj)];
 
-    const std::size_t total_nodes = static_cast<std::size_t>(nk * nu * nv);
     constexpr double INF = std::numeric_limits<double>::infinity();
     std::vector<double> g_score(total_nodes, INF);
     std::vector<int> came_from(total_nodes, -1);
@@ -496,7 +504,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
             if (ni < 0 || ni >= nu || nj < 0 || nj >= nv) {
                 continue;
             }
-            const std::size_t gidx = static_cast<std::size_t>(ni * nv + nj);
+            const std::size_t gidx = flat_2d(ni, nj, nv);
             const double z_dil = terr_dilated[gidx];
             const double z_cell = terr_grid[gidx];
             for (int kc = 0; kc < k_cnt; ++kc) {
@@ -552,8 +560,6 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         double lat;
         double lon;
         double alt_ft;
-        int i;
-        int j;
     };
     std::vector<int> rev_nodes;
     for (int cur = best_goal_flat; cur >= 0; cur = came_from[static_cast<std::size_t>(cur)]) {
@@ -572,13 +578,11 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         const int rem = flat % (nu * nv);
         const int i = rem / nv;
         const int j = rem % nv;
-        const std::size_t gidx = static_cast<std::size_t>(i * nv + j);
+        const std::size_t gidx = flat_2d(i, j, nv);
         raw_pts.push_back(RawPt{
             lat_grid[gidx],
             lon_grid[gidx],
-            alts_ft[static_cast<std::size_t>(k)],
-            i,
-            j});
+            alts_ft[static_cast<std::size_t>(k)]});
         if (mountain_barrier) {
             raw_peak_terr_ft = std::max(raw_peak_terr_ft, terr_grid[gidx]);
         }
@@ -827,9 +831,7 @@ FlightPlan build_flight_plan(
         const double crs_mag = chart::wrap_360(crs_true - departure.mag_variation_deg);
         const bool eastbound = (crs_mag >= 0.0 && crs_mag < 180.0);
         int base_k = static_cast<int>(std::ceil((min_safe_alt - 500.0) / 1000.0));
-        if (eastbound && (base_k % 2 == 0)) {
-            ++base_k;
-        } else if ((!eastbound) && (base_k % 2 == 1)) {
+        if ((eastbound && (base_k % 2 == 0)) || ((!eastbound) && (base_k % 2 == 1))) {
             ++base_k;
         }
         pref_alt = std::clamp(base_k * 1000.0 + 500.0, 3500.0, 11500.0);
@@ -974,44 +976,46 @@ DiversionPlan select_weather_diversion_alternate(
     std::string best_rwy_id;
     std::optional<chart::IlsApproach> best_ils;
 
-    for (const auto& [icao, ap] : airports) {
-        (void)icao;
-        if (excluded.count(upper_copy(ap.icao)) > 0) {
-            continue;
-        }
-        const double d_m = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
-        for (const auto& [rwy_key, rwy] : ap.runways) {
-            (void)rwy_key;
-            for (const chart::RunwayThreshold* thr : {&rwy.end_a, &rwy.end_b}) {
-                if (require_ils && !thr->ils.has_value()) {
-                    continue;
-                }
-                const double hw = std::cos(
-                    chart::heading_diff_deg(wind_from_true_deg, thr->heading_true_deg) * chart::DEG_TO_RAD);
-                const double ils_bonus = thr->ils.has_value() ? 50000.0 : 0.0;
-                const double len_bonus = std::min(4000.0, rwy.length_ft * 0.35);
-                const double hw_bonus = 1800.0 * hw;
-                const double primary_bonus = (!thr->id.empty() && thr->id.back() == 'L') ? 200.0 : 0.0;
-                const std::string ap_cls = upper_copy(ap.frequencies.airspace_class);
-                const double airspace_penalty =
-                    (ap_cls == "B") ? -30000.0 : ((upper_copy(ap.icao) == "KOAK") ? -18000.0 : 0.0);
-                const double score = ils_bonus + len_bonus + hw_bonus + primary_bonus + airspace_penalty - d_m;
-                if (!found || score > best_score) {
-                    found = true;
-                    best_score = score;
-                    best_ap = &ap;
-                    best_rwy_id = thr->id;
-                    best_ils = thr->ils;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool need_ils = (pass == 0) ? require_ils : false;
+        for (const auto& [icao, ap] : airports) {
+            (void)icao;
+            if (excluded.count(upper_copy(ap.icao)) > 0) {
+                continue;
+            }
+            const double d_m = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+            for (const auto& [rwy_key, rwy] : ap.runways) {
+                (void)rwy_key;
+                for (const chart::RunwayThreshold* thr : {&rwy.end_a, &rwy.end_b}) {
+                    if (need_ils && !thr->ils.has_value()) {
+                        continue;
+                    }
+                    const double hw = std::cos(
+                        chart::heading_diff_deg(wind_from_true_deg, thr->heading_true_deg) * chart::DEG_TO_RAD);
+                    const double ils_bonus = thr->ils.has_value() ? 50000.0 : 0.0;
+                    const double len_bonus = std::min(4000.0, rwy.length_ft * 0.35);
+                    const double hw_bonus = 1800.0 * hw;
+                    const double primary_bonus = (!thr->id.empty() && thr->id.back() == 'L') ? 200.0 : 0.0;
+                    const std::string ap_cls = upper_copy(ap.frequencies.airspace_class);
+                    const double airspace_penalty =
+                        (ap_cls == "B") ? -30000.0 : ((upper_copy(ap.icao) == "KOAK") ? -18000.0 : 0.0);
+                    const double score = ils_bonus + len_bonus + hw_bonus + primary_bonus + airspace_penalty - d_m;
+                    if (!found || score > best_score) {
+                        found = true;
+                        best_score = score;
+                        best_ap = &ap;
+                        best_rwy_id = thr->id;
+                        best_ils = thr->ils;
+                    }
                 }
             }
+        }
+        if (found || !require_ils) {
+            break;
         }
     }
 
     if (!found) {
-        if (require_ils) {
-            return select_weather_diversion_alternate(
-                lat_deg, lon_deg, airports, exclude_icaos, wind_from_true_deg, terrain, reason, false);
-        }
         best_ap = &airports.begin()->second;
         best_rwy_id = choose_best_runway_for_wind(*best_ap, wind_from_true_deg);
         const auto ref = best_ap->get_runway_by_end(best_rwy_id);
@@ -1066,53 +1070,55 @@ DiversionPlan select_wind_diversion_alternate(
     std::string best_rwy_id;
     std::optional<chart::IlsApproach> best_ils;
 
-    for (const auto& [icao, ap] : airports) {
-        (void)icao;
-        if (excluded.count(upper_copy(ap.icao)) > 0) {
-            continue;
-        }
-        const double d_m = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
-        for (const auto& [rwy_key, rwy] : ap.runways) {
-            (void)rwy_key;
-            for (const chart::RunwayThreshold* thr : {&rwy.end_a, &rwy.end_b}) {
-                const double dpsi_rad =
-                    chart::heading_diff_deg(wind_from_true_deg, thr->heading_true_deg) * chart::DEG_TO_RAD;
-                const double xwind_kt = std::abs(std::sin(dpsi_rad)) * wind_speed_kt;
-                const double hw_kt = std::cos(dpsi_rad) * wind_speed_kt;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& [icao, ap] : airports) {
+            (void)icao;
+            if (excluded.count(upper_copy(ap.icao)) > 0) {
+                continue;
+            }
+            const double d_m = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+            for (const auto& [rwy_key, rwy] : ap.runways) {
+                (void)rwy_key;
+                for (const chart::RunwayThreshold* thr : {&rwy.end_a, &rwy.end_b}) {
+                    const double dpsi_rad =
+                        chart::heading_diff_deg(wind_from_true_deg, thr->heading_true_deg) * chart::DEG_TO_RAD;
+                    const double xwind_kt = std::abs(std::sin(dpsi_rad)) * wind_speed_kt;
+                    const double hw_kt = std::cos(dpsi_rad) * wind_speed_kt;
 
-                const double limit_penalty =
-                    (xwind_kt > max_crosswind_kt)
-                        ? (-500000.0 - 10000.0 * (xwind_kt - max_crosswind_kt))
-                        : 0.0;
-                const double xwind_score =
-                    (xwind_kt <= 14.5)
-                        ? (-1400.0 * xwind_kt)
-                        : (-1400.0 * 14.5 - 3200.0 * (xwind_kt - 14.5));
-                const double hw_score = 600.0 * hw_kt;
-                const double len_bonus = std::min(3000.0, rwy.length_ft * 0.40);
-                const double tower_bonus = ap.frequencies.towered ? 3500.0 : 0.0;
-                const std::string ap_cls = upper_copy(ap.frequencies.airspace_class);
-                const double airspace_penalty =
-                    (ap_cls == "B") ? -30000.0 : ((upper_copy(ap.icao) == "KOAK") ? -18000.0 : 0.0);
-                const double dist_penalty = -0.65 * d_m;
-                const double score =
-                    limit_penalty + xwind_score + hw_score + len_bonus + tower_bonus + airspace_penalty + dist_penalty;
-                if (!found || score > best_score) {
-                    found = true;
-                    best_score = score;
-                    best_ap = &ap;
-                    best_rwy_id = thr->id;
-                    best_ils = thr->ils;
+                    const double limit_penalty =
+                        (xwind_kt > max_crosswind_kt)
+                            ? (-500000.0 - 10000.0 * (xwind_kt - max_crosswind_kt))
+                            : 0.0;
+                    const double xwind_score =
+                        (xwind_kt <= 14.5)
+                            ? (-1400.0 * xwind_kt)
+                            : (-1400.0 * 14.5 - 3200.0 * (xwind_kt - 14.5));
+                    const double hw_score = 600.0 * hw_kt;
+                    const double len_bonus = std::min(3000.0, rwy.length_ft * 0.40);
+                    const double tower_bonus = ap.frequencies.towered ? 3500.0 : 0.0;
+                    const std::string ap_cls = upper_copy(ap.frequencies.airspace_class);
+                    const double airspace_penalty =
+                        (ap_cls == "B") ? -30000.0 : ((upper_copy(ap.icao) == "KOAK") ? -18000.0 : 0.0);
+                    const double dist_penalty = -0.65 * d_m;
+                    const double score =
+                        limit_penalty + xwind_score + hw_score + len_bonus + tower_bonus + airspace_penalty + dist_penalty;
+                    if (!found || score > best_score) {
+                        found = true;
+                        best_score = score;
+                        best_ap = &ap;
+                        best_rwy_id = thr->id;
+                        best_ils = thr->ils;
+                    }
                 }
             }
         }
+        if (found || excluded.empty()) {
+            break;
+        }
+        excluded.clear();
     }
 
     if (!found) {
-        if (!excluded.empty()) {
-            return select_wind_diversion_alternate(
-                lat_deg, lon_deg, airports, wind_from_true_deg, wind_speed_kt, {}, terrain, reason, max_crosswind_kt);
-        }
         best_ap = &airports.begin()->second;
         best_rwy_id = choose_best_runway_for_wind(*best_ap, wind_from_true_deg);
         const auto ref = best_ap->get_runway_by_end(best_rwy_id);
