@@ -1,17 +1,23 @@
 # LeftSeat — Thin Task-Runner Makefile over CMake/Ninja, Formal Tools, WASM & Web Console
+#
+# Automatically redirects intermediate build trees to local cache storage when running on
+# virtualized/shared filesystems (FUSE/virtiofs/9p/vboxsf/prl_fs).
 # CMakeLists.txt remains the single source of truth for C11/C++20/WASM compilation flags.
 
 SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-# Redirect intermediate build trees onto local VM ext4 when checked out on Android shared storage.
-ifneq ($(filter /storage/emulated/% /mnt/shared/%,$(CURDIR) $(PWD)),)
-BUILD_ROOT ?= $(HOME)/.cache/projects/leftseat-4d5ba97d
-NPM_CACHE_FLAG ?= --cache "$(BUILD_ROOT)/npm-cache"
+LEFTSEAT_CACHE_BASE ?= $(if $(XDG_CACHE_HOME),$(XDG_CACHE_HOME),$(HOME)/.cache)/leftseat
+FS_TYPE := $(shell stat -f -c %T "$(CURDIR)" 2>/dev/null || true)
+ON_SHARED_FS := $(if $(filter 0,$(LEFTSEAT_LOCAL_CACHE)),,$(filter fuse fuseblk fuse.% virtiofs 9p vboxsf prl_fs,$(FS_TYPE)))
+
+ifneq ($(ON_SHARED_FS),)
+  BUILD_ROOT ?= $(LEFTSEAT_CACHE_BASE)
+  NPM_CACHE_FLAG ?= --cache "$(LEFTSEAT_CACHE_BASE)/npm-cache"
 else
-BUILD_ROOT ?= build
-NPM_CACHE_FLAG ?=
+  BUILD_ROOT ?= build
+  NPM_CACHE_FLAG ?=
 endif
 
 CMAKE           ?= cmake
@@ -41,7 +47,7 @@ help: ## Show available build, test, formal, WASM, and web targets
 	@echo ""
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo ""
-	@echo "Overrides: BUILD_ROOT=<dir> JOBS=<n> HOST=<ip> PORT=<port> WEB_DIR=<dir> CMAKE_EXTRA_ARGS=\"...\""
+	@echo "Overrides: BUILD_ROOT=<dir> LEFTSEAT_LOCAL_CACHE=0 JOBS=<n> HOST=<ip> PORT=<port> WEB_DIR=<dir> CMAKE_EXTRA_ARGS=\"...\""
 
 # ---------------------------------------------------------------------------
 # Native C11 / C++20 Build & Verification

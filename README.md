@@ -108,7 +108,7 @@ Generated and verified with **0 violations** and checkride score `>= 95/100` by 
 
 Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `make`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev` (plus Emscripten 3.1.69+ for `wasm` and Node.js 20+ for `web`).
 
-The root [Makefile](Makefile) wraps CMake, CTest, formal/static/MC-DC scripts, Emscripten, and `web/` npm workflows (and automatically defaults `BUILD_ROOT` to `$HOME/.cache/projects/leftseat-4d5ba97d` on Android Terminal `/storage/emulated/...` shared storage, or `./build` elsewhere; override with `BUILD_ROOT=...`). Run `make help` to list all targets.
+The root [Makefile](Makefile) wraps CMake, CTest, formal/static/MC-DC scripts, Emscripten, and `web/` npm workflows. On virtualized/shared filesystems (`fuse`, `virtiofs`, `9p`, `vboxsf`, `prl_fs`), it automatically redirects intermediate build trees to `$XDG_CACHE_HOME/leftseat` (default `$HOME/.cache/leftseat`) instead of `./build` (override with `BUILD_ROOT=...` or opt out with `LEFTSEAT_LOCAL_CACHE=0`). Run `make help` to list all targets.
 
 ### 1. Build, Formal Proofs, Sanitizers & Quality Gates (Native C11/C++20)
 
