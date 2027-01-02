@@ -3,6 +3,7 @@
 #include "pilot_session_adapter.hpp"
 
 #include "leftseat/bus/fcc_fault_bus.h"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/pilot/executive/flight_mission.hpp"
 #include "leftseat/sim/atc_traffic.hpp"
@@ -43,8 +44,8 @@ struct CheckrideOutcome {
     std::string id;
     bool passed = false;
     double score = 0.0;
-    std::string outcome;
-    std::string phase;
+    chart::MissionOutcome outcome = chart::MissionOutcome::IN_PROGRESS;
+    chart::FlightPhase phase = chart::FlightPhase::ColdAndDark;
     double sim_time_s = 0.0;
     std::vector<sim::CheckrideViolation> violations;
     std::uint8_t final_fcc_redundancy_mode = 0;
@@ -54,20 +55,21 @@ struct CheckrideOutcome {
 
 inline void assert_checkride_passed(
     const CheckrideOutcome& res,
-    const std::string& expected_outcome = "") {
+    std::optional<chart::MissionOutcome> expected_outcome = std::nullopt) {
     std::ostringstream err;
     if (!res.passed || !res.violations.empty() || res.score < 95.0 ||
-        (!expected_outcome.empty() && res.outcome != expected_outcome)) {
+        (expected_outcome.has_value() && res.outcome != *expected_outcome)) {
         err << "Checkride '" << res.id << "' FAILED:"
             << " passed=" << (res.passed ? "true" : "false")
             << " score=" << std::fixed << std::setprecision(2) << res.score
-            << " outcome='" << res.outcome << "'"
-            << " expected_outcome='" << expected_outcome << "'"
-            << " phase='" << res.phase << "'"
+            << " outcome='" << chart::to_string(res.outcome) << "'"
+            << " expected_outcome='"
+            << (expected_outcome.has_value() ? chart::to_string(*expected_outcome) : std::string_view{}) << "'"
+            << " phase='" << chart::to_string(res.phase) << "'"
             << " sim_t=" << res.sim_time_s << "s"
             << " violations=" << res.violations.size();
         for (const auto& v : res.violations) {
-            err << "\n  [" << v.severity << "] " << v.code
+            err << "\n  [" << chart::to_string(v.severity) << "] " << chart::to_string(v.code)
                 << " @ t=" << v.sim_time_s << "s"
                 << " measured=" << v.measured << " limit=" << v.limit
                 << " msg=\"" << v.message << "\"";
@@ -76,12 +78,12 @@ inline void assert_checkride_passed(
     }
     std::cout << "[PASS] checkride::" << res.id
               << " score=" << std::fixed << std::setprecision(1) << res.score
-              << " outcome=" << res.outcome
-              << " phase=" << res.phase
+              << " outcome=" << chart::to_string(res.outcome)
+              << " phase=" << chart::to_string(res.phase)
               << " t=" << std::setprecision(1) << res.sim_time_s << "s\n";
 }
 
-// Execute any of the 30 curated showcase checkrides matching cpp/apps/export/main.cpp parity
+// Execute any of the 36 curated showcase checkrides matching cpp/apps/export/main.cpp parity
 inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     const sim::CuratedReplaySpec* spec = sim::find_curated_replay(replay_id);
     if (!spec) {
@@ -108,7 +110,7 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     double dewpoint_c = std::min(oat_c - 3.0, 9.0);
     double altim_inhg = spec->altimeter_inhg.value_or(29.92);
     double turb = base_scen->turbulence_intensity;
-    bool wet_rwy = base_scen->wet_runway;
+    chart::SurfaceContamination surface_contam = base_scen->surface_contamination;
     bool emergency_mode = base_scen->emergency_mode;
     bool enforce_airspace = base_scen->enforce_airspace;
     bool deny_bravo = base_scen->deny_bravo_transition;
@@ -168,7 +170,16 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     }
 
     sim::WorldModel ref_world = sim::WorldModel::norcal(
-        dep_icao, sim::WindModel::calm(), {}, oat_c, dewpoint_c, altim_inhg, 0.0, false, spec->seed, ddir);
+        dep_icao,
+        sim::WindModel::calm(),
+        {},
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        spec->seed,
+        ddir);
     const auto* dep_ap_ref = ref_world.chart_world().get_airport(dep_icao);
     const auto* dst_ap_ref = ref_world.chart_world().get_airport(dst_icao);
     const auto dep_rwy_ref = dep_ap_ref->get_runway_by_end(dep_rwy);
@@ -190,16 +201,17 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     } else if (sid == "ground_taxi_clearance_and_traffic_yield") {
         wind = sim::WindModel(310.0, 4.0, 1.0, 0.0, 0.0, spec->seed);
     } else if (sid == "tracon_multi_sector_vectors_ksjc_ils") {
-        wind = sim::WindModel::crosswind_for_runway(320.0, 5.0, 1.5, true, 2.0, 6.0, 1.2, spec->seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            320.0, 5.0, 1.5, chart::LateralDirection::RIGHT, 2.0, 6.0, 1.2, spec->seed});
     } else if (sid == "triple_fault_kmry_ils") {
-        wind = sim::WindModel::crosswind_for_runway(
-            dst_rwy_ref.thr.heading_true_deg, 4.0, 1.0, true, 6.0, 6.0, 1.2, spec->seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dst_rwy_ref.thr.heading_true_deg, 4.0, 1.0, chart::LateralDirection::RIGHT, 6.0, 6.0, 1.2, spec->seed});
     } else if (sid == "extreme_crosswind_15kt_kpao") {
-        wind = sim::WindModel::crosswind_for_runway(
-            dep_rwy_ref.thr.heading_true_deg, 15.0, 0.0, true, 5.0, 6.0, 1.2, spec->seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dep_rwy_ref.thr.heading_true_deg, 15.0, 0.0, chart::LateralDirection::RIGHT, 5.0, 6.0, 1.2, spec->seed});
     } else if (spec->crosswind_kt > 0.1) {
-        wind = sim::WindModel::crosswind_for_runway(
-            dep_rwy_ref.thr.heading_true_deg, spec->crosswind_kt, spec->gust_kt, true, 2.0, 6.0, 1.2, spec->seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dep_rwy_ref.thr.heading_true_deg, spec->crosswind_kt, spec->gust_kt, chart::LateralDirection::RIGHT, 2.0, 6.0, 1.2, spec->seed});
     } else if (spec->wind_speed_kt > 0.1) {
         wind = sim::WindModel(310.0, spec->wind_speed_kt, spec->gust_kt, 0.0, 0.0, spec->seed);
     }
@@ -257,8 +269,10 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         weather_cells.push_back(std::move(c2));
     } else if (sid == "microburst_windshear_escape") {
         const auto en_mb = dst_rwy_ref.runway.enu_from_local(
-            dst_rwy, -820.0, 0.0, dst_ap_ref->ref_lat_deg, dst_ap_ref->ref_lon_deg);
-        const auto ll_mb = dst_ap_ref->enu_to_latlon(en_mb.east_m, en_mb.north_m);
+            dst_rwy,
+            chart::RunwayLocalCoord{-820.0, 0.0},
+            chart::LatLonRef{chart::LatLon{dst_ap_ref->ref_lat_deg, dst_ap_ref->ref_lon_deg}});
+        const auto ll_mb = dst_ap_ref->enu_to_latlon(en_mb);
         sim::WeatherCell c;
         c.name = "FinalMicroburstKPAO";
         c.center_lat_deg = ll_mb.lat_deg;
@@ -272,7 +286,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 5000.0;
         c.visibility_sm = 3.0;
         c.turbulence_intensity = 0.70;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.75;
         c.downdraft_fpm = 1150.0;
         weather_cells.push_back(std::move(c));
     } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
@@ -323,9 +338,10 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         c.cloud_base_msl_ft = 5200.0;
         c.cloud_top_msl_ft = 9600.0;
         c.visibility_sm = 1.4;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
         weather_cells.push_back(std::move(c));
-    } else if (force_ils || base_scen->weather_profile == "san_jose_imc") {
+    } else if (force_ils || base_scen->weather_profile == sim::WeatherProfileId::SAN_JOSE_IMC) {
         sim::WeatherCell c;
         c.name = "SanJoseMarineLayer";
         c.center_lat_deg = dst_ap_ref->ref_lat_deg;
@@ -338,7 +354,7 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 3400.0;
         c.visibility_sm = 1.5;
         weather_cells.push_back(std::move(c));
-    } else if (base_scen->weather_profile == "kmry_imc") {
+    } else if (base_scen->weather_profile == sim::WeatherProfileId::KMRY_IMC) {
         sim::WeatherCell c;
         c.name = "MontereyMarineLayer";
         c.center_lat_deg = dst_ap_ref->ref_lat_deg;
@@ -353,8 +369,21 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         weather_cells.push_back(std::move(c));
     }
 
+    const bool used_custom_replay_wx = !weather_cells.empty();
     sim::WorldModel world = sim::WorldModel::norcal(
-        dep_icao, wind, std::move(weather_cells), oat_c, dewpoint_c, altim_inhg, turb, wet_rwy, spec->seed, ddir);
+        dep_icao,
+        wind,
+        std::move(weather_cells),
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        turb,
+        surface_contam,
+        spec->seed,
+        ddir);
+    if (!used_custom_replay_wx) {
+        sim::apply_scenario_weather_profile(world, *base_scen, wind, *dep_ap_ref, *dst_ap_ref);
+    }
 
     const auto* w_dep_ap = world.chart_world().get_airport(dep_icao);
     const auto* w_dst_ap = world.chart_world().get_airport(dst_icao);
@@ -364,7 +393,7 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     sim::TrafficManager traffic;
     if (sid == "nominal_kpao_khaf_xc") {
         traffic.add(sim::TrafficAircraft::on_pattern(
-            "A44101", "N441HF", w_dst_ap, "30", "CROSSWIND", std::nullopt, std::nullopt, true));
+            "A44101", "N441HF", w_dst_ap, "30", sim::TrafficPatternStage::CROSSWIND, std::nullopt, std::nullopt, true));
     } else if (sid == "far91113_enroute_cpa_collision_avoidance") {
         traffic.add(sim::TrafficAircraft::enroute(
             "A11001", "N913HO",
@@ -375,17 +404,21 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             {{37.5080, -121.2900, 3500.0}, {37.8200, -121.2900, 3500.0}},
             95.0, false));
     } else if (sid == "ground_taxi_clearance_and_traffic_yield") {
-        const auto alpha_route = w_dep_ap->route_a_star("A_END", "A_RAMP_S", false);
+        const auto alpha_route = w_dep_ap->route_a_star(
+            chart::RouteAStarOptions{"A_END", "A_RAMP_S", chart::RunwayAccess::EXCLUDE});
         traffic.add(sim::TrafficAircraft::on_ground_taxi(
             "A11010", "N412AL", w_dep_ap, alpha_route, 5.0, 1u, 160.0));
-        const auto lead_route = w_dep_ap->route_a_star("D_2", "HOLD_" + dep_rwy, false);
+        const auto lead_route = w_dep_ap->route_a_star(
+            chart::RouteAStarOptions{"D_2", "HOLD_" + dep_rwy, chart::RunwayAccess::EXCLUDE});
         const std::size_t hold_idx = lead_route.size() >= 2 ? lead_route.size() - 2 : 0;
         traffic.add(sim::TrafficAircraft::on_ground_taxi(
             "A11011", "N618LD", w_dep_ap, lead_route, 3.4, hold_idx, 45.0, dep_rwy));
     } else if (spawn_traffic) {
-        const std::string pat_stage =
-            (start_airborne && w_dep_ap->icao == w_dst_ap->icao) ? "CROSSWIND" : "DOWNWIND";
-        const double pat_along = (pat_stage == "CROSSWIND") ? 0.0 : 400.0;
+        const sim::TrafficPatternStage pat_stage =
+            (start_airborne && w_dep_ap->icao == w_dst_ap->icao)
+                ? sim::TrafficPatternStage::CROSSWIND
+                : sim::TrafficPatternStage::DOWNWIND;
+        const double pat_along = (pat_stage == sim::TrafficPatternStage::CROSSWIND) ? 0.0 : 400.0;
         traffic.add(sim::TrafficAircraft::on_pattern(
             "A17201", "N482SP", w_dst_ap, dst_rwy, pat_stage, pat_along, std::nullopt, true));
     }
@@ -411,27 +444,27 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         init_faults.vacuum_pump_failed = true;
     }
 
-    sim::C172PSimulation sim_obj(
-        nullptr,
-        &init_faults,
-        spec->seed,
-        1.0,
-        false,
-        start_airborne ? 18.0 : 20.0,
-        start_airborne ? 18.0 : 20.0,
-        &world,
-        "PARK_1",
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        &atc,
-        nullptr,
-        nullptr,
-        adir);
+    const chart::WeightAndBalanceConfig wb_cfg =
+        base_scen->weight_balance.value_or(chart::WeightAndBalanceConfig{});
+    const double init_fuel_l =
+        base_scen->initial_fuel ? base_scen->initial_fuel->left_gal : (start_airborne ? 18.0 : 20.0);
+    const double init_fuel_r =
+        base_scen->initial_fuel ? base_scen->initial_fuel->right_gal : (start_airborne ? 18.0 : 20.0);
+    sim::SimulationConfig sim_cfg;
+    sim_cfg.faults = &init_faults;
+    sim_cfg.seed = spec->seed;
+    sim_cfg.noise_scale = 1.0;
+    sim_cfg.warm_start = false;
+    sim_cfg.fuel = sim::FuelTankPair{init_fuel_l, init_fuel_r};
+    sim_cfg.world = &world;
+    sim_cfg.parking_node_id = "PARK_1";
+    sim_cfg.atc = &atc;
+    sim_cfg.weight_balance = &wb_cfg;
+    sim_cfg.aircraft_root_dir = adir;
+    sim::C172PSimulation sim_obj(sim_cfg);
 
     auto dest_pt = [](double lat, double lon, double brg_deg, double dist_m) {
-        const auto [ue, un] = chart::heading_to_unit_en(brg_deg);
-        return chart::enu_to_latlon(ue * dist_m, un * dist_m, lat, lon);
+        return chart::destination_point(chart::LatLon{lat, lon}, brg_deg, dist_m);
     };
 
     if (start_airborne) {
@@ -447,29 +480,33 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
 
         if (sid == "imc_vacuum_out_ksjc_ils") {
             const auto en0 = w_dst_rwy.runway.enu_from_local(
-                dst_rwy, -13500.0, 1400.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                dst_rwy, chart::RunwayLocalCoord{-13500.0, 1400.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 2100.0; ias0 = 88.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg - 20.0); thr0 = 0.62;
         } else if (sid == "triple_fault_kmry_ils") {
             const auto en0 = w_dst_rwy.runway.enu_from_local(
-                dst_rwy, -13500.0, 600.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                dst_rwy, chart::RunwayLocalCoord{-13500.0, 600.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 2500.0; ias0 = 88.0;
             hdg0 = w_dst_rwy.thr.heading_true_deg; thr0 = 0.65;
         } else if (sid == "double_diversion_fog_klvk") {
             lat0 = 37.45; lon0 = -122.28; alt0 = 3500.0; ias0 = 92.0; hdg0 = 290.0; thr0 = 0.68;
         } else if (sid == "static_port_blocked_recovery") {
             const auto en0 = w_dst_rwy.runway.enu_from_local(
-                dst_rwy, -2000.0, -1150.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                dst_rwy, chart::RunwayLocalCoord{-2000.0, -1150.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 1400.0; ias0 = 86.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg + 180.0); thr0 = 0.65;
         } else if (sid == "inoperable_flaps_kpao" || sid == "microburst_windshear_escape" ||
                    sid == "gust_go_around_wind_diversion") {
             const auto en0 = w_dst_rwy.runway.enu_from_local(
-                dst_rwy, 250.0, -1150.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                dst_rwy, chart::RunwayLocalCoord{250.0, -1150.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg;
             alt0 = w_dst_ap->elevation_ft + 1000.0; ias0 = 86.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg + 180.0); thr0 = 0.68;
@@ -478,8 +515,9 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             pitch0 = 23.0; roll0 = 25.0; thr0 = 0.0; ignore_stall_s = 5.0;
         } else if (sid == "oil_loss_to_dead_stick_save") {
             const auto en0 = w_dep_rwy.runway.enu_from_local(
-                dep_rwy, -8000.0, -400.0, w_dep_ap->ref_lat_deg, w_dep_ap->ref_lon_deg);
-            const auto ll0 = w_dep_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                dep_rwy, chart::RunwayLocalCoord{-8000.0, -400.0},
+                chart::LatLonRef{chart::LatLon{w_dep_ap->ref_lat_deg, w_dep_ap->ref_lon_deg}});
+            const auto ll0 = w_dep_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 3400.0; ias0 = 90.0;
             hdg0 = w_dep_rwy.thr.heading_true_deg; thr0 = 0.65;
         } else if (sid == "echo_summit_pass_right_teardrop") {
@@ -501,8 +539,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             hdg0 = proc->final_course_true_deg; thr0 = 0.65;
         } else if (sid == "khaf_rnav_missed_approach_hold") {
             const auto* proc = world.procedures().get("KHAF_RNAV_30");
-            const auto* if_fix = proc->fix_by_role("IF");
-            const auto* faf = proc->fix_by_role("FAF");
+            const auto* if_fix = proc->fix_by_role(chart::ApproachFixRole::IF);
+            const auto* faf = proc->fix_by_role(chart::ApproachFixRole::FAF);
             const auto ll0 = dest_pt(
                 faf->lat_deg, faf->lon_deg, chart::wrap_360(proc->final_course_true_deg + 180.0), 4500.0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = if_fix->min_alt_msl_ft; ias0 = 85.0;
@@ -517,9 +555,10 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
                 const auto* p_ap = world.chart_world().get_airport(ap.airport_icao);
                 const auto p_ref = p_ap->get_runway_by_end(ap.runway_id);
                 const auto en0 = p_ref.runway.enu_from_local(
-                    ap.runway_id, ap.along_m.value_or(-5000.0), ap.cross_m.value_or(0.0),
-                    p_ap->ref_lat_deg, p_ap->ref_lon_deg);
-                const auto ll0 = p_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                    ap.runway_id,
+                    chart::RunwayLocalCoord{ap.along_m.value_or(-5000.0), ap.cross_m.value_or(0.0)},
+                    chart::LatLonRef{chart::LatLon{p_ap->ref_lat_deg, p_ap->ref_lon_deg}});
+                const auto ll0 = p_ap->enu_to_latlon(en0);
                 lat0 = ll0.lat_deg; lon0 = ll0.lon_deg;
                 hdg0 = ap.heading_true_deg.value_or(p_ref.thr.heading_true_deg);
             } else {
@@ -538,7 +577,18 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             ias0 = 92.0;
         }
 
-        sim_obj.reset_airborne(lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0, spec->seed, 18.0, 18.0);
+        sim::AirborneInitSpec ab;
+        ab.pos = chart::GeoPosition{lat0, lon0, alt0};
+        ab.ias_kt = ias0;
+        ab.heading_true_deg = hdg0;
+        ab.pitch_deg = pitch0;
+        ab.roll_deg = roll0;
+        ab.flaps_deg = flaps0;
+        ab.throttle = thr0;
+        ab.seed = spec->seed;
+        ab.fuel = sim::FuelTankPair{init_fuel_l, init_fuel_r};
+        ab.weight_balance = &wb_cfg;
+        sim_obj.reset_airborne(ab);
     }
 
     pilot::executive::PilotConfig pcfg;
@@ -569,12 +619,15 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     pcfg.avoid_class_b = base_scen->avoid_class_b;
     pcfg.pattern_entry_mode = base_scen->pattern_entry_mode;
     pcfg.hold_at_iaf_circuits = base_scen->hold_at_iaf_circuits;
+    pcfg.weight_balance = wb_cfg;
+    pcfg.initial_fuel_left_gal = init_fuel_l;
+    pcfg.initial_fuel_right_gal = init_fuel_r;
     pcfg.field_ops_mode = base_scen->field_ops_mode;
-    pcfg.wet_runway = wet_rwy;
+    pcfg.surface_contamination = surface_contam;
     if (sid == "sierra_lee_wave_and_ridge_lift") {
-        const auto [vn, ve] = chart::wind_from_to_ne_fps(270.0, 26.0);
-        pcfg.wind_east_mps = ve * chart::M_PER_FT;
-        pcfg.wind_north_mps = vn * chart::M_PER_FT;
+        const auto wind_ne = chart::wind_from_to_ne_fps(270.0, 26.0);
+        pcfg.wind_east_mps = wind_ne.east_fps * chart::M_PER_FT;
+        pcfg.wind_north_mps = wind_ne.north_fps * chart::M_PER_FT;
     }
     pcfg.scenario_id = sid;
 
@@ -620,9 +673,10 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         enforce_airspace,
         base_scen->allow_fuel_imbalance);
 
+    enum class InvertedStage : std::uint8_t { WAIT, ROLLING, DONE };
     bool hook_flag1 = false;
     bool hook_flag2 = false;
-    std::string inv_stage = "WAIT";
+    InvertedStage inv_stage = InvertedStage::WAIT;
     bool timed_fired = false;
 
     examiner.update(sim_obj.truth(), sim_obj.actuators(), 0.0, pilot.blackboard().phase);
@@ -643,7 +697,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             }
         } else if (sid == "static_port_blocked_recovery") {
             if (pilot.blackboard().static_port_fault_detected && sim_obj.faults().static_port_blocked &&
-                sim_obj.truth().sim_time_s > 60.0 && pilot.blackboard().phase == "ApproachAndLanding") {
+                sim_obj.truth().sim_time_s > 60.0 &&
+                pilot.blackboard().phase == chart::FlightPhase::ApproachAndLanding) {
                 sim_obj.faults_mut().static_port_blocked = false;
             }
         } else if (sid == "microburst_windshear_escape") {
@@ -669,8 +724,8 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             }
         } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
             const auto* proc = world.procedures().get("KTVL_RNAV_18");
-            const auto* faf = proc ? proc->fix_by_role("FAF") : nullptr;
-            const auto* map_fix = proc ? proc->fix_by_role("MAP") : nullptr;
+            const auto* faf = proc ? proc->fix_by_role(chart::ApproachFixRole::FAF) : nullptr;
+            const auto* map_fix = proc ? proc->fix_by_role(chart::ApproachFixRole::MAP) : nullptr;
             if (!hook_flag1 && faf && map_fix &&
                 (pilot.blackboard().active_waypoint == faf->name ||
                  pilot.blackboard().active_waypoint == map_fix->name)) {
@@ -680,28 +735,28 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         } else if (!timed_fired && base_scen->timed_trigger.has_value()) {
             const auto& trig = *base_scen->timed_trigger;
             bool fired = false;
-            if (trig.type == "sim_time_s") {
+            if (trig.type == sim::TimedTriggerType::SIM_TIME_S) {
                 fired = sim_obj.truth().sim_time_s >= trig.value;
             }
             if (fired) {
                 timed_fired = true;
-                auto apply_chaos_str = [&](const std::string& ch) {
-                    if (ch == "fault_fcc_lane_a") {
+                auto apply_chaos_id = [&](sim::ChaosFaultId ch) {
+                    if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_A) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[0] =
                             static_cast<uint8_t>(FCC_FAULT_HARDOVER_POS);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[0] = 0.85f;
-                    } else if (ch == "fault_fcc_lane_b") {
+                    } else if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_B) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[1] =
                             static_cast<uint8_t>(FCC_FAULT_HARDOVER_NEG);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[1] = -0.85f;
-                    } else if (ch == "fault_fcc_lane_c") {
+                    } else if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_C) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[2] =
                             static_cast<uint8_t>(FCC_FAULT_FREEZE);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[2] = 0.0f;
                     }
                 };
-                if (!trig.chaos.empty()) apply_chaos_str(trig.chaos);
-                if (!trig.secondary_chaos.empty()) apply_chaos_str(trig.secondary_chaos);
+                if (trig.chaos.has_value()) apply_chaos_id(*trig.chaos);
+                if (trig.secondary_chaos.has_value()) apply_chaos_id(*trig.secondary_chaos);
                 if (trig.adahrs_inject_nan_channel.has_value()) {
                     const int ch = *trig.adahrs_inject_nan_channel;
                     if (ch >= 0 && ch < MAX_ADAHRS_CHANNELS) {
@@ -713,26 +768,29 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
 
         bool done = false;
         if (sid == "deep_stall_and_inverted_recovery") {
-            if (inv_stage == "WAIT" && sim_obj.truth().sim_time_s >= 35.0 &&
+            if (inv_stage == InvertedStage::WAIT && sim_obj.truth().sim_time_s >= 35.0 &&
                 !pilot.unusual_attitude_recovery_active()) {
-                inv_stage = "ROLLING";
+                inv_stage = InvertedStage::ROLLING;
             }
-            if (inv_stage == "ROLLING") {
+            if (inv_stage == InvertedStage::ROLLING) {
                 CockpitActuatorBus_t upset = sim_obj.actuators();
                 upset.aileron = 0.95f;
                 upset.elevator = -0.05f;
                 upset.rudder = 0.05f;
                 upset.throttle = 0.25f;
                 const auto av = to_pilot_sensors(sim_obj.sensors());
-                (void)pilot.step_manual_shadow(av, upset, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false);
-                sim_obj.step_pilot_tick(upset, std::nullopt, &examiner, "ManualTakeover");
+                (void)pilot.step_manual_shadow(
+                    av, upset, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, chart::EspPolicy::DISABLED);
+                sim_obj.step_pilot_tick(upset, std::nullopt, &examiner, chart::FlightPhase::ManualTakeover);
                 if (std::abs(sim_obj.truth().roll_deg) >= 160.0) {
                     (void)pilot.engage_from_manual(to_pilot_sensors(sim_obj.sensors()), upset);
-                    inv_stage = "DONE";
+                    inv_stage = InvertedStage::DONE;
                 }
             } else {
                 const auto av = to_pilot_sensors(sim_obj.sensors());
-                const auto step_res = pilot.step(av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false, true);
+                const auto step_res = pilot.step(
+                    av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults,
+                    chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
                 sim::FccAuditSnapshot audit;
                 audit.available = true;
                 audit.redundancy_mode = step_res.fcc_state.fcc_redundancy_mode;
@@ -745,7 +803,9 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
             }
         } else {
             const auto av = to_pilot_sensors(sim_obj.sensors());
-            const auto step_res = pilot.step(av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false, true);
+            const auto step_res = pilot.step(
+                av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults,
+                chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
             sim::FccAuditSnapshot audit;
             audit.available = true;
             audit.redundancy_mode = step_res.fcc_state.fcc_redundancy_mode;
@@ -772,10 +832,10 @@ inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
         !(pilot.blackboard().wind_shear_escape_triggered || pilot.blackboard().go_around_count >= 1)) {
         throw std::runtime_error("microburst_windshear_escape did not trigger go-around / wind-shear escape");
     }
-    std::string outcome = pilot.blackboard().outcome;
+    chart::MissionOutcome outcome = pilot.blackboard().outcome;
     if (sid == "triplex_fcc_dual_fault_simplex_mon" && rep.passed &&
         pilot.fcc_state().mvs.redundancy_mode == static_cast<uint8_t>(FCC_REDUNDANCY_SIMPLEX_MON)) {
-        outcome = "SIMPLEX_SAFE_ENVELOPE_ACTIVE";
+        outcome = chart::MissionOutcome::SIMPLEX_SAFE_ENVELOPE_ACTIVE;
     }
 
     return CheckrideOutcome{
@@ -814,7 +874,7 @@ inline CheckrideOutcome run_live_session_checkride(
         if (stop_now) {
             break;
         }
-        session.step_once(true);
+        session.step_once(sim::StepPolicy::FORCE);
         if (session.last_pilot_telemetry().done) {
             break;
         }

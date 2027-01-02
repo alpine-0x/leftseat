@@ -83,6 +83,8 @@ typedef struct {
     uint8_t  use_track;
     uint8_t  has_rudder_override;
     uint8_t  has_track_line;
+    uint8_t  icing_suspected;
+    uint8_t  turbulence_mode;
 
     /* Lateral outer-loop targets */
     float    target_hdg_deg;

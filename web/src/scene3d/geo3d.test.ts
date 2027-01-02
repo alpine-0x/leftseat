@@ -92,18 +92,18 @@ describe("geo3d coordinate and attitude transforms", () => {
     expect(isPatchCellWater(legacyPatch, 0, 1)).toBe(false);
 
     // Alpine lake (Lake Tahoe) is vibrant deep blue (b > r, b > g)
-    const [tr, tg, tb] = terrainVertexColor(6225, true, 0);
+    const [tr, tg, tb] = terrainVertexColor(6225, "WATER", 0);
     expect(tb).toBeGreaterThan(tg);
     expect(tb).toBeGreaterThan(tr);
 
     // Dry valley floor is green (g > r, g > b)
-    const [dr, dg, db] = terrainVertexColor(-15, false, 0);
+    const [dr, dg, db] = terrainVertexColor(-15, "LAND", 0);
     expect(dg).toBeGreaterThan(dr);
     expect(dg).toBeGreaterThan(db);
 
     // Steep Sierra cliff blends granite rock color
-    const [fr, fg, fb] = terrainVertexColor(8500, false, 0);
-    const [sr, sg, sb] = terrainVertexColor(8500, false, 0.75);
+    const [fr, fg, fb] = terrainVertexColor(8500, "LAND", 0);
+    const [sr, sg, sb] = terrainVertexColor(8500, "LAND", 0.75);
     expect(sr).toBeLessThan(fr);
     expect(sg).toBeLessThan(fg);
     expect(sb).toBeLessThan(fb);
@@ -185,6 +185,7 @@ describe("geo3d coordinate and attitude transforms", () => {
     const grouped = groupObstaclesByKind(obstacles);
     expect(grouped.TOWER.length).toBe(1);
     expect(grouped.SKYSCRAPER.length).toBe(1);
+    expect(grouped.BRIDGE.length).toBe(0);
   });
 
   it("samples Dual-LOD patch elevation bilinearly and masks covered regional quads to prevent valley burial", () => {
@@ -207,15 +208,27 @@ describe("geo3d coordinate and attitude transforms", () => {
 
     // Coarse regional quad strictly inside local_ktvl interior -> MUST be masked out!
     expect(
-      isRegionalQuadCoveredByLocalPatches(38.84, 38.87, -120.02, -119.98, [localKtvl], 2)
+      isRegionalQuadCoveredByLocalPatches(
+        { latMinDeg: 38.84, latMaxDeg: 38.87, lonMinDeg: -120.02, lonMaxDeg: -119.98 },
+        [localKtvl],
+        2
+      )
     ).toBe(true);
 
     // Coarse regional quad straddling the outer border or outside -> MUST NOT be masked out!
     expect(
-      isRegionalQuadCoveredByLocalPatches(38.74, 38.78, -120.02, -119.98, [localKtvl], 2)
+      isRegionalQuadCoveredByLocalPatches(
+        { latMinDeg: 38.74, latMaxDeg: 38.78, lonMinDeg: -120.02, lonMaxDeg: -119.98 },
+        [localKtvl],
+        2
+      )
     ).toBe(false);
     expect(
-      isRegionalQuadCoveredByLocalPatches(37.45, 37.48, -122.15, -122.10, [localKtvl], 2)
+      isRegionalQuadCoveredByLocalPatches(
+        { latMinDeg: 37.45, latMaxDeg: 37.48, lonMinDeg: -122.15, lonMaxDeg: -122.10 },
+        [localKtvl],
+        2
+      )
     ).toBe(false);
   });
 
@@ -223,37 +236,74 @@ describe("geo3d coordinate and attitude transforms", () => {
     const acPos: [number, number, number] = [0, 1900, 0];
 
     // Parked / close to local airport (< 14 km): visible
-    expect(shouldShowAirportBadge([150, 780, -80], acPos, false, false)).toBe(true);
-    expect(shouldShowAirportBadge([12000, 0, 0], acPos, false, false)).toBe(true);
+    expect(shouldShowAirportBadge({ airportPos: [150, 780, -80], aircraftPos: acPos })).toBe(true);
+    expect(shouldShowAirportBadge({ airportPos: [12000, 0, 0], aircraftPos: acPos })).toBe(true);
 
     // Distant non-active airports (e.g. KTRK ~35 km or KRNO ~55 km from Tahoe): culled cleanly in chase
-    expect(shouldShowAirportBadge([0, 1800, -35000], acPos, false, false)).toBe(false);
-    expect(shouldShowAirportBadge([20000, 1345, -52000], acPos, false, false)).toBe(false);
+    expect(shouldShowAirportBadge({ airportPos: [0, 1800, -35000], aircraftPos: acPos })).toBe(false);
+    expect(shouldShowAirportBadge({ airportPos: [20000, 1345, -52000], aircraftPos: acPos })).toBe(false);
 
     // Approaching active destination, diversion, or recent departure (e.g. KSFO 22.7 km away): visible
-    expect(shouldShowAirportBadge([0, 1910, -38000], acPos, true, false)).toBe(true);
-    expect(shouldShowAirportBadge([30000, 100, -25000], acPos, false, true)).toBe(true);
-    expect(shouldShowAirportBadge([-20000, 4, 11000], acPos, false, false, true)).toBe(true);
+    expect(
+      shouldShowAirportBadge({ airportPos: [0, 1910, -38000], aircraftPos: acPos, role: "DESTINATION" })
+    ).toBe(true);
+    expect(
+      shouldShowAirportBadge({ airportPos: [30000, 100, -25000], aircraftPos: acPos, role: "DIVERSION" })
+    ).toBe(true);
+    expect(
+      shouldShowAirportBadge({ airportPos: [-20000, 4, 11000], aircraftPos: acPos, role: "DEPARTURE" })
+    ).toBe(true);
 
     // Cross-state departure/destination > 45 km away in chase: culled until closer to keep horizon clean
-    expect(shouldShowAirportBadge([150000, 1910, -160000], acPos, true, false)).toBe(false);
-    expect(shouldShowAirportBadge([-75000, 780, 0], acPos, false, false, true, "chase")).toBe(false);
+    expect(
+      shouldShowAirportBadge({ airportPos: [150000, 1910, -160000], aircraftPos: acPos, role: "DESTINATION" })
+    ).toBe(false);
+    expect(
+      shouldShowAirportBadge({
+        airportPos: [-75000, 780, 0],
+        aircraftPos: acPos,
+        role: "DEPARTURE",
+        cameraMode: "chase",
+      })
+    ).toBe(false);
 
     // Orbit mode widens regional panorama range (e.g. 26 km Bay Area airport visible in orbit, > 40 km still culled)
-    expect(shouldShowAirportBadge([26000, 10, 0], acPos, false, false, false, "orbit")).toBe(true);
-    expect(shouldShowAirportBadge([40000, 10, 0], acPos, false, false, false, "orbit")).toBe(false);
+    expect(
+      shouldShowAirportBadge({
+        airportPos: [26000, 10, 0],
+        aircraftPos: acPos,
+        role: "NEARBY",
+        cameraMode: "orbit",
+      })
+    ).toBe(true);
+    expect(
+      shouldShowAirportBadge({
+        airportPos: [40000, 10, 0],
+        aircraftPos: acPos,
+        role: "NEARBY",
+        cameraMode: "orbit",
+      })
+    ).toBe(false);
   });
 
   it("culls distant non-intruder ADS-B traffic badges while always labeling runway intruders", () => {
     const acPos: [number, number, number] = [0, 300, 0];
 
     // Nearby traffic (< 25 km): visible
-    expect(shouldShowTrafficBadge([8000, 300, -4000], acPos, false)).toBe(true);
+    expect(
+      shouldShowTrafficBadge({ targetPos: [8000, 300, -4000], aircraftPos: acPos, priority: "NORMAL" })
+    ).toBe(true);
     // Distant traffic across theater (> 25 km): culled
-    expect(shouldShowTrafficBadge([32000, 1500, -12000], acPos, false)).toBe(false);
+    expect(
+      shouldShowTrafficBadge({ targetPos: [32000, 1500, -12000], aircraftPos: acPos, priority: "NORMAL" })
+    ).toBe(false);
     // Runway intruder: always visible even at extreme distances
-    expect(shouldShowTrafficBadge([60000, 10, 0], acPos, true)).toBe(true);
-    expect(shouldShowTrafficBadge([50, 2, -20], acPos, true)).toBe(true);
+    expect(
+      shouldShowTrafficBadge({ targetPos: [60000, 10, 0], aircraftPos: acPos, priority: "INTRUDER" })
+    ).toBe(true);
+    expect(
+      shouldShowTrafficBadge({ targetPos: [50, 2, -20], aircraftPos: acPos, priority: "INTRUDER" })
+    ).toBe(true);
   });
 
   it("computes 3D glide-footprint ring elevation above local terrain across sea-level and Sierra passes", () => {

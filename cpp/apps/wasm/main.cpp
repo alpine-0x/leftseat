@@ -29,13 +29,14 @@ void refresh_buffers(bool force_world) {
     if (!g_session) {
         return;
     }
-    g_lsfb_buf = g_session->build_lsfb_frame(true, false);
+    g_lsfb_buf = g_session->build_lsfb_frame(
+        leftseat::sim::FrameDetail::FULL_TLV, leftseat::sim::StreamMode::LIVE);
     std::uint16_t cur_world_seq = g_world_seq;
-    if (g_lsfb_buf.size() >= 512u) {
+    if (g_lsfb_buf.size() >= LSFB_HEADER_BYTES) {
         cur_world_seq = lsrb_read_u16_le(g_lsfb_buf.data() + 0x1BA);
     }
     if (force_world || cur_world_seq != g_world_seq || g_lswb_buf.empty()) {
-        g_lswb_buf = g_session->build_lswb_world(true);
+        g_lswb_buf = g_session->build_lswb_world(leftseat::sim::WorldCatalogMode::INCLUDE_SCENARIOS);
         g_world_seq = cur_world_seq;
     }
 }
@@ -108,7 +109,7 @@ LS_WASM_KEEPALIVE int leftseat_wasm_step(double dt_s) {
     }
 
     if (steps > 0) {
-        g_session->step_n(steps, false);
+        g_session->step_n(steps, leftseat::sim::StepPolicy::RESPECT_PAUSE);
     }
     refresh_buffers(false);
     return 0;

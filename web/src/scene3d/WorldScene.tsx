@@ -3,12 +3,13 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, Sky } from "@react-three/drei";
 import * as THREE from "three";
 import { S, sharedTelemetryStore } from "../store/telemetryStore";
-import type {
-  AirportData,
-  CameraMode,
-  FlightTelemetryFrame,
-  VerticalObstacleData,
-  WorldData,
+import {
+  isTaxiFlightPhase,
+  type AirportData,
+  type CameraMode,
+  type FlightTelemetryFrame,
+  type VerticalObstacleData,
+  type WorldData,
 } from "../types/telemetry";
 import { AirportsLayer } from "./AirportsLayer";
 import { AirspaceLayer } from "./AirspaceLayer";
@@ -142,10 +143,14 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
     [world]
   );
 
+  const hasFrame = frame !== null;
+  const frameLatDeg = frame?.lat_deg ?? 0;
+  const frameLonDeg = frame?.lon_deg ?? 0;
+  const frameAltMslFt = frame?.alt_msl_ft ?? 0;
   const aircraftPos: [number, number, number] = useMemo(() => {
-    if (!frame) return [0, 2, 0];
-    return geoToScenePos(frame.lat_deg, frame.lon_deg, frame.alt_msl_ft, origin);
-  }, [frame, origin]);
+    if (!hasFrame) return [0, 2, 0];
+    return geoToScenePos(frameLatDeg, frameLonDeg, frameAltMslFt, origin);
+  }, [hasFrame, frameLatDeg, frameLonDeg, frameAltMslFt, origin]);
 
   const visMeters = useMemo(() => {
     const sm = frame?.visibility_sm ?? 10.0;
@@ -154,7 +159,22 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
   }, [frame?.visibility_sm]);
 
   const foggy = (frame?.visibility_sm ?? 10) < 3.0;
-  const fogColor = foggy ? "#cbd5e1" : "#8fbce6";
+  const precipType = frame?.precip_type ?? "NONE";
+  const isStormSky =
+    precipType === "THUNDERSTORM_HAIL" ||
+    (frame?.nexrad_dbz ?? 0) >= 42 ||
+    Boolean(frame?.active_faults.thunderstorm_cell_active);
+  const isSnowSky = precipType === "SNOW";
+  const isHeatwave = (frame?.instruments.oat_c ?? 15) >= 36;
+  const fogColor = isStormSky
+    ? "#334155"
+    : isSnowSky
+      ? "#e2e8f0"
+      : foggy
+        ? "#cbd5e1"
+        : isHeatwave
+          ? "#bfdbfe"
+          : "#8fbce6";
 
   return (
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
@@ -166,10 +186,20 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
         <color attach="background" args={[fogColor]} />
         <fog attach="fog" args={[fogColor, Math.min(240, visMeters * 0.12), visMeters]} />
 
-        {!foggy && <Sky sunPosition={[100, 42, -60]} turbidity={4.5} rayleigh={1.2} />}
+        {!foggy && !isStormSky && (
+          <Sky
+            sunPosition={[100, 42, -60]}
+            turbidity={isHeatwave ? 10.5 : 4.5}
+            rayleigh={isHeatwave ? 1.8 : 1.2}
+          />
+        )}
 
-        <ambientLight intensity={foggy ? 0.85 : 0.55} />
-        <directionalLight position={[1200, 2400, -900]} intensity={1.15} castShadow />
+        <ambientLight intensity={isStormSky ? 0.42 : foggy ? 0.85 : 0.55} />
+        <directionalLight
+          position={[1200, 2400, -900]}
+          intensity={isStormSky ? 0.55 : 1.15}
+          castShadow
+        />
         <hemisphereLight args={["#bae6fd", "#1e293b", 0.5]} />
 
         <TerrainMesh terrain={world?.terrain ?? null} origin={origin} />
@@ -186,12 +216,9 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
             cameraMode={cameraMode}
             activeTaxiRoute={frame?.pilot.active_taxi_route ?? []}
             isTaxiPhase={Boolean(
-              frame?.weight_on_wheels &&
-                frame?.pilot.phase &&
-                ["TaxiToRunup", "HoldShort", "RolloutAndExit", "TaxiToParking"].includes(
-                  frame.pilot.phase
-                )
+              frame?.weight_on_wheels && frame?.pilot.phase && isTaxiFlightPhase(frame.pilot.phase)
             )}
+            surfaceContamination={frame?.surface_contamination ?? "DRY"}
           />
         )}
 
@@ -217,6 +244,7 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
           origin={origin}
           aircraftPos={aircraftPos}
           adsbTargets={frame?.adsb_targets ?? []}
+          adsbVersion={sharedTelemetryStore.adsbVersion}
           trafficCpaNm={frame?.pilot.traffic_cpa_nm ?? null}
           trafficThreatCallsign={frame?.pilot.traffic_threat_callsign ?? ""}
         />
@@ -253,6 +281,38 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
           <span>
             WND <strong>{Math.round(frame.wind_from_deg).toString().padStart(3, "0")}°/{Math.round(frame.wind_speed_kt)}kt</strong>
           </span>
+          <span>
+            OAT <strong>{frame.instruments.oat_c >= 0 ? "+" : ""}{frame.instruments.oat_c.toFixed(0)}°C</strong>
+            {frame.density_altitude_ft >= 2500 && (
+              <> · DA <strong>{Math.round(frame.density_altitude_ft)}</strong>ft</>
+            )}
+          </span>
+          {frame.precip_type !== "NONE" && frame.precip_rate_norm > 0.02 && (
+            <span className={frame.nexrad_dbz >= 45 ? "hud-danger" : "hud-alert"}>
+              {frame.precip_type}
+              {frame.nexrad_dbz >= 15 ? ` ${Math.round(frame.nexrad_dbz)}dBZ` : ""}
+            </span>
+          )}
+          {frame.surface_contamination !== "DRY" && (
+            <span className={frame.runway_rcc <= 2 ? "hud-danger" : "hud-alert"}>
+              RWY {frame.surface_contamination} · RCC {frame.runway_rcc}
+            </span>
+          )}
+          {frame.pilot.storm_avoidance_active && (
+            <span className="hud-danger">4D NEXRAD AVOID</span>
+          )}
+          {frame.pilot.turbulence_va_mode_active && (
+            <span className="hud-alert">TURB Va MODE</span>
+          )}
+          {frame.pilot.cold_temp_corr_active && (
+            <span className="hud-alert">COLD ALT CORR</span>
+          )}
+          {frame.pilot.thermal_cooling_climb_active && (
+            <span className="hud-alert">COOLING CLIMB</span>
+          )}
+          {frame.pilot.antiskid_active && (
+            <span className="hud-alert">ANTI-SKID</span>
+          )}
           {Math.abs(frame.orographic_vertical_fpm) >= 80 && (
             <span>
               ORO{" "}

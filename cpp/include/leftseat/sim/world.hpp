@@ -3,6 +3,7 @@
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/airspace.hpp"
 #include "leftseat/chart/chart_world.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
 #include "leftseat/chart/obstacles.hpp"
@@ -31,6 +32,17 @@ struct WindSample {
     double down_fps = 0.0;
 };
 
+struct CrosswindSpec {
+    double runway_heading_true_deg = 0.0;
+    double crosswind_kt = 0.0;
+    double gust_kt = 4.0;
+    chart::LateralDirection from_side = chart::LateralDirection::RIGHT;
+    double headwind_kt = 2.0;
+    double dir_var_deg = 6.0;
+    double vertical_gust_fps = 1.2;
+    std::uint64_t seed = 42;
+};
+
 struct WindModel {
     double wind_from_true_deg = 0.0;
     double speed_kt = 0.0;
@@ -53,15 +65,7 @@ struct WindModel {
         double sim_time_s, double alt_agl_ft = 0.0) const noexcept;
 
     [[nodiscard]] static WindModel calm();
-    [[nodiscard]] static WindModel crosswind_for_runway(
-        double runway_heading_true_deg,
-        double crosswind_kt,
-        double gust_kt = 4.0,
-        bool from_right = true,
-        double headwind_kt = 2.0,
-        double dir_var_deg = 6.0,
-        double vertical_gust_fps = 1.2,
-        std::uint64_t seed = 42);
+    [[nodiscard]] static WindModel crosswind_for_runway(const CrosswindSpec& spec);
 };
 
 class DrydenTurbulence {
@@ -80,11 +84,30 @@ private:
     std::optional<double> last_t_;
 };
 
+struct AtmosphericLayer {
+    double altitude_msl_ft = 0.0;
+    double temp_offset_c = 0.0;
+    std::optional<double> wind_from_true_deg;
+    std::optional<double> wind_speed_kt;
+};
+
+struct VerticalAtmosphereProfile {
+    std::vector<AtmosphericLayer> layers;
+
+    [[nodiscard]] bool empty() const noexcept { return layers.empty(); }
+    [[nodiscard]] double temp_offset_at_msl_ft(double alt_msl_ft) const noexcept;
+    [[nodiscard]] std::optional<std::pair<double, double>> wind_aloft_ne_fps_at_msl_ft(
+        double alt_msl_ft) const noexcept;
+};
+
 struct WeatherCell {
     std::string name;
     double center_lat_deg = 0.0;
     double center_lon_deg = 0.0;
     double radius_nm = 15.0;
+    double spawn_sim_time_s = 0.0;
+    double drift_heading_true_deg = 0.0;
+    double drift_speed_kt = 0.0;
     WindModel wind = WindModel::calm();
     std::optional<double> wind_aloft_from_deg;
     std::optional<double> wind_aloft_speed_kt;
@@ -96,12 +119,35 @@ struct WeatherCell {
     double cloud_base_msl_ft = 12000.0;
     double cloud_top_msl_ft = 15000.0;
     double visibility_sm = 10.0;
-    bool precipitation = false;
+    PrecipType precip_type = PrecipType::NONE;
+    double precip_rate_norm = 0.0;
+    double nexrad_dbz = 0.0;
+    bool is_convective = false;
+    double updraft_core_fpm = 0.0;
+    double outflow_gust_kt = 0.0;
+    double lightning_intensity = 0.0;
     double downdraft_fpm = 0.0;
 
-    [[nodiscard]] double weight_at(double lat_deg, double lon_deg) const noexcept;
+    [[nodiscard]] chart::LatLon position_at(double sim_time_s) const noexcept;
+    [[nodiscard]] double weight_at(
+        chart::LatLon pos, double sim_time_s = 0.0) const noexcept;
+    [[nodiscard]] double effective_nexrad_dbz() const noexcept;
     [[nodiscard]] WindSample wind_ne_down_fps(
         double sim_time_s, double alt_msl_ft, double alt_agl_ft) const noexcept;
+};
+
+struct EnvSampleQuery {
+    double sim_time_s = 0.0;
+    double alt_agl_ft = 0.0;
+    std::optional<chart::LatLon> pos = std::nullopt;
+    std::optional<double> alt_msl_ft = std::nullopt;
+    double tas_kt = 0.0;
+};
+
+struct MetarQuery {
+    std::optional<std::string> icao = std::nullopt;
+    std::optional<chart::LatLon> pos = std::nullopt;
+    double sim_time_s = 0.0;
 };
 
 class WorldModel {
@@ -119,7 +165,7 @@ public:
         std::optional<chart::ChartWorld> chart_world = std::nullopt,
         std::vector<WeatherCell> weather_cells = {},
         double turbulence_intensity = 0.0,
-        bool surface_wet = false,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY,
         std::uint64_t seed = 42,
         bool has_terrain = true);
 
@@ -131,43 +177,33 @@ public:
         double dewpoint_c = 8.0,
         double altimeter_inhg = 29.92,
         double turbulence_intensity = 0.0,
-        bool surface_wet = false,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY,
         std::uint64_t seed = 42,
         const std::filesystem::path& data_dir = {});
 
     void add_airport(const chart::Airport& airport);
     void add_weather_cell(const WeatherCell& cell);
 
-    [[nodiscard]] double terrain_elevation_ft(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] const chart::Airport& nearest_airport(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] std::string surface_type_at(double lat_deg, double lon_deg) const;
+    [[nodiscard]] double terrain_elevation_ft(chart::LatLon pos) const noexcept;
+    [[nodiscard]] const chart::Airport& nearest_airport(chart::LatLon pos) const noexcept;
+    [[nodiscard]] chart::SurfaceType surface_type_at(chart::LatLon pos) const;
+    [[nodiscard]] double airport_contaminant_depth_mm(const std::string& icao) const noexcept;
 
-    [[nodiscard]] EnvironmentState sample_env(
-        double sim_time_s = 0.0,
-        double alt_agl_ft = 0.0,
-        std::optional<double> lat_deg = std::nullopt,
-        std::optional<double> lon_deg = std::nullopt,
-        std::optional<double> alt_msl_ft = std::nullopt,
-        double tas_kt = 0.0);
+    [[nodiscard]] EnvironmentState sample_env(const EnvSampleQuery& query = {});
 
-    [[nodiscard]] FisbMetar metar(
-        const std::optional<std::string>& icao = std::nullopt,
-        std::optional<double> lat_deg = std::nullopt,
-        std::optional<double> lon_deg = std::nullopt,
+    [[nodiscard]] FisbMetar metar(const MetarQuery& query = {}) const;
+
+    [[nodiscard]] std::vector<FisbNexradCell> sample_fisb_nexrad(
         double sim_time_s = 0.0) const;
 
     [[nodiscard]] bool compute_runway_in_sight(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
+        const chart::GeoPosition& pos,
         double heading_true_deg,
         const EnvironmentState& env,
         bool weight_on_wheels = false) const;
 
     [[nodiscard]] std::pair<chart::IlsReading, chart::VorReading> sample_nav_aids(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
+        const chart::GeoPosition& pos,
         double nav_freq_mhz,
         double obs_deg = 0.0) const noexcept;
 
@@ -195,8 +231,13 @@ public:
 
     WindModel wind;
     std::vector<WeatherCell> weather_cells;
+    VerticalAtmosphereProfile vertical_profile;
     double turbulence_intensity = 0.0;
-    bool surface_wet = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
+    double contaminant_depth_mm = 0.0;
+    PrecipType default_precip_type = PrecipType::NONE;
+    double default_precip_rate_norm = 0.0;
+    std::unordered_map<std::string, chart::SurfaceContamination> airport_surface_overrides;
     double oat_c = 15.0;
     double dewpoint_c = 8.0;
     double relative_humidity = 0.55;
@@ -209,6 +250,13 @@ private:
     void rebuild_ils_index();
     [[nodiscard]] static double station_qnh_inhg(
         double p_sl_inhg, double elev_ft, double oat_sl_c) noexcept;
+    struct SurfacePrecipSample {
+        PrecipType precip_type = PrecipType::NONE;
+        double precip_rate_norm = 0.0;
+        double oat_surface_c = 15.0;
+    };
+    [[nodiscard]] SurfacePrecipSample sample_airport_surface_precip(
+        const chart::Airport& ap, double sim_time_s, double live_base_oat_sl) const noexcept;
 
     chart::Airport airport_;
     chart::ChartWorld chart_;
@@ -218,6 +266,9 @@ private:
     double base_isa_delta_t_c_ = 0.0;
     double base_oat_sl_c_ = 15.0;
     double base_dew_sl_c_ = 8.0;
+    std::optional<double> last_contam_sim_time_s_;
+    std::unordered_map<std::string, double> airport_contaminant_depth_mm_;
+    double last_seeded_contaminant_depth_mm_ = 0.0;
 
     std::vector<chart::IlsApproach> ils_list_;
     std::unordered_map<int, std::vector<std::size_t>> ils_by_chan_;

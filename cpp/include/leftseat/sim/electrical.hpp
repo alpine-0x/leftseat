@@ -5,6 +5,11 @@
 
 namespace leftseat::sim {
 
+struct FuelTankPair {
+    double left_gal = 20.0;
+    double right_gal = 20.0;
+};
+
 struct ElectricalOutput {
     double bus_voltage_v = 0.0;
     double battery_soc = 0.95;
@@ -31,26 +36,36 @@ public:
     static constexpr double LOW_VOLTS_THRESHOLD_V = 24.5;
     static constexpr double FLAP_RATE_DEG_S = 5.0;
 
-    explicit ElectricalSystem(double initial_soc = 0.95, double initial_flaps_deg = 0.0);
+    explicit ElectricalSystem(
+        double initial_soc = 0.95,
+        double initial_flaps_deg = 0.0,
+        double ambient_oat_c = 15.0);
 
-    void reset(double initial_soc = 0.95, double initial_flaps_deg = 0.0);
+    void reset(
+        double initial_soc = 0.95,
+        double initial_flaps_deg = 0.0,
+        double ambient_oat_c = 15.0);
 
     ElectricalOutput step(
         double dt,
         const CockpitActuatorBus_t& actuators,
         double engine_rpm,
-        const FaultConfig& faults);
+        const FaultConfig& faults,
+        double ambient_oat_c = 15.0);
 
     [[nodiscard]] const ElectricalOutput& last_output() const noexcept { return last_output_; }
     [[nodiscard]] double battery_soc() const noexcept { return battery_soc_; }
+    [[nodiscard]] double battery_temp_c() const noexcept { return battery_temp_c_; }
     [[nodiscard]] double flaps_deg() const noexcept { return flaps_deg_; }
 
 private:
     [[nodiscard]] double battery_ocv() const noexcept;
+    [[nodiscard]] double temp_resistance_factor() const noexcept;
     [[nodiscard]] double battery_r_int() const noexcept;
     [[nodiscard]] double alternator_max_current(double engine_rpm) const noexcept;
 
     double battery_soc_ = 0.95;
+    double battery_temp_c_ = 15.0;
     double flaps_deg_ = 0.0;
     bool overvoltage_relay_tripped_ = false;
     int avionics_on_during_crank_events_ = 0;

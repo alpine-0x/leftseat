@@ -3,13 +3,15 @@
  * Three.js frame: X = East (m), Y = Up (m), Z = -North (m).
  */
 
-import type {
-  AirportData,
-  AirspaceShelfData,
-  CameraMode,
-  HoldingPatternData,
-  TerrainPatchData,
-  VerticalObstacleData,
+import {
+  OBSTACLE_KINDS,
+  type AirportData,
+  type AirspaceShelfData,
+  type CameraMode,
+  type HoldingPatternData,
+  type ObstacleKind,
+  type TerrainPatchData,
+  type VerticalObstacleData,
 } from "../types/telemetry";
 
 export const M_PER_FT = 0.3048;
@@ -141,15 +143,19 @@ export function samplePatchElevationFt(
   );
 }
 
+export interface LatLonBox {
+  latMinDeg: number;
+  latMaxDeg: number;
+  lonMinDeg: number;
+  lonMaxDeg: number;
+}
+
 /**
- * Return true if a regional terrain quad `[lat0..lat1] x [lon0..lon1]` lies strictly
+ * Return true if a regional terrain quad `bounds` lies strictly
  * inside the high-resolution interior of any local LOD patch (inset by `insetCells`).
  */
 export function isRegionalQuadCoveredByLocalPatches(
-  lat0: number,
-  lat1: number,
-  lon0: number,
-  lon1: number,
+  bounds: LatLonBox,
   localPatches: TerrainPatchData[],
   insetCells: number = 2
 ): boolean {
@@ -159,16 +165,18 @@ export function isRegionalQuadCoveredByLocalPatches(
     const padLat = dLat * insetCells;
     const padLon = dLon * insetCells;
     if (
-      lat0 >= lp.lat_min_deg + padLat &&
-      lat1 <= lp.lat_max_deg - padLat &&
-      lon0 >= lp.lon_min_deg + padLon &&
-      lon1 <= lp.lon_max_deg - padLon
+      bounds.latMinDeg >= lp.lat_min_deg + padLat &&
+      bounds.latMaxDeg <= lp.lat_max_deg - padLat &&
+      bounds.lonMinDeg >= lp.lon_min_deg + padLon &&
+      bounds.lonMaxDeg <= lp.lon_max_deg - padLon
     ) {
       return true;
     }
   }
   return false;
 }
+
+export type TerrainVertexSurface = "LAND" | "WATER";
 
 /**
  * Water-mask and slope-aware biome RGB color in [0..1] for Phase 8 real DEM rendering.
@@ -177,10 +185,10 @@ export function isRegionalQuadCoveredByLocalPatches(
  */
 export function terrainVertexColor(
   elevFt: number,
-  isWater: boolean,
+  surface: TerrainVertexSurface,
   slopeRad: number = 0
 ): [number, number, number] {
-  if (isWater) {
+  if (surface === "WATER") {
     // High-altitude alpine lake (Lake Tahoe ~6,225 ft) vs coastal ocean/bay
     if (elevFt > 1000.0) {
       return [0.06, 0.28, 0.52];
@@ -293,14 +301,26 @@ export function selectNearestTowerEyePos(
 /** Partition charted 3D obstacles by `kind` for GPU-instanced rendering. */
 export function groupObstaclesByKind(
   obstacles: VerticalObstacleData[]
-): Record<string, VerticalObstacleData[]> {
-  const groups: Record<string, VerticalObstacleData[]> = {};
+): Record<ObstacleKind, VerticalObstacleData[]> {
+  const groups = {} as Record<ObstacleKind, VerticalObstacleData[]>;
+  for (const kind of OBSTACLE_KINDS) {
+    groups[kind] = [];
+  }
   for (const obs of obstacles) {
-    const k = obs.kind || "OTHER";
-    if (!groups[k]) groups[k] = [];
-    groups[k].push(obs);
+    groups[obs.kind].push(obs);
   }
   return groups;
+}
+
+export type AirportBadgeRole = "DESTINATION" | "DIVERSION" | "DEPARTURE" | "NEARBY";
+
+export interface AirportBadgeVisibilityOptions {
+  airportPos: [number, number, number];
+  aircraftPos: [number, number, number];
+  role?: AirportBadgeRole;
+  cameraMode?: CameraMode;
+  nearbyRadiusM?: number;
+  activeRadiusM?: number;
 }
 
 /**
@@ -309,26 +329,34 @@ export function groupObstaclesByKind(
  * labeled while culling far-away non-active airports so mountain horizons stay unobstructed.
  * In `orbit` mode, expands culling radii so theater-wide Bay/Sierra panoramas show regional labels.
  */
-export function shouldShowAirportBadge(
-  airportPos: [number, number, number],
-  aircraftPos: [number, number, number],
-  isDestination: boolean,
-  isDiversion: boolean,
-  isDeparture: boolean = false,
-  cameraMode: CameraMode = "chase",
-  nearbyRadiusM: number = 14000,
-  activeRadiusM: number = 45000
-): boolean {
+export function shouldShowAirportBadge(opts: AirportBadgeVisibilityOptions): boolean {
+  const {
+    airportPos,
+    aircraftPos,
+    role = "NEARBY",
+    cameraMode = "chase",
+    nearbyRadiusM = 14000,
+    activeRadiusM = 45000,
+  } = opts;
   const horizDistM = Math.hypot(
     airportPos[0] - aircraftPos[0],
     airportPos[2] - aircraftPos[2]
   );
   const effectiveNearbyM = cameraMode === "orbit" ? nearbyRadiusM * 2.25 : nearbyRadiusM;
   const effectiveActiveM = cameraMode === "orbit" ? activeRadiusM * 2.0 : activeRadiusM;
-  if (isDiversion || isDestination || isDeparture) {
+  if (role !== "NEARBY") {
     return horizDistM <= effectiveActiveM;
   }
   return horizDistM <= effectiveNearbyM;
+}
+
+export type TrafficBadgePriority = "INTRUDER" | "NORMAL";
+
+export interface TrafficBadgeVisibilityOptions {
+  targetPos: [number, number, number];
+  aircraftPos: [number, number, number];
+  priority?: TrafficBadgePriority;
+  maxRadiusM?: number;
 }
 
 /**
@@ -336,13 +364,14 @@ export function shouldShowAirportBadge(
  * Runway intruders are always labeled; normal airborne traffic is culled beyond `maxRadiusM`
  * so distant traffic across the 400 km theater does not clutter the horizon.
  */
-export function shouldShowTrafficBadge(
-  targetPos: [number, number, number],
-  aircraftPos: [number, number, number],
-  isIntruder: boolean,
-  maxRadiusM: number = 25000
-): boolean {
-  if (isIntruder) return true;
+export function shouldShowTrafficBadge(opts: TrafficBadgeVisibilityOptions): boolean {
+  const {
+    targetPos,
+    aircraftPos,
+    priority = "NORMAL",
+    maxRadiusM = 25000,
+  } = opts;
+  if (priority === "INTRUDER") return true;
   const horizDistM = Math.hypot(
     targetPos[0] - aircraftPos[0],
     targetPos[2] - aircraftPos[2]
@@ -465,7 +494,7 @@ export function buildHoldingRacetrackPoints(
   // Right-hand perpendicular to inbound course
   const rightX = Math.cos(inRad);
   const rightZ = Math.sin(inRad);
-  const turnSign = hold.turn_direction.toUpperCase() === "LEFT" ? -1.0 : 1.0;
+  const turnSign = hold.turn_direction === "LEFT" ? -1.0 : 1.0;
 
   const tasMps = Math.max(30.0, tasKt * 0.514444);
   // Standard-rate 3 deg/s turn radius R = v / omega

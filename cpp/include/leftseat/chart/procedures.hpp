@@ -1,6 +1,8 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
 #include "leftseat/chart/obstacles.hpp"
 #include "leftseat/chart/terrain.hpp"
@@ -23,6 +25,11 @@ enum class ApproachType : std::uint8_t {
     VOR_DME = 3,
 };
 
+enum class LpvCapability : std::uint8_t {
+    LNAV_ONLY = 0,
+    LPV_ACTIVE = 1,
+};
+
 [[nodiscard]] const char* approach_type_to_string(ApproachType t) noexcept;
 [[nodiscard]] ApproachType approach_type_from_string(const std::string& s);
 
@@ -30,7 +37,7 @@ struct ApproachFix {
     std::string name;
     double lat_deg = 0.0;
     double lon_deg = 0.0;
-    std::string role;  // "IAF" | "IF" | "FAF" | "STEPDOWN" | "MAP" | "MAHP"
+    ApproachFixRole role = ApproachFixRole::IAF;
     double min_alt_msl_ft = 0.0;
     std::optional<double> dme_nm;
 
@@ -44,11 +51,11 @@ struct HoldingPattern {
     double fix_lon_deg = 0.0;
     double inbound_course_true_deg = 0.0;
     double inbound_course_mag_deg = 0.0;
-    std::string turn_direction = "RIGHT";
+    LateralDirection turn_direction = LateralDirection::RIGHT;
     double leg_time_s = 60.0;
     std::optional<double> leg_length_nm;
     double min_alt_msl_ft = 3000.0;
-    std::string nav_source = "GPS";
+    HoldingNavSource nav_source = HoldingNavSource::GPS;
     std::optional<std::string> vor_ident;
     std::optional<double> vor_freq_mhz;
 
@@ -73,13 +80,12 @@ struct InstrumentApproachProcedure {
     HoldingPattern missed_hold;
     std::optional<std::string> vor_ident;
     std::optional<double> vor_freq_mhz;
-    std::string vor_to_from_final = "FROM";
+    VorToFrom vor_to_from_final = VorToFrom::FROM;
     std::optional<HoldingPattern> iaf_hold;
 
-    [[nodiscard]] const ApproachFix* fix_by_role(const std::string& role) const;
+    [[nodiscard]] const ApproachFix* fix_by_role(ApproachFixRole role) const;
     [[nodiscard]] std::vector<ApproachFix> stepdown_fixes() const;
-    [[nodiscard]] const ApproachFix& select_best_iaf(
-        double lat_deg, double lon_deg) const;
+    [[nodiscard]] const ApproachFix& select_best_iaf(LatLon pos) const;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static InstrumentApproachProcedure from_json(const nlohmann::json& j);
@@ -87,7 +93,7 @@ struct InstrumentApproachProcedure {
 
 struct RnavGuidanceReading {
     bool valid = false;
-    std::string mode = "TERM";  // "TERM", "LNAV", "LPV"
+    RnavGuidanceMode mode = RnavGuidanceMode::TERM;
     double cdi_dots = 0.0;
     bool gp_valid = false;
     double gp_dots = 0.0;
@@ -98,11 +104,9 @@ struct RnavGuidanceReading {
 
 [[nodiscard]] RnavGuidanceReading compute_rnav_guidance(
     const InstrumentApproachProcedure& proc,
-    double gps_lat_deg,
-    double gps_lon_deg,
-    double gps_alt_msl_ft,
-    const std::string& active_leg_role = "FINAL",
-    bool lpv_active = true);
+    const GeoPosition& gps_pos,
+    ApproachFixRole active_leg_role = ApproachFixRole::FINAL,
+    LpvCapability lpv_capability = LpvCapability::LPV_ACTIVE);
 
 class ProcedureCatalog {
 public:

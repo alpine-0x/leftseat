@@ -1,4 +1,4 @@
-# Formal Verification Suite: CBMC 6.6.0 (7 Harnesses + 7 Vacuity Checks) + Z3 4.13.3 (8 Theorems)
+# Formal Verification Suite: CBMC 6.6.0 (7 Harnesses + 7 Vacuity Checks) + Z3 4.13.3 (9 Theorems)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 

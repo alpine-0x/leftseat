@@ -82,6 +82,8 @@ static void make_guidance(FccGuidanceCmd_t *g, uint8_t full_unconstrained) {
     g->use_track = nondet_u8() & 1u;
     g->has_rudder_override = nondet_u8() & 1u;
     g->has_track_line = nondet_u8() & 1u;
+    g->icing_suspected = nondet_u8() & 1u;
+    g->turbulence_mode = nondet_u8() & 1u;
 
     if (full_unconstrained != 0u) {
         g->target_hdg_deg = pick_float_or_nonfinite(90.0f, 500.0f);
@@ -283,9 +285,11 @@ int main(void) {
         guidance.engine_out = nondet_u8() & 1u;
         guidance.speed_priority = nondet_u8() & 1u;
         guidance.partial_panel = nondet_u8() & 1u;
+        guidance.icing_suspected = nondet_u8() & 1u;
+        guidance.turbulence_mode = nondet_u8() & 1u;
         guidance.target_hdg_deg = 180.0f;
         guidance.max_bank_deg = 25.0f;
-        guidance.target_ias_kt = 75.0f;
+        guidance.target_ias_kt = (nondet_u8() & 1u) ? 75.0f : 115.0f;
         guidance.target_alt_ft = 3500.0f;
         guidance.min_vs_fpm = -750.0f;
         guidance.max_vs_fpm = 750.0f;
@@ -313,6 +317,10 @@ int main(void) {
 
         for (i = 0u; i < (uint8_t)MAX_FCC_LANES; ++i) {
             assert_lane_target_bounded(&out_lanes[i]);
+            if (guidance.turbulence_mode != 0u) {
+                __CPROVER_assert(out_lanes[i].effective_target_ias_kt <= FCC_C172_VA_REF_KIAS + 1e-4f,
+                                 "turbulence_mode caps target IAS at Va(w)");
+            }
             if (guidance.engine_out != 0u) {
                 __CPROVER_assert(out_lanes[i].throttle == 0.0f && out_lanes[i].w_h_zero == 1u,
                                  "engine_out => throttle == 0 && w_h_zero == 1");
@@ -333,6 +341,7 @@ int main(void) {
         LEFTSEAT_CBMC_COVER_GOAL(guidance.engine_out != 0u);
         LEFTSEAT_CBMC_COVER_GOAL(guidance.engine_out == 0u && out_lanes[0].underspeed_active != 0u);
         LEFTSEAT_CBMC_COVER_GOAL((sensors.discrete_flags & ADAHRS_DISC_STALL_HORN) != 0u);
+        LEFTSEAT_CBMC_COVER_GOAL(guidance.turbulence_mode != 0u && guidance.target_ias_kt > 100.0f);
     }
 #endif
 

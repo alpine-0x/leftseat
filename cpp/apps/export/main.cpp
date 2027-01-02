@@ -2,6 +2,7 @@
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/lsrb_codec.hpp"
 #include "leftseat/pilot/executive/flight_mission.hpp"
@@ -57,20 +58,6 @@ std::string to_upper_copy(std::string s) {
     return s;
 }
 
-std::uint8_t surface_enum(const std::string& surface) {
-    const std::string u = to_upper_copy(surface);
-    if (u == "ASPHALT") return static_cast<std::uint8_t>(LSFB_SURF_ASPHALT);
-    if (u == "CONCRETE") return static_cast<std::uint8_t>(LSFB_SURF_CONCRETE);
-    if (u == "TURF" || u == "GRASS" || u == "PASTURE" || u == "MEADOW" || u == "AG_FIELD") {
-        return static_cast<std::uint8_t>(LSFB_SURF_TURF);
-    }
-    if (u == "GRAVEL") return static_cast<std::uint8_t>(LSFB_SURF_GRAVEL);
-    if (u == "DIRT" || u == "DIRT_LEVEE") return static_cast<std::uint8_t>(LSFB_SURF_DIRT);
-    if (u == "HIGHWAY") return static_cast<std::uint8_t>(LSFB_SURF_HIGHWAY);
-    if (u == "WATER") return static_cast<std::uint8_t>(LSFB_SURF_WATER);
-    return static_cast<std::uint8_t>(LSFB_SURF_ASPHALT);
-}
-
 std::vector<std::uint8_t> gzip_compress(const std::vector<std::uint8_t>& raw) {
     z_stream zs{};
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
@@ -112,7 +99,7 @@ std::uint32_t compute_faults_mask(
     }
     if (atc) {
         if (std::any_of(atc->traffic.aircraft.begin(), atc->traffic.aircraft.end(), [](const auto& ac) {
-                return ac.active && ac.stage == "RUNWAY_INCURSION";
+                return ac.active && ac.stage == sim::TrafficPatternStage::RUNWAY_INCURSION;
             })) {
             m |= (1u << 6);
         }
@@ -122,7 +109,7 @@ std::uint32_t compute_faults_mask(
             })) {
             m |= (1u << 18);
         }
-        if (atc->radar_vector_stage != "NONE") m |= (1u << 19);
+        if (atc->radar_vector_stage != sim::RadarVectorStage::NONE) m |= (1u << 19);
         if (std::any_of(atc->traffic.aircraft.begin(), atc->traffic.aircraft.end(), [](const auto& ac) {
                 return ac.active && ac.icao_hex == "A77777";
             })) {
@@ -141,10 +128,22 @@ std::uint32_t compute_faults_mask(
     if (f.waas_lpv_degraded) m |= (1u << 13);
     if (f.force_airframe_icing_rate > 0.0 || sim.airframe_ice_fraction() > 0.08) m |= (1u << 15);
     if (f.fuel_leak_side.has_value() && f.fuel_leak_rate_gph > 0.0) m |= (1u << 16);
-    if (f.force_wet_runway || world.surface_wet) m |= (1u << 17);
+    if (f.force_surface_contamination.value_or(world.surface_contamination) !=
+        chart::SurfaceContamination::DRY) {
+        m |= (1u << 17);
+    }
     if (f.fcc_faults.lane_fault_mode[0] != FCC_FAULT_NONE) m |= (1u << 21);
     if (f.fcc_faults.lane_fault_mode[1] != FCC_FAULT_NONE) m |= (1u << 22);
     if (f.fcc_faults.lane_fault_mode[2] != FCC_FAULT_NONE) m |= (1u << 23);
+    if (std::any_of(world.weather_cells.begin(), world.weather_cells.end(), [](const auto& c) {
+            return c.is_convective && c.effective_nexrad_dbz() >= 48.0;
+        })) {
+        m |= (1u << 24);
+    }
+    if (sim.truth().env.precip_type == chart::PrecipType::FREEZING_RAIN) m |= (1u << 25);
+    if (sim.truth().env.precip_type == chart::PrecipType::SNOW) m |= (1u << 26);
+    if (world.oat_c >= 38.0) m |= (1u << 27);
+    if (world.oat_c <= -12.0) m |= (1u << 28);
     return m;
 }
 
@@ -158,9 +157,9 @@ struct RecordedStateSnapshot {
     bool started_cold_and_dark = false;
     bool shutdown_secured = false;
     bool engine_seized = false;
-    std::string phase;
-    std::string outcome;
-    std::string holding_entry_type;
+    chart::FlightPhase phase = chart::FlightPhase::ColdAndDark;
+    chart::MissionOutcome outcome = chart::MissionOutcome::IN_PROGRESS;
+    chart::HoldingEntryType holding_entry_type = chart::HoldingEntryType::NONE;
     std::uint16_t squawk_code = 1200;
     std::uint8_t fcc_redundancy_mode = 0;
     std::uint8_t adahrs_health_mask = 0x07u;
@@ -188,17 +187,16 @@ struct RecordedStateSnapshot {
     bool mtn_wave = false;
     bool fuel_balance = false;
     bool radar_vectors = false;
+    bool storm_avoid = false;
+    bool cold_warmup = false;
+    bool thermal_cooling = false;
+    bool cold_temp_corr = false;
+    bool antiskid = false;
     bool has_assigned_taxi = false;
     std::vector<std::string> assigned_taxi_route;
     std::vector<std::string> events;
     std::vector<sim::TouchdownRecord> touchdowns;
 };
-
-constexpr std::uint8_t HL_MILESTONE = 0;
-constexpr std::uint8_t HL_WARNING   = 1;
-constexpr std::uint8_t HL_EMERGENCY = 2;
-constexpr std::uint8_t HL_RECOVERY  = 3;
-constexpr std::uint8_t HL_SUCCESS   = 4;
 
 std::vector<chart::LsrbHighlight> extract_highlights(
     const std::vector<RecordedStateSnapshot>& snaps,
@@ -209,7 +207,7 @@ std::vector<chart::LsrbHighlight> extract_highlights(
         seen_keys.insert(m.label);
     }
 
-    auto add_once = [&](const std::string& key, double sim_t, const std::string& label, std::uint8_t kind) {
+    auto add_once = [&](const std::string& key, double sim_t, const std::string& label, chart::HighlightKind kind) {
         if (seen_keys.insert(key).second) {
             marks.push_back(chart::LsrbHighlight{std::round(sim_t * 10.0) / 10.0, kind, label});
         }
@@ -235,66 +233,66 @@ std::vector<chart::LsrbHighlight> extract_highlights(
 
         if (fr.weight_on_wheels) ever_on_ground = true;
         if (started_cold && t > 0.5 && fr.engine_started && fr.rpm > 650.0) {
-            add_once("engine_start", t, "Engine Start", HL_MILESTONE);
+            add_once("engine_start", t, "Engine Start", chart::HighlightKind::MILESTONE);
         }
         if (evs.count("CARB_ICE_DETECTED_CLEARING") || evs.count("CRUISE_CARB_ICE_DETECTED_HEAT_ON")) {
-            add_once("carb_ice", t, "Carb Ice Detected", HL_WARNING);
+            add_once("carb_ice", t, "Carb Ice Detected", chart::HighlightKind::WARNING);
         }
         if (evs.count("CARB_ICE_CLEARED_HEAT_OFF")) {
-            add_once("carb_ice_clear", t, "Carb Ice Cleared", HL_RECOVERY);
+            add_once("carb_ice_clear", t, "Carb Ice Cleared", chart::HighlightKind::RECOVERY);
         }
-        if (evs.count("PLUG_BURNOFF_STARTED") || fr.phase == "PlugBurnoff") {
-            add_once("plug_burnoff", t, "Fouled Plug Burnoff", HL_WARNING);
+        if (evs.count("PLUG_BURNOFF_STARTED") || fr.phase == chart::FlightPhase::PlugBurnoff) {
+            add_once("plug_burnoff", t, "Fouled Plug Burnoff", chart::HighlightKind::WARNING);
         }
         if (evs.count("MAG_CHECK_PASSED") && seen_keys.count("plug_burnoff")) {
-            add_once("mag_retest_pass", t, "Mag Re-Test Passed", HL_RECOVERY);
+            add_once("mag_retest_pass", t, "Mag Re-Test Passed", chart::HighlightKind::RECOVERY);
         }
         if (evs.count("RUNUP_PASSED")) {
-            add_once("runup_pass", t, "Run-Up Passed", HL_MILESTONE);
+            add_once("runup_pass", t, "Run-Up Passed", chart::HighlightKind::MILESTONE);
         }
-        if (fr.phase == "TakeoffRoll") {
-            add_once("takeoff_roll", t, "Takeoff Roll", HL_MILESTONE);
+        if (fr.phase == chart::FlightPhase::TakeoffRoll) {
+            add_once("takeoff_roll", t, "Takeoff Roll", chart::HighlightKind::MILESTONE);
         }
         if (ever_on_ground && !has_lifted_off && !fr.weight_on_wheels && fr.alt_agl_ft > 3.0) {
             has_lifted_off = true;
-            add_once("liftoff", t, "Liftoff", HL_MILESTONE);
+            add_once("liftoff", t, "Liftoff", chart::HighlightKind::MILESTONE);
         }
         if ((fr.vac_fault || fr.partial_panel) && !fr.efato_trig && !fr.engine_seized) {
             add_once("partial_panel", t,
                      fr.visibility_sm < 3.0 ? "Partial-Panel IMC" : "Vacuum Lost (Partial-Panel)",
-                     HL_EMERGENCY);
+                     chart::HighlightKind::EMERGENCY);
         }
         if (fr.pitot_fault) {
-            add_once("pitot_fault", t, "Pitot Fault (Synth IAS)", HL_WARNING);
+            add_once("pitot_fault", t, "Pitot Fault (Synth IAS)", chart::HighlightKind::WARNING);
         }
         if (fr.static_fault || evs.count("STATIC_PORT_BLOCKED_GPS_ALT_ACTIVE")) {
-            add_once("static_port_fault", t, "Static Port Blocked (GPS Alt)", HL_WARNING);
+            add_once("static_port_fault", t, "Static Port Blocked (GPS Alt)", chart::HighlightKind::WARNING);
         }
         if (evs.count("STATIC_PORT_BLOCKED_RECOVERED")) {
-            add_once("static_port_recovered", t, "Static Port Cleared", HL_RECOVERY);
+            add_once("static_port_recovered", t, "Static Port Cleared", chart::HighlightKind::RECOVERY);
         }
         if (fr.alt_failed || evs.count("ALTERNATOR_LOW_VOLTS_RESET_ATTEMPT")) {
-            add_once("alt_failed", t, "Alternator Failed (Reset)", HL_WARNING);
+            add_once("alt_failed", t, "Alternator Failed (Reset)", chart::HighlightKind::WARNING);
         }
         if (fr.load_shed || evs.count("ALTERNATOR_FAILED_LOAD_SHED_ACTIVE")) {
-            add_once("alt_load_shed", t, "Alternator Load Shed", HL_EMERGENCY);
+            add_once("alt_load_shed", t, "Alternator Load Shed", chart::HighlightKind::EMERGENCY);
         }
         if (fr.elec_blackout || evs.count("ELECTRICAL_BLACKOUT_STEAM_GAUGES_ONLY")) {
-            add_once("elec_blackout", t, "Electrical Blackout (Steam Gauges)", HL_EMERGENCY);
+            add_once("elec_blackout", t, "Electrical Blackout (Steam Gauges)", chart::HighlightKind::EMERGENCY);
         }
         if (fr.flaps_inop) {
-            add_once("flaps_inop", t, "Flaps Inoperable (No-Flap Mode)", HL_WARNING);
+            add_once("flaps_inop", t, "Flaps Inoperable (No-Flap Mode)", chart::HighlightKind::WARNING);
         }
         if (fr.low_oil || evs.count("INFLIGHT_LOW_OIL_PRESSURE_PRECAUTIONARY_DIVERSION")) {
-            add_once("low_oil_diversion", t, "Low Oil Pressure Diversion", HL_EMERGENCY);
+            add_once("low_oil_diversion", t, "Low Oil Pressure Diversion", chart::HighlightKind::EMERGENCY);
         }
         if ((evs.count("AUTO_STALL_UPSET_RECOVERY_ENGAGED") || (fr.ua_active && !evs.count("ENGAGE_LEFTSEAT_UA_RECOVERY"))) &&
             !seen_keys.count("ua_engage")) {
-            add_once("ua_engage", t, "Stall / UA Recovery Engaged", HL_EMERGENCY);
+            add_once("ua_engage", t, "Stall / UA Recovery Engaged", chart::HighlightKind::EMERGENCY);
             ua_episode_open = true;
         }
         if (evs.count("ENGAGE_LEFTSEAT_UA_RECOVERY") && !seen_keys.count("ua_inverted")) {
-            add_once("ua_inverted", t, "Inverted Upset Recovery", HL_EMERGENCY);
+            add_once("ua_inverted", t, "Inverted Upset Recovery", chart::HighlightKind::EMERGENCY);
             ua_episode_open = true;
         }
         if (fr.ua_active) ua_episode_open = true;
@@ -303,109 +301,127 @@ std::vector<chart::LsrbHighlight> extract_highlights(
             ++ua_rec_count;
             add_once("ua_recovered_" + std::to_string(ua_rec_count), t,
                      ua_rec_count == 1 ? "Stall Recovered" : ("Upset Recovered (#" + std::to_string(ua_rec_count) + ")"),
-                     HL_RECOVERY);
+                     chart::HighlightKind::RECOVERY);
         }
         if (fr.efato_trig && !has_custom_efato) {
-            add_once("efato", t, "EFATO Engine Loss", HL_EMERGENCY);
+            add_once("efato", t, "EFATO Engine Loss", chart::HighlightKind::EMERGENCY);
         }
         if (fr.engine_fail_det && !fr.efato_trig && !fr.water_ditch && !has_custom_efato) {
-            add_once("engine_out", t, "Engine Failure (Dead-Stick Glide)", HL_EMERGENCY);
+            add_once("engine_out", t, "Engine Failure (Dead-Stick Glide)", chart::HighlightKind::EMERGENCY);
         }
         if (evs.count("ENGINE_RESTART_FAILED_COMMITTING_DEAD_STICK")) {
-            add_once("dead_stick_commit", t, "Restart Failed (Dead-Stick)", HL_WARNING);
+            add_once("dead_stick_commit", t, "Restart Failed (Dead-Stick)", chart::HighlightKind::WARNING);
         }
-        if (fr.water_ditch || fr.phase == "WaterDitching") {
-            add_once("water_ditching", t, "Water Ditching Initiated", HL_EMERGENCY);
+        if (fr.water_ditch || fr.phase == chart::FlightPhase::WaterDitching) {
+            add_once("water_ditching", t, "Water Ditching Initiated", chart::HighlightKind::EMERGENCY);
         }
         if (fr.efato_turn_rej) {
-            add_once("turnback_rejected", t, "180° Turnback Rejected", HL_RECOVERY);
+            add_once("turnback_rejected", t, "180° Turnback Rejected", chart::HighlightKind::RECOVERY);
         }
 
         std::vector<std::string> sorted_evs(evs.begin(), evs.end());
         std::sort(sorted_evs.begin(), sorted_evs.end());
         for (const auto& e : sorted_evs) {
             if (e.rfind("VFR_INTO_IMC_ABORTING_", 0) == 0) {
-                add_once("vfr_imc_abort", t, "VFR-into-IMC Escape", HL_EMERGENCY);
+                add_once("vfr_imc_abort", t, "VFR-into-IMC Escape", chart::HighlightKind::EMERGENCY);
             } else if (e.rfind("DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_", 0) == 0) {
-                add_once("alt_below_mins", t, "Alternate Below Minimums", HL_WARNING);
+                add_once("alt_below_mins", t, "Alternate Below Minimums", chart::HighlightKind::WARNING);
             } else if (e.rfind("DIVERTING_TO_", 0) == 0 && divert_count < 2) {
                 const std::string icao = e.substr(std::strlen("DIVERTING_TO_"), 4);
                 if (!icao.empty() && seen_keys.count("divert_" + icao) == 0) {
                     ++divert_count;
-                    add_once("divert_" + icao, t, "Diverting -> " + icao, HL_MILESTONE);
+                    add_once("divert_" + icao, t, "Diverting -> " + icao, chart::HighlightKind::MILESTONE);
                 }
             } else if (e.rfind("WIND_DIVERSION_TO_", 0) == 0) {
                 const std::string icao = e.substr(std::strlen("WIND_DIVERSION_TO_"), 4);
-                add_once("wind_diversion", t, "Wind Diversion -> " + icao, HL_RECOVERY);
+                add_once("wind_diversion", t, "Wind Diversion -> " + icao, chart::HighlightKind::RECOVERY);
             } else if (e.rfind("MISSED_APPROACH_HOLD_ESTABLISHED_", 0) == 0) {
-                add_once("missed_hold_est", t, "Published Hold Established", HL_MILESTONE);
+                add_once("missed_hold_est", t, "Published Hold Established", chart::HighlightKind::MILESTONE);
             } else if (e.rfind("MISSED_HOLD_CIRCUIT_COMPLETE_", 0) == 0) {
-                add_once("missed_hold_done", t, "Hold Circuit Complete", HL_SUCCESS);
+                add_once("missed_hold_done", t, "Hold Circuit Complete", chart::HighlightKind::SUCCESS);
             } else if (e.find("PATTERN_RIGHT_DOWNWIND") != std::string::npos) {
-                add_once("right_traffic", t, "Right Traffic Downwind", HL_MILESTONE);
+                add_once("right_traffic", t, "Right Traffic Downwind", chart::HighlightKind::MILESTONE);
             } else if (e.rfind("FAR91113_AVOID_", 0) == 0) {
-                add_once("far91113_" + e, t, "FAR 91.113 Avoid", HL_WARNING);
+                add_once("far91113_" + e, t, "FAR 91.113 Avoid", chart::HighlightKind::WARNING);
             } else if (e.rfind("GROUND_TRAFFIC_REROUTE_AVOID_", 0) == 0) {
-                add_once("ground_reroute", t, "Dynamic Parallel Taxiway Reroute", HL_RECOVERY);
+                add_once("ground_reroute", t, "Dynamic Parallel Taxiway Reroute", chart::HighlightKind::RECOVERY);
             } else if (e.rfind("GROUND_TRAFFIC_YIELD_", 0) == 0) {
-                add_once("ground_yield", t, "Ground Traffic Yield Standoff", HL_WARNING);
+                add_once("ground_yield", t, "Ground Traffic Yield Standoff", chart::HighlightKind::WARNING);
             }
         }
 
         if (evs.count("GO_AROUND_WIND_SHEAR_ESCAPE")) {
-            add_once("windshear_escape", t, "Wind-Shear Escape", HL_EMERGENCY);
-        } else if (fr.phase == "GoAround") {
-            add_once("go_around", t, "Missed Approach Go-Around", HL_WARNING);
+            add_once("windshear_escape", t, "Wind-Shear Escape", chart::HighlightKind::EMERGENCY);
+        } else if (fr.phase == chart::FlightPhase::GoAround) {
+            add_once("go_around", t, "Missed Approach Go-Around", chart::HighlightKind::WARNING);
         }
-        if (fr.cruise_leaned) add_once("cruise_lean", t, "Peak-EGT Cruise Lean", HL_MILESTONE);
-        if (fr.ils_loc) add_once("ils_loc", t, "ILS Localizer Captured", HL_MILESTONE);
-        if (fr.ils_gs) add_once("ils_gs", t, "ILS Glideslope Captured", HL_MILESTONE);
-        if (fr.airspace_reroute) add_once("bravo_reroute", t, "Class B Denied -> 3D A* Reroute", HL_WARNING);
-        if (fr.lpv_downgraded) add_once("lpv_downgrade", t, "WAAS Degraded (LPV -> LNAV)", HL_WARNING);
-        if (fr.missed_hold && !fr.holding_entry_type.empty()) {
-            add_once("missed_hold_est", t, "Published Hold Established", HL_MILESTONE);
+        if (fr.cruise_leaned) add_once("cruise_lean", t, "Peak-EGT Cruise Lean", chart::HighlightKind::MILESTONE);
+        if (fr.ils_loc) add_once("ils_loc", t, "ILS Localizer Captured", chart::HighlightKind::MILESTONE);
+        if (fr.ils_gs) add_once("ils_gs", t, "ILS Glideslope Captured", chart::HighlightKind::MILESTONE);
+        if (fr.airspace_reroute) add_once("bravo_reroute", t, "Class B Denied -> 3D A* Reroute", chart::HighlightKind::WARNING);
+        if (fr.lpv_downgraded) add_once("lpv_downgrade", t, "WAAS Degraded (LPV -> LNAV)", chart::HighlightKind::WARNING);
+        if (fr.missed_hold && fr.holding_entry_type != chart::HoldingEntryType::NONE) {
+            add_once("missed_hold_est", t, "Published Hold Established", chart::HighlightKind::MILESTONE);
         }
-        if (fr.airframe_ice) add_once("airframe_ice_det", t, "Structural Wing Ice Detected", HL_EMERGENCY);
-        if (evs.count("AIRFRAME_ICING_ESCAPED_WARM_AIR")) add_once("airframe_ice_clear", t, "Warm-Air Escape (Ice Shed)", HL_RECOVERY);
-        if (fr.mtn_wave) add_once("mtn_wave_escape", t, "Mountain Lee-Wave Escape", HL_WARNING);
-        if (fr.fuel_balance) add_once("fuel_balance", t, "Active Fuel Tank Balancing", HL_MILESTONE);
-        if (evs.count("SOFT_FIELD_GROUND_EFFECT_ACCEL")) add_once("soft_field_ge", t, "Soft-Field Ground Effect", HL_MILESTONE);
+        if (fr.airframe_ice) add_once("airframe_ice_det", t, "Structural Wing Ice Detected", chart::HighlightKind::EMERGENCY);
+        if (evs.count("AIRFRAME_ICING_ESCAPED_WARM_AIR")) add_once("airframe_ice_clear", t, "Warm-Air Escape (Ice Shed)", chart::HighlightKind::RECOVERY);
+        if (fr.mtn_wave) add_once("mtn_wave_escape", t, "Mountain Lee-Wave Escape", chart::HighlightKind::WARNING);
+        if (fr.fuel_balance) add_once("fuel_balance", t, "Active Fuel Tank Balancing", chart::HighlightKind::MILESTONE);
+        if (evs.count("SOFT_FIELD_GROUND_EFFECT_ACCEL")) add_once("soft_field_ge", t, "Soft-Field Ground Effect", chart::HighlightKind::MILESTONE);
         if (fr.squawk_code != 1200) {
             char sqbuf[40];
             (void)std::snprintf(sqbuf, sizeof(sqbuf), "Radar Contact (Squawk %04u)", static_cast<unsigned>(fr.squawk_code));
-            add_once("tracon_radar_contact", t, sqbuf, HL_MILESTONE);
+            add_once("tracon_radar_contact", t, sqbuf, chart::HighlightKind::MILESTONE);
         }
-        if (fr.phase == "RadarVectors" || fr.radar_vectors) {
-            add_once("tracon_vectors", t, "TRACON MVA Radar Vectors", HL_MILESTONE);
+        if (fr.phase == chart::FlightPhase::RadarVectors || fr.radar_vectors) {
+            add_once("tracon_vectors", t, "TRACON MVA Radar Vectors", chart::HighlightKind::MILESTONE);
         }
         if (fr.fcc_redundancy_mode == 1u) {
-            add_once("fcc_duplex", t, "FCC MVS Failover -> Degraded Duplex", HL_WARNING);
+            add_once("fcc_duplex", t, "FCC MVS Failover -> Degraded Duplex", chart::HighlightKind::WARNING);
         } else if (fr.fcc_redundancy_mode == 2u) {
-            add_once("fcc_simplex", t, "FCC Dual-Fault -> MON Simplex", HL_EMERGENCY);
+            add_once("fcc_simplex", t, "FCC Dual-Fault -> MON Simplex", chart::HighlightKind::EMERGENCY);
         }
         if (fr.adahrs_health_mask != 0x07u) {
-            add_once("adahrs_iso", t, "ADAHRS Channel Isolated", HL_WARNING);
+            add_once("adahrs_iso", t, "ADAHRS Channel Isolated", chart::HighlightKind::WARNING);
+        }
+        if (fr.storm_avoid || evs.count("ENROUTE_NEXRAD_CONVECTIVE_REROUTE")) {
+            add_once("nexrad_reroute", t, "4D FIS-B NEXRAD Storm Reroute", chart::HighlightKind::WARNING);
+        }
+        if (fr.cold_warmup || evs.count("COLD_OIL_WARMUP_HOLD_STARTED")) {
+            add_once("cold_oil_warmup", t, "1000 RPM Cold-Oil Warmup Hold", chart::HighlightKind::MILESTONE);
+        }
+        if (evs.count("COLD_OIL_WARMUP_COMPLETE")) {
+            add_once("cold_oil_warm_ok", t, "Oil Warmed >= 75 F (Run-Up Ready)", chart::HighlightKind::RECOVERY);
+        }
+        if (fr.thermal_cooling || evs.count("THERMAL_COOLING_CLIMB_ENGAGED")) {
+            add_once("thermal_cooling", t, "Thermal CHT/Oil Cooling Climb", chart::HighlightKind::WARNING);
+        }
+        if (fr.cold_temp_corr) {
+            add_once("cold_temp_corr", t, "AIM 7-3-1 Cold-Temp Alt Correction", chart::HighlightKind::MILESTONE);
+        }
+        if (fr.antiskid && fr.weight_on_wheels && has_touched_down) {
+            add_once("antiskid_rollout", t, "TALPA Anti-Skid Braking Active", chart::HighlightKind::RECOVERY);
         }
 
         if (fr.touchdowns.size() > prev_td_count) {
             const auto& td = fr.touchdowns.back();
             char tdbuf[96];
-            if (td.runway_end_id == "WATER_DITCHING") {
+            if (td.kind == chart::TouchdownKind::WATER_DITCHING) {
                 (void)std::snprintf(tdbuf, sizeof(tdbuf), "Water Ditching Touchdown (%.0f fpm)", td.sink_rate_fpm);
-            } else if (td.runway_end_id == "OFF_FIELD") {
+            } else if (td.kind == chart::TouchdownKind::OFF_FIELD) {
                 (void)std::snprintf(tdbuf, sizeof(tdbuf), "Off-Field Touchdown (%.0f fpm)", td.sink_rate_fpm);
             } else {
                 (void)std::snprintf(tdbuf, sizeof(tdbuf), "Touchdown RWY %s (%.0f fpm)", td.runway_end_id.c_str(), td.sink_rate_fpm);
             }
-            add_once("td_" + std::to_string(fr.touchdowns.size()), td.sim_time_s, tdbuf, HL_SUCCESS);
+            add_once("td_" + std::to_string(fr.touchdowns.size()), td.sim_time_s, tdbuf, chart::HighlightKind::SUCCESS);
             has_touched_down = true;
         } else if (has_lifted_off && !has_touched_down && !prev_wow && fr.weight_on_wheels) {
-            add_once("touchdown_generic", t, "Touchdown", HL_SUCCESS);
+            add_once("touchdown_generic", t, "Touchdown", chart::HighlightKind::SUCCESS);
             has_touched_down = true;
         }
 
         if (fr.shutdown_secured || evs.count("SHUTDOWN_COMPLETE")) {
-            add_once("shutdown", t, "Shutdown & Secured", HL_SUCCESS);
+            add_once("shutdown", t, "Shutdown & Secured", chart::HighlightKind::SUCCESS);
         }
 
         prev_wow = fr.weight_on_wheels;
@@ -425,8 +441,8 @@ struct ExportJobResult {
     double score = 0.0;
     std::size_t violation_count = 0;
     std::vector<sim::CheckrideViolation> violations;
-    std::string outcome;
-    std::string phase;
+    chart::MissionOutcome outcome = chart::MissionOutcome::IN_PROGRESS;
+    chart::FlightPhase phase = chart::FlightPhase::ColdAndDark;
     double wall_s = 0.0;
 };
 
@@ -437,7 +453,7 @@ struct FrameBuildTracker {
     std::size_t last_viol_count = 0;
     std::uint16_t last_bt_seq = 0;
     std::uint16_t last_taxi_seq = 0;
-    std::string last_phase;
+    chart::FlightPhase last_phase = chart::FlightPhase::ColdAndDark;
     std::size_t frames_since_keyframe = 0;
 };
 
@@ -449,14 +465,15 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     const sim::WorldModel& world,
     const sim::AtcEngine* atc,
     const std::vector<std::string>& server_events,
-    bool control_mode_manual,
-    bool force_keyframe,
+    chart::ControlMode control_mode,
+    sim::FrameDetail frame_detail,
     const sim::CheckrideReport* final_report,
     FrameBuildTracker& tracker) {
     const auto& t = sim.truth();
     const auto& s = sim.sensors();
     const auto& a = sim.actuators();
-    const auto mind = pilot.mind_telemetry(control_mode_manual);
+    const bool control_mode_manual = (control_mode == chart::ControlMode::MANUAL);
+    const auto mind = pilot.mind_telemetry(control_mode);
     const auto p = apps::build_session_telemetry(pilot, mind, pilot.last_status() != pilot::executive::Status::RUNNING);
     const sim::CheckrideReport rep = final_report ? *final_report : examiner.snapshot();
     const auto& m = rep.metrics;
@@ -469,7 +486,7 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
         (mind.taxi_seq != tracker.last_taxi_seq) ||
         (p.phase != tracker.last_phase);
     const bool is_keyframe =
-        force_keyframe || seq_changed || (tracker.frames_since_keyframe >= 10u);
+        (frame_detail == sim::FrameDetail::FULL_TLV) || seq_changed || (tracker.frames_since_keyframe >= 10u);
 
     if (is_keyframe) {
         tracker.frames_since_keyframe = 0;
@@ -477,8 +494,8 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
         ++tracker.frames_since_keyframe;
     }
 
-    const auto [w_dir, w_spd] =
-        chart::wind_ne_fps_to_from_kt(t.env.wind_north_fps, t.env.wind_east_fps);
+    const auto [w_dir, w_spd] = chart::wind_ne_fps_to_from_kt(
+        chart::WindVectorNE{t.env.wind_north_fps, t.env.wind_east_fps});
 
     LsfbHeader_t hdr{};
     lsfb_header_init(&hdr);
@@ -525,9 +542,8 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
 
     uint32_t tf = 0u;
     if (t.weight_on_wheels) tf |= LSFB_TRUTH_WOW;
-    if (t.env.surface_wet) tf |= LSFB_TRUTH_SURFACE_WET;
     if (t.prop_windmilling) tf |= LSFB_TRUTH_PROP_WINDMILLING;
-    tf |= (static_cast<uint32_t>(surface_enum(t.env.surface_type)) << LSFB_TRUTH_RWY_SURFACE_SHIFT) &
+    tf |= (static_cast<uint32_t>(chart::surface_to_lsfb(t.env.surface_type)) << LSFB_TRUTH_RWY_SURFACE_SHIFT) &
           LSFB_TRUTH_RWY_SURFACE_MASK;
     if (rep.passed) tf |= LSFB_TRUTH_CHECKRIDE_PASSED;
     if (m.started_cold_and_dark) tf |= LSFB_TRUTH_COLD_AND_DARK;
@@ -543,7 +559,8 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     if (m.carb_heat_used_on_approach) tf |= LSFB_TRUTH_CARB_HEAT_APP;
     if (m.high_da_mixture_leaned) tf |= LSFB_TRUTH_HIGH_DA_LEANED;
     if (p.fd_active) tf |= LSFB_TRUTH_FD_ACTIVE;
-    tf |= (static_cast<uint32_t>(p.phase_enum) << LSFB_TRUTH_PHASE_SHIFT) & LSFB_TRUTH_PHASE_MASK;
+    tf |= (static_cast<uint32_t>(chart::flight_phase_to_wire_u8(p.phase)) << LSFB_TRUTH_PHASE_SHIFT) &
+          LSFB_TRUTH_PHASE_MASK;
     hdr.truth_flags = tf;
     hdr.active_faults_mask = compute_faults_mask(sim, world, atc);
 
@@ -592,9 +609,7 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     if (s.vor_valid) iflags |= LSFB_INST_VOR_VALID;
     if (s.stall_warning_horn) iflags |= LSFB_INST_STALL_HORN;
     if (s.weight_on_wheels) iflags |= LSFB_INST_WOW;
-    uint32_t vor_tf = 0u;
-    if (s.vor_to_from == "TO") vor_tf = 1u;
-    else if (s.vor_to_from == "FROM") vor_tf = 2u;
+    const uint32_t vor_tf = static_cast<uint32_t>(s.vor_to_from);
     iflags |= (vor_tf << LSFB_INST_VOR_TF_SHIFT) & LSFB_INST_VOR_TF_MASK;
     hdr.inst_flags = iflags;
     hdr.vor_radial_deg = static_cast<float>(s.vor_radial_deg);
@@ -688,6 +703,21 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     hdr.min_airborne_traffic_sep_nm = static_cast<float>(m.min_airborne_traffic_sep_nm);
     hdr.min_ground_traffic_sep_m = static_cast<float>(m.min_ground_traffic_sep_m);
 
+    const double sigma_da = std::clamp(t.air_density_slug_ft3 / 0.0023769, 0.35, 1.25);
+    const double da_ft = std::max(0.0, (1.0 - std::pow(sigma_da, 1.0 / 4.256)) / 6.8756e-6);
+    hdr.precip_rate_norm = static_cast<float>(t.env.precip_rate_norm);
+    hdr.nexrad_dbz = static_cast<float>(t.env.nexrad_dbz);
+    hdr.turbulence_intensity = static_cast<float>(t.env.turbulence_intensity);
+    hdr.convective_vertical_fpm = static_cast<float>(t.env.convective_vertical_fpm);
+    hdr.lightning_intensity = static_cast<float>(t.env.lightning_intensity);
+    hdr.gear_static_friction = static_cast<float>(t.gear_static_friction);
+    hdr.density_altitude_ft = static_cast<float>(da_ft);
+    hdr.precip_type = static_cast<uint8_t>(t.env.precip_type);
+    hdr.surface_contamination = static_cast<uint8_t>(t.env.surface_contamination);
+    hdr.runway_rcc = t.env.runway_rcc;
+    hdr.isa_delta_t_c = static_cast<int8_t>(
+        std::clamp(std::lround(t.env.isa_delta_t_c.value_or(0.0)), -120L, 120L));
+
     chart::BinaryWriter tail;
 
     // 1. ADS-B
@@ -695,9 +725,9 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
     if (atc) {
         adsb = atc->traffic.current_adsb_targets();
         const double own_trk = (t.groundspeed_kt >= 10.0) ? t.track_true_deg : t.heading_true_deg;
+        const sim::OwnshipKinematics own_kin{t.geo_pos(), t.groundspeed_kt, own_trk, t.vertical_speed_fpm};
         for (auto& tgt : adsb) {
-            tgt.threat_level = sim::compute_adsb_threat_level(
-                t.lat_deg, t.lon_deg, t.alt_msl_ft, t.groundspeed_kt, own_trk, t.vertical_speed_fpm, tgt);
+            tgt.threat_level = static_cast<uint8_t>(sim::compute_adsb_threat_level(own_kin, tgt));
         }
     }
     hdr.adsb_count = static_cast<uint16_t>(adsb.size());
@@ -712,19 +742,31 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
             tail, LSFB_TAG_GLIDE_RING, hdr.glide_pts, chart::pack_glide_ring_tlv(p.glide_footprint_ring));
     }
 
-    // 3. Clouds
+    // 3. Clouds (advected spatio-temporal position + NEXRAD/hydrometeor state)
     std::vector<LsfbCloudEntry_t> clouds;
     for (const auto& c : world.weather_cells) {
         LsfbCloudEntry_t ce{};
         std::memset(ce.name, 0, sizeof(ce.name));
         std::memcpy(ce.name, c.name.data(), std::min(sizeof(ce.name), c.name.size()));
-        ce.center_lat_deg = static_cast<float>(c.center_lat_deg);
-        ce.center_lon_deg = static_cast<float>(c.center_lon_deg);
+        const auto c_pos = c.position_at(t.sim_time_s);
+        ce.center_lat_deg = static_cast<float>(c_pos.lat_deg);
+        ce.center_lon_deg = static_cast<float>(c_pos.lon_deg);
         ce.radius_nm = static_cast<float>(c.radius_nm);
         ce.cloud_base_msl_ft = static_cast<float>(c.cloud_base_msl_ft);
         ce.cloud_top_msl_ft = static_cast<float>(c.cloud_top_msl_ft);
         ce.visibility_sm = static_cast<float>(c.visibility_sm);
-        ce.precipitation = c.precipitation ? 1u : 0u;
+        ce.drift_heading_deg = static_cast<float>(c.drift_heading_true_deg);
+        ce.drift_speed_kt = static_cast<float>(c.drift_speed_kt);
+        ce.nexrad_dbz = static_cast<float>(c.effective_nexrad_dbz());
+        ce.precip_rate_norm = static_cast<float>(c.precip_rate_norm);
+        ce.lightning_intensity = static_cast<float>(c.lightning_intensity);
+        ce.precip_type = static_cast<uint8_t>(c.precip_type);
+        ce.is_convective = c.is_convective ? 1u : 0u;
+        ce.hail_likely =
+            ((c.precip_type == chart::PrecipType::THUNDERSTORM_HAIL) ||
+             (c.is_convective && ce.nexrad_dbz >= 52.0f))
+                ? 1u
+                : 0u;
         clouds.push_back(ce);
     }
     hdr.cloud_cnt = static_cast<uint8_t>(std::min<std::size_t>(255u, clouds.size()));
@@ -768,7 +810,7 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
         chart::LsfbPathsAndStrings paths = mind.paths_and_strings;
         paths.scenario_id = spec.id;
         if (control_mode_manual) {
-            paths.active_checklist = "ManualFlight";
+            paths.active_checklist = chart::ChecklistRef{chart::ChecklistId::MANUAL_FLIGHT, {}};
             paths.active_node = "ManualControl";
             paths.bt_active_path = {"ManualTakeover"};
         }
@@ -793,7 +835,13 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
             dst.sink_rate_fpm = static_cast<float>(src.sink_rate_fpm);
             dst.crab_deg = static_cast<float>(src.crab_deg);
             dst.ias_kt = static_cast<float>(src.ias_kt);
-            copy_ascii4(dst.runway_end_id, src.runway_end_id);
+            if (src.kind == chart::TouchdownKind::OFF_FIELD) {
+                copy_ascii4(dst.runway_end_id, "OFF_");
+            } else if (src.kind == chart::TouchdownKind::WATER_DITCHING) {
+                copy_ascii4(dst.runway_end_id, "WATE");
+            } else {
+                copy_ascii4(dst.runway_end_id, src.runway_end_id);
+            }
             tds.push_back(dst);
         }
         std::vector<chart::LsfbViolationEntry> vios;
@@ -802,7 +850,7 @@ std::vector<std::uint8_t> build_replay_lsfb_frame(
             dst.sim_time_s = src.sim_time_s;
             dst.measured = static_cast<float>(src.measured);
             dst.limit = static_cast<float>(src.limit);
-            dst.severity = (src.severity == "FAIL") ? 1u : 0u;
+            dst.severity = src.severity;
             dst.code = src.code;
             dst.message = src.message;
             vios.push_back(std::move(dst));
@@ -830,7 +878,7 @@ RecordedStateSnapshot capture_snapshot(
     const sim::CheckrideReport* final_report) {
     const auto& t = sim.truth();
     const auto& bb = pilot.blackboard();
-    const auto mind = pilot.mind_telemetry(false);
+    const auto mind = pilot.mind_telemetry(chart::ControlMode::AUTONOMOUS);
     const sim::CheckrideReport rep = final_report ? *final_report : examiner.snapshot();
     RecordedStateSnapshot sn;
     sn.sim_time_s = t.sim_time_s;
@@ -872,6 +920,11 @@ RecordedStateSnapshot capture_snapshot(
     sn.mtn_wave = bb.mountain_wave_escape_active;
     sn.fuel_balance = bb.fuel_balance_active;
     sn.radar_vectors = bb.radar_vectors_active;
+    sn.storm_avoid = bb.storm_avoidance_active;
+    sn.cold_warmup = bb.cold_warmup_hold_active;
+    sn.thermal_cooling = bb.thermal_climb_active;
+    sn.cold_temp_corr = bb.cold_alt_correction_active;
+    sn.antiskid = bb.antiskid_active;
     sn.assigned_taxi_route = bb.assigned_taxi_route;
     sn.events = bb.events;
     sn.events.insert(sn.events.end(), server_events.begin(), server_events.end());
@@ -906,7 +959,7 @@ ExportJobResult run_curated_replay_export(
     double dewpoint_c = std::min(oat_c - 3.0, 9.0);
     double altim_inhg = spec.altimeter_inhg.value_or(29.92);
     double turb = base_scen->turbulence_intensity;
-    bool wet_rwy = base_scen->wet_runway;
+    chart::SurfaceContamination surface_contam = base_scen->surface_contamination;
     bool emergency_mode = base_scen->emergency_mode;
     bool enforce_airspace = base_scen->enforce_airspace;
     bool deny_bravo = base_scen->deny_bravo_transition;
@@ -964,7 +1017,16 @@ ExportJobResult run_curated_replay_export(
     }
 
     sim::WorldModel ref_world = sim::WorldModel::norcal(
-        dep_icao, sim::WindModel::calm(), {}, oat_c, dewpoint_c, altim_inhg, 0.0, false, spec.seed, data_dir);
+        dep_icao,
+        sim::WindModel::calm(),
+        {},
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        0.0,
+        chart::SurfaceContamination::DRY,
+        spec.seed,
+        data_dir);
     const auto* dep_ap_ref = ref_world.chart_world().get_airport(dep_icao);
     const auto* dst_ap_ref = ref_world.chart_world().get_airport(dst_icao);
     const auto dep_rwy_ref = dep_ap_ref->get_runway_by_end(dep_rwy);
@@ -986,16 +1048,17 @@ ExportJobResult run_curated_replay_export(
     } else if (sid == "ground_taxi_clearance_and_traffic_yield") {
         wind = sim::WindModel(310.0, 4.0, 1.0, 0.0, 0.0, spec.seed);
     } else if (sid == "tracon_multi_sector_vectors_ksjc_ils") {
-        wind = sim::WindModel::crosswind_for_runway(320.0, 5.0, 1.5, true, 2.0, 6.0, 1.2, spec.seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            320.0, 5.0, 1.5, chart::LateralDirection::RIGHT, 2.0, 6.0, 1.2, spec.seed});
     } else if (sid == "triple_fault_kmry_ils") {
-        wind = sim::WindModel::crosswind_for_runway(
-            dst_rwy_ref.thr.heading_true_deg, 4.0, 1.0, true, 6.0, 6.0, 1.2, spec.seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dst_rwy_ref.thr.heading_true_deg, 4.0, 1.0, chart::LateralDirection::RIGHT, 6.0, 6.0, 1.2, spec.seed});
     } else if (sid == "extreme_crosswind_15kt_kpao") {
-        wind = sim::WindModel::crosswind_for_runway(
-            dep_rwy_ref.thr.heading_true_deg, 15.0, 0.0, true, 5.0, 6.0, 1.2, spec.seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dep_rwy_ref.thr.heading_true_deg, 15.0, 0.0, chart::LateralDirection::RIGHT, 5.0, 6.0, 1.2, spec.seed});
     } else if (spec.crosswind_kt > 0.1) {
-        wind = sim::WindModel::crosswind_for_runway(
-            dep_rwy_ref.thr.heading_true_deg, spec.crosswind_kt, spec.gust_kt, true, 2.0, 6.0, 1.2, spec.seed);
+        wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+            dep_rwy_ref.thr.heading_true_deg, spec.crosswind_kt, spec.gust_kt, chart::LateralDirection::RIGHT, 2.0, 6.0, 1.2, spec.seed});
     } else if (spec.wind_speed_kt > 0.1) {
         wind = sim::WindModel(310.0, spec.wind_speed_kt, spec.gust_kt, 0.0, 0.0, spec.seed);
     }
@@ -1053,8 +1116,10 @@ ExportJobResult run_curated_replay_export(
         weather_cells.push_back(std::move(c2));
     } else if (sid == "microburst_windshear_escape") {
         const auto en_mb = dst_rwy_ref.runway.enu_from_local(
-            dst_rwy, -820.0, 0.0, dst_ap_ref->ref_lat_deg, dst_ap_ref->ref_lon_deg);
-        const auto ll_mb = dst_ap_ref->enu_to_latlon(en_mb.east_m, en_mb.north_m);
+            dst_rwy,
+            chart::RunwayLocalCoord{-820.0, 0.0},
+            chart::LatLonRef{chart::LatLon{dst_ap_ref->ref_lat_deg, dst_ap_ref->ref_lon_deg}});
+        const auto ll_mb = dst_ap_ref->enu_to_latlon(en_mb);
         sim::WeatherCell c;
         c.name = "FinalMicroburstKPAO";
         c.center_lat_deg = ll_mb.lat_deg;
@@ -1067,7 +1132,8 @@ ExportJobResult run_curated_replay_export(
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 5000.0;
         c.visibility_sm = 3.0;
         c.turbulence_intensity = 0.70;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::HEAVY_RAIN;
+        c.precip_rate_norm = 0.75;
         c.downdraft_fpm = 1150.0;
         weather_cells.push_back(std::move(c));
     } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
@@ -1118,9 +1184,10 @@ ExportJobResult run_curated_replay_export(
         c.cloud_base_msl_ft = 5200.0;
         c.cloud_top_msl_ft = 9600.0;
         c.visibility_sm = 1.4;
-        c.precipitation = true;
+        c.precip_type = chart::PrecipType::DRIZZLE;
+        c.precip_rate_norm = 0.35;
         weather_cells.push_back(std::move(c));
-    } else if (force_ils || base_scen->weather_profile == "san_jose_imc") {
+    } else if (force_ils || base_scen->weather_profile == sim::WeatherProfileId::SAN_JOSE_IMC) {
         sim::WeatherCell c;
         c.name = "SanJoseMarineLayer";
         c.center_lat_deg = dst_ap_ref->ref_lat_deg;
@@ -1133,7 +1200,7 @@ ExportJobResult run_curated_replay_export(
         c.cloud_top_msl_ft = dst_ap_ref->elevation_ft + 3400.0;
         c.visibility_sm = 1.5;
         weather_cells.push_back(std::move(c));
-    } else if (base_scen->weather_profile == "kmry_imc") {
+    } else if (base_scen->weather_profile == sim::WeatherProfileId::KMRY_IMC) {
         sim::WeatherCell c;
         c.name = "MontereyMarineLayer";
         c.center_lat_deg = dst_ap_ref->ref_lat_deg;
@@ -1148,8 +1215,21 @@ ExportJobResult run_curated_replay_export(
         weather_cells.push_back(std::move(c));
     }
 
+    const bool used_custom_replay_wx = !weather_cells.empty();
     sim::WorldModel world = sim::WorldModel::norcal(
-        dep_icao, wind, std::move(weather_cells), oat_c, dewpoint_c, altim_inhg, turb, wet_rwy, spec.seed, data_dir);
+        dep_icao,
+        wind,
+        std::move(weather_cells),
+        oat_c,
+        dewpoint_c,
+        altim_inhg,
+        turb,
+        surface_contam,
+        spec.seed,
+        data_dir);
+    if (!used_custom_replay_wx) {
+        sim::apply_scenario_weather_profile(world, *base_scen, wind, *dep_ap_ref, *dst_ap_ref);
+    }
 
     const auto* w_dep_ap = world.chart_world().get_airport(dep_icao);
     const auto* w_dst_ap = world.chart_world().get_airport(dst_icao);
@@ -1159,7 +1239,7 @@ ExportJobResult run_curated_replay_export(
     sim::TrafficManager traffic;
     if (sid == "nominal_kpao_khaf_xc") {
         traffic.add(sim::TrafficAircraft::on_pattern(
-            "A44101", "N441HF", w_dst_ap, "30", "CROSSWIND", std::nullopt, std::nullopt, true));
+            "A44101", "N441HF", w_dst_ap, "30", sim::TrafficPatternStage::CROSSWIND, std::nullopt, std::nullopt, true));
     } else if (sid == "far91113_enroute_cpa_collision_avoidance") {
         traffic.add(sim::TrafficAircraft::enroute(
             "A11001", "N913HO",
@@ -1170,16 +1250,21 @@ ExportJobResult run_curated_replay_export(
             {{37.5080, -121.2900, 3500.0}, {37.8200, -121.2900, 3500.0}},
             95.0, false));
     } else if (sid == "ground_taxi_clearance_and_traffic_yield") {
-        const auto alpha_route = w_dep_ap->route_a_star("A_END", "A_RAMP_S", false);
+        const auto alpha_route = w_dep_ap->route_a_star(
+            chart::RouteAStarOptions{"A_END", "A_RAMP_S", chart::RunwayAccess::EXCLUDE});
         traffic.add(sim::TrafficAircraft::on_ground_taxi(
             "A11010", "N412AL", w_dep_ap, alpha_route, 5.0, 1u, 160.0));
-        const auto lead_route = w_dep_ap->route_a_star("D_2", "HOLD_" + dep_rwy, false);
+        const auto lead_route = w_dep_ap->route_a_star(
+            chart::RouteAStarOptions{"D_2", "HOLD_" + dep_rwy, chart::RunwayAccess::EXCLUDE});
         const std::size_t hold_idx = lead_route.size() >= 2 ? lead_route.size() - 2 : 0;
         traffic.add(sim::TrafficAircraft::on_ground_taxi(
             "A11011", "N618LD", w_dep_ap, lead_route, 3.4, hold_idx, 45.0, dep_rwy));
     } else if (spawn_traffic) {
-        const std::string pat_stage = (start_airborne && w_dep_ap->icao == w_dst_ap->icao) ? "CROSSWIND" : "DOWNWIND";
-        const double pat_along = (pat_stage == "CROSSWIND") ? 0.0 : 400.0;
+        const sim::TrafficPatternStage pat_stage =
+            (start_airborne && w_dep_ap->icao == w_dst_ap->icao)
+                ? sim::TrafficPatternStage::CROSSWIND
+                : sim::TrafficPatternStage::DOWNWIND;
+        const double pat_along = (pat_stage == sim::TrafficPatternStage::CROSSWIND) ? 0.0 : 400.0;
         traffic.add(sim::TrafficAircraft::on_pattern(
             "A17201", "N482SP", w_dst_ap, dst_rwy, pat_stage, pat_along, std::nullopt, true));
     }
@@ -1203,28 +1288,28 @@ ExportJobResult run_curated_replay_export(
         init_faults.initial_fouling_right = 0.80;
     }
 
+    const chart::WeightAndBalanceConfig wb_cfg =
+        base_scen->weight_balance.value_or(chart::WeightAndBalanceConfig{});
+    const double init_fuel_l =
+        base_scen->initial_fuel ? base_scen->initial_fuel->left_gal : (start_airborne ? 18.0 : 20.0);
+    const double init_fuel_r =
+        base_scen->initial_fuel ? base_scen->initial_fuel->right_gal : (start_airborne ? 18.0 : 20.0);
     const fs::path aircraft_dir = data_dir.empty() ? fs::path{} : (data_dir / "aircraft");
-    sim::C172PSimulation sim_obj(
-        nullptr,
-        &init_faults,
-        spec.seed,
-        1.0,
-        false,
-        start_airborne ? 18.0 : 20.0,
-        start_airborne ? 18.0 : 20.0,
-        &world,
-        "PARK_1",
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        &atc,
-        nullptr,
-        nullptr,
-        aircraft_dir);
+    sim::SimulationConfig sim_cfg;
+    sim_cfg.faults = &init_faults;
+    sim_cfg.seed = spec.seed;
+    sim_cfg.noise_scale = 1.0;
+    sim_cfg.warm_start = false;
+    sim_cfg.fuel = sim::FuelTankPair{init_fuel_l, init_fuel_r};
+    sim_cfg.world = &world;
+    sim_cfg.parking_node_id = "PARK_1";
+    sim_cfg.atc = &atc;
+    sim_cfg.weight_balance = &wb_cfg;
+    sim_cfg.aircraft_root_dir = aircraft_dir;
+    sim::C172PSimulation sim_obj(sim_cfg);
 
     auto dest_pt = [](double lat, double lon, double brg_deg, double dist_m) {
-        const auto [ue, un] = chart::heading_to_unit_en(brg_deg);
-        return chart::enu_to_latlon(ue * dist_m, un * dist_m, lat, lon);
+        return chart::destination_point(chart::LatLon{lat, lon}, brg_deg, dist_m);
     };
 
     if (start_airborne) {
@@ -1239,33 +1324,43 @@ ExportJobResult run_curated_replay_export(
         double thr0 = 0.68;
 
         if (sid == "imc_vacuum_out_ksjc_ils") {
-            const auto en0 = w_dst_rwy.runway.enu_from_local(dst_rwy, -13500.0, 1400.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+            const auto en0 = w_dst_rwy.runway.enu_from_local(
+                dst_rwy, chart::RunwayLocalCoord{-13500.0, 1400.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 2100.0; ias0 = 88.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg - 20.0); thr0 = 0.62;
         } else if (sid == "triple_fault_kmry_ils") {
-            const auto en0 = w_dst_rwy.runway.enu_from_local(dst_rwy, -13500.0, 600.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+            const auto en0 = w_dst_rwy.runway.enu_from_local(
+                dst_rwy, chart::RunwayLocalCoord{-13500.0, 600.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 2500.0; ias0 = 88.0;
             hdg0 = w_dst_rwy.thr.heading_true_deg; thr0 = 0.65;
         } else if (sid == "double_diversion_fog_klvk") {
             lat0 = 37.45; lon0 = -122.28; alt0 = 3500.0; ias0 = 92.0; hdg0 = 290.0; thr0 = 0.68;
         } else if (sid == "static_port_blocked_recovery") {
-            const auto en0 = w_dst_rwy.runway.enu_from_local(dst_rwy, -2000.0, -1150.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+            const auto en0 = w_dst_rwy.runway.enu_from_local(
+                dst_rwy, chart::RunwayLocalCoord{-2000.0, -1150.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 1400.0; ias0 = 86.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg + 180.0); thr0 = 0.65;
         } else if (sid == "inoperable_flaps_kpao" || sid == "microburst_windshear_escape" || sid == "gust_go_around_wind_diversion") {
-            const auto en0 = w_dst_rwy.runway.enu_from_local(dst_rwy, 250.0, -1150.0, w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg);
-            const auto ll0 = w_dst_ap->enu_to_latlon(en0.east_m, en0.north_m);
+            const auto en0 = w_dst_rwy.runway.enu_from_local(
+                dst_rwy, chart::RunwayLocalCoord{250.0, -1150.0},
+                chart::LatLonRef{chart::LatLon{w_dst_ap->ref_lat_deg, w_dst_ap->ref_lon_deg}});
+            const auto ll0 = w_dst_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = w_dst_ap->elevation_ft + 1000.0; ias0 = 86.0;
             hdg0 = chart::wrap_360(w_dst_rwy.thr.heading_true_deg + 180.0); thr0 = 0.68;
         } else if (sid == "deep_stall_and_inverted_recovery") {
             lat0 = 37.46; lon0 = -122.15; alt0 = 3800.0; ias0 = 44.0; hdg0 = 250.0;
             pitch0 = 23.0; roll0 = 25.0; thr0 = 0.0; ignore_stall_s = 5.0;
         } else if (sid == "oil_loss_to_dead_stick_save") {
-            const auto en0 = w_dep_rwy.runway.enu_from_local(dep_rwy, -8000.0, -400.0, w_dep_ap->ref_lat_deg, w_dep_ap->ref_lon_deg);
-            const auto ll0 = w_dep_ap->enu_to_latlon(en0.east_m, en0.north_m);
+            const auto en0 = w_dep_rwy.runway.enu_from_local(
+                dep_rwy, chart::RunwayLocalCoord{-8000.0, -400.0},
+                chart::LatLonRef{chart::LatLon{w_dep_ap->ref_lat_deg, w_dep_ap->ref_lon_deg}});
+            const auto ll0 = w_dep_ap->enu_to_latlon(en0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = 3400.0; ias0 = 90.0;
             hdg0 = w_dep_rwy.thr.heading_true_deg; thr0 = 0.65;
         } else if (sid == "echo_summit_pass_right_teardrop") {
@@ -1285,8 +1380,8 @@ ExportJobResult run_curated_replay_export(
             hdg0 = proc->final_course_true_deg; thr0 = 0.65;
         } else if (sid == "khaf_rnav_missed_approach_hold") {
             const auto* proc = world.procedures().get("KHAF_RNAV_30");
-            const auto* if_fix = proc->fix_by_role("IF");
-            const auto* faf = proc->fix_by_role("FAF");
+            const auto* if_fix = proc->fix_by_role(chart::ApproachFixRole::IF);
+            const auto* faf = proc->fix_by_role(chart::ApproachFixRole::FAF);
             const auto ll0 = dest_pt(faf->lat_deg, faf->lon_deg, chart::wrap_360(proc->final_course_true_deg + 180.0), 4500.0);
             lat0 = ll0.lat_deg; lon0 = ll0.lon_deg; alt0 = if_fix->min_alt_msl_ft; ias0 = 85.0;
             hdg0 = proc->final_course_true_deg; thr0 = 0.65;
@@ -1300,9 +1395,10 @@ ExportJobResult run_curated_replay_export(
                 const auto* p_ap = world.chart_world().get_airport(ap.airport_icao);
                 const auto p_ref = p_ap->get_runway_by_end(ap.runway_id);
                 const auto en0 = p_ref.runway.enu_from_local(
-                    ap.runway_id, ap.along_m.value_or(-5000.0), ap.cross_m.value_or(0.0),
-                    p_ap->ref_lat_deg, p_ap->ref_lon_deg);
-                const auto ll0 = p_ap->enu_to_latlon(en0.east_m, en0.north_m);
+                    ap.runway_id,
+                    chart::RunwayLocalCoord{ap.along_m.value_or(-5000.0), ap.cross_m.value_or(0.0)},
+                    chart::LatLonRef{chart::LatLon{p_ap->ref_lat_deg, p_ap->ref_lon_deg}});
+                const auto ll0 = p_ap->enu_to_latlon(en0);
                 lat0 = ll0.lat_deg; lon0 = ll0.lon_deg;
                 hdg0 = ap.heading_true_deg.value_or(p_ref.thr.heading_true_deg);
             } else {
@@ -1320,7 +1416,18 @@ ExportJobResult run_curated_replay_export(
             ias0 = 92.0;
         }
 
-        sim_obj.reset_airborne(lat0, lon0, alt0, ias0, hdg0, pitch0, roll0, flaps0, thr0, spec.seed, 18.0, 18.0);
+        sim::AirborneInitSpec ab;
+        ab.pos = chart::GeoPosition{lat0, lon0, alt0};
+        ab.ias_kt = ias0;
+        ab.heading_true_deg = hdg0;
+        ab.pitch_deg = pitch0;
+        ab.roll_deg = roll0;
+        ab.flaps_deg = flaps0;
+        ab.throttle = thr0;
+        ab.seed = spec.seed;
+        ab.fuel = sim::FuelTankPair{init_fuel_l, init_fuel_r};
+        ab.weight_balance = &wb_cfg;
+        sim_obj.reset_airborne(ab);
     }
 
     pilot::executive::PilotConfig pcfg;
@@ -1351,12 +1458,15 @@ ExportJobResult run_curated_replay_export(
     pcfg.avoid_class_b = base_scen->avoid_class_b;
     pcfg.pattern_entry_mode = base_scen->pattern_entry_mode;
     pcfg.hold_at_iaf_circuits = base_scen->hold_at_iaf_circuits;
+    pcfg.weight_balance = wb_cfg;
+    pcfg.initial_fuel_left_gal = init_fuel_l;
+    pcfg.initial_fuel_right_gal = init_fuel_r;
     pcfg.field_ops_mode = base_scen->field_ops_mode;
-    pcfg.wet_runway = wet_rwy;
+    pcfg.surface_contamination = surface_contam;
     if (sid == "sierra_lee_wave_and_ridge_lift") {
-        const auto [vn, ve] = chart::wind_from_to_ne_fps(270.0, 26.0);
-        pcfg.wind_east_mps = ve * chart::M_PER_FT;
-        pcfg.wind_north_mps = vn * chart::M_PER_FT;
+        const auto wind_ne = chart::wind_from_to_ne_fps(270.0, 26.0);
+        pcfg.wind_east_mps = wind_ne.east_fps * chart::M_PER_FT;
+        pcfg.wind_north_mps = wind_ne.north_fps * chart::M_PER_FT;
     }
     pcfg.scenario_id = sid;
 
@@ -1402,17 +1512,18 @@ ExportJobResult run_curated_replay_export(
     std::vector<std::string> server_events = {"REPLAY_EXPORT_" + to_upper_copy(sid)};
     std::vector<chart::LsrbHighlight> custom_marks;
     if (sid == "tahoe_alpine_water_ditching") {
-        custom_marks.push_back({0.0, HL_EMERGENCY, "Engine Seized Over Lake Tahoe (7,600 ft)"});
+        custom_marks.push_back({0.0, chart::HighlightKind::EMERGENCY, "Engine Seized Over Lake Tahoe (7,600 ft)"});
     } else if (sid == "echo_summit_pass_right_teardrop") {
-        custom_marks.push_back({0.0, HL_MILESTONE, "3D A* Echo Summit Sierra Pass"});
+        custom_marks.push_back({0.0, chart::HighlightKind::MILESTONE, "3D A* Echo Summit Sierra Pass"});
     } else if (sid == "kccr_gps_denied_vor_dme_19r") {
-        custom_marks.push_back({0.0, HL_EMERGENCY, "GPS Failed - Raw VOR/DME Mode"});
+        custom_marks.push_back({0.0, chart::HighlightKind::EMERGENCY, "GPS Failed - Raw VOR/DME Mode"});
     }
 
     // State for scenario-specific step hooks
+    enum class InvertedStage : std::uint8_t { WAIT, ROLLING, DONE };
     bool hook_flag1 = false;
     bool hook_flag2 = false;
-    std::string inv_stage = "WAIT";
+    InvertedStage inv_stage = InvertedStage::WAIT;
     double max_roll_deg = 0.0;
     bool timed_fired = false;
 
@@ -1421,20 +1532,20 @@ ExportJobResult run_curated_replay_export(
     std::vector<RecordedStateSnapshot> snapshots;
     std::uint32_t frame_count = 0;
 
-    auto record_frame = [&](bool force_keyframe, bool manual_mode, const sim::CheckrideReport* final_rep) {
+    auto record_frame = [&](sim::FrameDetail detail, chart::ControlMode mode, const sim::CheckrideReport* final_rep) {
         auto bytes = build_replay_lsfb_frame(
             spec, sim_obj, pilot, examiner, world, &atc, server_events,
-            manual_mode, force_keyframe, final_rep, tracker);
+            mode, detail, final_rep, tracker);
         frames_writer.write_bytes(bytes.data(), bytes.size());
         snapshots.push_back(capture_snapshot(sim_obj, pilot, examiner, server_events, final_rep));
         ++frame_count;
     };
 
     examiner.update(sim_obj.truth(), sim_obj.actuators(), 0.0, pilot.blackboard().phase);
-    record_frame(true, false, nullptr);
+    record_frame(sim::FrameDetail::FULL_TLV, chart::ControlMode::AUTONOMOUS, nullptr);
 
     double last_sample_t = sim_obj.truth().sim_time_s;
-    std::string last_phase = pilot.blackboard().phase;
+    chart::FlightPhase last_phase = pilot.blackboard().phase;
     std::size_t last_td_count = examiner.metrics.touchdowns.size();
     const int max_cycles = static_cast<int>(std::llround(spec.max_sim_seconds / sim_obj.pilot_dt()));
 
@@ -1446,7 +1557,7 @@ ExportJobResult run_curated_replay_export(
                 sim_obj.faults_mut().engine_seized = true;
                 examiner.emergency_mode = true;
                 server_events.push_back("FAULT_INJECTED_ENGINE_SEIZURE_350FT_AGL");
-                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, HL_EMERGENCY, "Engine Seized @ 350 ft AGL"});
+                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, chart::HighlightKind::EMERGENCY, "Engine Seized @ 350 ft AGL"});
             }
         } else if (sid == "dead_stick_ksjc_runway") {
             if (!hook_flag1 && sim_obj.truth().sim_time_s >= 3.0) {
@@ -1454,11 +1565,11 @@ ExportJobResult run_curated_replay_export(
                 sim_obj.faults_mut().engine_seized = true;
                 examiner.emergency_mode = true;
                 server_events.push_back("FAULT_INJECTED_ENGINE_SEIZURE_3200FT");
-                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, HL_EMERGENCY, "Engine Seized @ 3,200 ft"});
+                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, chart::HighlightKind::EMERGENCY, "Engine Seized @ 3,200 ft"});
             }
         } else if (sid == "static_port_blocked_recovery") {
             if (pilot.blackboard().static_port_fault_detected && sim_obj.faults().static_port_blocked &&
-                sim_obj.truth().sim_time_s > 60.0 && pilot.blackboard().phase == "ApproachAndLanding") {
+                sim_obj.truth().sim_time_s > 60.0 && pilot.blackboard().phase == chart::FlightPhase::ApproachAndLanding) {
                 sim_obj.faults_mut().static_port_blocked = false;
                 server_events.push_back("STATIC_PORT_ICE_CLEARED");
             }
@@ -1481,12 +1592,12 @@ ExportJobResult run_curated_replay_export(
                 hook_flag2 = true;
                 sim_obj.faults_mut().engine_seized = true;
                 server_events.push_back("FAULT_INJECTED_ENGINE_SEIZURE_OIL_STARVATION");
-                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, HL_EMERGENCY, "Engine Seized (Oil Starvation)"});
+                custom_marks.push_back({std::round(sim_obj.truth().sim_time_s * 10.0) / 10.0, chart::HighlightKind::EMERGENCY, "Engine Seized (Oil Starvation)"});
             }
         } else if (sid == "ktvl_rnav_lpv_to_lnav_downgrade") {
             const auto* proc = world.procedures().get("KTVL_RNAV_18");
-            const auto* faf = proc ? proc->fix_by_role("FAF") : nullptr;
-            const auto* map_fix = proc ? proc->fix_by_role("MAP") : nullptr;
+            const auto* faf = proc ? proc->fix_by_role(chart::ApproachFixRole::FAF) : nullptr;
+            const auto* map_fix = proc ? proc->fix_by_role(chart::ApproachFixRole::MAP) : nullptr;
             if (!hook_flag1 && faf && map_fix &&
                 (pilot.blackboard().active_waypoint == faf->name || pilot.blackboard().active_waypoint == map_fix->name)) {
                 hook_flag1 = true;
@@ -1496,28 +1607,28 @@ ExportJobResult run_curated_replay_export(
         } else if (!timed_fired && base_scen->timed_trigger.has_value()) {
             const auto& trig = *base_scen->timed_trigger;
             bool fired = false;
-            if (trig.type == "sim_time_s") {
+            if (trig.type == sim::TimedTriggerType::SIM_TIME_S) {
                 fired = sim_obj.truth().sim_time_s >= trig.value;
             }
             if (fired) {
                 timed_fired = true;
-                auto apply_chaos_str = [&](const std::string& ch) {
-                    if (ch == "fault_fcc_lane_a") {
+                auto apply_chaos_id = [&](sim::ChaosFaultId ch) {
+                    if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_A) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[0] = static_cast<uint8_t>(FCC_FAULT_HARDOVER_POS);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[0] = 0.85f;
                         server_events.push_back("TIMED_TRIGGER_FAULT_FCC_LANE_A");
-                    } else if (ch == "fault_fcc_lane_b") {
+                    } else if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_B) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[1] = static_cast<uint8_t>(FCC_FAULT_HARDOVER_NEG);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[1] = -0.85f;
                         server_events.push_back("TIMED_TRIGGER_FAULT_FCC_LANE_B");
-                    } else if (ch == "fault_fcc_lane_c") {
+                    } else if (ch == sim::ChaosFaultId::FAULT_FCC_LANE_C) {
                         sim_obj.faults_mut().fcc_faults.lane_fault_mode[2] = static_cast<uint8_t>(FCC_FAULT_FREEZE);
                         sim_obj.faults_mut().fcc_faults.lane_fault_param[2] = 0.0f;
                         server_events.push_back("TIMED_TRIGGER_FAULT_FCC_LANE_C");
                     }
                 };
-                if (!trig.chaos.empty()) apply_chaos_str(trig.chaos);
-                if (!trig.secondary_chaos.empty()) apply_chaos_str(trig.secondary_chaos);
+                if (trig.chaos.has_value()) apply_chaos_id(*trig.chaos);
+                if (trig.secondary_chaos.has_value()) apply_chaos_id(*trig.secondary_chaos);
                 if (trig.adahrs_inject_nan_channel.has_value()) {
                     const int ch = *trig.adahrs_inject_nan_channel;
                     if (ch >= 0 && ch < MAX_ADAHRS_CHANNELS) {
@@ -1530,31 +1641,33 @@ ExportJobResult run_curated_replay_export(
 
         // 2. Step pilot or manual inverted upset override
         bool done = false;
-        bool manual_mode_now = false;
+        chart::ControlMode mode_now = chart::ControlMode::AUTONOMOUS;
         if (sid == "deep_stall_and_inverted_recovery") {
-            if (inv_stage == "WAIT" && sim_obj.truth().sim_time_s >= 35.0 && !pilot.unusual_attitude_recovery_active()) {
-                inv_stage = "ROLLING";
+            if (inv_stage == InvertedStage::WAIT && sim_obj.truth().sim_time_s >= 35.0 && !pilot.unusual_attitude_recovery_active()) {
+                inv_stage = InvertedStage::ROLLING;
                 server_events.push_back("MANUAL_INVERTED_UPSET_INJECTED");
             }
-            if (inv_stage == "ROLLING") {
-                manual_mode_now = true;
+            if (inv_stage == InvertedStage::ROLLING) {
+                mode_now = chart::ControlMode::MANUAL;
                 CockpitActuatorBus_t upset = sim_obj.actuators();
                 upset.aileron = 0.95f;
                 upset.elevator = -0.05f;
                 upset.rudder = 0.05f;
                 upset.throttle = 0.25f;
                 const auto av = apps::to_avionics_sensor_input(sim_obj.sensors());
-                (void)pilot.step_manual_shadow(av, upset, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false);
-                sim_obj.step_pilot_tick(upset, std::nullopt, &examiner, "ManualTakeover");
+                (void)pilot.step_manual_shadow(av, upset, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, chart::EspPolicy::DISABLED);
+                sim_obj.step_pilot_tick(upset, std::nullopt, &examiner, chart::FlightPhase::ManualTakeover);
                 max_roll_deg = std::max(max_roll_deg, std::abs(sim_obj.truth().roll_deg));
                 if (std::abs(sim_obj.truth().roll_deg) >= 160.0) {
                     (void)pilot.engage_from_manual(apps::to_avionics_sensor_input(sim_obj.sensors()), upset);
-                    inv_stage = "DONE";
+                    inv_stage = InvertedStage::DONE;
                     server_events.push_back("ENGAGE_LEFTSEAT_UA_RECOVERY");
                 }
             } else {
                 const auto av = apps::to_avionics_sensor_input(sim_obj.sensors());
-                const auto step_res = pilot.step(av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false, true);
+                const auto step_res = pilot.step(
+                    av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults,
+                    chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
                 sim::FccAuditSnapshot audit;
                 audit.available = true;
                 audit.redundancy_mode = step_res.fcc_state.fcc_redundancy_mode;
@@ -1567,7 +1680,9 @@ ExportJobResult run_curated_replay_export(
             }
         } else {
             const auto av = apps::to_avionics_sensor_input(sim_obj.sensors());
-            const auto step_res = pilot.step(av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults, false, true);
+            const auto step_res = pilot.step(
+                av, sim_obj.pilot_dt(), &sim_obj.faults().fcc_faults,
+                chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
             sim::FccAuditSnapshot audit;
             audit.available = true;
             audit.redundancy_mode = step_res.fcc_state.fcc_redundancy_mode;
@@ -1591,16 +1706,17 @@ ExportJobResult run_curated_replay_export(
         float eff_hz = sample_hz;
         if ((sid == "efato_kpao_save" && !sim_obj.truth().weight_on_wheels) ||
             (sid == "deep_stall_and_inverted_recovery" &&
-             (inv_stage == "ROLLING" || pilot.unusual_attitude_recovery_active() || cur_t < 25.0))) {
+             (inv_stage == InvertedStage::ROLLING || pilot.unusual_attitude_recovery_active() || cur_t < 25.0))) {
             eff_hz = std::max(sample_hz, 4.0f);
         } else if (((sid == "dead_stick_ksjc_runway" || sid == "oil_loss_to_dead_stick_save") &&
                     !sim_obj.truth().weight_on_wheels) ||
                    (sid == "pacific_water_ditching" && sim_obj.truth().alt_agl_ft < 350.0) ||
                    (sid == "tahoe_alpine_water_ditching" && sim_obj.truth().alt_agl_ft < 300.0) ||
-                   (sid == "microburst_windshear_escape" && pilot.blackboard().phase == "GoAround")) {
+                   (sid == "microburst_windshear_escape" && pilot.blackboard().phase == chart::FlightPhase::GoAround)) {
             eff_hz = std::max(sample_hz, 3.0f);
         } else if (sid == "echo_summit_pass_right_teardrop" &&
-                   (pilot.blackboard().phase == "ApproachAndLanding" || pilot.blackboard().phase == "RolloutAndExit")) {
+                   (pilot.blackboard().phase == chart::FlightPhase::ApproachAndLanding ||
+                    pilot.blackboard().phase == chart::FlightPhase::RolloutAndExit)) {
             eff_hz = std::max(sample_hz, 2.5f);
         }
 
@@ -1609,7 +1725,7 @@ ExportJobResult run_curated_replay_export(
         const bool td_added = (examiner.metrics.touchdowns.size() > last_td_count);
 
         if (!done && (phase_changed || td_added || (cur_t - last_sample_t >= sample_dt - 1e-6))) {
-            record_frame(false, manual_mode_now, nullptr);
+            record_frame(sim::FrameDetail::DELTA, mode_now, nullptr);
             last_sample_t = cur_t;
             last_phase = pilot.blackboard().phase;
             last_td_count = examiner.metrics.touchdowns.size();
@@ -1620,7 +1736,7 @@ ExportJobResult run_curated_replay_export(
     }
 
     const sim::CheckrideReport final_rep = examiner.finalize();
-    record_frame(true, false, &final_rep);
+    record_frame(sim::FrameDetail::FULL_TLV, chart::ControlMode::AUTONOMOUS, &final_rep);
 
     const auto highlights = extract_highlights(snapshots, custom_marks);
     const chart::LswbFlightPlan lswb_fp = apps::to_lswb_flight_plan(pilot.flight_plan());
@@ -1629,10 +1745,10 @@ ExportJobResult run_curated_replay_export(
     const auto lswb_bytes = chart::serialize_lswb(
         world.chart_world(), lswb_fp, dep_icao, 1u, proc_ptr, {});
 
-    std::string outcome = pilot.blackboard().outcome;
+    chart::MissionOutcome outcome = pilot.blackboard().outcome;
     if (sid == "triplex_fcc_dual_fault_simplex_mon" && final_rep.passed &&
         pilot.fcc_state().mvs.redundancy_mode == static_cast<uint8_t>(FCC_REDUNDANCY_SIMPLEX_MON)) {
-        outcome = "SIMPLEX_SAFE_ENVELOPE_ACTIVE";
+        outcome = chart::MissionOutcome::SIMPLEX_SAFE_ENVELOPE_ACTIVE;
     }
 
     chart::LsrbMeta meta;
@@ -1650,18 +1766,19 @@ ExportJobResult run_curated_replay_export(
     const double duration_s = std::round(sim_obj.truth().sim_time_s * 100.0) / 100.0;
     const float score_round = static_cast<float>(std::round(final_rep.score * 10.0) / 10.0);
 
-    const auto lsrb_raw = chart::pack_lsrb_archive(
-        meta,
-        highlights,
-        lswb_bytes,
-        frames_writer.data(),
-        duration_s,
-        sample_hz,
-        frame_count,
-        static_cast<std::uint32_t>(spec.seed),
-        score_round,
-        final_rep.passed,
-        0u);
+    chart::LsrbArchiveInput lsrb_input;
+    lsrb_input.meta = meta;
+    lsrb_input.highlights = highlights;
+    lsrb_input.lswb_bytes = lswb_bytes;
+    lsrb_input.lsfb_frames_bytes = frames_writer.data();
+    lsrb_input.duration_s = duration_s;
+    lsrb_input.sample_hz = sample_hz;
+    lsrb_input.frame_count = frame_count;
+    lsrb_input.seed = static_cast<std::uint32_t>(spec.seed);
+    lsrb_input.checkride_score = score_round;
+    lsrb_input.checkride_passed = final_rep.passed;
+    lsrb_input.flags = 0u;
+    const auto lsrb_raw = chart::pack_lsrb_archive(lsrb_input);
     const auto gz_bytes = gzip_compress(lsrb_raw);
 
     const std::string filename = spec.id + ".flightreplay.bin.gz";
@@ -1770,7 +1887,17 @@ int main(int argc, char** argv) {
         }
 
         // Warm up shared ChartWorld cache once before spawning worker threads
-        (void)sim::WorldModel::norcal("KPAO", sim::WindModel::calm(), {}, 15.0, 8.0, 29.92, 0.0, false, 42, data_dir);
+        (void)sim::WorldModel::norcal(
+            "KPAO",
+            sim::WindModel::calm(),
+            {},
+            15.0,
+            8.0,
+            29.92,
+            0.0,
+            chart::SurfaceContamination::DRY,
+            42,
+            data_dir);
 
         std::vector<std::optional<ExportJobResult>> results(jobs.size());
         std::atomic<std::size_t> next_idx{0};
@@ -1795,7 +1922,7 @@ int main(int argc, char** argv) {
                                       << std::fixed << std::setprecision(1) << res.manifest_entry.duration_s << "s sim, "
                                       << (static_cast<double>(res.manifest_entry.size_bytes) / 1024.0) << " KiB, "
                                       << "score=" << res.score << "/100 (" << (res.passed ? "PASS" : "FAIL")
-                                      << ", viol=" << res.violation_count << ", out=" << res.outcome << ") in "
+                                      << ", viol=" << res.violation_count << ", out=" << chart::to_string(res.outcome) << ") in "
                                       << res.wall_s << "s\n" << std::flush;
                         }
                         results[idx] = std::move(res);
@@ -1831,11 +1958,11 @@ int main(int argc, char** argv) {
                 ++failed_count;
                 std::cerr << "[leftseat_export] VERIFY FAIL: " << jobs[i]->id
                           << " passed=" << r.passed << " score=" << r.score
-                          << " violations=" << r.violation_count << " outcome=" << r.outcome
-                          << " phase=" << r.phase << "\n";
+                          << " violations=" << r.violation_count << " outcome=" << chart::to_string(r.outcome)
+                          << " phase=" << chart::to_string(r.phase) << "\n";
                 for (const auto& v : r.violations) {
-                    std::cerr << "  [" << v.severity << "] " << v.code << " @ t=" << v.sim_time_s
-                              << "s: " << v.message << "\n";
+                    std::cerr << "  [" << chart::to_string(v.severity) << "] " << chart::to_string(v.code)
+                              << " @ t=" << v.sim_time_s << "s: " << v.message << "\n";
                 }
             }
         }

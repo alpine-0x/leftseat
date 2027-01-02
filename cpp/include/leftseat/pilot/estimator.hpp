@@ -1,41 +1,49 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/weight_balance.hpp"
 #include "leftseat/fcc/adahrs_voter.h"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace leftseat::pilot {
 
+enum class AttitudeValidity : std::uint8_t {
+    INVALID = 0,
+    VALID = 1,
+};
+
+struct PolarFlightState {
+    double rpm = 0.0;
+    double flaps_deg = 0.0;
+    double vs_mps = 0.0;
+    double sigma = 1.0;
+    double weight_scale_factor = 1.0;
+};
+
+struct AeroModelInput {
+    double rpm = 0.0;
+    double pitch_deg = 0.0;
+    double roll_deg = 0.0;
+    double flaps_deg = 0.0;
+    double vs_mps = 0.0;
+    double sigma = 1.0;
+    AttitudeValidity attitude_validity = AttitudeValidity::VALID;
+    double ref_v_mps = 38.0;
+    double weight_scale_factor = 1.0;
+};
+
 [[nodiscard]] double c172p_trim_alpha_deg(
     double ias_kt, double flaps_deg, double roll_deg = 0.0) noexcept;
 
-[[nodiscard]] double c172p_clean_icing_polar_ias_kt(
-    double rpm,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    double weight_scale_factor = 1.0) noexcept;
+[[nodiscard]] double c172p_clean_icing_polar_ias_kt(const PolarFlightState& state) noexcept;
 
-[[nodiscard]] double c172p_power_polar_ias_kt(
-    double rpm,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    double weight_scale_factor = 1.0) noexcept;
+[[nodiscard]] double c172p_power_polar_ias_kt(const PolarFlightState& state) noexcept;
 
-[[nodiscard]] double c172p_aero_model_ias_kt(
-    double rpm,
-    double pitch_deg,
-    double roll_deg,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    bool attitude_valid = true,
-    double ref_v_mps = 38.0,
-    double weight_scale_factor = 1.0) noexcept;
+[[nodiscard]] double c172p_aero_model_ias_kt(const AeroModelInput& input) noexcept;
 
 struct EstimatedState {
     double sim_time_s = 0.0;
@@ -54,6 +62,8 @@ struct EstimatedState {
 
     // Altitude & vertical speed
     double alt_msl_ft = 0.0;
+    bool gps_alt_valid = false;
+    double gps_alt_msl_ft = 0.0;
     double wheel_agl_ft = 0.0;
     bool radar_alt_valid = false;
     double vsi_fpm = 0.0;
@@ -84,6 +94,8 @@ struct EstimatedState {
     double flaps_deg = 0.0;
     double rpm = 0.0;
     double oil_pressure_psi = 0.0;
+    double oil_temp_f = 59.0;
+    double cht_f = 59.0;
     double egt_f = 59.0;
     double fuel_left_gal = 20.0;
     double fuel_right_gal = 20.0;
@@ -110,12 +122,12 @@ struct EstimatedState {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
     bool gps_valid = false;
     bool gps_waas_lpv_valid = true;
     bool runway_in_sight = true;
-    std::string nav_position_source = "GPS";  // "GPS", "VOR_DME", "DR"
+    chart::NavPositionSource nav_position_source = chart::NavPositionSource::GPS;
 
     // Fault-isolation voter flags (inferred strictly from cockpit bus)
     bool pitot_blocked = false;
@@ -128,6 +140,9 @@ struct EstimatedState {
     bool airframe_icing_suspected = false;
     double estimated_drag_penalty_kt = 0.0;
     bool mountain_downdraft_active = false;
+    double normal_g = 1.0;
+    double turbulence_g_rms = 0.0;
+    bool severe_turbulence_detected = false;
     double weight_scale_factor = 1.0;
 
     // Wind estimate
@@ -253,6 +268,10 @@ private:
     bool mountain_downdraft_active_ = false;
     double downdraft_detect_s_ = 0.0;
     double downdraft_clear_s_ = 0.0;
+    double turb_g_mean_ = 1.0;
+    double turb_g_var_ = 0.0;
+    bool severe_turb_detected_ = false;
+    double severe_turb_hold_s_ = 0.0;
 };
 
 }  // namespace leftseat::pilot

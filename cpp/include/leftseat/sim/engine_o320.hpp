@@ -44,13 +44,11 @@ public:
     static constexpr double HEADER_CAPACITY_GAL = 0.012;
 
     explicit LycomingO320Engine(
-        double initial_fuel_left_gal = 20.0,
-        double initial_fuel_right_gal = 20.0,
+        FuelTankPair initial_fuel = {},
         double ambient_c = 15.0);
 
     void reset(
-        double initial_fuel_left_gal = 20.0,
-        double initial_fuel_right_gal = 20.0,
+        FuelTankPair initial_fuel = {},
         double ambient_c = 15.0,
         const FaultConfig* faults = nullptr,
         bool warm_start = false);

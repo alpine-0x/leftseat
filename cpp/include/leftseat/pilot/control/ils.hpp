@@ -2,6 +2,7 @@
 
 #include "leftseat/bus/lsrb_protocol.h"
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
 #include "leftseat/pilot/control/approach.hpp"
 #include "leftseat/pilot/control/lateral.hpp"
@@ -9,6 +10,7 @@
 #include "leftseat/pilot/estimator.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,8 +18,35 @@
 
 namespace leftseat::pilot::control {
 
+enum class IlsSubphase : std::uint8_t {
+    IAF_ENROUTE = 0,
+    LOC_CAPTURE = 1,
+    ILS_TRACK = 2,
+    FINAL_LANDING = 3,
+    EXIT_READY = 4,
+    GO_AROUND = 5,
+};
+
+[[nodiscard]] inline const char* to_string(IlsSubphase sub) noexcept {
+    switch (sub) {
+    case IlsSubphase::IAF_ENROUTE:
+        return "IAF_ENROUTE";
+    case IlsSubphase::LOC_CAPTURE:
+        return "LOC_CAPTURE";
+    case IlsSubphase::ILS_TRACK:
+        return "ILS_TRACK";
+    case IlsSubphase::FINAL_LANDING:
+        return "FINAL_LANDING";
+    case IlsSubphase::EXIT_READY:
+        return "EXIT_READY";
+    case IlsSubphase::GO_AROUND:
+        return "GO_AROUND";
+    }
+    return "IAF_ENROUTE";
+}
+
 struct IlsApproachStatus {
-    std::string subphase;  // "IAF_ENROUTE", "LOC_CAPTURE", "ILS_TRACK", "FINAL_LANDING", "EXIT_READY", "GO_AROUND"
+    IlsSubphase subphase = IlsSubphase::IAF_ENROUTE;
     double along_m = 0.0;
     double cross_m = 0.0;
     double loc_dots = 0.0;
@@ -27,6 +56,7 @@ struct IlsApproachStatus {
     double wheel_agl_ft = 0.0;
     bool exit_ready = false;
     bool go_around_triggered = false;
+    bool cold_alt_correction_active = false;
     std::optional<ApproachStatus> approach_status;
 };
 
@@ -40,13 +70,12 @@ public:
         const std::optional<chart::IlsApproach>& ils,
         TECSController& tecs,
         L1LateralController& lateral,
-        double iaf_lat_deg,
-        double iaf_lon_deg,
-        double iaf_alt_msl_ft,
-        double approach_mixture = 1.0);
+        const chart::GeoPosition& iaf_pos,
+        double approach_mixture = 1.0,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
-    [[nodiscard]] const std::string& subphase() const noexcept { return subphase_; }
-    void set_subphase(const std::string& sub) { subphase_ = sub; }
+    [[nodiscard]] IlsSubphase subphase() const noexcept { return subphase_; }
+    void set_subphase(IlsSubphase sub) noexcept { subphase_ = sub; }
     [[nodiscard]] double max_abs_loc_dots_on_beam() const noexcept { return max_abs_loc_dots_on_beam_; }
     [[nodiscard]] double max_abs_gs_dots_on_beam() const noexcept { return max_abs_gs_dots_on_beam_; }
 
@@ -57,8 +86,10 @@ public:
         PilotControlState& ctrl,
         double dt,
         const std::vector<LsfbAdsbEntry_t>& adsb_targets = {},
-        bool allow_go_around = false,
-        bool atc_go_around = false);
+        ApproachAtcDirectives atc = {
+            GoAroundPolicy::DISALLOWED,
+            AtcGoAroundDirective::NONE,
+            AtcHoldDirective::NONE});
 
     const chart::Airport& airport;
     std::string runway_end_id;
@@ -72,6 +103,7 @@ public:
     double iaf_lon_deg = 0.0;
     double iaf_alt_msl_ft = 0.0;
     double approach_mixture = 1.0;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
 private:
     void resequence_after_go_around(double cross_m = 0.0) noexcept;
@@ -88,7 +120,7 @@ private:
     double iaf_along_m_ = 0.0;
     double iaf_cross_m_ = 0.0;
 
-    std::string subphase_ = "IAF_ENROUTE";
+    IlsSubphase subphase_ = IlsSubphase::IAF_ENROUTE;
     bool missed_approach_outbound_ = false;
     double missed_approach_side_ = 1.0;
     bool loc_captured_ = false;

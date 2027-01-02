@@ -4,6 +4,8 @@
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/airspace.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/obstacles.hpp"
 #include "leftseat/chart/terrain.hpp"
 #include "leftseat/sim/atc_traffic.hpp"
@@ -19,8 +21,8 @@
 namespace leftseat::sim {
 
 struct CheckrideViolation {
-    std::string code;
-    std::string severity;  // "FAIL" or "WARNING"
+    chart::ViolationCode code = chart::ViolationCode::VNE_EXCEEDED;
+    chart::ViolationSeverity severity = chart::ViolationSeverity::FAIL;
     double sim_time_s = 0.0;
     std::string message;
     double measured = 0.0;
@@ -29,6 +31,7 @@ struct CheckrideViolation {
 
 struct TouchdownRecord {
     double sim_time_s = 0.0;
+    chart::TouchdownKind kind = chart::TouchdownKind::RUNWAY;
     std::string runway_end_id;
     double along_m = 0.0;
     double cross_m = 0.0;
@@ -98,6 +101,14 @@ struct CheckrideMetrics {
     int fcc_failover_events = 0;
     bool fcc_simplex_engaged = false;
     int fcc_non_finite_actuator_events = 0;
+
+    // Phase 13 all-weather & thermal envelope audit metrics
+    double max_cht_f = 0.0;
+    double max_oil_temp_f = 0.0;
+    double min_oat_c = 99.0;
+    double max_oat_c = -99.0;
+    double max_nexrad_dbz_encountered = 0.0;
+    double min_surface_static_friction = 1.0;
 };
 
 struct CheckrideReport {
@@ -136,6 +147,12 @@ public:
     static constexpr double MAX_TOUCHDOWN_CROSS_M = 3.0;
     static constexpr double MAX_TOUCHDOWN_CRAB_DEG = 3.0;
     static constexpr double OIL_PRESS_TIMEOUT_S = 30.0;
+    static constexpr double CHT_REDLINE_F = 500.0;
+    static constexpr double OIL_TEMP_REDLINE_F = 245.0;
+    static constexpr double COLD_OIL_MIN_TEMP_F = 52.0;
+    static constexpr double COLD_OIL_MAX_RPM = 1500.0;
+    static constexpr double COLD_OIL_MAX_PSI = 100.0;
+    static constexpr double CONVECTIVE_CORE_DBZ = 50.0;
 
     explicit CheckrideExaminer(
         const chart::Airport& airport,
@@ -163,7 +180,7 @@ public:
         const SimTruthState& truth,
         const CockpitActuatorBus_t& actuators,
         double dt,
-        const std::string& pilot_phase = "",
+        std::optional<chart::FlightPhase> pilot_phase = std::nullopt,
         const FccAuditSnapshot* fcc_audit = nullptr,
         const FccFaultInjectionBus_t* fcc_faults = nullptr);
 
@@ -175,11 +192,11 @@ public:
     CheckrideMetrics metrics;
 
 private:
-    [[nodiscard]] bool is_on_any_airport_surface(double lat_deg, double lon_deg) const;
-    [[nodiscard]] bool is_on_emergency_field(double lat_deg, double lon_deg) const;
+    [[nodiscard]] bool is_on_any_airport_surface(chart::LatLon pos) const;
+    [[nodiscard]] bool is_on_emergency_field(chart::LatLon pos) const;
     void add_violation(
-        const std::string& code,
-        const std::string& severity,
+        chart::ViolationCode code,
+        chart::ViolationSeverity severity,
         double sim_time_s,
         const std::string& message,
         double measured = 0.0,
@@ -210,7 +227,7 @@ private:
     double severe_ice_s_ = 0.0;
     double taxi_route_dev_s_ = 0.0;
     std::vector<CheckrideViolation> violations_;
-    std::unordered_set<std::string> recorded_codes_;
+    std::unordered_set<chart::ViolationCode> recorded_codes_;
 
     bool initialized_ = false;
     bool prev_wow_ = true;
@@ -234,6 +251,11 @@ private:
 
     std::uint8_t prev_fcc_redundancy_ = 0;
     double lane_fault_persist_s_[3]{0.0, 0.0, 0.0};
+    double cht_redline_s_ = 0.0;
+    double oil_temp_redline_s_ = 0.0;
+    double cold_oil_abuse_s_ = 0.0;
+    double convective_core_s_ = 0.0;
+    double turb_va_exceed_s_ = 0.0;
 };
 
 }  // namespace leftseat::sim

@@ -6,7 +6,6 @@
 #include <fstream>
 #include <limits>
 #include <queue>
-#include <sstream>
 #include <stdexcept>
 
 namespace leftseat::chart {
@@ -38,25 +37,151 @@ std::filesystem::path resolve_airports_dir(const std::filesystem::path& data_dir
 
 }  // namespace
 
-SurfaceFrictionProfile resolve_surface_friction(const std::string& surface, bool wet) {
-    const std::string s = surface.empty() ? std::string("ASPHALT") : trim_upper(surface);
-    if (s == "TURF" || s == "GRASS" || s == "PASTURE" || s == "MEADOW" || s == "AG_FIELD") {
-        if (wet) {
-            return {s + "_WET", 0.078, 0.34, 0.24, 0.04, true};
+const char* precip_type_to_string(PrecipType t) noexcept {
+    switch (t) {
+        case PrecipType::NONE: return "NONE";
+        case PrecipType::DRIZZLE: return "DRIZZLE";
+        case PrecipType::RAIN: return "RAIN";
+        case PrecipType::HEAVY_RAIN: return "HEAVY_RAIN";
+        case PrecipType::SNOW: return "SNOW";
+        case PrecipType::SLEET: return "SLEET";
+        case PrecipType::FREEZING_RAIN: return "FREEZING_RAIN";
+        case PrecipType::THUNDERSTORM_HAIL: return "THUNDERSTORM_HAIL";
+    }
+    return "NONE";
+}
+
+const char* surface_contamination_to_string(SurfaceContamination c) noexcept {
+    switch (c) {
+        case SurfaceContamination::DRY: return "DRY";
+        case SurfaceContamination::WET: return "WET";
+        case SurfaceContamination::STANDING_WATER: return "STANDING_WATER";
+        case SurfaceContamination::SLUSH: return "SLUSH";
+        case SurfaceContamination::COMPACTED_SNOW: return "COMPACTED_SNOW";
+        case SurfaceContamination::DRY_SNOW: return "DRY_SNOW";
+        case SurfaceContamination::ICE: return "ICE";
+        case SurfaceContamination::WET_ICE: return "WET_ICE";
+    }
+    return "DRY";
+}
+
+SurfaceFrictionProfile resolve_surface_friction(
+    SurfaceType surface,
+    SurfaceContamination contam,
+    double groundspeed_kt,
+    double tire_pressure_psi) {
+    const std::string s(to_string(surface));
+    const std::string c_str = surface_contamination_to_string(contam);
+    const std::uint8_t rcc = surface_contamination_rcc(contam);
+
+    if (surface == SurfaceType::TURF || surface == SurfaceType::GRASS ||
+        surface == SurfaceType::PASTURE || surface == SurfaceType::MEADOW ||
+        surface == SurfaceType::AG_FIELD) {
+        switch (contam) {
+            case SurfaceContamination::DRY:
+                return {s + "_DRY", 0.058, 0.52, 0.36, 0.03, true, rcc};
+            case SurfaceContamination::WET:
+                return {s + "_WET", 0.078, 0.34, 0.24, 0.04, true, rcc};
+            case SurfaceContamination::STANDING_WATER:
+                return {s + "_STANDING_WATER", 0.105, 0.24, 0.16, 0.05, true, rcc};
+            case SurfaceContamination::SLUSH:
+                return {s + "_SLUSH", 0.115, 0.20, 0.14, 0.05, true, rcc};
+            case SurfaceContamination::COMPACTED_SNOW:
+                return {s + "_COMPACTED_SNOW", 0.072, 0.26, 0.18, 0.04, true, rcc};
+            case SurfaceContamination::DRY_SNOW:
+                return {s + "_DRY_SNOW", 0.092, 0.24, 0.17, 0.045, true, rcc};
+            case SurfaceContamination::ICE:
+                return {s + "_ICE", 0.045, 0.12, 0.08, 0.035, true, rcc};
+            case SurfaceContamination::WET_ICE:
+                return {s + "_WET_ICE", 0.042, 0.06, 0.04, 0.035, true, rcc};
         }
-        return {s + "_DRY", 0.058, 0.52, 0.36, 0.03, true};
     }
-    if (s == "GRAVEL" || s == "DIRT" || s == "DIRT_LEVEE") {
-        if (wet) {
-            return {s + "_WET", 0.064, 0.36, 0.25, 0.04, true};
+    if (surface == SurfaceType::GRAVEL || surface == SurfaceType::DIRT ||
+        surface == SurfaceType::DIRT_LEVEE) {
+        switch (contam) {
+            case SurfaceContamination::DRY:
+                return {s + "_DRY", 0.048, 0.55, 0.38, 0.04, true, rcc};
+            case SurfaceContamination::WET:
+                return {s + "_WET", 0.064, 0.36, 0.25, 0.04, true, rcc};
+            case SurfaceContamination::STANDING_WATER:
+                return {s + "_STANDING_WATER", 0.088, 0.25, 0.17, 0.05, true, rcc};
+            case SurfaceContamination::SLUSH:
+                return {s + "_SLUSH", 0.098, 0.21, 0.15, 0.05, true, rcc};
+            case SurfaceContamination::COMPACTED_SNOW:
+                return {s + "_COMPACTED_SNOW", 0.060, 0.27, 0.19, 0.04, true, rcc};
+            case SurfaceContamination::DRY_SNOW:
+                return {s + "_DRY_SNOW", 0.078, 0.25, 0.18, 0.045, true, rcc};
+            case SurfaceContamination::ICE:
+                return {s + "_ICE", 0.038, 0.12, 0.08, 0.04, true, rcc};
+            case SurfaceContamination::WET_ICE:
+                return {s + "_WET_ICE", 0.035, 0.06, 0.04, 0.04, true, rcc};
         }
-        return {s + "_DRY", 0.048, 0.55, 0.38, 0.04, true};
     }
-    // Paved surfaces: ASPHALT, CONCRETE, HIGHWAY
-    if (wet) {
-        return {s + "_WET", 0.024, 0.42, 0.28, 0.00, false};
+
+    // Paved surfaces: ASPHALT, CONCRETE, HIGHWAY (with Horne dynamic tire hydroplaning)
+    double roll_mu = 0.020;
+    double stat_mu = 0.80;
+    double dyn_mu = 0.50;
+    double bump = 0.00;
+    switch (contam) {
+        case SurfaceContamination::DRY:
+            roll_mu = 0.020;
+            stat_mu = 0.80;
+            dyn_mu = 0.50;
+            break;
+        case SurfaceContamination::WET:
+            roll_mu = 0.024;
+            stat_mu = 0.42;
+            dyn_mu = 0.28;
+            break;
+        case SurfaceContamination::STANDING_WATER:
+            roll_mu = 0.038;
+            stat_mu = 0.34;
+            dyn_mu = 0.22;
+            bump = 0.005;
+            break;
+        case SurfaceContamination::SLUSH:
+            roll_mu = 0.068;
+            stat_mu = 0.22;
+            dyn_mu = 0.15;
+            bump = 0.010;
+            break;
+        case SurfaceContamination::COMPACTED_SNOW:
+            roll_mu = 0.034;
+            stat_mu = 0.28;
+            dyn_mu = 0.20;
+            bump = 0.015;
+            break;
+        case SurfaceContamination::DRY_SNOW:
+            roll_mu = 0.052;
+            stat_mu = 0.26;
+            dyn_mu = 0.18;
+            bump = 0.020;
+            break;
+        case SurfaceContamination::ICE:
+            roll_mu = 0.018;
+            stat_mu = 0.12;
+            dyn_mu = 0.08;
+            bump = 0.005;
+            break;
+        case SurfaceContamination::WET_ICE:
+            roll_mu = 0.016;
+            stat_mu = 0.06;
+            dyn_mu = 0.04;
+            bump = 0.005;
+            break;
     }
-    return {s + "_DRY", 0.020, 0.80, 0.50, 0.00, false};
+
+    if (contam == SurfaceContamination::STANDING_WATER || contam == SurfaceContamination::SLUSH) {
+        const double p_psi = std::max(10.0, tire_pressure_psi);
+        const double vp_kt = 9.0 * std::sqrt(p_psi);
+        const double vg_kt = std::max(0.0, groundspeed_kt);
+        const double f_hydro = std::clamp((vg_kt - 0.72 * vp_kt) / (0.38 * vp_kt), 0.0, 1.0);
+        stat_mu = (1.0 - f_hydro) * stat_mu + f_hydro * 0.05;
+        dyn_mu = (1.0 - f_hydro) * dyn_mu + f_hydro * 0.04;
+    }
+
+    return {s + "_" + c_str, roll_mu, stat_mu, dyn_mu, bump, false, rcc};
 }
 
 const char* node_type_to_string(NodeType t) noexcept {
@@ -141,7 +266,7 @@ nlohmann::json PapiLights::to_json() const {
         {"lat_deg", lat_deg},
         {"lon_deg", lon_deg},
         {"glidepath_deg", glidepath_deg},
-        {"side", side},
+        {"side", to_string(side)},
         {"along_m", along_m},
     };
 }
@@ -151,7 +276,8 @@ PapiLights PapiLights::from_json(const nlohmann::json& j) {
     p.lat_deg = j.at("lat_deg").get<double>();
     p.lon_deg = j.at("lon_deg").get<double>();
     p.glidepath_deg = j.value("glidepath_deg", 3.0);
-    p.side = j.value("side", std::string("LEFT"));
+    p.side = from_string<LateralDirection>(j.value("side", std::string("LEFT")))
+                 .value_or(LateralDirection::LEFT);
     p.along_m = j.value("along_m", 100.0);
     return p;
 }
@@ -167,7 +293,7 @@ nlohmann::json RunwayThreshold::to_json() const {
         {"displaced_m", displaced_m},
         {"papi", papi.has_value() ? papi->to_json() : nlohmann::json(nullptr)},
         {"ils", ils.has_value() ? ils->to_json() : nlohmann::json(nullptr)},
-        {"traffic_pattern", traffic_pattern},
+        {"traffic_pattern", to_string(traffic_pattern)},
     };
 }
 
@@ -186,36 +312,29 @@ RunwayThreshold RunwayThreshold::from_json(const nlohmann::json& j) {
     if (j.contains("ils") && !j.at("ils").is_null()) {
         t.ils = IlsApproach::from_json(j.at("ils"));
     }
-    std::string tp = trim_upper(j.value("traffic_pattern", std::string("LEFT")));
-    if (tp != "LEFT" && tp != "RIGHT") {
-        tp = "LEFT";
-    }
-    t.traffic_pattern = std::move(tp);
+    t.traffic_pattern = from_string<LateralDirection>(
+                            j.value("traffic_pattern", std::string("LEFT")))
+                            .value_or(LateralDirection::LEFT);
     return t;
 }
 
 std::pair<const RunwayThreshold&, const RunwayThreshold&> Runway::get_end(
-    const std::string& ident) const {
+    std::string_view ident) const {
     if (ident == end_a.id) {
         return {end_a, end_b};
     }
     if (ident == end_b.id) {
         return {end_b, end_a};
     }
-    throw std::out_of_range("Runway " + id + " has no end '" + ident + "'");
+    throw std::out_of_range("Runway " + id + " has no end '" + std::string(ident) + "'");
 }
 
-std::pair<double, double> Runway::local_frame(
-    const std::string& ident,
-    double lat_deg,
-    double lon_deg,
-    std::optional<double> ref_lat_deg,
-    std::optional<double> /*ref_lon_deg*/) const {
-    const auto [thr, opp] = get_end(ident);
-    const double rlat = ref_lat_deg.value_or(thr.lat_deg);
+RunwayLocalCoord Runway::local_frame(const LocalFrameQuery& query) const {
+    const auto [thr, opp] = get_end(query.runway_ident);
+    const double rlat = query.ref.has_value() ? query.ref->value.lat_deg : thr.lat_deg;
     const auto [m_lat, m_lon] = wgs84_deg_to_m_scales(rlat);
-    const double pe = (lon_deg - thr.lon_deg) * m_lon;
-    const double pn = (lat_deg - thr.lat_deg) * m_lat;
+    const double pe = (query.pos.lon_deg - thr.lon_deg) * m_lon;
+    const double pn = (query.pos.lat_deg - thr.lat_deg) * m_lat;
     const double de = (opp.lon_deg - thr.lon_deg) * m_lon;
     const double dn = (opp.lat_deg - thr.lat_deg) * m_lat;
     const double seg_len = std::hypot(de, dn);
@@ -229,19 +348,18 @@ std::pair<double, double> Runway::local_frame(
 }
 
 EnuCoord Runway::enu_from_local(
-    const std::string& ident,
-    double along_m,
-    double cross_m,
-    double ref_lat_deg,
-    double ref_lon_deg) const {
-    const auto [thr, _opp] = get_end(ident);
-    const auto e0n0 = latlon_to_enu_m(thr.lat_deg, thr.lon_deg, ref_lat_deg, ref_lon_deg);
+    std::string_view runway_ident,
+    RunwayLocalCoord local,
+    std::optional<LatLonRef> ref) const {
+    const auto [thr, _opp] = get_end(runway_ident);
+    const LatLonRef origin = ref.value_or(LatLonRef(LatLon{thr.lat_deg, thr.lon_deg}));
+    const auto e0n0 = latlon_to_enu_m(LatLon{thr.lat_deg, thr.lon_deg}, origin);
     const auto u = heading_to_unit_en(thr.heading_true_deg);
     const double re = u.north_m;
     const double rn = -u.east_m;
     return {
-        e0n0.east_m + along_m * u.east_m + cross_m * re,
-        e0n0.north_m + along_m * u.north_m + cross_m * rn,
+        e0n0.east_m + local.along_m * u.east_m + local.cross_m * re,
+        e0n0.north_m + local.along_m * u.north_m + local.cross_m * rn,
     };
 }
 
@@ -250,7 +368,7 @@ nlohmann::json Runway::to_json() const {
         {"id", id},
         {"length_ft", length_ft},
         {"width_ft", width_ft},
-        {"surface", surface},
+        {"surface", to_string(surface)},
         {"end_a", end_a.to_json()},
         {"end_b", end_b.to_json()},
     };
@@ -261,7 +379,8 @@ Runway Runway::from_json(const nlohmann::json& j) {
     r.id = j.at("id").get<std::string>();
     r.length_ft = j.at("length_ft").get<double>();
     r.width_ft = j.at("width_ft").get<double>();
-    r.surface = j.value("surface", std::string("ASPHALT"));
+    r.surface = from_string<SurfaceType>(j.value("surface", std::string("ASPHALT")))
+                    .value_or(SurfaceType::ASPHALT);
     r.end_a = RunwayThreshold::from_json(j.at("end_a"));
     r.end_b = RunwayThreshold::from_json(j.at("end_b"));
     return r;
@@ -278,7 +397,7 @@ void Airport::rebuild_index() {
     all_segs_.clear();
 
     for (const auto& [nid, n] : nodes) {
-        node_enu_[nid] = latlon_to_enu(n.lat_deg, n.lon_deg);
+        node_enu_[nid] = latlon_to_enu(LatLon{n.lat_deg, n.lon_deg});
         adj_[nid] = {};
     }
 
@@ -314,12 +433,12 @@ EnuCoord Airport::node_enu(const std::string& node_id) const {
 }
 
 std::vector<Airport::AdjEntry> Airport::neighbors(
-    const std::string& node_id, bool include_runway) const {
+    const std::string& node_id, RunwayAccess runway_access) const {
     auto it = adj_.find(node_id);
     if (it == adj_.end()) {
         return {};
     }
-    if (include_runway) {
+    if (runway_access == RunwayAccess::INCLUDE) {
         return it->second;
     }
     std::vector<AdjEntry> out;
@@ -331,21 +450,21 @@ std::vector<Airport::AdjEntry> Airport::neighbors(
     return out;
 }
 
-EnuCoord Airport::latlon_to_enu(double lat_deg, double lon_deg) const noexcept {
+EnuCoord Airport::latlon_to_enu(LatLon pos) const noexcept {
     return {
-        (lon_deg - ref_lon_deg) * m_per_deg_lon_,
-        (lat_deg - ref_lat_deg) * m_per_deg_lat_,
+        (pos.lon_deg - ref_lon_deg) * m_per_deg_lon_,
+        (pos.lat_deg - ref_lat_deg) * m_per_deg_lat_,
     };
 }
 
-LatLon Airport::enu_to_latlon(double east_m, double north_m) const noexcept {
+LatLon Airport::enu_to_latlon(EnuCoord enu) const noexcept {
     return {
-        ref_lat_deg + north_m / m_per_deg_lat_,
-        ref_lon_deg + east_m / m_per_deg_lon_,
+        ref_lat_deg + enu.north_m / m_per_deg_lat_,
+        ref_lon_deg + enu.east_m / m_per_deg_lon_,
     };
 }
 
-Airport::RunwayEndRef Airport::get_runway_by_end(const std::string& ident) const {
+Airport::RunwayEndRef Airport::get_runway_by_end(std::string_view ident) const {
     for (const auto& [_rid, rwy] : runways) {
         if (rwy.end_a.id == ident) {
             return {rwy, rwy.end_a, rwy.end_b};
@@ -354,7 +473,7 @@ Airport::RunwayEndRef Airport::get_runway_by_end(const std::string& ident) const
             return {rwy, rwy.end_b, rwy.end_a};
         }
     }
-    throw std::out_of_range("Airport " + icao + " has no runway end '" + ident + "'");
+    throw std::out_of_range("Airport " + icao + " has no runway end '" + std::string(ident) + "'");
 }
 
 const TaxiwayEdge* Airport::edge_between(
@@ -390,9 +509,8 @@ std::vector<std::string> Airport::extract_taxiway_sequence(
     return seq;
 }
 
-std::string Airport::nearest_node_id(
-    double lat_deg, double lon_deg, bool exclude_runway) const {
-    const auto pt = latlon_to_enu(lat_deg, lon_deg);
+std::string Airport::nearest_node_id(LatLon pos, RunwayAccess runway_access) const {
+    const auto pt = latlon_to_enu(pos);
     auto is_rwy_type = [](NodeType t) {
         return t == NodeType::RUNWAY_THRESHOLD || t == NodeType::RUNWAY_EXIT ||
                t == NodeType::RUNWAY_ENTRY;
@@ -400,7 +518,7 @@ std::string Airport::nearest_node_id(
     std::string best_id;
     double best_d2 = std::numeric_limits<double>::infinity();
     for (const auto& [nid, node] : nodes) {
-        if (exclude_runway && is_rwy_type(node.node_type)) {
+        if (runway_access == RunwayAccess::EXCLUDE && is_rwy_type(node.node_type)) {
             continue;
         }
         const auto& ne = node_enu_.at(nid);
@@ -428,36 +546,29 @@ std::string Airport::nearest_node_id(
     return best_id;
 }
 
-std::vector<AirportNode> Airport::route_a_star(
-    const std::string& start_id,
-    const std::string& goal_id,
-    bool allow_runway,
-    double turn_penalty_m,
-    const std::vector<std::string>& preferred_taxiways,
-    const std::unordered_set<std::string>& blocked_taxiways,
-    const std::unordered_set<std::string>& blocked_nodes) const {
-    if (nodes.find(start_id) == nodes.end()) {
-        throw std::out_of_range("Unknown start node '" + start_id + "' in " + icao);
+std::vector<AirportNode> Airport::route_a_star(const RouteAStarOptions& opts) const {
+    if (nodes.find(opts.start_id) == nodes.end()) {
+        throw std::out_of_range("Unknown start node '" + opts.start_id + "' in " + icao);
     }
-    if (nodes.find(goal_id) == nodes.end()) {
-        throw std::out_of_range("Unknown goal node '" + goal_id + "' in " + icao);
+    if (nodes.find(opts.goal_id) == nodes.end()) {
+        throw std::out_of_range("Unknown goal node '" + opts.goal_id + "' in " + icao);
     }
-    if (start_id == goal_id) {
-        return {nodes.at(start_id)};
+    if (opts.start_id == opts.goal_id) {
+        return {nodes.at(opts.start_id)};
     }
 
     std::unordered_set<std::string> pref_set;
-    for (const auto& t : preferred_taxiways) {
+    for (const auto& t : opts.preferred_taxiways) {
         std::string u = trim_upper(t);
         if (!u.empty()) pref_set.insert(std::move(u));
     }
     std::unordered_set<std::string> blk_twy;
-    for (const auto& t : blocked_taxiways) {
+    for (const auto& t : opts.blocked_taxiways) {
         std::string u = trim_upper(t);
         if (!u.empty()) blk_twy.insert(std::move(u));
     }
 
-    const auto& goal_enu = node_enu_.at(goal_id);
+    const auto& goal_enu = node_enu_.at(opts.goal_id);
     auto heuristic = [&](const std::string& nid) -> double {
         const auto& p = node_enu_.at(nid);
         return std::hypot(goal_enu.east_m - p.east_m, goal_enu.north_m - p.north_m);
@@ -483,9 +594,9 @@ std::vector<AirportNode> Airport::route_a_star(
         bool operator>(const HeapItem& o) const noexcept { return f > o.f; }
     };
 
-    const State start_state{start_id, ""};
+    const State start_state{opts.start_id, ""};
     std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> open_heap;
-    open_heap.push({heuristic(start_id), 0.0, start_id, ""});
+    open_heap.push({heuristic(opts.start_id), 0.0, opts.start_id, ""});
 
     std::unordered_map<State, double, StateHash> g_score;
     g_score[start_state] = 0.0;
@@ -493,6 +604,7 @@ std::vector<AirportNode> Airport::route_a_star(
 
     std::optional<State> best_goal_state;
     const double inf = std::numeric_limits<double>::infinity();
+    const bool allow_runway = (opts.runway_access == RunwayAccess::INCLUDE);
 
     while (!open_heap.empty()) {
         const HeapItem top = open_heap.top();
@@ -503,7 +615,7 @@ std::vector<AirportNode> Airport::route_a_star(
         if (top.g > best_cur_g + 1e-9) {
             continue;
         }
-        if (top.cur == goal_id) {
+        if (top.cur == opts.goal_id) {
             best_goal_state = state;
             break;
         }
@@ -524,7 +636,7 @@ std::vector<AirportNode> Airport::route_a_star(
             const double edge_dist = entry.distance_m;
             const TaxiwayEdge& edge = entry.edge;
 
-            if (edge.is_runway && !allow_runway && nxt != goal_id) {
+            if (edge.is_runway && !allow_runway && nxt != opts.goal_id) {
                 continue;
             }
             if (nxt == top.prev) {
@@ -539,21 +651,22 @@ std::vector<AirportNode> Airport::route_a_star(
                 dot = std::clamp(dot, -1.0, 1.0);
                 const double turn_rad = std::acos(dot);
                 if (turn_rad > 65.0 * DEG_TO_RAD) {
-                    turn_cost = turn_penalty_m * (turn_rad / PI) * 4.0;
+                    turn_cost = opts.turn_penalty_m * (turn_rad / PI) * 4.0;
                 } else {
-                    turn_cost = turn_penalty_m * (turn_rad / PI) * 0.25;
+                    turn_cost = opts.turn_penalty_m * (turn_rad / PI) * 0.25;
                 }
             }
 
             double extra_cost = 0.0;
-            if (!pref_set.empty() || !blk_twy.empty() || !blocked_nodes.empty()) {
+            if (!pref_set.empty() || !blk_twy.empty() || !opts.blocked_nodes.empty()) {
                 const std::string ename = trim_upper(edge.name);
                 const bool is_neutral =
                     ename.empty() || ename == "RAMP" || ename.rfind("RWY", 0) == 0;
                 if (!blk_twy.empty() && blk_twy.count(ename) > 0) {
                     extra_cost += 5000.0;
                 }
-                if (!blocked_nodes.empty() && blocked_nodes.count(nxt) > 0 && nxt != goal_id) {
+                if (!opts.blocked_nodes.empty() &&
+                    opts.blocked_nodes.count(nxt) > 0 && nxt != opts.goal_id) {
                     extra_cost += 5000.0;
                 }
                 if (!pref_set.empty() && !is_neutral && pref_set.count(ename) == 0) {
@@ -576,7 +689,7 @@ std::vector<AirportNode> Airport::route_a_star(
 
     if (!best_goal_state.has_value()) {
         throw std::runtime_error(
-            "No taxi route from '" + start_id + "' to '" + goal_id + "' at " + icao);
+            "No taxi route from '" + opts.start_id + "' to '" + opts.goal_id + "' at " + icao);
     }
 
     std::vector<std::string> node_ids;
@@ -600,12 +713,12 @@ std::vector<AirportNode> Airport::route_a_star(
 }
 
 std::pair<double, const TaxiwayEdge*> Airport::nearest_taxiway_distance_m(
-    double lat_deg, double lon_deg, bool include_runway) const noexcept {
-    const double e = (lon_deg - ref_lon_deg) * m_per_deg_lon_;
-    const double n = (lat_deg - ref_lat_deg) * m_per_deg_lat_;
+    LatLon pos, RunwayAccess runway_access) const noexcept {
+    const double e = (pos.lon_deg - ref_lon_deg) * m_per_deg_lon_;
+    const double n = (pos.lat_deg - ref_lat_deg) * m_per_deg_lat_;
     double best_d2 = std::numeric_limits<double>::infinity();
     const TaxiwayEdge* best_edge = nullptr;
-    const auto& segs = include_runway ? all_segs_ : taxi_segs_;
+    const auto& segs = (runway_access == RunwayAccess::INCLUDE) ? all_segs_ : taxi_segs_;
     for (const auto& s : segs) {
         const double pe = e - s.eu;
         const double pn = n - s.nu;
@@ -634,41 +747,41 @@ std::pair<double, const TaxiwayEdge*> Airport::nearest_taxiway_distance_m(
     return {std::sqrt(best_d2), best_edge};
 }
 
-std::string Airport::surface_at(double lat_deg, double lon_deg) const {
+SurfaceType Airport::surface_at(LatLon pos) const {
+    const LatLonRef ref(LatLon{ref_lat_deg, ref_lon_deg});
     for (const auto& [_rid, rwy] : runways) {
-        const auto [along_m, cross_m] =
-            rwy.local_frame(rwy.end_a.id, lat_deg, lon_deg, ref_lat_deg, ref_lon_deg);
+        const auto [along_m, cross_m] = rwy.local_frame({rwy.end_a.id, pos, ref});
         if (along_m >= -35.0 && along_m <= (rwy.length_m() + 35.0) &&
             std::abs(cross_m) <= (rwy.width_m() * 0.5 + 8.0)) {
-            return trim_upper(rwy.surface);
+            return rwy.surface;
         }
     }
-    const auto [twy_dist_m, edge] = nearest_taxiway_distance_m(lat_deg, lon_deg, false);
+    const auto [twy_dist_m, edge] = nearest_taxiway_distance_m(pos, RunwayAccess::EXCLUDE);
     if (edge != nullptr && twy_dist_m <= std::max(18.0, edge->width_m * 0.5 + 10.0)) {
-        std::unordered_set<std::string> rwy_surfaces;
+        std::unordered_set<SurfaceType> rwy_surfaces;
         for (const auto& [_rid, rwy] : runways) {
-            rwy_surfaces.insert(trim_upper(rwy.surface));
+            rwy_surfaces.insert(rwy.surface);
         }
         if (rwy_surfaces.size() == 1) {
-            const std::string& only = *rwy_surfaces.begin();
-            if (only == "TURF" || only == "GRASS" || only == "GRAVEL" || only == "DIRT") {
+            const SurfaceType only = *rwy_surfaces.begin();
+            if (only == SurfaceType::TURF || only == SurfaceType::GRASS ||
+                only == SurfaceType::GRAVEL || only == SurfaceType::DIRT) {
                 return only;
             }
         }
-        return "ASPHALT";
+        return SurfaceType::ASPHALT;
     }
-    return "TURF";
+    return SurfaceType::TURF;
 }
 
-std::optional<ClosestRunwayProjection> Airport::closest_runway_projection(
-    double lat_deg, double lon_deg) const {
+std::optional<ClosestRunwayProjection> Airport::closest_runway_projection(LatLon pos) const {
     std::optional<ClosestRunwayProjection> best;
+    const LatLonRef ref(LatLon{ref_lat_deg, ref_lon_deg});
     for (const auto& [_rid, rwy] : runways) {
         const double len_m = rwy.length_m();
         const double wid_m = rwy.width_m();
         for (const auto* thr : {&rwy.end_a, &rwy.end_b}) {
-            const auto [along_m, cross_m] =
-                rwy.local_frame(thr->id, lat_deg, lon_deg, ref_lat_deg, ref_lon_deg);
+            const auto [along_m, cross_m] = rwy.local_frame({thr->id, pos, ref});
             double d_along = 0.0;
             if (along_m < 0.0) {
                 d_along = -along_m;
@@ -774,11 +887,12 @@ Airport build_kpao_airport() {
 
     const double thr31_e = -0.5 * rwy_len_m * ue;
     const double thr31_n = -0.5 * rwy_len_m * un;
+    const LatLonRef ap_ref(LatLon{ref_lat, ref_lon});
 
     auto rwy_local_to_latlon = [&](double along_m, double cross_m) -> LatLon {
         const double e = thr31_e + along_m * ue + cross_m * re;
         const double n = thr31_n + along_m * un + cross_m * rn;
-        return enu_to_latlon(e, n, ref_lat, ref_lon);
+        return enu_to_latlon({e, n}, ap_ref);
     };
 
     const LatLon thr31 = rwy_local_to_latlon(0.0, 0.0);
@@ -790,16 +904,16 @@ Airport build_kpao_airport() {
     rwy_31_13.id = "31/13";
     rwy_31_13.length_ft = rwy_len_ft;
     rwy_31_13.width_ft = rwy_wid_ft;
-    rwy_31_13.surface = "ASPHALT";
+    rwy_31_13.surface = SurfaceType::ASPHALT;
     rwy_31_13.end_a = RunwayThreshold{
         "31", thr31.lat_deg, thr31.lon_deg, elev_ft, hdg_31_true, hdg_31_mag, 0.0,
-        PapiLights{papi31.lat_deg, papi31.lon_deg, 3.0, "LEFT", 100.0},
-        std::nullopt, "LEFT",
+        PapiLights{papi31.lat_deg, papi31.lon_deg, 3.0, LateralDirection::LEFT, 100.0},
+        std::nullopt, LateralDirection::LEFT,
     };
     rwy_31_13.end_b = RunwayThreshold{
         "13", thr13.lat_deg, thr13.lon_deg, elev_ft, hdg_13_true, hdg_13_mag, 0.0,
-        PapiLights{papi13.lat_deg, papi13.lon_deg, 3.0, "LEFT", 100.0},
-        std::nullopt, "LEFT",
+        PapiLights{papi13.lat_deg, papi13.lon_deg, 3.0, LateralDirection::LEFT, 100.0},
+        std::nullopt, LateralDirection::LEFT,
     };
 
     Airport ap;
@@ -811,7 +925,7 @@ Airport build_kpao_airport() {
     ap.mag_variation_deg = mag_var;
     ap.pattern_altitude_agl_ft = 1000.0;
     ap.frequencies = AirportFrequencies{
-        true, "D", 120.60, 125.00, 118.60, 118.60, 120.10,
+        true, AirspaceClass::D, 120.60, 125.00, 118.60, 118.60, 120.10,
     };
     ap.runways.emplace(rwy_31_13.id, rwy_31_13);
 

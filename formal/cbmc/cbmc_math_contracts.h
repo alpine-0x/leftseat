@@ -13,6 +13,7 @@
 #ifdef __CPROVER__
 
 extern char nondet_char(void);
+extern int8_t nondet_i8(void);
 extern uint8_t nondet_u8(void);
 extern uint16_t nondet_u16(void);
 extern uint32_t nondet_u32(void);
@@ -121,6 +122,7 @@ float atan2f(float y, float x) {
 #define __CPROVER_assert(x, msg) assert((x) && (msg))
 
 static inline char nondet_char(void) { return 0; }
+static inline int8_t nondet_i8(void) { return 0; }
 static inline uint8_t nondet_u8(void) { return 0u; }
 static inline uint16_t nondet_u16(void) { return 0u; }
 static inline uint32_t nondet_u32(void) { return 0u; }

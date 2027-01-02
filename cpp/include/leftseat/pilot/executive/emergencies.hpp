@@ -13,12 +13,28 @@
 #include "leftseat/pilot/planner.hpp"
 #include "leftseat/pilot/radio.hpp"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 
 namespace leftseat::pilot::executive {
+
+enum class EngineRestartStage : std::uint8_t {
+    INIT = 0,
+    WINDMILL_WAIT = 1,
+    CRANK = 2,
+    VERIFY = 3,
+};
+
+enum class AlternatorStage : std::uint8_t {
+    NORMAL = 0,
+    RESET_OFF = 1,
+    RESET_ON = 2,
+    VERIFY = 3,
+    LOAD_SHED = 4,
+};
 
 class EngineRestartChecklistNode : public BTNode {
 public:
@@ -28,7 +44,7 @@ public:
     void reset() override;
 
 private:
-    std::string stage_ = "INIT";
+    EngineRestartStage stage_ = EngineRestartStage::INIT;
     std::optional<double> t0_;
     double ok_s_ = 0.0;
 };
@@ -43,7 +59,8 @@ public:
         GlideFootprintSolver& glide_solver,
         const std::map<std::string, chart::Airport>& airports,
         RadioClient* radio = nullptr,
-        bool use_atc = false);
+        bool use_atc = false,
+        const chart::TerrainGrid* terrain = nullptr);
 
     [[nodiscard]] bool recovered_via_restart() const noexcept { return recovered_via_restart_; }
 
@@ -58,6 +75,7 @@ private:
     const std::map<std::string, chart::Airport>& airports_;
     RadioClient* radio_ = nullptr;
     bool use_atc_ = false;
+    const chart::TerrainGrid* terrain_ = nullptr;
 
     bool initialized_ = false;
     bool efato_mode_ = false;
@@ -72,6 +90,16 @@ private:
     bool recovered_via_restart_ = false;
 };
 
+enum class AtcUsagePolicy : std::uint8_t {
+    NONE = 0,
+    USE_ATC = 1,
+};
+
+enum class PostLandingPolicy : std::uint8_t {
+    CONTINUE_TAXI = 0,
+    STOP_ON_RUNWAY = 1,
+};
+
 class WeatherDiversionAndIlsNode : public BTNode {
 public:
     WeatherDiversionAndIlsNode(
@@ -82,8 +110,8 @@ public:
         control::L1LateralController& lateral,
         const chart::TerrainGrid* terrain = nullptr,
         RadioClient* radio = nullptr,
-        bool use_atc = false,
-        bool stop_after_landing = true);
+        AtcUsagePolicy atc_policy = AtcUsagePolicy::NONE,
+        PostLandingPolicy post_landing = PostLandingPolicy::STOP_ON_RUNWAY);
 
     Status tick(PilotBlackboard& bb) override;
     void reset() override;
@@ -117,13 +145,15 @@ public:
     AlternatorFailureSupervisor() = default;
 
     void reset() noexcept;
-    [[nodiscard]] bool load_shed_active() const noexcept { return stage_ == "LOAD_SHED"; }
+    [[nodiscard]] bool load_shed_active() const noexcept {
+        return stage_ == AlternatorStage::LOAD_SHED;
+    }
     bool update(const EstimatedState& est, PilotBlackboard& bb);
 
 private:
     static void apply_load_shed_mask(const EstimatedState& est, PilotControlState& act) noexcept;
 
-    std::string stage_ = "NORMAL";
+    AlternatorStage stage_ = AlternatorStage::NORMAL;
     double fault_s_ = 0.0;
     double stage_t0_ = 0.0;
     bool reset_attempted_ = false;
@@ -210,6 +240,52 @@ private:
 
     bool active_ = false;
     std::optional<double> escape_hdg_deg_;
+};
+
+class ThermalManagementSupervisor {
+public:
+    static constexpr double ACTIVATE_CHT_F = 435.0;
+    static constexpr double CLEAR_CHT_F = 405.0;
+    static constexpr double ACTIVATE_OIL_F = 220.0;
+    static constexpr double CLEAR_OIL_F = 208.0;
+
+    ThermalManagementSupervisor() = default;
+
+    void reset() noexcept;
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    bool update(const EstimatedState& est, PilotBlackboard& bb);
+
+private:
+    bool active_ = false;
+};
+
+class ConvectiveWeatherSupervisor {
+public:
+    ConvectiveWeatherSupervisor(
+        control::TECSController& tecs,
+        control::L1LateralController& lateral,
+        const chart::TerrainGrid* terrain = nullptr) noexcept;
+
+    void reset() noexcept;
+    [[nodiscard]] bool active() const noexcept { return core_escape_active_; }
+    [[nodiscard]] bool va_mode_active() const noexcept { return va_mode_active_; }
+    [[nodiscard]] bool consume_destination_storm_diversion() noexcept;
+    bool update(
+        const EstimatedState& est,
+        PilotBlackboard& bb,
+        const chart::Airport& destination);
+
+private:
+    control::TECSController& tecs_;
+    control::L1LateralController& lateral_;
+    const chart::TerrainGrid* terrain_ = nullptr;
+
+    bool va_mode_active_ = false;
+    double va_hold_s_ = 0.0;
+    bool core_escape_active_ = false;
+    std::optional<double> escape_hdg_true_deg_;
+    bool dest_diversion_latched_ = false;
+    bool pending_dest_diversion_ = false;
 };
 
 }  // namespace leftseat::pilot::executive

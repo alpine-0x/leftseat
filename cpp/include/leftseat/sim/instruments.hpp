@@ -3,6 +3,7 @@
 #include "leftseat/bus/actuator_bus.h"
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/sim/electrical.hpp"
 #include "leftseat/sim/engine_o320.hpp"
@@ -26,7 +27,7 @@ struct NavAidInputs {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
     bool runway_in_sight = true;
 };
@@ -84,11 +85,13 @@ struct InstrumentOutput {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
 
     std::vector<LsfbAdsbEntry_t> adsb_targets;
     std::optional<FisbMetar> fisb_metar;
+    std::vector<FisbMetar> fisb_regional_metars;
+    std::vector<FisbNexradCell> fisb_nexrad_cells;
     std::vector<chart::RadioMessage> radio_rx;
 
     bool weight_on_wheels = true;
@@ -129,7 +132,9 @@ public:
         const std::optional<FisbMetar>& fisb_metar = std::nullopt,
         const NavAidInputs& nav = {},
         const std::vector<chart::RadioMessage>& radio_rx = {},
-        double weight_scale_factor = 1.0);
+        double weight_scale_factor = 1.0,
+        const std::vector<FisbNexradCell>& fisb_nexrad_cells = {},
+        const std::vector<FisbMetar>& fisb_regional_metars = {});
 
 private:
     double gauss(double sigma);
@@ -139,6 +144,12 @@ private:
     double noise_scale_ = 1.0;
 
     double pitot_ice_fraction_ = 0.0;
+    double static_port_ice_fraction_ = 0.0;
+    std::array<double, MAX_ADAHRS_CHANNELS> adahrs_pitot_ice_{};
+    std::array<std::optional<double>, MAX_ADAHRS_CHANNELS> adahrs_trapped_pitot_psf_{};
+    double nz_lpf_ = 1.0;
+    double nz_gust_var_ = 0.0;
+    bool severe_turb_latched_ = false;
     std::optional<double> trapped_pitot_psf_;
     std::optional<double> trapped_static_psf_;
     std::optional<double> prev_pressure_alt_ft_;

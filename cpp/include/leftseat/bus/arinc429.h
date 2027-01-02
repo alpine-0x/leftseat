@@ -48,21 +48,22 @@ typedef struct {
     uint8_t          _pad[3];
 } AdahrsChannel_t;
 
-/* TriplexAdahrsBus_t.discrete_flags bit definitions (14 flags) */
-#define ADAHRS_DISC_WOW              (1u << 0)
-#define ADAHRS_DISC_STALL_HORN       (1u << 1)
-#define ADAHRS_DISC_STARTER_CRANK    (1u << 2)
-#define ADAHRS_DISC_AVIONICS_PWR     (1u << 3)
-#define ADAHRS_DISC_GPS_VALID        (1u << 4)
-#define ADAHRS_DISC_WAAS_LPV         (1u << 5)
-#define ADAHRS_DISC_ILS_VALID        (1u << 6)
-#define ADAHRS_DISC_ILS_GS_VALID     (1u << 7)
-#define ADAHRS_DISC_VOR_VALID        (1u << 8)
-#define ADAHRS_DISC_RADALT_VALID     (1u << 9)
-#define ADAHRS_DISC_VAC_OK           (1u << 10)
-#define ADAHRS_DISC_FLAPS_INOP       (1u << 11)
-#define ADAHRS_DISC_PROP_WINDMILLING (1u << 12)
-#define ADAHRS_DISC_ICE_SUSPECTED    (1u << 13)
+/* TriplexAdahrsBus_t.discrete_flags bit definitions (15 flags) */
+#define ADAHRS_DISC_WOW              0x00000001u /* (1u << 0) */
+#define ADAHRS_DISC_STALL_HORN       0x00000002u /* (1u << 1) */
+#define ADAHRS_DISC_STARTER_CRANK    0x00000004u /* (1u << 2) */
+#define ADAHRS_DISC_AVIONICS_PWR     0x00000008u /* (1u << 3) */
+#define ADAHRS_DISC_GPS_VALID        0x00000010u /* (1u << 4) */
+#define ADAHRS_DISC_WAAS_LPV         0x00000020u /* (1u << 5) */
+#define ADAHRS_DISC_ILS_VALID        0x00000040u /* (1u << 6) */
+#define ADAHRS_DISC_ILS_GS_VALID     0x00000080u /* (1u << 7) */
+#define ADAHRS_DISC_VOR_VALID        0x00000100u /* (1u << 8) */
+#define ADAHRS_DISC_RADALT_VALID     0x00000200u /* (1u << 9) */
+#define ADAHRS_DISC_VAC_OK           0x00000400u /* (1u << 10) */
+#define ADAHRS_DISC_FLAPS_INOP       0x00000800u /* (1u << 11) */
+#define ADAHRS_DISC_PROP_WINDMILLING 0x00001000u /* (1u << 12) */
+#define ADAHRS_DISC_ICE_SUSPECTED    0x00002000u /* (1u << 13) */
+#define ADAHRS_DISC_SEVERE_TURB      0x00004000u /* (1u << 14) */
 
 /* Triplex ADAHRS + Avionics sensor bus crossing Sim -> FCC / Pilot */
 typedef struct {

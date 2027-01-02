@@ -1,6 +1,11 @@
 import { memo, useEffect, useRef } from "react";
 import { S, U, sharedTelemetryStore } from "../store/telemetryStore";
-import type { ActuatorsSnapshot, InstrumentsSnapshot, PilotMindSnapshot } from "../types/telemetry";
+import type {
+  ActuatorsSnapshot,
+  InstrumentsSnapshot,
+  NavCdiSource,
+  PilotMindSnapshot,
+} from "../types/telemetry";
 
 interface SixPackPanelProps {
   instruments: InstrumentsSnapshot;
@@ -434,7 +439,7 @@ export function SixPackPanel({ instruments, actuators: _actuators, pilot }: SixP
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
-  const cdiSrc = (pilot?.nav_cdi_source || "").toUpperCase();
+  const cdiSrc: NavCdiSource | undefined = pilot?.nav_cdi_source;
   const isRnav = cdiSrc === "LPV" || cdiSrc === "LNAV";
   const isVor = cdiSrc === "VOR" || (!instruments.ils_valid && !isRnav && instruments.vor_valid);
   const lateralDots = isRnav

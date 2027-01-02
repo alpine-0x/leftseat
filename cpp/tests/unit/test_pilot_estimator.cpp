@@ -75,22 +75,29 @@ LS_TEST(estimator_aerodynamic_polars_and_trim_alpha) {
     LS_CHECK(abank > a0);
 
     // 2. c172p_power_polar_ias_kt for low RPM (< 950) & cruise RPM (>= 950)
-    const double v_idle = pilot::c172p_power_polar_ias_kt(700.0, 10.0, -4.0, 1.0, 1.0);
-    const double v_cruise = pilot::c172p_power_polar_ias_kt(2400.0, 0.0, 0.0, 1.0, 1.0);
+    const double v_idle = pilot::c172p_power_polar_ias_kt(
+        pilot::PolarFlightState{700.0, 10.0, -4.0, 1.0, 1.0});
+    const double v_cruise = pilot::c172p_power_polar_ias_kt(
+        pilot::PolarFlightState{2400.0, 0.0, 0.0, 1.0, 1.0});
     LS_CHECK(v_idle >= 45.0 && v_idle <= 145.0);
     LS_CHECK(v_cruise > 100.0 && v_cruise <= 145.0);
 
     // 3. c172p_aero_model_ias_kt with attitude_valid=true vs false, steep/low denom
-    const double v_att_on = pilot::c172p_aero_model_ias_kt(2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, true, 50.0, 1.0);
-    const double v_att_off = pilot::c172p_aero_model_ias_kt(2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, false, 50.0, 1.0);
-    const double v_low_denom = pilot::c172p_aero_model_ias_kt(2400.0, -15.0, 0.0, 0.0, 0.0, 1.0, true, 50.0, 1.0);
+    const double v_att_on = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::VALID, 50.0, 1.0});
+    const double v_att_off = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::INVALID, 50.0, 1.0});
+    const double v_low_denom = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, -15.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::VALID, 50.0, 1.0});
     LS_CHECK(v_att_on >= 45.0 && v_att_on <= 145.0);
     LS_CHECK_NEAR(v_att_off, v_cruise, 1e-6);
     LS_CHECK_NEAR(v_low_denom, v_cruise, 1e-6);
 
     // 4. c172p_clean_icing_polar_ias_kt climb vs descent
-    const double v_climb = pilot::c172p_clean_icing_polar_ias_kt(2500.0, 0.0, 3.0, 0.90, 1.05);
-    const double v_desc = pilot::c172p_clean_icing_polar_ias_kt(2100.0, 0.0, -2.5, 0.90, 1.05);
+    const double v_climb = pilot::c172p_clean_icing_polar_ias_kt(
+        pilot::PolarFlightState{2500.0, 0.0, 3.0, 0.90, 1.05});
+    const double v_desc = pilot::c172p_clean_icing_polar_ias_kt(
+        pilot::PolarFlightState{2100.0, 0.0, -2.5, 0.90, 1.05});
     LS_CHECK(v_desc > v_climb);
 }
 
@@ -208,7 +215,7 @@ LS_TEST(estimator_gps_denied_vor_dme_and_dr_fusion) {
         s.radar_alt_valid = true;
         s.radar_alt_agl_ft = 3496.0;
         const auto& st = est.update(s, dt);
-        LS_CHECK_EQ(st.nav_position_source, "VOR_DME");
+        LS_CHECK(st.nav_position_source == chart::NavPositionSource::VOR_DME);
         LS_CHECK(st.valid_position);
     }
 
@@ -219,7 +226,7 @@ LS_TEST(estimator_gps_denied_vor_dme_and_dr_fusion) {
         s.gps_valid = false;
         s.vor_valid = false;
         const auto& st = est.update(s, dt);
-        LS_CHECK_EQ(st.nav_position_source, "DR");
+        LS_CHECK(st.nav_position_source == chart::NavPositionSource::DR);
         LS_CHECK(!st.valid_position);
     }
 
@@ -507,15 +514,16 @@ LS_TEST(estimator_vacuum_adsb_compass_mcdc) {
         sv.vor_ident = "ZZZ";
         sv.dme_nm = 5.0;
         (void)est.update(sv, dt);  // missing VOR ident -> DR
-        LS_CHECK_EQ(est.state().nav_position_source, "DR");
+        LS_CHECK(est.state().nav_position_source == chart::NavPositionSource::DR);
 
         sv.sim_time_s = 0.2;
         sv.vor_ident = "SJC";
         sv.vor_radial_deg = 290.0;
         sv.dme_nm = 8.0;
+        sv.vor_to_from = chart::VorToFrom::TO;
         const auto st_v = est.update(sv, dt);  // pos_initialized_=false VOR cold acquire!
         LS_CHECK(st_v.valid_position);
-        LS_CHECK_EQ(st_v.nav_position_source, "VOR_DME");
+        LS_CHECK(st_v.nav_position_source == chart::NavPositionSource::VOR_DME);
     }
 
     // 3. Vacuum gyro failure via rate_disagree (|roll|>18 + yaw_rate disagree), dg_disagree, and frozen_ai
@@ -613,6 +621,70 @@ LS_TEST(estimator_vacuum_adsb_compass_mcdc) {
             (void)est.update(s, dt);
         }
     }
+}
+
+LS_TEST(phase13_non_isa_hydrostatic_baro_compensation_and_weather_discretes) {
+    const auto ktvl = make_test_airport("KTVL", 38.8939, -119.9953, 6268.0);
+    pilot::StateEstimator est(ktvl);
+    const double dt = 0.05;
+
+    // 1. Sub-zero (-25 C at 9,000 ft indicated) hydrostatic column compression:
+    //    ISA @ 9,000 ft is -2.83 C, so -25 C is ~22.2 C colder than ISA -> true GPS altitude is ~213 ft lower
+    //    above 6,268 ft field (~680 ft vs sea level). Estimator must NOT false-trip static_port_blocked!
+    double t = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += dt;
+        auto s = make_airborne_cruise_sensors(t, 38.95, -120.00, 9000.0, 86.0);
+        s.oat_c = -25.0;
+        const double isa_c = 15.0 - 0.0019812 * 9000.0;
+        const double expected_non_isa_ft =
+            std::max(0.0, 9000.0 - ktvl.elevation_ft) * ((-25.0 - isa_c) / 288.15);
+        s.gps_alt_msl_ft = 9000.0 + expected_non_isa_ft;
+        (void)est.update(s, dt);
+    }
+    LS_CHECK_MSG(!est.state().static_port_blocked,
+                 "-25 C non-ISA barometric compression must not false-trip static_port_blocked");
+
+    // 2. Extreme heat (+44 C at 6,500 ft above KMOD 97 ft) hydrostatic column expansion:
+    const auto kmod = make_test_airport("KMOD", 37.6258, -120.9544, 97.0);
+    est.set_reference_airport(kmod);
+    est.reset();
+    t = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        t += dt;
+        auto s = make_airborne_cruise_sensors(t, 37.80, -120.90, 6500.0, 88.0);
+        s.oat_c = 34.0;
+        const double isa_c = 15.0 - 0.0019812 * 6500.0;
+        const double expected_non_isa_ft = (6500.0 - kmod.elevation_ft) * ((34.0 - isa_c) / 288.15);
+        s.gps_alt_msl_ft = 6500.0 + expected_non_isa_ft;
+        s.oil_temp_f = 228.0;
+        s.cht_f = 452.0;
+        (void)est.update(s, dt);
+    }
+    LS_CHECK_MSG(!est.state().static_port_blocked,
+                 "Extreme hot-day non-ISA barometric expansion must not false-trip static_port_blocked");
+    LS_CHECK_NEAR(est.state().oil_temp_f, 228.0, 1e-3);
+    LS_CHECK_NEAR(est.state().cht_f, 452.0, 1e-3);
+
+    // 3. ADAHRS_DISC_ICE_SUSPECTED & ADAHRS_DISC_SEVERE_TURB voted discretes
+    AdahrsVoterOutput_t voted{};
+    voted.ias_kt = 86.0f;
+    voted.alt_msl_ft = 5500.0f;
+    voted.vsi_fpm = 0.0f;
+    voted.pitch_deg = 2.0f;
+    voted.roll_deg = 0.0f;
+    voted.heading_true_deg = 270.0f;
+    voted.normal_g = 1.65f;
+    voted.oat_c = -3.0f;
+    voted.healthy_count = 3u;
+    voted.channel_healthy_mask = 0x07u;
+    voted.discrete_flags =
+        ADAHRS_DISC_AVIONICS_PWR | ADAHRS_DISC_ICE_SUSPECTED | ADAHRS_DISC_SEVERE_TURB;
+    auto s = make_airborne_cruise_sensors(t + dt, 37.80, -120.90, 5500.0, 86.0);
+    s.oat_c = -3.0;
+    const auto& st_wx = est.update(s, dt, &voted);
+    LS_CHECK(st_wx.airframe_icing_suspected);
+    LS_CHECK(st_wx.severe_turbulence_detected);
 }
 
 }  // namespace

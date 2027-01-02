@@ -90,9 +90,10 @@ LateralOutput L1LateralController::track_heading(
     PilotControlState& actuators,
     double dt,
     double target_heading_true_deg,
-    bool use_track,
+    HeadingReference ref_mode,
     double max_bank_deg,
     GfcLateralMode_t lat_mode_hint) {
+    const bool use_track = (ref_mode == HeadingReference::GROUND_TRACK);
     const double ref = (use_track && est.groundspeed_kt > 15.0) ? est.track_true_deg : est.heading_true_deg;
     const double err_deg = chart::heading_diff_deg(target_heading_true_deg, ref);
     const double bank_cmd = std::clamp(1.35 * err_deg, -max_bank_deg, max_bank_deg);
@@ -114,16 +115,16 @@ LateralOutput L1LateralController::track_line(
     const EstimatedState& est,
     PilotControlState& actuators,
     double dt,
-    double e1,
-    double n1,
-    double e2,
-    double n2,
-    double l1_period_s,
-    double l1_damping,
-    double min_l1_m,
-    double max_bank_deg,
-    GfcLateralMode_t lat_mode_hint) {
-    const auto proj = chart::project_onto_segment_m(est.east_m, est.north_m, e1, n1, e2, n2);
+    const chart::EnuSegment& seg,
+    const L1TrackParams& params) {
+    const double e1 = seg.start.east_m;
+    const double n1 = seg.start.north_m;
+    const double l1_period_s = params.l1_period_s;
+    const double l1_damping = params.l1_damping;
+    const double min_l1_m = params.min_l1_m;
+    const double max_bank_deg = params.max_bank_deg;
+    const GfcLateralMode_t lat_mode_hint = params.lat_mode_hint;
+    const auto proj = chart::project_onto_segment_m(chart::EnuCoord{est.east_m, est.north_m}, seg);
     const double along_m = proj.along_m;
     const double cross_m = proj.cross_m;
     const double seg_hdg = proj.seg_heading_deg;

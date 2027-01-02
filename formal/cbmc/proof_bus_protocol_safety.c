@@ -72,7 +72,7 @@ static void check_null_safety(void) {
 }
 
 static void check_untrusted_raw_buffers(void) {
-    uint8_t raw512[512];
+    uint8_t raw544[LSFB_HEADER_BYTES];
     uint8_t raw64[64];
     uint8_t raw48[48];
     uint8_t raw32[32];
@@ -87,10 +87,10 @@ static void check_untrusted_raw_buffers(void) {
     int rc;
 
     /* Untrusted symbolic raw buffers */
-    raw512[0] = nondet_u8(); raw512[1] = nondet_u8(); raw512[2] = nondet_u8(); raw512[3] = nondet_u8();
-    rc = lsfb_header_unpack(raw512, &lsfb);
-    if (raw512[0] != (uint8_t)LSFB_MAGIC_0 || raw512[1] != (uint8_t)LSFB_MAGIC_1 ||
-        raw512[2] != (uint8_t)LSFB_MAGIC_2 || raw512[3] != (uint8_t)LSFB_MAGIC_3) {
+    raw544[0] = nondet_u8(); raw544[1] = nondet_u8(); raw544[2] = nondet_u8(); raw544[3] = nondet_u8();
+    rc = lsfb_header_unpack(raw544, &lsfb);
+    if (raw544[0] != (uint8_t)LSFB_MAGIC_0 || raw544[1] != (uint8_t)LSFB_MAGIC_1 ||
+        raw544[2] != (uint8_t)LSFB_MAGIC_2 || raw544[3] != (uint8_t)LSFB_MAGIC_3) {
         __CPROVER_assert(rc == -1, "LSFB bad magic rejected");
     } else {
         __CPROVER_assert(rc == 0, "LSFB valid magic accepted");
@@ -149,11 +149,11 @@ static void check_untrusted_raw_buffers(void) {
 }
 
 static void check_round_trip_bijection(void) {
-    /* 1. LSFB 512 B round-trip */
+    /* 1. LSFB 544 B v5 round-trip */
     {
         LsfbHeader_t a;
         LsfbHeader_t b;
-        uint8_t buf[512];
+        uint8_t buf[LSFB_HEADER_BYTES];
         lsfb_header_init(&a);
         a.flags = nondet_u16();
         a.sim_time_s = nondet_double();
@@ -176,6 +176,17 @@ static void check_round_trip_bijection(void) {
         a.max_ias_kt = nondet_float();
         a.adsb_count = nondet_u16();
         a.violation_cnt = nondet_u8();
+        a.precip_rate_norm = nondet_float();
+        a.nexrad_dbz = nondet_float();
+        a.turbulence_intensity = nondet_float();
+        a.convective_vertical_fpm = nondet_float();
+        a.lightning_intensity = nondet_float();
+        a.gear_static_friction = nondet_float();
+        a.density_altitude_ft = nondet_float();
+        a.precip_type = nondet_u8();
+        a.surface_contamination = nondet_u8();
+        a.runway_rcc = nondet_u8();
+        a.isa_delta_t_c = nondet_i8();
 
         lsfb_header_pack(&a, buf);
         __CPROVER_assert(lsfb_header_unpack(buf, &b) == 0, "LSFB pack->unpack returns 0");
@@ -186,7 +197,11 @@ static void check_round_trip_bijection(void) {
                          b.pilot_flags_hi == a.pilot_flags_hi && b.fcc_redundancy_mode == a.fcc_redundancy_mode &&
                          b.active_lane == a.active_lane && b.scenario_index == a.scenario_index &&
                          b.dep_icao[0] == a.dep_icao[0] && b.adsb_count == a.adsb_count &&
-                         b.violation_cnt == a.violation_cnt,
+                         b.violation_cnt == a.violation_cnt &&
+                         b.precip_type == a.precip_type &&
+                         b.surface_contamination == a.surface_contamination &&
+                         b.runway_rcc == a.runway_rcc &&
+                         b.isa_delta_t_c == a.isa_delta_t_c,
                          "LSFB integer/char round-trip exact");
         __CPROVER_assert(f64_bits(b.sim_time_s) == f64_bits(a.sim_time_s) &&
                          f64_bits(b.lat_deg) == f64_bits(a.lat_deg) &&
@@ -194,8 +209,16 @@ static void check_round_trip_bijection(void) {
                          f32_bits(b.alt_msl_ft) == f32_bits(a.alt_msl_ft) &&
                          f32_bits(b.ias_kt) == f32_bits(a.ias_kt) &&
                          f32_bits(b.load_factor_g) == f32_bits(a.load_factor_g) &&
-                         f32_bits(b.max_ias_kt) == f32_bits(a.max_ias_kt),
+                         f32_bits(b.max_ias_kt) == f32_bits(a.max_ias_kt) &&
+                         f32_bits(b.precip_rate_norm) == f32_bits(a.precip_rate_norm) &&
+                         f32_bits(b.nexrad_dbz) == f32_bits(a.nexrad_dbz) &&
+                         f32_bits(b.turbulence_intensity) == f32_bits(a.turbulence_intensity) &&
+                         f32_bits(b.convective_vertical_fpm) == f32_bits(a.convective_vertical_fpm) &&
+                         f32_bits(b.lightning_intensity) == f32_bits(a.lightning_intensity) &&
+                         f32_bits(b.gear_static_friction) == f32_bits(a.gear_static_friction) &&
+                         f32_bits(b.density_altitude_ft) == f32_bits(a.density_altitude_ft),
                          "LSFB float/double bitwise round-trip exact");
+        LEFTSEAT_CBMC_COVER_GOAL(a.isa_delta_t_c < 0 && b.isa_delta_t_c == a.isa_delta_t_c);
     }
 
     /* 2. LSCB 64 B round-trip (incl. negative int16_t & >=0x8000 uint16_t) */

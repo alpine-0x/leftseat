@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { Line } from "@react-three/drei";
 import * as THREE from "three";
-import type { AirspaceShelfData } from "../types/telemetry";
+import type { AirspaceClass, AirspaceShelfData } from "../types/telemetry";
 import { buildAirspaceShelfGeometryXZ, M_PER_FT, type GeoOrigin } from "./geo3d";
 
 interface AirspaceLayerProps {
@@ -10,19 +10,37 @@ interface AirspaceLayerProps {
   visible: boolean;
 }
 
-function airspaceColor(cls: string): string {
-  const c = cls.toUpperCase();
-  if (c === "B") return "#2563eb";
-  if (c === "C") return "#c026d3";
-  if (c === "RESTRICTED") return "#ef4444";
-  return "#64748b";
+function airspaceColor(cls: AirspaceClass): string {
+  switch (cls) {
+    case "B":
+      return "#2563eb";
+    case "C":
+      return "#c026d3";
+    case "D":
+      return "#64748b";
+    case "RESTRICTED":
+      return "#ef4444";
+    case "E":
+      return "#ec4899";
+    case "G":
+      return "#94a3b8";
+  }
 }
 
-function airspaceOpacity(cls: string): number {
-  const c = cls.toUpperCase();
-  if (c === "RESTRICTED") return 0.14;
-  if (c === "B") return 0.08;
-  return 0.09;
+function airspaceOpacity(cls: AirspaceClass): number {
+  switch (cls) {
+    case "RESTRICTED":
+      return 0.14;
+    case "B":
+      return 0.08;
+    case "C":
+    case "D":
+      return 0.09;
+    case "E":
+      return 0.06;
+    case "G":
+      return 0.04;
+  }
 }
 
 function buildWallGeometry(

@@ -39,6 +39,14 @@ void InstrumentSuite::reset(
         rng_.seed(*seed);
     }
     pitot_ice_fraction_ = 0.0;
+    static_port_ice_fraction_ = 0.0;
+    adahrs_pitot_ice_.fill(0.0);
+    for (auto& tp : adahrs_trapped_pitot_psf_) {
+        tp.reset();
+    }
+    nz_lpf_ = 1.0;
+    nz_gust_var_ = 0.0;
+    severe_turb_latched_ = false;
     trapped_pitot_psf_.reset();
     trapped_static_psf_.reset();
     prev_pressure_alt_ft_.reset();
@@ -82,17 +90,45 @@ InstrumentOutput InstrumentSuite::step(
     const std::optional<FisbMetar>& fisb_metar,
     const NavAidInputs& nav,
     const std::vector<chart::RadioMessage>& radio_rx,
-    double weight_scale_factor) {
-    // 1. Pitot-Static system & icing
+    double weight_scale_factor,
+    const std::vector<FisbNexradCell>& fisb_nexrad_cells,
+    const std::vector<FisbMetar>& fisb_regional_metars) {
+    // 1. Pitot-Static system, asymmetric per-probe icing, heavy-rain noise & static glaze icing
+    const double fzra_mult =
+        (env.precip_type == PrecipType::FREEZING_RAIN && env.precip_rate_norm > 0.10) ? 1.85 : 1.0;
     if (elec.pitot_heat_active) {
         pitot_ice_fraction_ = std::max(0.0, pitot_ice_fraction_ - 0.12 * dt);
     } else if (env.visible_moisture && env.oat_c <= 0.0) {
-        pitot_ice_fraction_ = std::min(1.0, pitot_ice_fraction_ + 0.035 * dt);
+        pitot_ice_fraction_ = std::min(1.0, pitot_ice_fraction_ + 0.035 * fzra_mult * dt);
     } else if (env.oat_c > 2.0) {
         pitot_ice_fraction_ = std::max(0.0, pitot_ice_fraction_ - 0.015 * env.oat_c * dt);
     }
 
+    constexpr double kProbeIceRate[MAX_ADAHRS_CHANNELS] = {1.00, 0.84, 0.72};
+    constexpr double kProbeHeatRate[MAX_ADAHRS_CHANNELS] = {1.00, 1.08, 1.16};
+    for (std::size_t i = 0; i < MAX_ADAHRS_CHANNELS; ++i) {
+        if (elec.pitot_heat_active) {
+            adahrs_pitot_ice_[i] =
+                std::max(0.0, adahrs_pitot_ice_[i] - 0.12 * kProbeHeatRate[i] * dt);
+        } else if (env.visible_moisture && env.oat_c <= 0.0) {
+            adahrs_pitot_ice_[i] =
+                std::min(1.0, adahrs_pitot_ice_[i] + 0.035 * fzra_mult * kProbeIceRate[i] * dt);
+        } else if (env.oat_c > 2.0) {
+            adahrs_pitot_ice_[i] = std::max(0.0, adahrs_pitot_ice_[i] - 0.015 * env.oat_c * dt);
+        }
+    }
+
+    if (!truth.weight_on_wheels && env.precip_type == PrecipType::FREEZING_RAIN &&
+        env.precip_rate_norm >= 0.75 && env.oat_c <= -1.0) {
+        static_port_ice_fraction_ =
+            std::min(1.0, static_port_ice_fraction_ + 0.008 * env.precip_rate_norm * dt);
+    } else if (env.oat_c > 0.5 && static_port_ice_fraction_ > 0.0) {
+        static_port_ice_fraction_ =
+            std::max(0.0, static_port_ice_fraction_ - 0.035 * (env.oat_c - 0.5) * dt);
+    }
+
     const bool pitot_is_blocked = faults.pitot_blocked || (pitot_ice_fraction_ >= 0.85);
+    const bool static_is_blocked = faults.static_port_blocked || (static_port_ice_fraction_ >= 0.92);
     const double true_static_psf = truth.static_pressure_psf;
     const double true_total_psf = truth.static_pressure_psf + std::max(0.0, truth.dynamic_pressure_psf);
 
@@ -107,7 +143,7 @@ InstrumentOutput InstrumentSuite::step(
     }
 
     double sensed_static_psf = true_static_psf;
-    if (faults.static_port_blocked) {
+    if (static_is_blocked) {
         if (!trapped_static_psf_.has_value()) {
             trapped_static_psf_ = true_static_psf;
         }
@@ -116,9 +152,23 @@ InstrumentOutput InstrumentSuite::step(
         trapped_static_psf_.reset();
     }
 
+    const bool liquid_heavy_precip =
+        (env.precip_type == PrecipType::RAIN ||
+         env.precip_type == PrecipType::HEAVY_RAIN ||
+         env.precip_type == PrecipType::THUNDERSTORM_HAIL);
+    const double rain_water_norm =
+        (liquid_heavy_precip && env.precip_rate_norm > 0.25)
+            ? std::clamp((env.precip_rate_norm - 0.25) / 0.75, 0.0, 1.0)
+            : 0.0;
+
     const double qc_psf = std::max(0.0, sensed_total_psf - sensed_static_psf);
     const double ias_fps = std::sqrt(2.0 * qc_psf / RHO_SL_SLUG_FT3);
-    const double ias_kt = std::max(0.0, ias_fps * FPS_TO_KT + gauss(ias_fps > 5.0 ? 0.15 : 0.0));
+    const double rain_ias_sigma = 0.45 * rain_water_norm;
+    const double rain_ias_droop = (ias_fps > 15.0) ? (-0.65 * rain_water_norm) : 0.0;
+    const double ias_kt = std::max(
+        0.0,
+        ias_fps * FPS_TO_KT + rain_ias_droop +
+            gauss(ias_fps > 5.0 ? (0.15 + rain_ias_sigma) : 0.0));
 
     const double sensed_static_inhg = sensed_static_psf / PSF_PER_INHG;
     const double pressure_alt_ft = isa_pressure_altitude_ft(sensed_static_inhg);
@@ -263,7 +313,7 @@ InstrumentOutput InstrumentSuite::step(
     std::string out_vor_ident;
     double out_vor_rad = 0.0;
     double out_vor_cdi = 0.0;
-    std::string out_vor_tf = "OFF";
+    chart::VorToFrom out_vor_tf = chart::VorToFrom::OFF;
     double out_dme_nm = 0.0;
 
     if (avionics_ok) {
@@ -293,7 +343,7 @@ InstrumentOutput InstrumentSuite::step(
         out_vor_ident = nav.vor_valid ? nav.vor_ident : "";
         out_vor_rad = nav.vor_valid ? chart::wrap_360(nav.vor_radial_deg + gauss(0.25)) : 0.0;
         out_vor_cdi = nav.vor_valid ? std::clamp(nav.vor_cdi_dots + gauss(0.04), -5.0, 5.0) : 0.0;
-        out_vor_tf = nav.vor_valid ? nav.vor_to_from : "OFF";
+        out_vor_tf = nav.vor_valid ? nav.vor_to_from : chart::VorToFrom::OFF;
         out_dme_nm = nav.vor_valid ? std::max(0.0, nav.dme_nm + gauss(0.02)) : 0.0;
     } else {
         gps_initialized_ = false;
@@ -362,6 +412,8 @@ InstrumentOutput InstrumentSuite::step(
     if (avionics_ok) {
         out.adsb_targets = adsb_targets;
         out.fisb_metar = fisb_metar;
+        out.fisb_regional_metars = fisb_regional_metars;
+        out.fisb_nexrad_cells = fisb_nexrad_cells;
         out.radio_rx = radio_rx;
     }
     out.weight_on_wheels = truth.weight_on_wheels;
@@ -377,14 +429,41 @@ InstrumentOutput InstrumentSuite::step(
     const double base_q_dps = truth.q_rad_s * chart::RAD_TO_DEG;
     const double base_r_dps = truth.r_rad_s * chart::RAD_TO_DEG;
 
+    constexpr double kProbeRainDroop[MAX_ADAHRS_CHANNELS] = {-0.80, -0.35, -0.15};
     for (std::size_t i = 0; i < MAX_ADAHRS_CHANNELS; ++i) {
         AdahrsChannel_t& ch = out.adahrs_bus.ch[i];
         const uint8_t ssm_ovr = faults.fcc_faults.adahrs_ssm_override[i];
         const uint8_t inj_nan = faults.fcc_faults.adahrs_inject_nan[i];
         const uint8_t ssm = (ssm_ovr <= ARINC_SSM_FW) ? ssm_ovr : static_cast<uint8_t>(ARINC_SSM_NO);
 
-        const float ch_ias = static_cast<float>(std::max(0.0, ias_kt + gauss(ias_fps > 5.0 ? 0.08 : 0.0)));
-        const float ch_tas = static_cast<float>(std::max(0.0, base_tas_kt + gauss(0.10)));
+        const bool ch_blocked = faults.pitot_blocked || (adahrs_pitot_ice_[i] >= 0.85);
+        double ch_total_psf = true_total_psf;
+        if (ch_blocked) {
+            if (!adahrs_trapped_pitot_psf_[i].has_value()) {
+                adahrs_trapped_pitot_psf_[i] =
+                    faults.pitot_blocked ? sensed_total_psf : true_total_psf;
+            }
+            ch_total_psf = adahrs_trapped_pitot_psf_[i].value_or(true_total_psf);
+        } else {
+            adahrs_trapped_pitot_psf_[i].reset();
+        }
+        const double ch_qc_psf = std::max(0.0, ch_total_psf - sensed_static_psf);
+        const double ch_ias_fps = std::sqrt(2.0 * ch_qc_psf / RHO_SL_SLUG_FT3);
+        const double ch_rain_droop =
+            (ch_ias_fps > 15.0) ? (kProbeRainDroop[i] * rain_water_norm) : 0.0;
+        const double ch_base_ias_kt =
+            std::max(0.0, ch_ias_fps * FPS_TO_KT + ch_rain_droop);
+        const double ch_base_tas_kt =
+            ch_blocked ? (ch_base_ias_kt / std::sqrt(rho_ratio)) : base_tas_kt;
+
+        const float ch_ias = (!ch_blocked && rain_water_norm <= 0.0)
+                                 ? static_cast<float>(std::max(
+                                       0.0, ias_kt + gauss(ias_fps > 5.0 ? 0.08 : 0.0)))
+                                 : static_cast<float>(std::max(
+                                       0.0,
+                                       ch_base_ias_kt +
+                                           gauss(ch_ias_fps > 5.0 ? (0.08 + 0.35 * rain_water_norm) : 0.0)));
+        const float ch_tas = static_cast<float>(std::max(0.0, ch_base_tas_kt + gauss(0.10)));
         const float ch_alt = static_cast<float>(altimeter_ft + gauss(0.8));
         const float ch_vsi = static_cast<float>(vsi_fpm + gauss(1.5));
         const float ch_pit = static_cast<float>(std::clamp(truth.pitch_deg + gauss(0.05), -89.9, 89.9));
@@ -451,6 +530,25 @@ InstrumentOutput InstrumentSuite::step(
     set_sig(out.adahrs_bus.flaps_pos_deg, static_cast<float>(out.flaps_position_deg), 0137u, ARINC_SSM_NO);
     set_sig(out.adahrs_bus.rpm, static_cast<float>(out.tach_rpm), 0271u, ARINC_SSM_NO);
 
+    // Zero-cheat accelerometer-derived severe turbulence monitor (high-pass normal-G RMS)
+    const double eff_dt = std::max(dt, 1e-4);
+    nz_lpf_ += (eff_dt / (0.85 + eff_dt)) * (truth.load_factor_g - nz_lpf_);
+    const double dg_exc = std::abs(truth.load_factor_g - nz_lpf_);
+    const double dg2 = dg_exc * dg_exc;
+    const double tau_var = (dg2 > nz_gust_var_) ? 1.2 : 3.5;
+    nz_gust_var_ += (eff_dt / (tau_var + eff_dt)) * (dg2 - nz_gust_var_);
+    const double nz_g_rms = std::sqrt(std::max(0.0, nz_gust_var_));
+    if (truth.weight_on_wheels) {
+        severe_turb_latched_ = false;
+        nz_gust_var_ *= 0.85;
+    } else if (!severe_turb_latched_) {
+        if (nz_g_rms >= 0.34) {
+            severe_turb_latched_ = true;
+        }
+    } else if (nz_g_rms < 0.20) {
+        severe_turb_latched_ = false;
+    }
+
     uint32_t disc = 0u;
     if (truth.weight_on_wheels) { disc |= ADAHRS_DISC_WOW; }
     if (stall_horn) { disc |= ADAHRS_DISC_STALL_HORN; }
@@ -463,8 +561,17 @@ InstrumentOutput InstrumentSuite::step(
     if (out_vor_valid) { disc |= ADAHRS_DISC_VOR_VALID; }
     if (rad_alt_valid) { disc |= ADAHRS_DISC_RADALT_VALID; }
     if (vacuum_inhg_ >= 3.5 && gyro_spin_fraction_ >= 0.70) { disc |= ADAHRS_DISC_VAC_OK; }
+    if (faults.flaps_inoperable) { disc |= ADAHRS_DISC_FLAPS_INOP; }
     if (!engine.audible_firing && engine.rpm >= 350.0 && !truth.weight_on_wheels) {
         disc |= ADAHRS_DISC_PROP_WINDMILLING;
+    }
+    if (!truth.weight_on_wheels &&
+        (truth.airframe_ice_fraction >= 0.10 ||
+         (pitot_ice_fraction_ >= 0.35 && env.oat_c <= 2.0))) {
+        disc |= ADAHRS_DISC_ICE_SUSPECTED;
+    }
+    if (severe_turb_latched_) {
+        disc |= ADAHRS_DISC_SEVERE_TURB;
     }
     out.adahrs_bus.discrete_flags = disc;
     out.adahrs_bus.weight_scale_factor = static_cast<float>(weight_scale_factor);

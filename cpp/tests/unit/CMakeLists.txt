@@ -85,3 +85,12 @@ leftseat_add_unit_test(test_protocol_fuzz_robustness
     leftseat_bus
     ZLIB::ZLIB
 )
+
+leftseat_add_unit_test(test_type_safety
+    test_type_safety.cpp
+    leftseat_sim
+    leftseat_pilot
+    leftseat_chart
+    leftseat_fcc_dal_a
+    leftseat_bus
+)

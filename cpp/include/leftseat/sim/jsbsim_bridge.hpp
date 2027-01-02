@@ -1,12 +1,15 @@
 #pragma once
 
 #include "leftseat/bus/actuator_bus.h"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/weight_balance.hpp"
 #include "leftseat/sim/electrical.hpp"
 #include "leftseat/sim/engine_o320.hpp"
 #include "leftseat/sim/truth.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -18,6 +21,41 @@ class FGFDMExec;
 class SGPropertyNode;
 
 namespace leftseat::sim {
+
+struct ParkedInitSpec {
+    chart::LatLon pos{37.4611, -122.1150};
+    double field_elevation_ft = 4.0;
+    double heading_true_deg = 310.0;
+    const EnvironmentState* env = nullptr;
+    const FaultConfig* faults = nullptr;
+    std::optional<std::uint64_t> seed = std::nullopt;
+    bool warm_start = false;
+    FuelTankPair fuel{20.0, 20.0};
+    double settle_seconds = 1.0;
+    const chart::WeightAndBalanceConfig* weight_balance = nullptr;
+    double airframe_ice_fraction = 0.0;
+};
+
+struct AirborneInitSpec {
+    chart::GeoPosition pos{37.4611, -122.1150, 1000.0};
+    double ias_kt = 85.0;
+    double heading_true_deg = 324.0;
+    double pitch_deg = 1.0;
+    double roll_deg = 0.0;
+    double flaps_deg = 0.0;
+    double throttle = 0.65;
+    double field_elevation_ft = 4.0;
+    const EnvironmentState* env = nullptr;
+    std::optional<std::uint64_t> seed = std::nullopt;
+    FuelTankPair fuel{20.0, 20.0};
+    const chart::WeightAndBalanceConfig* weight_balance = nullptr;
+    double airframe_ice_fraction = 0.0;
+};
+
+enum class TruthReadPolicy : std::uint8_t {
+    SKIP = 0,
+    READ_FULL = 1,
+};
 
 class JSBSimBridge {
 public:
@@ -37,41 +75,16 @@ public:
         const chart::WeightAndBalanceConfig* weight_balance,
         double airframe_ice_fraction = 0.0);
 
-    SimTruthState reset_parked(
-        double lat_deg = 37.4611,
-        double lon_deg = -122.1150,
-        double field_elevation_ft = 4.0,
-        double heading_true_deg = 310.0,
-        const EnvironmentState* env = nullptr,
-        double fuel_left_gal = 20.0,
-        double fuel_right_gal = 20.0,
-        double settle_seconds = 1.0,
-        const chart::WeightAndBalanceConfig* weight_balance = nullptr,
-        double airframe_ice_fraction = 0.0);
+    SimTruthState reset_parked(const ParkedInitSpec& spec = {});
 
-    SimTruthState reset_airborne(
-        double lat_deg = 37.4611,
-        double lon_deg = -122.1150,
-        double alt_msl_ft = 1000.0,
-        double ias_kt = 85.0,
-        double heading_true_deg = 324.0,
-        double pitch_deg = 1.0,
-        double roll_deg = 0.0,
-        double flaps_deg = 0.0,
-        double throttle = 0.65,
-        double field_elevation_ft = 4.0,
-        const EnvironmentState* env = nullptr,
-        double fuel_left_gal = 20.0,
-        double fuel_right_gal = 20.0,
-        const chart::WeightAndBalanceConfig* weight_balance = nullptr,
-        double airframe_ice_fraction = 0.0);
+    SimTruthState reset_airborne(const AirborneInitSpec& spec = {});
 
     std::optional<SimTruthState> step(
         const CockpitActuatorBus_t& actuators,
         const ElectricalOutput& elec,
         const EngineOutput& engine,
         const EnvironmentState& env,
-        bool read_full_truth = true,
+        TruthReadPolicy truth_policy = TruthReadPolicy::READ_FULL,
         std::optional<double> trim_override = std::nullopt,
         double airframe_ice_fraction = 0.0);
 
@@ -80,7 +93,10 @@ public:
     [[nodiscard]] double dt() const noexcept { return dt_; }
 
 private:
-    void apply_surface_friction(const std::string& surface_type, bool surface_wet);
+    void apply_surface_friction(
+        chart::SurfaceType surface_type,
+        chart::SurfaceContamination contam,
+        double groundspeed_kt = 0.0);
     void apply_environment(const EnvironmentState& env);
 
     double dt_ = DEFAULT_DT;
@@ -89,8 +105,9 @@ private:
     bool has_env_sig_ = false;
     double env_sig_[6]{};
     bool has_surface_sig_ = false;
-    std::string last_surface_type_;
-    bool last_surface_wet_ = false;
+    chart::SurfaceType last_surface_type_ = chart::SurfaceType::ASPHALT;
+    chart::SurfaceContamination last_surface_contam_ = chart::SurfaceContamination::DRY;
+    double last_surface_gs_kt_ = -10.0;
     double cur_rolling_friction_ = 0.020;
     double cur_static_friction_ = 0.80;
 

@@ -25,6 +25,7 @@ interface TopBarProps {
 }
 
 const WARP_PRESETS = [1, 2, 5, 10, 20];
+const CAMERA_MODES: readonly CameraMode[] = ["chase", "cockpit", "orbit", "tower"];
 
 export function TopBar({
   mode,
@@ -60,7 +61,7 @@ export function TopBar({
         <span className="brand-title">LEFTSEAT</span>
         <span className="brand-sub">
           {isReplay
-            ? "3D FLIGHT REPLAYS (LSRB v4)"
+            ? "3D FLIGHT REPLAYS (LSRB v5)"
             : mode === "live-wasm" || fallbackFromServer
               ? "WASM C++20/DAL-A LIVE SIM"
               : "NATIVE SERVER LIVE SIM"}
@@ -152,7 +153,7 @@ export function TopBar({
         </div>
 
         <div className="cam-group" aria-label="Camera Mode">
-          {(["chase", "cockpit", "orbit", "tower"] as CameraMode[]).map((m) => (
+          {CAMERA_MODES.map((m) => (
             <button
               type="button"
               key={m}

@@ -1,17 +1,51 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/terrain.hpp"
 #include "leftseat/pilot/control/lateral.hpp"
 #include "leftseat/pilot/control/tecs.hpp"
 #include "leftseat/pilot/estimator.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace leftseat::pilot::control {
 
+enum class DeadStickSubphase : std::uint8_t {
+    GLIDE_ENROUTE = 0,
+    HIGH_KEY_ORBIT = 1,
+    FINAL_GLIDE = 2,
+    FLARE = 3,
+    ROLLOUT = 4,
+    STOPPED = 5,
+};
+
+enum class FlapAvailability : std::uint8_t {
+    INOPERABLE = 0,
+    AVAILABLE = 1,
+};
+
+[[nodiscard]] inline const char* to_string(DeadStickSubphase sub) noexcept {
+    switch (sub) {
+    case DeadStickSubphase::GLIDE_ENROUTE:
+        return "GLIDE_ENROUTE";
+    case DeadStickSubphase::HIGH_KEY_ORBIT:
+        return "HIGH_KEY_ORBIT";
+    case DeadStickSubphase::FINAL_GLIDE:
+        return "FINAL_GLIDE";
+    case DeadStickSubphase::FLARE:
+        return "FLARE";
+    case DeadStickSubphase::ROLLOUT:
+        return "ROLLOUT";
+    case DeadStickSubphase::STOPPED:
+        return "STOPPED";
+    }
+    return "GLIDE_ENROUTE";
+}
+
 struct DeadStickStatus {
-    std::string subphase;  // "GLIDE_ENROUTE", "HIGH_KEY_ORBIT", "FINAL_GLIDE", "FLARE", "ROLLOUT", "STOPPED"
+    DeadStickSubphase subphase = DeadStickSubphase::GLIDE_ENROUTE;
     std::string target_site_id;
     double distance_m = 0.0;
     double height_above_target_ft = 0.0;
@@ -32,8 +66,9 @@ public:
         TECSController& tecs,
         L1LateralController& lateral,
         double initial_agl_ft = 1000.0,
-        bool wet_runway = false) noexcept;
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY) noexcept;
 
+    [[nodiscard]] DeadStickSubphase subphase() const noexcept { return subphase_; }
     [[nodiscard]] bool orbiting() const noexcept { return orbiting_; }
 
     void reset(double initial_agl_ft = 1000.0) noexcept;
@@ -43,11 +78,11 @@ public:
         PilotControlState& ctrl,
         double dt,
         const chart::GlideCandidate& target,
-        bool allow_flaps = true);
+        FlapAvailability flap_availability = FlapAvailability::AVAILABLE);
 
     double initial_agl_ft = 1000.0;
     bool is_efato = false;
-    bool wet_runway = false;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
 
     // Diagnostic flags
     bool forward_slip_used = false;
@@ -89,7 +124,7 @@ private:
     TECSController& tecs_;
     L1LateralController& lateral_;
 
-    std::string subphase_ = "GLIDE_ENROUTE";
+    DeadStickSubphase subphase_ = DeadStickSubphase::GLIDE_ENROUTE;
     bool orbiting_ = false;
     double sturn_side_ = -1.0;
     bool slip_active_ = false;

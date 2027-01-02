@@ -1,12 +1,19 @@
 import { memo, useEffect, useMemo, useRef } from "react";
 import { Html, Line } from "@react-three/drei";
 import * as THREE from "three";
-import type { AirportData, CameraMode, EmergencyFieldData } from "../types/telemetry";
+import type {
+  AirportData,
+  CameraMode,
+  EmergencyFieldData,
+  SurfaceContamination,
+  SurfaceType,
+} from "../types/telemetry";
 import {
   M_PER_FT,
   degToRad,
   geoToScenePos,
   shouldShowAirportBadge,
+  type AirportBadgeRole,
   type GeoOrigin,
 } from "./geo3d";
 
@@ -21,6 +28,7 @@ interface AirportsLayerProps {
   cameraMode: CameraMode;
   activeTaxiRoute: string[];
   isTaxiPhase: boolean;
+  surfaceContamination?: SurfaceContamination;
 }
 
 export interface AirportBoxInstance {
@@ -54,18 +62,53 @@ export interface AirportsBatchData {
   drawCallCount: number;
 }
 
-function runwaySurfaceStyle(surface: string): { colorHex: number; isTurf: boolean } {
-  const s = surface.toUpperCase();
-  if (s === "TURF" || s === "GRASS") {
-    return { colorHex: 0x166534, isTurf: true };
+function runwaySurfaceStyle(
+  surface: SurfaceType,
+  contam: SurfaceContamination = "DRY"
+): { colorHex: number; isTurf: boolean } {
+  const isTurf =
+    surface === "TURF" ||
+    surface === "GRASS" ||
+    surface === "GRAVEL" ||
+    surface === "DIRT" ||
+    surface === "DIRT_LEVEE" ||
+    surface === "MEADOW" ||
+    surface === "PASTURE" ||
+    surface === "AG_FIELD";
+  if (contam === "DRY_SNOW" || contam === "COMPACTED_SNOW") {
+    return { colorHex: contam === "DRY_SNOW" ? 0xe2e8f0 : 0xcbd5e1, isTurf };
   }
-  if (s === "GRAVEL" || s === "DIRT") {
-    return { colorHex: 0x785c3a, isTurf: true };
+  if (contam === "ICE" || contam === "WET_ICE") {
+    return { colorHex: contam === "WET_ICE" ? 0x475569 : 0x64748b, isTurf };
   }
-  if (s === "CONCRETE") {
-    return { colorHex: 0x334155, isTurf: false };
+  if (contam === "SLUSH") {
+    return { colorHex: 0x475569, isTurf };
   }
-  return { colorHex: 0x1f2937, isTurf: false };
+  if (contam === "STANDING_WATER" && !isTurf) {
+    return { colorHex: 0x0f172a, isTurf: false };
+  }
+  if (contam === "WET" && !isTurf) {
+    return { colorHex: 0x111827, isTurf: false };
+  }
+  switch (surface) {
+    case "TURF":
+    case "GRASS":
+    case "MEADOW":
+    case "PASTURE":
+    case "AG_FIELD":
+      return { colorHex: 0x166534, isTurf: true };
+    case "GRAVEL":
+    case "DIRT":
+    case "DIRT_LEVEE":
+      return { colorHex: 0x785c3a, isTurf: true };
+    case "CONCRETE":
+      return { colorHex: 0x334155, isTurf: false };
+    case "WATER":
+      return { colorHex: 0x0d2f4b, isTurf: false };
+    case "ASPHALT":
+    case "HIGHWAY":
+      return { colorHex: 0x1f2937, isTurf: false };
+  }
 }
 
 /**
@@ -79,7 +122,8 @@ export function buildAirportsBatchData(
   origin: GeoOrigin,
   departureIcao: string,
   activeDestinationIcao: string,
-  diversionIcao: string | null
+  diversionIcao: string | null,
+  surfaceContamination: SurfaceContamination = "DRY"
 ): AirportsBatchData {
   const runways: AirportBoxInstance[] = [];
   const markings: AirportBoxInstance[] = [];
@@ -123,7 +167,8 @@ export function buildAirportsBatchData(
       const rawWidthM = Number.isFinite(rwy.width_ft) ? rwy.width_ft * M_PER_FT : 22;
       const width = Math.max(16, Number.isFinite(rawWidthM) ? rawWidthM : 22);
       const rotY = Math.atan2(dx, dz);
-      const surfStyle = runwaySurfaceStyle(rwy.surface);
+      const localContam = showIls ? surfaceContamination : "DRY";
+      const surfStyle = runwaySurfaceStyle(rwy.surface, localContam);
 
       runways.push({
         x: cx,
@@ -375,6 +420,7 @@ interface StaticAirportsGeometryProps {
   departureIcao: string;
   activeDestinationIcao: string;
   diversionIcao: string | null;
+  surfaceContamination: SurfaceContamination;
 }
 
 const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
@@ -384,6 +430,7 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
   departureIcao,
   activeDestinationIcao,
   diversionIcao,
+  surfaceContamination,
 }: StaticAirportsGeometryProps) {
   const geometries = useMemo(() => {
     return {
@@ -413,6 +460,16 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
     };
   }, []);
 
+  useEffect(() => {
+    const slick =
+      surfaceContamination === "WET" ||
+      surfaceContamination === "STANDING_WATER" ||
+      surfaceContamination === "ICE" ||
+      surfaceContamination === "WET_ICE";
+    materials.runway.roughness = slick ? 0.22 : 0.86;
+    materials.runway.needsUpdate = true;
+  }, [materials, surfaceContamination]);
+
   const batches = useMemo(() => {
     return buildAirportsBatchData(
       airports,
@@ -420,9 +477,18 @@ const StaticAirportsGeometry = memo(function StaticAirportsGeometry({
       origin,
       departureIcao,
       activeDestinationIcao,
-      diversionIcao
+      diversionIcao,
+      surfaceContamination
     );
-  }, [airports, emergencyFields, origin, departureIcao, activeDestinationIcao, diversionIcao]);
+  }, [
+    airports,
+    emergencyFields,
+    origin,
+    departureIcao,
+    activeDestinationIcao,
+    diversionIcao,
+    surfaceContamination,
+  ]);
 
   const lineGeometry = useMemo(() => {
     const geo = new THREE.BufferGeometry();
@@ -490,6 +556,7 @@ export function AirportsLayer({
   cameraMode,
   activeTaxiRoute,
   isTaxiPhase,
+  surfaceContamination = "DRY",
 }: AirportsLayerProps) {
   const airportCenters = useMemo(() => {
     return airports.map((ap) => ({
@@ -498,6 +565,7 @@ export function AirportsLayer({
     }));
   }, [airports, origin]);
 
+  const taxiRouteKey = isTaxiPhase ? activeTaxiRoute.join("|") : "";
   const clearedTaxiRibbonPts = useMemo(() => {
     if (!isTaxiPhase || activeTaxiRoute.length < 2) return null;
     let nearestIcao = "";
@@ -533,6 +601,7 @@ export function AirportsLayer({
     return null;
   }, [
     isTaxiPhase,
+    taxiRouteKey,
     activeTaxiRoute,
     airportCenters,
     aircraftPos,
@@ -552,6 +621,7 @@ export function AirportsLayer({
         departureIcao={departureIcao}
         activeDestinationIcao={activeDestinationIcao}
         diversionIcao={diversionIcao}
+        surfaceContamination={surfaceContamination}
       />
 
       {clearedTaxiRibbonPts && (
@@ -568,15 +638,20 @@ export function AirportsLayer({
         const isDiversion = diversionIcao === icao;
         const isDest = activeDestinationIcao === icao;
         const isDeparture = departureIcao === icao;
+        const role: AirportBadgeRole = isDiversion
+          ? "DIVERSION"
+          : isDest
+            ? "DESTINATION"
+            : isDeparture
+              ? "DEPARTURE"
+              : "NEARBY";
         if (
-          !shouldShowAirportBadge(
-            apCenter,
+          !shouldShowAirportBadge({
+            airportPos: apCenter,
             aircraftPos,
-            isDest,
-            isDiversion,
-            isDeparture,
-            cameraMode
-          )
+            role,
+            cameraMode,
+          })
         ) {
           return null;
         }

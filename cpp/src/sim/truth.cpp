@@ -35,7 +35,7 @@ void FaultConfig::clear_faults() {
     force_airframe_icing_rate = 0.0;
     fuel_leak_side.reset();
     fuel_leak_rate_gph = 0.0;
-    force_wet_runway = false;
+    force_surface_contamination.reset();
 
     fcc_fault_injection_bus_init(&fcc_faults);
 }

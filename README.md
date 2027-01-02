@@ -12,7 +12,7 @@
 LeftSeat executes full ramp-to-ramp flights from a cold-and-dark parking spot through priming, startup, 1700 RPM run-up diagnostics, A* ground taxi, TRACON/Tower/CTAF radio coordination, takeoff, Peak-EGT cruise leaning, crosswind de-crab flare landing, and shutdown, while running a **formally verified Pure C11 DAL-A Triplex Flight Control Computer (FCC)** and **ARINC-429 Triplex ADAHRS Voter** behind a compile- and link-time **Zero-Cheat Hardware Boundary**.
 
 > **[Launch Live WASM Cockpit & 3D Replay Showcase on GitHub Pages →](https://alpine-0x.github.io/leftseat/)**
-> Run the full **120 Hz JSBSim + C11 DAL-A Triplex FCC** simulator live in your browser via an Emscripten Web Worker (`LIVE (WASM)`), or scrub all **30 binary `LSRB` v4 `.flightreplay.bin.gz` checkride recordings** (`3D REPLAYS`) at 60/120 FPS.
+> Run the full **120 Hz JSBSim + C11 DAL-A Triplex FCC** simulator live in your browser via an Emscripten Web Worker (`LIVE (WASM)`), or scrub all **36 binary `LSRB` v5 `.flightreplay.bin.gz` checkride recordings** (`3D REPLAYS`) at 60/120 FPS.
 
 ---
 
@@ -52,7 +52,7 @@ flowchart TB
     subgraph APP["Binary Apps & Zero-GC 3D Cockpit Console"]
         SRV["leftseat_server (POSIX poll HTTP/1.1 + Binary WS /ws/telemetry)"]
         WASM["leftseat_wasm (Emscripten ES6 Worker, Embedded Assets)"]
-        EXP["leftseat_export (MT LSRB v4 .flightreplay.bin.gz + manifest.bin)"]
+        EXP["leftseat_export (MT LSRB v5 .flightreplay.bin.gz + manifest.bin)"]
         WEB["web/ (React + Three.js Instanced/Ref-Driven 3D + rAF SVG Six-Pack)"]
     end
 
@@ -64,7 +64,7 @@ flowchart TB
     FAULT --> VOTER & LANES
     VOTER --> LANES --> MVS --> INTERLOCK --> ACT
     ACT --> SYS & JSB
-    SIM <-->|"LSRB v4 / LSFB 512B + LSCB 64B"| SRV & WASM & EXP
+    SIM <-->|"LSRB v5 / LSFB 544B + LSCB 64B"| SRV & WASM & EXP
     SRV & WASM & EXP <-->|"DataView Zero-GC Store"| WEB
 ```
 
@@ -78,92 +78,76 @@ flowchart TB
   - **MVS & `MON` Simplex (`fcc_mvs_simplex.c`):** Component-wise median selection with 0-tick NaN isolation, 0.25 s duplex failover, and `MON` `SIMPLEX_SAFE_ENVELOPE` wings-level / `1.3 * Vs` safe recovery on dual-lane fault.
   - **Unconditional Actuator Interlocks (`fcc_actuators.c`):** Executes on both `AUTONOMOUS` and `MANUAL` paths—dynamic-pressure (`qbar`) servo rate scaling, `[-1.2G, +3.5G]` load-factor clamp, `Vfe` flap overspeed lockout (`85`/`110 KIAS`), starter-crank `avionics_master` lockout, and toggleable manual-mode Garmin `ESP`.
 - **Formal Verification & Safety Suite (`formal/`, `cpp/tests/fcc_safety/`):**
-  - **4 CBMC 6.6.0 Harnesses** directly over production C11 DAL-A sources (`proof_actuator_interlocks`, `proof_mvs_single_fault`, `proof_simplex_dual_fault`, `proof_adahrs_nan_freedom`).
-  - **4 Z3 4.13.3 Unbounded SMT Theorems (`verify_z3_theorems.cpp`):** voter hysteresis non-oscillation, TECS underspeed/engine-out priority dominance, `QF_NRA` EFATO impossible-turn energy soundness, and FAR 91.113 maneuver partition completeness & disjointness.
-  - **Runtime & Sanitizer Gates:** `--wrap=malloc` zero-heap trap (`test_zero_heap_dal_a`), `nm -u` symbol boundary check (`test_zero_cheat_boundary`), and full `ASan`/`UBSan` CTest coverage.
-- **C++20 NorCal World & Study Simulation (`cpp/src/chart/`, `cpp/src/sim/`, `cpp/src/pilot/`):**
+  - **7 CBMC 6.6.0 Harnesses (+7 Vacuity Checks)** directly over production C11 DAL-A sources (`proof_fcc_end_to_end`, `proof_actuator_interlocks`, `proof_fcc_lanes_safety`, `proof_mvs_single_fault`, `proof_simplex_dual_fault`, `proof_adahrs_nan_freedom`, `proof_bus_protocol_safety`).
+  - **9 Z3 4.13.3 Unbounded SMT Theorems (`verify_z3_theorems.cpp`):** voter hysteresis, TECS priority dominance, `QF_NRA` EFATO impossible-turn energy, FAR 91.113 partition completeness, triplex fault-masking, IEEE-754 `QF_FP` NaN-freedom, MVS/MON liveness, 120 Hz load-factor bound, and **Theorem 9 All-Weather Envelope Soundness** ($V_A(w)$ turbulence cap, `+8 kt` icing stall margin, and `<= 10°` tailplane-ice flap lockout).
+  - **Runtime & Sanitizer Gates:** `--wrap=malloc` zero-heap trap (`test_zero_heap_dal_a`), `nm -u` symbol boundary check (`test_zero_cheat_boundary`), Clang 19 MC/DC (`>=95%` DAL-A), GCC `.su <= 4096 B` stack audit, and full `ASan`/`UBSan`/`float-divide-by-zero` CTest coverage.
+- **C++20 NorCal World, All-Weather Physics & Study Simulation (`cpp/src/chart/`, `cpp/src/sim/`, `cpp/src/pilot/`):**
   - **25 NorCal Airports (`data/airports/*.json`):** Full runway/taxiway graphs (`KPAO`, `KSJC`, `KHAF`, `KLVK`, `KMRY`, `KSQL`, `KTVL`, `KTRK`, `KCCR`, `KOAK`, `KSFO`, `KRNO`, `O22`, etc.), `norcal_srtm.bin` (`NSRM` terrain + water mask), 16 surveyed emergency fields, 36-azimuth raycast glide ring, OBB skylines/bridges/masts, Class B/C/Restricted airspace, 25 RNAV + 8 VOR/DME procedures, and 8 TRACON sectors.
-  - **120 Hz JSBSim v1.3.3 + Study Subsystems:** Patched `c172p` aerodynamics, Lycoming O-320-D2J (dual tanks, slip unporting, priming, carb ice, mag fouling, oil starvation seizure, windmilling vs. seized drag), 28V electrical bus, vacuum gyros, pitot/static icing, orographic ridge lift + 1.35x lee downdrafts, Dryden turbulence, ADS-B traffic, and FAA Checkride Examiner.
-- **All-Binary `LSRB` v4 Protocol & Dual Live Runtimes (`cpp/apps/`):**
-  - Fixed-stride little-endian `LSFB` (512 B header + sequence-gated TLV tail), `LSWB` world payload, `LSRB` v4 `.flightreplay.bin.gz` + `LSMN` `manifest.bin`, and `LSCB` (64 B client command).
+  - **120 Hz JSBSim v1.3.3 + All-Weather Subsystems:** Spatio-temporal advecting `WeatherCell`s (`54 dBZ` thunderstorm squall lines, hail, lightning, outflow shear), `VerticalAtmosphereProfile` (`FZRA` warm-nose melting inversions, LLWS, `+44 °C` PBL thermal plumes), FAA TALPA/RCAM `RCC 6..0` runway contamination (`DRY`..`WET_ICE`) with Horne dynamic tire hydroplaning ($V_p = 9\sqrt{p_{\text{tire}}}$), heavy-rain water-film aero penalty, `-20 °C` cold-soaked 28V battery & Vernatherm cold-oil warmup hold, `+44 °C` CHT/Oil cooling climb, asymmetric probe icing, 10s FIS-B NEXRAD + enhanced FIS-B METAR, and zero-cheat 4D NEXRAD A* storm avoidance + AIM 7-3-1 cold-temperature altitude compensation + closed-loop TALPA anti-skid braking.
+- **All-Binary `LSRB` v5 Protocol & Dual Live Runtimes (`cpp/apps/`):**
+  - Fixed-stride little-endian `LSFB` (544 B header including 32 B weather/surface block + sequence-gated TLV tail with 64 B `LsfbCloudEntry_t`), `LSWB` world payload, `LSRB` v5 `.flightreplay.bin.gz` + `LSMN` `manifest.bin`, and `LSCB` (64 B client command).
   - **`leftseat_server`:** Non-blocking POSIX `poll` HTTP/1.1 + binary WebSocket server serving `web/dist/`, `/api/world.bin`, `/api/scenarios.bin`, `/replays/*`, and `/ws/telemetry`.
-  - **`leftseat_wasm`:** Emscripten ES6 Web Worker (`web/public/wasm/leftseat_wasm.{js,wasm}`) with embedded aircraft XMLs, `norcal_srtm.bin`, emergency fields, and all 25 airports—supporting all **42 live scenarios** and **24 Chaos triggers** (including `fault_fcc_lane_a/b/c`) with zero backend.
-  - **`leftseat_export` & `leftseat_import_apt`:** Multi-threaded replay exporter (all **30 curated checkride replays** with `--verify`) and X-Plane `apt.dat` / `earth_nav.dat` importer.
+  - **`leftseat_wasm`:** Emscripten ES6 Web Worker (`web/public/wasm/leftseat_wasm.{js,wasm}`) with embedded aircraft XMLs, `norcal_srtm.bin`, emergency fields, and all 25 airports—supporting all **48 live scenarios** and **29 Chaos triggers** (including `thunderstorm_cell`, `freezing_rain`, `blizzard_snow_runway`, `extreme_heatwave`, `arctic_deep_freeze`) with zero backend.
+  - **`leftseat_export` & `leftseat_import_apt`:** Multi-threaded replay exporter (all **36 curated checkride replays** with `--verify`) and X-Plane `apt.dat` / `earth_nav.dat` importer.
 - **Zero-GC 60/120 FPS Cockpit Console (`web/`):**
-  - `DataView`-backed `telemetryStore.ts` ring buffers, ref-driven Three.js `useFrame` updates, batched `AirportsLayer` (`~5` draw calls), memoized `SixPackPanel` SVG faces with `requestAnimationFrame` needle refs and magenta Flight-Director V-bars, `GfcScoreboard.tsx` (GFC-500 modes + Triplex FCC/ADAHRS LEDs + `ESP`), `SwitchPanel.tsx`, `MindViewPanel.tsx`, `ChaosPanel.tsx`, and `TopBar.tsx` (`LIVE (WASM)` / `LIVE (SERVER)` / `3D REPLAYS`).
+  - `DataView`-backed `telemetryStore.ts` ring buffers, ref-driven Three.js `useFrame` updates, zero-GC camera-wrapped 1,200-streak 3D precipitation volume (rain/snow/FZRA/hail) + cumulonimbus lightning illumination + contaminated runway tinting, batched `AirportsLayer` (`~5` draw calls), memoized `SixPackPanel` SVG faces with `requestAnimationFrame` needle refs and magenta Flight-Director V-bars, `GfcScoreboard.tsx`, `SwitchPanel.tsx`, `MindViewPanel.tsx`, `ChaosPanel.tsx`, and `TopBar.tsx`.
 
 ---
 
-## Curated 3D Showcase Replays (`30` Verified `LSRB` v4 Archives)
+## Curated 3D Showcase Replays (`36` Verified `LSRB` v5 Archives)
 
 Generated and verified with **0 violations** and checkride score `>= 95/100` by `leftseat_export --verify`:
 
 - **Phase 1–11 Parity (`27`):** `nominal_kpao_khaf_xc`, `efato_kpao_save`, `imc_vacuum_out_ksjc_ils`, `carb_ice_fouled_mag_runbook`, `dead_stick_ksjc_runway`, `pacific_water_ditching`, `triple_fault_kmry_ils`, `double_diversion_fog_klvk`, `static_port_blocked_recovery`, `inoperable_flaps_kpao`, `microburst_windshear_escape`, `gust_go_around_wind_diversion`, `deep_stall_and_inverted_recovery`, `extreme_crosswind_15kt_kpao`, `oil_loss_to_dead_stick_save`, `sierra_crossing_kpvf_to_ktvl`, `tahoe_alpine_water_ditching`, `echo_summit_pass_right_teardrop`, `ktvl_rnav_lpv_to_lnav_downgrade`, `kccr_gps_denied_vor_dme_19r`, `khaf_rnav_missed_approach_hold`, `sierra_lee_wave_and_ridge_lift`, `freezing_imc_structural_icing_escape`, `o22_columbia_soft_field_turf`, `tracon_multi_sector_vectors_ksjc_ils`, `far91113_enroute_cpa_collision_avoidance`, `ground_taxi_clearance_and_traffic_yield`
 - **Phase 12 Triplex FCC / ADAHRS (`3`):** `triplex_fcc_lane_a_fault_failover` (0.25s `TRIPLEX -> DUPLEX`), `triplex_fcc_dual_fault_simplex_mon` (dual-lane fault -> `MON` Simplex safe recovery), `triplex_adahrs_ssm_voter_recovery` (ADAHRS-1 `SSM=FT` + ADAHRS-2 `NaN` 0-tick isolation)
+- **Phase 13 All-Weather Modeling & Stress (`6`):** `squall_line_nexrad_reroute_xc` (moving 54 dBZ squall line + 4D FIS-B NEXRAD A* reroute & $V_A$ mode), `freezing_rain_inversion_clear_ice_escape` (+3.9 °C warm-nose FZRA inversion + DAL-A `<= 10°` flap lockout & warm-valley escape), `tahoe_blizzard_compacted_snow_rnav` (-14 °C KTVL RNAV 18 + AIM 7-3-1 cold-temp compensation + RCC 3 anti-skid), `arctic_cold_soak_gate_to_gate_ktrk` (-20 °C cold-and-dark battery sag, 6-stroke prime & 1000 RPM cold-oil warmup hold), `valley_extreme_heatwave_high_da_climb` (+44 °C DA > 8,800 ft PBL thermals & CHT/Oil cooling climb), `heavy_rain_hydroplaning_short_field_kpao` (29 mm/hr downpour + RCC 2 Horne hydroplaning short-field)
 
 ---
 
 ## Quickstart
 
-> **Android Terminal / Linux VM Cache Note:** When working in `/storage/emulated/10`, redirect CMake build trees and caches onto local VM `ext4` storage under `$HOME/.cache/projects/...` for fast builds (`cmake/Dependencies.cmake` also auto-detects cached JSBSim/nlohmann_json under `$HOME/.cache/projects/leftseat-4d5ba97d/deps/`).
+Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `make`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev` (plus Emscripten 3.1.69+ for `wasm` and Node.js 20+ for `web`).
 
-### 1. Build & Run Formal Proofs, Sanitizers & Checkrides (Native C11/C++20)
+The root [Makefile](Makefile) wraps CMake, CTest, formal/static/MC-DC scripts, Emscripten, and `web/` npm workflows. On virtualized/shared filesystems (`fuse`, `virtiofs`, `9p`, `vboxsf`, `prl_fs`), it automatically redirects intermediate build trees to `$XDG_CACHE_HOME/leftseat` (default `$HOME/.cache/leftseat`) instead of `./build` (override with `BUILD_ROOT=...` or opt out with `LEFTSEAT_LOCAL_CACHE=0`). Run `make help` to list all targets.
 
-Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev`.
+### 1. Build, Formal Proofs, Sanitizers & Quality Gates (Native C11/C++20)
 
 ```bash
-# Release build + all 15 CTest gates (4 CBMC proofs, Z3 theorems, zero-heap, boundary, 4 unit, 4 checkrides)
-cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --parallel
-ctest --test-dir "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --output-on-failure
-
-# ASan + UBSan build & sanitizer CTest gate
-cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" --parallel
-ctest --test-dir "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" --output-on-failure \
-  -R "test_zero_|verify_z3_theorems|test_chart_world|test_sim_physics|test_triplex_fcc_dal_a|test_lsrb_binary_protocol"
+make build            # Configure & build Release apps, tests, and formal targets
+make test             # Run all 32 CTest gates (CBMC, Z3, traceability, unit, Phases 1–13)
+make unit             # Fast native unit, fuzz, traceability, Z3, and DAL-A safety subset
+make checkrides       # Run Phases 1–13 headless checkrides + all-weather stress matrix
+make formal           # Run traceability, Z3 theorems (1–9), and CBMC proofs + vacuity checks
+make asan             # Build & run ASan + UBSan + float-divide-by-zero CTest suite
+make static-analysis  # Run clang-tidy, cppcheck (C++20 + MISRA C:2012), analyzers & .su stack audit
+make coverage         # Run Clang 19 MC/DC (DAL-A) & DAL-B/C coverage threshold gates
 ```
 
-### 2. Export & Verify All 30 `LSRB` v4 Flight Replays
+### 2. Export & Verify All 36 `LSRB` v5 Flight Replays
 
 ```bash
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_export" \
-  --output-dir web/public/replays --verify
+make export-replays   # Runs leftseat_export --output-dir web/public/replays --verify
 ```
 
 ### 3. Build Emscripten WASM Worker & 3D Web Console
 
 ```bash
-# Build web/public/wasm/leftseat_wasm.{js,wasm} (Emscripten 3.1.69+)
-emcmake cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-wasm" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-wasm" --target leftseat_wasm --parallel
-
-# Test & build web console (use --cache "$HOME/.cache/npm" on shared storage if desired)
-cd web
-npm ci
-npm test
-npm run build         # Full bundle (LIVE WASM + LIVE SERVER + 3D REPLAYS)
-npm run build:pages   # Static GitHub Pages bundle (LIVE WASM + 3D REPLAYS)
+make wasm             # Build web/public/wasm/leftseat_wasm.{js,wasm} (Emscripten 3.1.69+)
+make web-install      # Install web/ npm dependencies (npm ci)
+make web              # Run Vitest coverage + production Live (web/dist) and Pages builds
 ```
 
 ### 4. Launch Native Live Server + Web Console
 
 ```bash
-# Serve built web/dist, binary WebSocket (/ws/telemetry), and /replays/
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_server" \
-  --host 0.0.0.0 --port 8000 --web-dir web/dist --replays-dir web/public/replays
-
-# Or run Vite dev server (proxies /api & /ws to 127.0.0.1:8000)
-cd web && npm run dev
+make serve            # Serve web/dist, binary WebSocket (/ws/telemetry), and /replays/ on :8000
+make web-dev          # Or run Vite dev server (proxies /api & /ws to 127.0.0.1:8000)
 ```
 
 ### 5. Import New Airports from X-Plane `apt.dat` / `earth_nav.dat`
 
 ```bash
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_import_apt" \
-  --apt-dat /path/to/apt.dat --nav-dat /path/to/earth_nav.dat --icao KSQL --output data/airports/KSQL.json
+make import-apt APT_DAT=/path/to/apt.dat NAV_DAT=/path/to/earth_nav.dat ICAO=KSQL OUT=data/airports/KSQL.json
 ```
 
 ---
@@ -174,7 +158,8 @@ cd web && npm run dev
 leftseat/
 ├── .github/workflows/
 │   ├── ci.yml                     # Release + ASan/UBSan + CBMC + Z3 + WASM + Vitest + Vite builds
-│   └── pages.yml                  # Exports 30 LSRB v4 replays + builds WASM + deploys GitHub Pages
+│   └── pages.yml                  # Exports 36 LSRB v5 replays + builds WASM + deploys GitHub Pages
+├── Makefile                       # Thin task-runner facade over CMake/CTest, formal scripts, WASM & web
 ├── CMakeLists.txt & cmake/        # Partitioned C11/C++20 build, strict DAL-A flags & JSBSim v1.3.3 setup
 ├── cpp/
 │   ├── include/leftseat/          # Public headers: bus/, fcc/, chart/, sim/, pilot/
@@ -182,26 +167,26 @@ leftseat/
 │   │   ├── bus/                   # Pure C11 ARINC-429, LSRB/LSFB/LSCB & fault bus helpers
 │   │   ├── fcc/                   # Pure C11 DAL-A ADAHRS voter, 3 lanes, MVS/MON simplex & interlocks
 │   │   ├── chart/                 # C++20 NorCal world, SRTM binary terrain, A*, TRACON & LSRB codec
-│   │   ├── sim/                   # C++20 120 Hz JSBSim bridge, O-320, 28V bus, ATC, examiner, 42 scenarios
+│   │   ├── sim/                   # C++20 120 Hz JSBSim bridge, O-320, 28V bus, ATC, examiner, 48 scenarios
 │   │   └── pilot/                 # C++20 zero-cheat estimator, planner, GNC & BT executive
 │   ├── apps/
 │   │   ├── server/                # Native POSIX HTTP/1.1 + binary WebSocket server (leftseat_server)
-│   │   ├── export/                # Multi-threaded LSRB v4 replay exporter & verifier (leftseat_export)
+│   │   ├── export/                # Multi-threaded LSRB v5 replay exporter & verifier (leftseat_export)
 │   │   ├── import_apt/            # X-Plane apt.dat/nav.dat importer & validator (leftseat_import_apt)
 │   │   └── wasm/                  # Emscripten ES6 worker entrypoint (leftseat_wasm)
 │   └── tests/
 │       ├── fcc_safety/            # test_zero_heap_dal_a (--wrap=malloc) & test_zero_cheat_boundary
 │       ├── unit/                  # chart/world, sim/physics, triplex FCC DAL-A, LSRB binary protocol
-│       └── checkrides/            # Phase 1–12 headless checkride parity suites
+│       └── checkrides/            # Phase 1–13 headless checkride parity & all-weather stress suites
 ├── formal/
-│   ├── cbmc/                      # 4 CBMC 6.6.0 harnesses over production DAL-A C11 sources
-│   └── z3/                        # 4 unbounded Z3 4.13.3 SMT theorems (verify_z3_theorems.cpp)
+│   ├── cbmc/                      # 7 CBMC 6.6.0 harnesses (+7 vacuity checks) over DAL-A C11 sources
+│   └── z3/                        # 9 unbounded Z3 4.13.3 SMT theorems (verify_z3_theorems.cpp)
 ├── data/
 │   ├── aircraft/                  # Patched c172p.xml, eng_io320.xml, prop_75in2f.xml
 │   ├── airports/                  # 25 validated NorCal airport graphs (*.json)
 │   └── terrain/                   # norcal_srtm.bin (NSRM binary DEM + water mask) & emergency_fields.json
 └── web/
-    ├── public/replays/            # 30 LSRB v4 .flightreplay.bin.gz archives + manifest.bin
+    ├── public/replays/            # 36 LSRB v5 .flightreplay.bin.gz archives + manifest.bin
     ├── public/wasm/               # Embedded Emscripten worker artifacts (leftseat_wasm.{js,wasm})
     └── src/                       # Zero-GC DataView store, Three.js scene, rAF SVG gauges & Vitest specs
 ```

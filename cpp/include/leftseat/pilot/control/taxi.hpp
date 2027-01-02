@@ -1,14 +1,26 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/pilot/estimator.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace leftseat::pilot::control {
+
+enum class TaxiStopPolicy : std::uint8_t {
+    PASS_THROUGH = 0,
+    STOP_AT_END = 1,
+};
+
+enum class TaxiSurfaceClass : std::uint8_t {
+    PAVED = 0,
+    SOFT_UNPAVED = 1,
+};
 
 struct TaxiStatus {
     bool arrived = false;
@@ -38,8 +50,9 @@ public:
         std::optional<double> stop_before_m = std::nullopt,
         double straight_speed_kt = STRAIGHT_SPEED_KT,
         double turn_speed_kt = TURN_SPEED_KT,
-        bool stop_at_end = true,
-        bool soft_surface = false);
+        TaxiStopPolicy stop_policy = TaxiStopPolicy::STOP_AT_END,
+        TaxiSurfaceClass surface_class = TaxiSurfaceClass::PAVED,
+        chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY);
 
     void reset() noexcept;
 
@@ -64,6 +77,7 @@ private:
     double turn_speed_kt_ = TURN_SPEED_KT;
     bool stop_at_end_ = true;
     bool soft_surface_ = false;
+    chart::SurfaceContamination surface_contamination_ = chart::SurfaceContamination::DRY;
 
     std::vector<chart::EnuCoord> pts_;
     std::vector<double> seg_lens_;

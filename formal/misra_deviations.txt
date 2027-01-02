@@ -62,7 +62,7 @@ misra-c2012-12.1:cpp/src/*
 # MISRA C:2012 Rule 18.4 (Advisory): Fixed-offset pointer arithmetic
 # (out + 0x004, in + 0x004) in lsfb_header_pack/unpack, lscb_command_pack/unpack,
 # lsrb_header_pack/unpack, lswb_header_pack/unpack, and lsmn_header_pack/unpack
-# implements exact 512/64/48/32/16/8-byte binary wire serialization; every
+# implements exact 544/64/48/32/16/8-byte binary wire serialization; every
 # offset is statically verified by CBMC --pointer-check --bounds-check.
 misra-c2012-18.4:cpp/src/bus/bus_helpers.c
 

@@ -1,9 +1,8 @@
 #include "leftseat/chart/nav.hpp"
 
-#include "leftseat/chart/geo.hpp"
-
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace leftseat::chart {
 
@@ -33,7 +32,7 @@ double AirportFrequencies::primary_tower_freq() const noexcept {
 nlohmann::json AirportFrequencies::to_json() const {
     nlohmann::json j;
     j["towered"] = towered;
-    j["airspace_class"] = airspace_class;
+    j["airspace_class"] = to_string(airspace_class);
     j["atis_mhz"] = atis_mhz.has_value() ? nlohmann::json(*atis_mhz) : nlohmann::json(nullptr);
     j["ground_mhz"] = ground_mhz.has_value() ? nlohmann::json(*ground_mhz) : nlohmann::json(nullptr);
     j["tower_mhz"] = tower_mhz.has_value() ? nlohmann::json(*tower_mhz) : nlohmann::json(nullptr);
@@ -45,7 +44,14 @@ nlohmann::json AirportFrequencies::to_json() const {
 AirportFrequencies AirportFrequencies::from_json(const nlohmann::json& j) {
     AirportFrequencies f;
     f.towered = j.value("towered", true);
-    f.airspace_class = j.value("airspace_class", std::string("D"));
+    if (j.contains("airspace_class") && !j.at("airspace_class").is_null()) {
+        const std::string raw = j.at("airspace_class").get<std::string>();
+        const auto parsed = from_string<AirspaceClass>(raw);
+        if (!parsed.has_value()) {
+            throw std::runtime_error("Unknown AirportFrequencies AirspaceClass: " + raw);
+        }
+        f.airspace_class = *parsed;
+    }
     auto opt_d = [&](const char* key) -> std::optional<double> {
         if (j.contains(key) && !j.at(key).is_null()) {
             return j.at(key).get<double>();
@@ -136,18 +142,15 @@ const std::vector<VorBeacon>& norcal_vors() {
     return kVors;
 }
 
-IlsReading compute_ils_reading(
-    const IlsApproach& ils,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft) noexcept {
+IlsReading compute_ils_reading(const IlsApproach& ils, const GeoPosition& pos) noexcept {
     const auto u = heading_to_unit_en(ils.course_true_deg);
     const double ue = u.east_m;
     const double un = u.north_m;
     const double re = un;
     const double rn = -ue;
 
-    const auto loc_en = latlon_to_enu_m(lat_deg, lon_deg, ils.loc_lat_deg, ils.loc_lon_deg);
+    const auto loc_en = latlon_to_enu_m(
+        pos.latlon(), LatLonRef(LatLon{ils.loc_lat_deg, ils.loc_lon_deg}));
     const double along_loc_m = loc_en.east_m * ue + loc_en.north_m * un;
     const double cross_loc_m = loc_en.east_m * re + loc_en.north_m * rn;
     const double dist_loc_m = std::hypot(loc_en.east_m, loc_en.north_m);
@@ -164,7 +167,8 @@ IlsReading compute_ils_reading(
 
     const double loc_dots = std::clamp(loc_angle_deg * 2.0, -5.0, 5.0);
 
-    const auto gs_en = latlon_to_enu_m(lat_deg, lon_deg, ils.gs_lat_deg, ils.gs_lon_deg);
+    const auto gs_en = latlon_to_enu_m(
+        pos.latlon(), LatLonRef(LatLon{ils.gs_lat_deg, ils.gs_lon_deg}));
     const double along_gs_m = gs_en.east_m * ue + gs_en.north_m * un;
     const double gs_dist_m = -along_gs_m;
     const double gs_dist_nm = gs_dist_m / M_PER_NM;
@@ -172,7 +176,7 @@ IlsReading compute_ils_reading(
 
     double gs_dots = 0.0;
     if (gs_valid) {
-        const double dh_m = (alt_msl_ft - ils.gs_elev_ft) * M_PER_FT;
+        const double dh_m = (pos.alt_msl_ft - ils.gs_elev_ft) * M_PER_FT;
         const double elev_angle_deg = std::atan2(dh_m, gs_dist_m) * RAD_TO_DEG;
         const double gs_err_deg = ils.glideslope_deg - elev_angle_deg;
         gs_dots = std::clamp(gs_err_deg * (5.0 / 0.7), -5.0, 5.0);
@@ -189,19 +193,15 @@ IlsReading compute_ils_reading(
 }
 
 VorReading compute_vor_reading(
-    const VorBeacon& vor,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double obs_deg) noexcept {
-    const auto en = latlon_to_enu_m(lat_deg, lon_deg, vor.lat_deg, vor.lon_deg);
+    const VorBeacon& vor, const GeoPosition& pos, double obs_deg) noexcept {
+    const auto en = latlon_to_enu_m(pos.latlon(), LatLonRef(LatLon{vor.lat_deg, vor.lon_deg}));
     const double d_m = std::hypot(en.east_m, en.north_m);
     const double d_nm = d_m / M_PER_NM;
     if (d_nm > vor.range_nm) {
         return {};
     }
 
-    double h_above_vor_ft = alt_msl_ft - vor.elevation_ft;
+    double h_above_vor_ft = pos.alt_msl_ft - vor.elevation_ft;
     if (h_above_vor_ft < 0.0) {
         h_above_vor_ft = 0.0;
     }
@@ -218,18 +218,17 @@ VorReading compute_vor_reading(
     const double brg_to_mag = wrap_360(radial_mag + 180.0);
 
     const double to_diff = heading_diff_deg(brg_to_mag, obs_deg);
-    std::string to_from;
+    VorToFrom to_from = VorToFrom::FROM;
     double cdi_deg = 0.0;
     if (to_diff >= -90.0 && to_diff <= 90.0) {
-        to_from = "TO";
+        to_from = VorToFrom::TO;
         cdi_deg = to_diff;
     } else {
-        to_from = "FROM";
         cdi_deg = heading_diff_deg(obs_deg, radial_mag);
     }
 
     const double cdi_dots = std::clamp(cdi_deg * 0.5, -5.0, 5.0);
-    const double dh_m = (alt_msl_ft - vor.elevation_ft) * M_PER_FT;
+    const double dh_m = (pos.alt_msl_ft - vor.elevation_ft) * M_PER_FT;
     const double dme_nm = vor.has_dme ? (std::hypot(d_m, dh_m) / M_PER_NM) : 0.0;
 
     VorReading out;

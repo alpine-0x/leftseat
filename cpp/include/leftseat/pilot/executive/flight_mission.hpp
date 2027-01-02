@@ -6,6 +6,7 @@
 #include "leftseat/bus/lsrb_protocol.h"
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/airspace.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/lsrb_codec.hpp"
 #include "leftseat/chart/obstacles.hpp"
 #include "leftseat/chart/procedures.hpp"
@@ -40,6 +41,49 @@
 #include <vector>
 
 namespace leftseat::pilot::executive {
+
+enum class HighDaLeanStage : std::uint8_t {
+    INIT = 0,
+    SPOOL_UP = 1,
+    LEANING = 2,
+    IDLE_RETURN = 3,
+};
+
+enum class PatternStage : std::uint8_t {
+    INIT = 0,
+    CROSSWIND = 1,
+    DOWNWIND_CRUISE = 2,
+    DOWNWIND_DESCENT = 3,
+    BASE = 4,
+    FINAL_AND_ROLLOUT = 5,
+};
+
+enum class XcStage : std::uint8_t {
+    INIT = 0,
+    CLIMB = 1,
+    CRUISE = 2,
+    DESCENT = 3,
+};
+
+enum class RunwayExitStage : std::uint8_t {
+    INIT = 0,
+    ROLL_TO_EXIT = 1,
+    TAXI_TO_PARKING = 2,
+    BLACKOUT_STOP = 3,
+};
+
+enum class TaxiLightsMode : std::uint8_t {
+    TAXI = 0,
+    LINEUP = 1,
+    TAKEOFF = 2,
+    OFF = 3,
+};
+
+enum class EngageOutcome : std::uint8_t {
+    NOT_ENGAGED = 0,
+    NOMINAL = 1,
+    UPSET_RECOVERY_ARMED = 2,
+};
 
 // ---------------------------------------------------------------------------
 // Standalone BT Nodes for Gate-to-Gate, Cross-Country & IFR Execution
@@ -90,7 +134,7 @@ public:
 
 private:
     control::MixtureLeaningController ctrl_;
-    std::string stage_ = "INIT";
+    HighDaLeanStage stage_ = HighDaLeanStage::INIT;
     std::optional<double> t0_;
 };
 
@@ -120,24 +164,34 @@ private:
     bool logged_wait_ = false;
 };
 
+enum class AssignedRoutePolicy : std::uint8_t {
+    IGNORE_ASSIGNED = 0,
+    HONOR_ASSIGNED = 1,
+};
+
+struct TaxiRouteEndpoints {
+    std::string start_node_id;
+    std::string goal_node_id;
+};
+
 class TaxiRouteNode : public BTNode {
 public:
     TaxiRouteNode(
         std::string name,
         const chart::Airport& airport,
         StateEstimator& estimator,
-        std::string start_node_id,
-        std::string goal_node_id,
-        std::string phase_name,
+        TaxiRouteEndpoints endpoints,
+        chart::FlightPhase phase,
+        chart::ChecklistRef checklist,
         std::optional<double> stop_before_m = std::nullopt,
-        bool stop_at_end = true,
+        control::TaxiStopPolicy stop_policy = control::TaxiStopPolicy::STOP_AT_END,
         double straight_speed_kt = 7.2,
         double turn_speed_kt = 2.8,
-        bool allow_runway = false,
-        std::string lights_mode = "TAXI",
+        chart::RunwayAccess allow_runway = chart::RunwayAccess::EXCLUDE,
+        TaxiLightsMode lights_mode = TaxiLightsMode::TAXI,
         RadioClient* radio = nullptr,
-        bool use_atc = false,
-        bool honor_assigned_route = true);
+        AtcUsagePolicy atc_policy = AtcUsagePolicy::NONE,
+        AssignedRoutePolicy assigned_route_policy = AssignedRoutePolicy::HONOR_ASSIGNED);
 
     Status tick(PilotBlackboard& bb) override;
     void reset() override;
@@ -152,13 +206,14 @@ private:
     StateEstimator& estimator_;
     std::string start_node_id_;
     std::string goal_node_id_;
-    std::string phase_name_;
+    chart::FlightPhase phase_;
+    chart::ChecklistRef checklist_;
     std::optional<double> stop_before_m_;
-    bool stop_at_end_ = true;
+    control::TaxiStopPolicy stop_policy_ = control::TaxiStopPolicy::STOP_AT_END;
     double straight_speed_kt_ = 7.2;
     double turn_speed_kt_ = 2.8;
-    bool allow_runway_ = false;
-    std::string lights_mode_ = "TAXI";
+    chart::RunwayAccess allow_runway_ = chart::RunwayAccess::EXCLUDE;
+    TaxiLightsMode lights_mode_ = TaxiLightsMode::TAXI;
     RadioClient* radio_ = nullptr;
     bool use_atc_ = false;
     bool honor_assigned_route_ = true;
@@ -194,7 +249,7 @@ private:
     double obstacle_clearance_agl_ft_ = 50.0;
 
     std::unique_ptr<control::TakeoffController> ctrl_;
-    std::string last_sub_;
+    std::optional<control::TakeoffSubphase> last_sub_;
 };
 
 class CrossCountryEnrouteNode : public BTNode {
@@ -231,7 +286,7 @@ private:
 
     std::vector<RouteWaypoint> waypoints_;
     control::MixtureLeaningController mixture_ctrl_;
-    std::string stage_ = "INIT";
+    XcStage stage_ = XcStage::INIT;
     std::size_t wp_idx_ = 0;
     double leg_start_lat_ = 0.0;
     double leg_start_lon_ = 0.0;
@@ -259,6 +314,8 @@ private:
     bool avoid_was_active_ = false;
     std::string avoid_logged_callsign_;
     bool vector_logged_ = false;
+    double last_nexrad_check_t_ = -1000.0;
+    double last_nexrad_reroute_t_ = -1000.0;
 };
 
 class PatternAndLandingNode : public BTNode {
@@ -300,9 +357,9 @@ private:
     const chart::RunwayThreshold& opp_;
     double pat_side_ = -1.0;
     double downwind_cross_m_ = DOWNWIND_CROSS_M;
-    std::string pat_label_ = "LEFT";
+    chart::LateralDirection pat_dir_ = chart::LateralDirection::LEFT;
 
-    std::string stage_ = "INIT";
+    PatternStage stage_ = PatternStage::INIT;
     double xwind_along_m_ = 1300.0;
     double base_along_m_ = BASE_ALONG_M;
     std::unique_ptr<control::ApproachAndLandingController> approach_;
@@ -341,7 +398,7 @@ private:
     const chart::Runway& runway_;
     const chart::RunwayThreshold& thr_;
 
-    std::string stage_ = "INIT";
+    RunwayExitStage stage_ = RunwayExitStage::INIT;
     std::unique_ptr<control::StanleyTaxiController> runway_ctrl_;
     std::unique_ptr<control::StanleyTaxiController> taxi_ctrl_;
     std::string exit_node_id_ = "RWY_EXIT_MID";
@@ -415,6 +472,15 @@ private:
     bool downgrade_logged_ = false;
     int hold_reported_circuits_ = 0;
     bool baro_synced_ = false;
+    bool cold_corr_logged_ = false;
+};
+
+struct GateToGateEndpoints {
+    std::string parking_node_id = "PARK_1";
+    std::string runup_node_id = "RUNUP_31";
+    std::string hold_short_node_id = "HOLD_31";
+    std::string lineup_node_id = "RWY_31_LINEUP";
+    std::string runway_end_id = "31";
 };
 
 [[nodiscard]] BTNodePtr build_phase2_flight_mission_tree(
@@ -422,11 +488,7 @@ private:
     StateEstimator& estimator,
     control::TECSController& tecs,
     control::L1LateralController& lateral,
-    const std::string& parking_node_id = "PARK_1",
-    const std::string& runup_node_id = "RUNUP_31",
-    const std::string& hold_short_node_id = "HOLD_31",
-    const std::string& lineup_node_id = "RWY_31_LINEUP",
-    const std::string& runway_end_id = "31",
+    const GateToGateEndpoints& endpoints = {},
     double mission_timeout_s = 1200.0,
     const FlightPlan* flight_plan = nullptr,
     RadioClient* radio = nullptr,
@@ -460,11 +522,11 @@ struct FccTelemetryState_t {
 };
 
 struct PilotMindTelemetry {
-    std::string phase;
-    std::string active_checklist;
+    chart::FlightPhase phase = chart::FlightPhase::ColdAndDark;
+    chart::ChecklistRef active_checklist{chart::ChecklistId::COLD_AND_DARK_STARTUP, {}};
     std::string active_node;
-    std::string outcome;
-    std::optional<std::string> abort_reason;
+    chart::MissionOutcome outcome = chart::MissionOutcome::IN_PROGRESS;
+    chart::AbortReason abort_reason = chart::AbortReason::NONE;
     std::vector<std::string> bt_active_path;
     std::uint16_t bt_seq = 1;
     std::uint16_t taxi_seq = 1;
@@ -522,13 +584,13 @@ struct PilotConfig {
     std::optional<chart::ProcedureCatalog> procedures;
     std::optional<std::string> approach_procedure_id;
     bool avoid_class_b = false;
-    std::string pattern_entry_mode = "AUTO";
+    chart::PatternEntryMode pattern_entry_mode = chart::PatternEntryMode::AUTO;
     int hold_at_iaf_circuits = 0;
     chart::WeightAndBalanceConfig weight_balance{};
     double initial_fuel_left_gal = 20.0;
     double initial_fuel_right_gal = 20.0;
-    std::string field_ops_mode = "AUTO";
-    bool wet_runway = false;
+    chart::FieldOpsMode field_ops_mode = chart::FieldOpsMode::AUTO;
+    chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
     bool enforce_wb_gate = true;
     double wind_east_mps = 0.0;
     double wind_north_mps = 0.0;
@@ -543,17 +605,17 @@ public:
         const AvionicsSensorInput& sensors,
         double dt,
         const FccFaultInjectionBus_t* fcc_faults = nullptr,
-        bool control_mode_manual = false,
-        bool esp_enabled = true);
+        chart::ControlMode control_mode = chart::ControlMode::AUTONOMOUS,
+        chart::EspPolicy esp_policy = chart::EspPolicy::ENABLED);
 
     EstimatedState step_manual_shadow(
         const AvionicsSensorInput& sensors,
         const CockpitActuatorBus_t& manual_actuators,
         double dt,
         const FccFaultInjectionBus_t* fcc_faults = nullptr,
-        bool esp_enabled = true);
+        chart::EspPolicy esp_policy = chart::EspPolicy::ENABLED);
 
-    bool engage_from_manual(
+    EngageOutcome engage_from_manual(
         const AvionicsSensorInput& sensors,
         const CockpitActuatorBus_t& current_actuators);
 
@@ -564,9 +626,9 @@ public:
     }
     [[nodiscard]] std::vector<std::string> active_bt_path() const;
     [[nodiscard]] FccTelemetryState_t fcc_telemetry(
-        bool control_mode_manual = false) const noexcept;
+        chart::ControlMode control_mode = chart::ControlMode::AUTONOMOUS) const noexcept;
     [[nodiscard]] PilotMindTelemetry mind_telemetry(
-        bool control_mode_manual = false) const;
+        chart::ControlMode control_mode = chart::ControlMode::AUTONOMOUS) const;
 
     [[nodiscard]] const PilotBlackboard& blackboard() const noexcept { return bb_; }
     [[nodiscard]] PilotBlackboard& mutable_blackboard() noexcept { return bb_; }
@@ -593,22 +655,22 @@ public:
     bool start_airborne = false;
     bool stop_after_diversion_landing = true;
     bool avoid_class_b = false;
-    std::string pattern_entry_mode = "AUTO";
+    chart::PatternEntryMode pattern_entry_mode = chart::PatternEntryMode::AUTO;
     int hold_at_iaf_circuits = 0;
     bool use_atc = false;
-    std::string field_ops_mode = "NORMAL";
+    chart::FieldOpsMode field_ops_mode = chart::FieldOpsMode::NORMAL;
     double departure_obstacle_clearance_agl_ft = 50.0;
     std::string scenario_id;
 
 private:
     void trigger_weather_diversion(
         const EstimatedState& est,
-        const std::string& reason,
+        chart::DiversionReason reason,
         bool exclude_dest,
         const std::unordered_set<std::string>& extra_exclude = {});
 
     void trigger_nearest_runway_diversion(
-        const EstimatedState& est, const std::string& reason);
+        const EstimatedState& est, chart::DiversionReason reason);
 
     void trigger_warm_valley_diversion(
         const EstimatedState& est, const chart::Airport& warm_ap);
@@ -616,7 +678,7 @@ private:
     void trigger_wind_diversion(
         const EstimatedState& est,
         const AvionicsSensorInput& sensors,
-        const std::string& reason);
+        chart::DiversionReason reason);
 
     void update_emergency_monitors(
         const AvionicsSensorInput& sensors, EstimatedState& est, double dt);
@@ -657,6 +719,9 @@ private:
     FuelBalanceSupervisor fuel_balance_supervisor_;
     AirframeIcingSupervisor airframe_icing_supervisor_;
     MountainDowndraftSupervisor mountain_downdraft_supervisor_;
+    ThermalManagementSupervisor thermal_supervisor_;
+    ConvectiveWeatherSupervisor convective_supervisor_;
+    std::map<std::string, FisbMetar> observed_metars_;
 
     BTNodePtr active_emergency_node_;
     BTNodePtr suspended_emergency_node_;
@@ -688,7 +753,7 @@ private:
     bool ua_recovery_active_ = false;
     double ua_stable_s_ = 0.0;
     double ua_elapsed_s_ = 0.0;
-    std::string ua_pre_phase_;
+    std::optional<chart::FlightPhase> ua_pre_phase_;
 
     PilotBlackboard bb_;
     BTNodePtr tree_;

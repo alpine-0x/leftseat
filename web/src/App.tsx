@@ -43,7 +43,7 @@ export function App() {
   const requestedTransport: LiveTransportKind =
     mode === "live-server" && !HOSTING_PAGES ? "server" : "wasm";
 
-  const live = useLiveTransport(!isReplay, requestedTransport);
+  const live = useLiveTransport(isReplay ? "disabled" : "live", requestedTransport);
   const replay = useReplayPlayer(isReplay);
 
   const frame = isReplay ? replay.frame : live.frame;
@@ -213,7 +213,7 @@ export function App() {
                   replay.error ? (
                     <span className="replay-error-text">Replay Error: {replay.error}</span>
                   ) : (
-                    <span>Decompressing LSRB v4 .flightreplay.bin.gz archive...</span>
+                    <span>Decompressing LSRB v5 .flightreplay.bin.gz archive...</span>
                   )
                 ) : (
                   <div className="offline-prompt">
@@ -276,7 +276,7 @@ export function App() {
             <div className="panel-card loading-card">
               {isReplay
                 ? replay.loading
-                  ? "Loading LSRB v4 3D flight replay..."
+                  ? "Loading LSRB v5 3D flight replay..."
                   : replay.error ?? "Select a flight replay above."
                 : "Awaiting live C172P telemetry..."}
             </div>

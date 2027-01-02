@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
@@ -56,6 +57,38 @@ struct AtcClearanceState {
     bool vector_cleared_approach = false;
 };
 
+enum class TxQueuePolicy : std::uint8_t {
+    DROP_IF_BUSY = 0,
+    ENQUEUE_IF_BUSY = 1,
+};
+
+struct RadioTransmitRequest {
+    double sim_time_s = 0.0;
+    const chart::Airport* airport = nullptr;
+    chart::RadioFacility facility = chart::RadioFacility::TOWER;
+    chart::RadioIntent intent = chart::RadioIntent::CTAF_ADVISORY;
+    std::string runway_id;
+    std::string phraseology;
+    double min_repeat_s = 8.0;
+    std::string fix_name;
+    std::string procedure_id;
+};
+
+struct RadioFreqTransmitRequest {
+    double sim_time_s = 0.0;
+    double freq_mhz = 0.0;
+    std::string recipient;
+    chart::RadioIntent intent = chart::RadioIntent::CTAF_ADVISORY;
+    std::string airport_icao;
+    std::string runway_id;
+    std::string phraseology;
+    std::optional<double> altitude_ft = std::nullopt;
+    std::string sector_id;
+    std::optional<std::uint16_t> squawk_code = std::nullopt;
+    double min_repeat_s = 4.0;
+    TxQueuePolicy queue_policy = TxQueuePolicy::DROP_IF_BUSY;
+};
+
 class RadioClient {
 public:
     explicit RadioClient(std::string callsign = "N172LS");
@@ -71,34 +104,15 @@ public:
     double tune_facility(
         PilotControlState& actuators,
         const chart::Airport& airport,
-        const std::string& facility) const;
+        chart::RadioFacility facility) const;
 
     std::optional<chart::RadioMessage> transmit(
         PilotControlState& actuators,
-        double sim_time_s,
-        const chart::Airport& airport,
-        const std::string& facility,
-        chart::RadioIntent intent,
-        const std::string& runway_id = "",
-        const std::string& phraseology = "",
-        double min_repeat_s = 8.0,
-        const std::string& fix_name = "",
-        const std::string& procedure_id = "");
+        const RadioTransmitRequest& req);
 
     std::optional<chart::RadioMessage> transmit_on_freq(
         PilotControlState& actuators,
-        double sim_time_s,
-        double freq_mhz,
-        const std::string& recipient,
-        chart::RadioIntent intent,
-        const std::string& airport_icao = "",
-        const std::string& runway_id = "",
-        const std::string& phraseology = "",
-        std::optional<double> altitude_ft = std::nullopt,
-        const std::string& sector_id = "",
-        std::optional<std::uint16_t> squawk_code = std::nullopt,
-        double min_repeat_s = 4.0,
-        bool enqueue_if_busy = false);
+        const RadioFreqTransmitRequest& req);
 
     std::optional<chart::RadioMessage> flush_pending_tx(
         PilotControlState& actuators,

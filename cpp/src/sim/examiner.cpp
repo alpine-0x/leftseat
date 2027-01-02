@@ -43,7 +43,11 @@ std::string CheckrideReport::summary() const {
         << ", cl_max=" << fmt_f(metrics.taxi_centerline_max_m, 2) << "m";
     if (!metrics.touchdowns.empty()) {
         const auto& td = metrics.touchdowns[0];
-        oss << "\n  Touchdown RWY " << td.runway_end_id
+        const std::string td_label =
+            (td.kind == chart::TouchdownKind::RUNWAY)
+                ? ("RWY " + td.runway_end_id)
+                : std::string(chart::to_string(td.kind));
+        oss << "\n  Touchdown " << td_label
             << ": along=" << fmt_f(td.along_m, 1) << "m"
             << ", cross=" << (td.cross_m >= 0.0 ? "+" : "") << fmt_f(td.cross_m, 2) << "m"
             << ", sink=" << fmt_f(td.sink_rate_fpm, 1) << "fpm"
@@ -52,7 +56,8 @@ std::string CheckrideReport::summary() const {
     if (!violations.empty()) {
         oss << "\n  Violations (" << violations.size() << "):";
         for (const auto& v : violations) {
-            oss << "\n    [" << v.severity << "] " << v.code
+            oss << "\n    [" << chart::to_string(v.severity) << "] "
+                << chart::to_string(v.code)
                 << " @ t=" << fmt_f(v.sim_time_s, 1) << "s: " << v.message;
         }
     }
@@ -103,7 +108,8 @@ CheckrideExaminer::CheckrideExaminer(
     rwy_thr_ = ref.thr;
     rwy_opp_ = ref.opp;
 
-    const auto thr_enu = dest_airport_.latlon_to_enu(rwy_thr_.lat_deg, rwy_thr_.lon_deg);
+    const auto thr_enu = dest_airport_.latlon_to_enu(
+        chart::LatLon{rwy_thr_.lat_deg, rwy_thr_.lon_deg});
     thr_e_ = thr_enu.east_m;
     thr_n_ = thr_enu.north_m;
     const auto unit = chart::heading_to_unit_en(rwy_thr_.heading_true_deg);
@@ -113,24 +119,26 @@ CheckrideExaminer::CheckrideExaminer(
     rwy_rn_ = -rwy_ue_;
 }
 
-bool CheckrideExaminer::is_on_any_airport_surface(double lat_deg, double lon_deg) const {
+bool CheckrideExaminer::is_on_any_airport_surface(chart::LatLon pos) const {
     std::unordered_set<std::string> checked;
     auto check_ap = [&](const chart::Airport& ap) -> bool {
         if (!checked.insert(ap.icao).second) {
             return false;
         }
-        if (chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg) > 6500.0) {
+        if (chart::distance_m(pos, chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg}) > 6500.0) {
             return false;
         }
+        const chart::LatLonRef ref{chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg}};
         for (const auto& [rid, rwy] : ap.runways) {
             const auto [al_m, cr_m] = rwy.local_frame(
-                rwy.end_a.id, lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+                chart::LocalFrameQuery{rwy.end_a.id, pos, ref});
             if (-40.0 <= al_m && al_m <= (rwy.length_m() + 40.0) &&
                 std::abs(cr_m) <= (rwy.width_m() * 0.5 + 18.0)) {
                 return true;
             }
         }
-        const auto [twy_dist_m, edge] = ap.nearest_taxiway_distance_m(lat_deg, lon_deg, true);
+        const auto [twy_dist_m, edge] =
+            ap.nearest_taxiway_distance_m(pos, chart::RunwayAccess::INCLUDE);
         (void)edge;
         return twy_dist_m <= 22.0;
     };
@@ -145,17 +153,18 @@ bool CheckrideExaminer::is_on_any_airport_surface(double lat_deg, double lon_deg
     return false;
 }
 
-bool CheckrideExaminer::is_on_emergency_field(double lat_deg, double lon_deg) const {
+bool CheckrideExaminer::is_on_emergency_field(chart::LatLon pos) const {
     if (!terrain_ || terrain_->emergency_fields().empty()) {
         return false;
     }
     for (const auto& ef : terrain_->emergency_fields()) {
-        const double d_m = chart::distance_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg);
+        const chart::LatLon ef_ll{ef.lat_deg, ef.lon_deg};
+        const double d_m = chart::distance_m(pos, ef_ll);
         const double half_len_m = 0.5 * ef.length_ft * chart::M_PER_FT + 120.0;
         if (d_m > half_len_m + 150.0) {
             continue;
         }
-        const auto en = chart::latlon_to_enu_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg);
+        const auto en = chart::latlon_to_enu_m(pos, chart::LatLonRef{ef_ll});
         const auto u = chart::heading_to_unit_en(ef.heading_true_deg);
         const double re = u.north_m;
         const double rn = -u.east_m;
@@ -169,8 +178,8 @@ bool CheckrideExaminer::is_on_emergency_field(double lat_deg, double lon_deg) co
 }
 
 void CheckrideExaminer::add_violation(
-    const std::string& code,
-    const std::string& severity,
+    chart::ViolationCode code,
+    chart::ViolationSeverity severity,
     double sim_time_s,
     const std::string& message,
     double measured,
@@ -188,7 +197,7 @@ void CheckrideExaminer::update(
     const SimTruthState& truth,
     const CockpitActuatorBus_t& actuators,
     double dt,
-    const std::string& pilot_phase,
+    std::optional<chart::FlightPhase> pilot_phase,
     const FccAuditSnapshot* fcc_audit,
     const FccFaultInjectionBus_t* fcc_faults) {
     const double t = truth.sim_time_s;
@@ -211,8 +220,8 @@ void CheckrideExaminer::update(
         !std::isfinite(actuators.throttle)) {
         ++metrics.fcc_non_finite_actuator_events;
         add_violation(
-            "FCC_NON_FINITE_ACTUATOR",
-            "FAIL",
+            chart::ViolationCode::FCC_NON_FINITE_ACTUATOR,
+            chart::ViolationSeverity::FAIL,
             t,
             "Non-finite control surface command emitted across actuator bus",
             0.0,
@@ -226,7 +235,7 @@ void CheckrideExaminer::update(
         if (fcc_audit->redundancy_mode == 2u) {
             metrics.fcc_simplex_engaged = true;
         }
-        if (fcc_faults && pilot_phase != "ManualTakeover") {
+        if (fcc_faults && pilot_phase != chart::FlightPhase::ManualTakeover) {
             for (std::size_t i = 0; i < MAX_ADAHRS_CHANNELS; ++i) {
                 const bool fault_active = (fcc_faults->lane_fault_mode[i] != FCC_FAULT_NONE);
                 const bool lane_still_healthy = ((fcc_audit->lane_health_mask & (1u << i)) != 0u);
@@ -236,8 +245,8 @@ void CheckrideExaminer::update(
                     lane_fault_persist_s_[i] += dt;
                     if (lane_fault_persist_s_[i] > 0.55) {
                         add_violation(
-                            "FCC_FAULT_ISOLATION_TIMEOUT",
-                            "FAIL",
+                            chart::ViolationCode::FCC_FAULT_ISOLATION_TIMEOUT,
+                            chart::ViolationSeverity::FAIL,
                             t,
                             "Faulted FCC lane was not isolated within 0.55 s",
                             lane_fault_persist_s_[i],
@@ -255,8 +264,8 @@ void CheckrideExaminer::update(
     metrics.max_ias_kt = std::max(metrics.max_ias_kt, ias);
     if (ias > VNE_KIAS) {
         add_violation(
-            "VNE_EXCEEDED",
-            "FAIL",
+            chart::ViolationCode::VNE_EXCEEDED,
+            chart::ViolationSeverity::FAIL,
             t,
             "Airspeed " + fmt_f(ias, 1) + " KIAS exceeded Vne (" + fmt_f(VNE_KIAS, 0) + " KIAS)",
             ias,
@@ -267,8 +276,8 @@ void CheckrideExaminer::update(
         metrics.max_flaps30_ias_kt = std::max(metrics.max_flaps30_ias_kt, ias);
         if (ias > VFE_30_KIAS) {
             add_violation(
-                "VFE_30_EXCEEDED",
-                "FAIL",
+                chart::ViolationCode::VFE_30_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Airspeed " + fmt_f(ias, 1) + " KIAS exceeded Vfe(20-30 deg) (" +
                     fmt_f(VFE_30_KIAS, 0) + " KIAS) at flaps=" + fmt_f(truth.flaps_deg, 1) + " deg",
@@ -279,8 +288,8 @@ void CheckrideExaminer::update(
         metrics.max_flaps10_ias_kt = std::max(metrics.max_flaps10_ias_kt, ias);
         if (ias > VFE_10_KIAS) {
             add_violation(
-                "VFE_10_EXCEEDED",
-                "FAIL",
+                chart::ViolationCode::VFE_10_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Airspeed " + fmt_f(ias, 1) + " KIAS exceeded Vfe(10 deg) (" +
                     fmt_f(VFE_10_KIAS, 0) + " KIAS) at flaps=" + fmt_f(truth.flaps_deg, 1) + " deg",
@@ -301,8 +310,8 @@ void CheckrideExaminer::update(
             metrics.min_load_factor_g = std::min(metrics.min_load_factor_g, truth.load_factor_g);
             if (truth.load_factor_g > MAX_LOAD_G) {
                 add_violation(
-                    "MAX_G_EXCEEDED",
-                    "FAIL",
+                    chart::ViolationCode::MAX_G_EXCEEDED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Load factor " + fmt_f(truth.load_factor_g, 2) + "G exceeded +" + fmt_f(MAX_LOAD_G, 2) + "G",
                     truth.load_factor_g,
@@ -310,8 +319,8 @@ void CheckrideExaminer::update(
             }
             if (truth.load_factor_g < MIN_LOAD_G) {
                 add_violation(
-                    "MIN_G_EXCEEDED",
-                    "FAIL",
+                    chart::ViolationCode::MIN_G_EXCEEDED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Load factor " + fmt_f(truth.load_factor_g, 2) + "G below " + fmt_f(MIN_LOAD_G, 2) + "G",
                     truth.load_factor_g,
@@ -326,8 +335,8 @@ void CheckrideExaminer::update(
                 stall_sustained_s_ += dt;
                 if (stall_sustained_s_ >= 0.35) {
                     add_violation(
-                        "AERODYNAMIC_STALL",
-                        "FAIL",
+                        chart::ViolationCode::AERODYNAMIC_STALL,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Aerodynamic stall break in flight (alpha=" + fmt_f(truth.alpha_deg, 1) +
                             " deg >= " + fmt_f(eff_stall_alpha, 1) + " deg, IAS=" + fmt_f(ias, 1) + " kt)",
@@ -348,12 +357,24 @@ void CheckrideExaminer::update(
         std::max(metrics.max_airframe_ice_fraction, truth.airframe_ice_fraction);
     metrics.max_gross_weight_lbs = std::max(metrics.max_gross_weight_lbs, truth.gross_weight_lbs);
     metrics.final_fuel_imbalance_gal = std::abs(truth.fuel_left_gal - truth.fuel_right_gal);
+    metrics.min_oat_c = std::min(metrics.min_oat_c, truth.env.oat_c);
+    metrics.max_oat_c = std::max(metrics.max_oat_c, truth.env.oat_c);
+    metrics.max_nexrad_dbz_encountered =
+        std::max(metrics.max_nexrad_dbz_encountered, truth.env.nexrad_dbz);
+    if (truth.weight_on_wheels) {
+        metrics.min_surface_static_friction =
+            std::min(metrics.min_surface_static_friction, truth.gear_static_friction);
+    }
+    if (truth.engine_running) {
+        metrics.max_cht_f = std::max(metrics.max_cht_f, truth.cht_f);
+        metrics.max_oil_temp_f = std::max(metrics.max_oil_temp_f, truth.oil_temp_f);
+    }
     if (truth.airframe_ice_fraction >= 0.85) {
         severe_ice_s_ += dt;
         if (severe_ice_s_ >= 1.0) {
             add_violation(
-                "SEVERE_AIRFRAME_ICING_UNMITIGATED",
-                "FAIL",
+                chart::ViolationCode::SEVERE_AIRFRAME_ICING_UNMITIGATED,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Severe structural airframe icing reached " +
                     fmt_f(truth.airframe_ice_fraction * 100.0, 0) + "% without warm-air escape",
@@ -362,6 +383,95 @@ void CheckrideExaminer::update(
         }
     } else {
         severe_ice_s_ = 0.0;
+    }
+
+    // 2c. Phase 13: Engine thermal limits, cold-oil abuse, convective core & severe turbulence Va audit
+    if (truth.engine_running && truth.cht_f > CHT_REDLINE_F) {
+        cht_redline_s_ += dt;
+        if (cht_redline_s_ >= 1.0) {
+            add_violation(
+                chart::ViolationCode::ENGINE_CHT_REDLINE_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Cylinder head temperature " + fmt_f(truth.cht_f, 1) +
+                    " F exceeded 500 F redline",
+                truth.cht_f,
+                CHT_REDLINE_F);
+        }
+    } else {
+        cht_redline_s_ = 0.0;
+    }
+
+    if (truth.engine_running && truth.oil_temp_f > OIL_TEMP_REDLINE_F) {
+        oil_temp_redline_s_ += dt;
+        if (oil_temp_redline_s_ >= 1.0) {
+            add_violation(
+                chart::ViolationCode::ENGINE_OIL_TEMP_REDLINE_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Engine oil temperature " + fmt_f(truth.oil_temp_f, 1) +
+                    " F exceeded 245 F redline",
+                truth.oil_temp_f,
+                OIL_TEMP_REDLINE_F);
+        }
+    } else {
+        oil_temp_redline_s_ = 0.0;
+    }
+
+    if (truth.engine_running &&
+        (truth.weight_on_wheels || actuators.throttle > 0.35f) &&
+        truth.oil_temp_f < COLD_OIL_MIN_TEMP_F &&
+        (truth.rpm > COLD_OIL_MAX_RPM || truth.oil_pressure_psi > COLD_OIL_MAX_PSI)) {
+        cold_oil_abuse_s_ += dt;
+        if (cold_oil_abuse_s_ >= 2.0) {
+            add_violation(
+                chart::ViolationCode::COLD_OIL_RPM_ABUSE,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "High RPM/pressure (" + fmt_f(truth.rpm, 0) + " RPM, " +
+                    fmt_f(truth.oil_pressure_psi, 0) + " psi) while oil cold (" +
+                    fmt_f(truth.oil_temp_f, 1) + " F < " + fmt_f(COLD_OIL_MIN_TEMP_F, 0) + " F)",
+                truth.oil_temp_f,
+                COLD_OIL_MIN_TEMP_F);
+        }
+    } else {
+        cold_oil_abuse_s_ = 0.0;
+    }
+
+    if (!truth.weight_on_wheels && truth.env.nexrad_dbz >= CONVECTIVE_CORE_DBZ) {
+        convective_core_s_ += dt;
+        if (convective_core_s_ >= 2.0) {
+            add_violation(
+                chart::ViolationCode::CONVECTIVE_CORE_PENETRATION,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Penetrated hazardous convective core (" + fmt_f(truth.env.nexrad_dbz, 1) +
+                    " dBZ >= 50 dBZ)",
+                truth.env.nexrad_dbz,
+                CONVECTIVE_CORE_DBZ);
+        }
+    } else {
+        convective_core_s_ = 0.0;
+    }
+
+    const double va_limit_kt = std::min(
+        99.0,
+        88.5 * std::sqrt(std::clamp(truth.gross_weight_lbs / 1920.0, 1.0, 1.5625)));
+    if (!truth.weight_on_wheels && truth.env.turbulence_intensity >= 0.75 &&
+        ias > (va_limit_kt + 6.0)) {
+        turb_va_exceed_s_ += dt;
+        if (turb_va_exceed_s_ >= 3.0) {
+            add_violation(
+                chart::ViolationCode::TURBULENCE_VA_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Airspeed " + fmt_f(ias, 1) + " KIAS exceeded Va (" + fmt_f(va_limit_kt, 1) +
+                    " KIAS + 6 kt) in severe turbulence",
+                ias,
+                va_limit_kt + 6.0);
+        }
+    } else {
+        turb_va_exceed_s_ = 0.0;
     }
 
     const double clean_gross_lbs =
@@ -388,8 +498,8 @@ void CheckrideExaminer::update(
                 wb_limit = chart::AFT_CG_LIMIT_NORMAL_IN;
             }
             add_violation(
-                "WEIGHT_BALANCE_ENVELOPE_EXCEEDED",
-                "FAIL",
+                chart::ViolationCode::WEIGHT_BALANCE_ENVELOPE_EXCEEDED,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Operated outside POH Section 6 W&B envelope",
                 wb_measured,
@@ -402,8 +512,8 @@ void CheckrideExaminer::update(
         metrics.avionics_on_during_crank_events, truth.avionics_on_during_crank_events);
     if (truth.avionics_on_during_crank_events > 0) {
         add_violation(
-            "AVIONICS_ON_DURING_START",
-            "FAIL",
+            chart::ViolationCode::AVIONICS_ON_DURING_START,
+            chart::ViolationSeverity::FAIL,
             t,
             "Avionics Master was ON during starter cranking",
             static_cast<double>(truth.avionics_on_during_crank_events),
@@ -421,8 +531,8 @@ void CheckrideExaminer::update(
         if (!metrics.oil_pressure_time_s.has_value() &&
             (t - *engine_first_run_t_) > OIL_PRESS_TIMEOUT_S) {
             add_violation(
-                "OIL_PRESSURE_TIMEOUT",
-                "FAIL",
+                chart::ViolationCode::OIL_PRESSURE_TIMEOUT,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Engine ran > " + fmt_f(OIL_PRESS_TIMEOUT_S, 0) + "s without oil pressure >= 25 psi",
                 t - *engine_first_run_t_,
@@ -453,8 +563,9 @@ void CheckrideExaminer::update(
         metrics.min_flight_mixture =
             std::min(metrics.min_flight_mixture, static_cast<double>(actuators.mixture));
         if (da_ft >= 3200.0 &&
-            (pilot_phase == "TakeoffRoll" || pilot_phase == "Climb" ||
-             pilot_phase == "CruiseNavigation")) {
+            (pilot_phase == chart::FlightPhase::TakeoffRoll ||
+             pilot_phase == chart::FlightPhase::Climb ||
+             pilot_phase == chart::FlightPhase::CruiseNavigation)) {
             high_da_duration_s_ += dt;
             if (actuators.mixture <= 0.90f) {
                 metrics.high_da_mixture_leaned = true;
@@ -462,7 +573,7 @@ void CheckrideExaminer::update(
         }
     }
 
-    if (pilot_phase == "CruiseNavigation" && !truth.weight_on_wheels) {
+    if (pilot_phase == chart::FlightPhase::CruiseNavigation && !truth.weight_on_wheels) {
         metrics.min_enroute_agl_ft = std::min(metrics.min_enroute_agl_ft, truth.alt_agl_ft);
     }
 
@@ -471,7 +582,7 @@ void CheckrideExaminer::update(
         constexpr double ac_rad_m = 6.0;
         const double ac_half_h_ft = 2.5 * chart::FT_PER_M;
         const auto nearby_obs = obstacle_catalog_->obstacles_near_with_gap(
-            truth.lat_deg, truth.lon_deg, 120.0, ac_rad_m);
+            truth.latlon(), 120.0, ac_rad_m);
         for (const auto& [obs, horiz_gap_m] : nearby_obs) {
             const bool vert_overlap =
                 (truth.alt_msl_ft - ac_half_h_ft <= obs->top_msl_ft()) &&
@@ -479,10 +590,11 @@ void CheckrideExaminer::update(
             if (horiz_gap_m <= 0.0 && vert_overlap) {
                 metrics.min_obstacle_clearance_ft = 0.0;
                 add_violation(
-                    "OBSTACLE_COLLISION",
-                    "FAIL",
+                    chart::ViolationCode::OBSTACLE_COLLISION,
+                    chart::ViolationSeverity::FAIL,
                     t,
-                    "3D collision with " + obs->name + " (" + obs->kind + ", top=" +
+                    "3D collision with " + obs->name + " (" +
+                        std::string(chart::to_string(obs->kind)) + ", top=" +
                         fmt_f(obs->top_msl_ft(), 0) + " ft MSL)",
                     truth.alt_msl_ft,
                     obs->top_msl_ft());
@@ -503,23 +615,27 @@ void CheckrideExaminer::update(
     // 3c. Ground-Truth CFIT Audit
     if ((metrics.max_alt_agl_ft >= 50.0 || metrics.took_off) &&
         (truth.alt_agl_ft <= 1.0 || truth.weight_on_wheels) &&
-        pilot_phase != "TaxiToRunup" && pilot_phase != "HoldShort" &&
-        pilot_phase != "TaxiToParking" && pilot_phase != "ShutdownAndSecure") {
-        if (!is_on_any_airport_surface(truth.lat_deg, truth.lon_deg)) {
+        pilot_phase != chart::FlightPhase::PostStartCheck &&
+        pilot_phase != chart::FlightPhase::ColdOilWarmup &&
+        pilot_phase != chart::FlightPhase::TaxiToRunup &&
+        pilot_phase != chart::FlightPhase::HoldShort &&
+        pilot_phase != chart::FlightPhase::TaxiToParking &&
+        pilot_phase != chart::FlightPhase::ShutdownAndSecure) {
+        if (!is_on_any_airport_surface(truth.latlon())) {
             const double slope_deg =
-                terrain_ ? terrain_->slope_deg(truth.lat_deg, truth.lon_deg) : 0.0;
+                terrain_ ? terrain_->slope_deg(truth.latlon()) : 0.0;
             if (slope_deg > 12.0) {
                 add_violation(
-                    "TERRAIN_CFIT_IMPACT",
-                    "FAIL",
+                    chart::ViolationCode::TERRAIN_CFIT_IMPACT,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Steep-terrain CFIT impact (slope=" + fmt_f(slope_deg, 1) + " deg > 12.0 deg)",
                     slope_deg,
                     12.0);
-            } else if (!emergency_mode && !is_on_emergency_field(truth.lat_deg, truth.lon_deg)) {
+            } else if (!emergency_mode && !is_on_emergency_field(truth.latlon())) {
                 add_violation(
-                    "TERRAIN_CFIT_IMPACT",
-                    "FAIL",
+                    chart::ViolationCode::TERRAIN_CFIT_IMPACT,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Controlled flight into terrain outside runway/taxiway/emergency strip (AGL=" +
                         fmt_f(truth.alt_agl_ft, 1) + " ft)",
@@ -532,21 +648,20 @@ void CheckrideExaminer::update(
     // 3d. 3D Airspace Compliance Audit
     if (airspace_ && !truth.weight_on_wheels && truth.alt_agl_ft >= 50.0) {
         const double d_rest_m = airspace_->min_distance_to_class_m(
-            truth.lat_deg, truth.lon_deg, truth.alt_msl_ft, chart::AirspaceClass::RESTRICTED);
+            truth.geo_pos(), chart::AirspaceClass::RESTRICTED);
         metrics.min_restricted_clearance_m = std::min(metrics.min_restricted_clearance_m, d_rest_m);
 
-        const auto active_shelves =
-            airspace_->shelves_at(truth.lat_deg, truth.lon_deg, truth.alt_msl_ft);
+        const auto active_shelves = airspace_->shelves_at(truth.geo_pos());
         const std::string dep_u = to_upper(airport_.icao);
         const std::string dst_u = to_upper(dest_airport_.icao);
         for (const auto* shelf : active_shelves) {
             if (shelf->airspace_class == chart::AirspaceClass::RESTRICTED) {
-                if (recorded_codes_.count("RESTRICTED_AIRSPACE_BUST") == 0u) {
+                if (recorded_codes_.count(chart::ViolationCode::RESTRICTED_AIRSPACE_BUST) == 0u) {
                     ++metrics.airspace_bust_count;
                 }
                 add_violation(
-                    "RESTRICTED_AIRSPACE_BUST",
-                    "FAIL",
+                    chart::ViolationCode::RESTRICTED_AIRSPACE_BUST,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Entered active Restricted airspace " + shelf->id + " (" + shelf->name +
                         ") at " + fmt_f(truth.alt_msl_ft, 0) + " ft MSL",
@@ -559,12 +674,12 @@ void CheckrideExaminer::update(
                 const bool cleared = (prim == dep_u || prim == dst_u) ||
                                      (atc_ != nullptr && atc_->has_bravo_clearance(prim));
                 if (!cleared) {
-                    if (recorded_codes_.count("CLASS_B_AIRSPACE_BUST") == 0u) {
+                    if (recorded_codes_.count(chart::ViolationCode::CLASS_B_AIRSPACE_BUST) == 0u) {
                         ++metrics.airspace_bust_count;
                     }
                     add_violation(
-                        "CLASS_B_AIRSPACE_BUST",
-                        "FAIL",
+                        chart::ViolationCode::CLASS_B_AIRSPACE_BUST,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Entered Class B shelf " + shelf->id + " (" + prim +
                             ") without ATC Bravo clearance at " + fmt_f(truth.alt_msl_ft, 0) + " ft MSL",
@@ -578,12 +693,12 @@ void CheckrideExaminer::update(
                 const bool cleared = (prim == dep_u || prim == dst_u) ||
                                      (atc_ != nullptr && atc_->has_charlie_comms(prim));
                 if (!cleared) {
-                    if (recorded_codes_.count("CLASS_C_AIRSPACE_BUST") == 0u) {
+                    if (recorded_codes_.count(chart::ViolationCode::CLASS_C_AIRSPACE_BUST) == 0u) {
                         ++metrics.airspace_bust_count;
                     }
                     add_violation(
-                        "CLASS_C_AIRSPACE_BUST",
-                        "FAIL",
+                        chart::ViolationCode::CLASS_C_AIRSPACE_BUST,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Entered Class C shelf " + shelf->id + " (" + prim +
                             ") without two-way ATC comms at " + fmt_f(truth.alt_msl_ft, 0) + " ft MSL",
@@ -606,8 +721,8 @@ void CheckrideExaminer::update(
                 std::abs(static_cast<double>(actuators.com_freq_mhz) -
                          *atc_->pending_handoff_freq_mhz) > 0.025) {
                 add_violation(
-                    "ATC_HANDOFF_MISSED",
-                    "FAIL",
+                    chart::ViolationCode::ATC_HANDOFF_MISSED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Failed to retune COM1 to handoff frequency " +
                         fmt_f(*atc_->pending_handoff_freq_mhz, 2) + " MHz within 35 s",
@@ -631,14 +746,14 @@ void CheckrideExaminer::update(
                         std::abs(own_lon - tgt.lon_deg) > 0.06) {
                         continue;
                     }
-                    const double d_horiz_m =
-                        chart::distance_m(own_lat, own_lon, tgt.lat_deg, tgt.lon_deg);
+                    const double d_horiz_m = chart::distance_m(
+                        truth.latlon(), chart::LatLon{tgt.lat_deg, tgt.lon_deg});
                     metrics.min_ground_traffic_sep_m =
                         std::min(metrics.min_ground_traffic_sep_m, d_horiz_m);
                     if (d_horiz_m < 15.0 && t > 0.5) {
                         add_violation(
-                            "GROUND_TRAFFIC_COLLISION",
-                            "FAIL",
+                            chart::ViolationCode::GROUND_TRAFFIC_COLLISION,
+                            chart::ViolationSeverity::FAIL,
                             t,
                             "Ground wingtip/taxi collision with " + ac.callsign +
                                 " (sep=" + fmt_f(d_horiz_m, 1) + " m < 15.0 m)",
@@ -650,15 +765,15 @@ void CheckrideExaminer::update(
                     if (d_vert_ft > 1000.0) {
                         continue;
                     }
-                    const double d_horiz_m =
-                        chart::distance_m(own_lat, own_lon, tgt.lat_deg, tgt.lon_deg);
+                    const double d_horiz_m = chart::distance_m(
+                        truth.latlon(), chart::LatLon{tgt.lat_deg, tgt.lon_deg});
                     const double d_horiz_nm = d_horiz_m / chart::M_PER_NM;
                     metrics.min_airborne_traffic_sep_nm =
                         std::min(metrics.min_airborne_traffic_sep_nm, d_horiz_nm);
                     if (d_horiz_m < (500.0 * chart::M_PER_FT) && d_vert_ft < 200.0 && t > 1.0) {
                         add_violation(
-                            "NEAR_MIDAIR_COLLISION",
-                            "FAIL",
+                            chart::ViolationCode::NEAR_MIDAIR_COLLISION,
+                            chart::ViolationSeverity::FAIL,
                             t,
                             "Near mid-air collision with " + ac.callsign + " (horiz=" +
                                 fmt_f(d_horiz_m * chart::FT_PER_M, 0) + " ft, vert=" +
@@ -678,11 +793,12 @@ void CheckrideExaminer::update(
                     auto nit = hs_ap->nodes.find(hs_node_id);
                     if (nit != hs_ap->nodes.end()) {
                         const double d_hs = chart::distance_m(
-                            truth.lat_deg, truth.lon_deg, nit->second.lat_deg, nit->second.lon_deg);
+                            truth.latlon(),
+                            chart::LatLon{nit->second.lat_deg, nit->second.lon_deg});
                         if (d_hs < 6.5) {
                             add_violation(
-                                "HOLD_SHORT_BUST",
-                                "FAIL",
+                                chart::ViolationCode::HOLD_SHORT_BUST,
+                                chart::ViolationSeverity::FAIL,
                                 t,
                                 "Crossed active ground hold-short point '" + hs_node_id + "' at " +
                                     hs_icao + " without CONTINUE_TAXI clearance",
@@ -697,14 +813,15 @@ void CheckrideExaminer::update(
                 const std::string hs_rwy =
                     !atc_->holding_short_rwy.empty() ? atc_->holding_short_rwy : target_runway_id_;
                 const auto dep_ref = airport_.get_runway_by_end(hs_rwy);
-                const auto [dep_al, dep_cr] = dep_ref.runway.local_frame(
-                    hs_rwy, truth.lat_deg, truth.lon_deg,
-                    airport_.ref_lat_deg, airport_.ref_lon_deg);
+                const auto [dep_al, dep_cr] = dep_ref.runway.local_frame(chart::LocalFrameQuery{
+                    hs_rwy,
+                    truth.latlon(),
+                    chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}}});
                 if (-20.0 <= dep_al && dep_al <= (dep_ref.runway.length_m() + 20.0) &&
                     std::abs(dep_cr) <= (dep_ref.runway.width_m() * 0.5 + 2.0)) {
                     add_violation(
-                        "HOLD_SHORT_BUST",
-                        "FAIL",
+                        chart::ViolationCode::HOLD_SHORT_BUST,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Entered Runway " + hs_rwy + " at " + airport_.icao +
                             " while Tower HOLD_SHORT active",
@@ -716,7 +833,7 @@ void CheckrideExaminer::update(
     }
 
     // 4. Destination runway local coordinates
-    const auto ac_enu = dest_airport_.latlon_to_enu(truth.lat_deg, truth.lon_deg);
+    const auto ac_enu = dest_airport_.latlon_to_enu(truth.latlon());
     const double pe = ac_enu.east_m - thr_e_;
     const double pn = ac_enu.north_m - thr_n_;
     double along_m = pe * rwy_ue_ + pn * rwy_un_;
@@ -724,7 +841,9 @@ void CheckrideExaminer::update(
 
     // 5. Touchdown Detection & Precision Audit
     const bool is_taxi_phase =
-        (pilot_phase == "TaxiToRunup" || pilot_phase == "HoldShort" || pilot_phase == "TaxiToParking");
+        (pilot_phase == chart::FlightPhase::TaxiToRunup ||
+         pilot_phase == chart::FlightPhase::HoldShort ||
+         pilot_phase == chart::FlightPhase::TaxiToParking);
     if (!prev_wow_ && truth.weight_on_wheels && metrics.max_alt_agl_ft >= 50.0 &&
         !metrics.exited_runway && !is_taxi_phase) {
         const double sink_fpm = std::max(0.0, -std::min(prev_vs_fpm_, truth.vertical_speed_fpm));
@@ -740,10 +859,12 @@ void CheckrideExaminer::update(
         if (!on_runway && alternate_airports_) {
             for (const auto& [alt_icao, alt_ap] : *alternate_airports_) {
                 if (chart::distance_m(
-                        truth.lat_deg, truth.lon_deg, alt_ap.ref_lat_deg, alt_ap.ref_lon_deg) >
+                        truth.latlon(), chart::LatLon{alt_ap.ref_lat_deg, alt_ap.ref_lon_deg}) >
                     6000.0) {
                     continue;
                 }
+                const chart::LatLonRef alt_ref{
+                    chart::LatLon{alt_ap.ref_lat_deg, alt_ap.ref_lon_deg}};
                 for (const auto& [rid, rwy_cand] : alt_ap.runways) {
                     for (const auto* thr_cand : {&rwy_cand.end_a, &rwy_cand.end_b}) {
                         if (std::abs(chart::heading_diff_deg(
@@ -751,8 +872,7 @@ void CheckrideExaminer::update(
                             continue;
                         }
                         const auto [al_c, cr_c] = rwy_cand.local_frame(
-                            thr_cand->id, truth.lat_deg, truth.lon_deg,
-                            alt_ap.ref_lat_deg, alt_ap.ref_lon_deg);
+                            chart::LocalFrameQuery{thr_cand->id, truth.latlon(), alt_ref});
                         if ((-10.0 <= al_c && al_c <= rwy_cand.length_m()) &&
                             (std::abs(cr_c) <= rwy_cand.width_m() * 0.5 + 2.0)) {
                             td_rwy = rwy_cand;
@@ -765,7 +885,8 @@ void CheckrideExaminer::update(
                             target_runway_id_ = thr_cand->id;
                             runway_ = rwy_cand;
                             rwy_thr_ = *thr_cand;
-                            const auto te = alt_ap.latlon_to_enu(thr_cand->lat_deg, thr_cand->lon_deg);
+                            const auto te = alt_ap.latlon_to_enu(
+                                chart::LatLon{thr_cand->lat_deg, thr_cand->lon_deg});
                             thr_e_ = te.east_m;
                             thr_n_ = te.north_m;
                             const auto u = chart::heading_to_unit_en(thr_cand->heading_true_deg);
@@ -787,18 +908,21 @@ void CheckrideExaminer::update(
         const bool is_emergency_off_field = emergency_mode && !on_runway;
         const bool is_water_td =
             is_emergency_off_field &&
-            ((terrain_ && terrain_->is_water(truth.lat_deg, truth.lon_deg)) ||
-             (pilot_phase == "WaterDitching" &&
+            ((terrain_ && terrain_->is_water(truth.latlon())) ||
+             (pilot_phase == chart::FlightPhase::WaterDitching &&
               (truth.alt_msl_ft <= 8.0 || truth.alt_agl_ft <= 12.0)));
-        const std::string td_label =
-            on_runway ? td_rwy_id
-                      : (is_water_td ? std::string("WATER_DITCHING") : std::string("OFF_FIELD"));
+        const chart::TouchdownKind td_kind =
+            on_runway ? chart::TouchdownKind::RUNWAY
+                      : (is_water_td ? chart::TouchdownKind::WATER_DITCHING
+                                     : chart::TouchdownKind::OFF_FIELD);
+        const std::string td_rwy_end_out = on_runway ? td_rwy_id : std::string{};
         const double crab_deg =
             std::abs(chart::heading_diff_deg(truth.heading_true_deg, td_thr.heading_true_deg));
 
         metrics.touchdowns.push_back(TouchdownRecord{
             t,
-            td_label,
+            td_kind,
+            td_rwy_end_out,
             td_along,
             td_cross,
             sink_fpm,
@@ -814,14 +938,15 @@ void CheckrideExaminer::update(
         }
         const bool is_dead_stick_phase =
             emergency_mode &&
-            (pilot_phase == "EFATOForcedLanding" || pilot_phase == "EngineOutGlide");
+            (pilot_phase == chart::FlightPhase::EFATOForcedLanding ||
+             pilot_phase == chart::FlightPhase::EngineOutGlide);
 
         const double first_third_m = td_rwy.length_m() / 3.0;
         if (metrics.touchdowns.size() == 1 && !is_emergency_off_field && !is_dead_stick_phase) {
             if (td_along < 0.0 || td_along > first_third_m) {
                 add_violation(
-                    "TOUCHDOWN_ZONE_MISSED",
-                    "FAIL",
+                    chart::ViolationCode::TOUCHDOWN_ZONE_MISSED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Touchdown at " + fmt_f(td_along, 1) + "m outside first third [0, " +
                         fmt_f(first_third_m, 1) + "]m",
@@ -830,8 +955,8 @@ void CheckrideExaminer::update(
             }
             if (std::abs(td_cross) >= MAX_TOUCHDOWN_CROSS_M) {
                 add_violation(
-                    "TOUCHDOWN_CENTERLINE_OFFSET",
-                    "FAIL",
+                    chart::ViolationCode::TOUCHDOWN_CENTERLINE_OFFSET,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Touchdown centerline offset " + fmt_f(std::abs(td_cross), 2) + "m >= " +
                         fmt_f(MAX_TOUCHDOWN_CROSS_M, 1) + "m",
@@ -840,8 +965,8 @@ void CheckrideExaminer::update(
             }
             if (crab_deg >= MAX_TOUCHDOWN_CRAB_DEG) {
                 add_violation(
-                    "TOUCHDOWN_CRAB_EXCESSIVE",
-                    "FAIL",
+                    chart::ViolationCode::TOUCHDOWN_CRAB_EXCESSIVE,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Touchdown crab angle " + fmt_f(crab_deg, 2) + " deg >= " +
                         fmt_f(MAX_TOUCHDOWN_CRAB_DEG, 1) + " deg",
@@ -858,8 +983,8 @@ void CheckrideExaminer::update(
         }
         if (sink_fpm >= sink_limit) {
             add_violation(
-                "HARD_LANDING",
-                "FAIL",
+                chart::ViolationCode::HARD_LANDING,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Touchdown sink rate " + fmt_f(sink_fpm, 1) + " fpm >= " + fmt_f(sink_limit, 0) + " fpm",
                 sink_fpm,
@@ -868,8 +993,8 @@ void CheckrideExaminer::update(
         const double imb = std::abs(truth.fuel_left_gal - truth.fuel_right_gal);
         if (!allow_fuel_imbalance && !emergency_mode && imb > 7.0) {
             add_violation(
-                "FUEL_IMBALANCE_EXCESSIVE",
-                "WARNING",
+                chart::ViolationCode::FUEL_IMBALANCE_EXCESSIVE,
+                chart::ViolationSeverity::WARNING,
                 t,
                 "Excessive wing tank fuel imbalance at touchdown (" + fmt_f(imb, 1) + " gal > 7.0 gal)",
                 imb,
@@ -879,13 +1004,13 @@ void CheckrideExaminer::update(
 
     // Rollout runway containment & exit tracking
     if (metrics.landed_on_runway && truth.weight_on_wheels) {
-        if (!metrics.exited_runway && pilot_phase != "TaxiToParking" &&
-            pilot_phase != "ShutdownAndSecure") {
+        if (!metrics.exited_runway && pilot_phase != chart::FlightPhase::TaxiToParking &&
+            pilot_phase != chart::FlightPhase::ShutdownAndSecure) {
             metrics.max_rollout_cross_m = std::max(metrics.max_rollout_cross_m, std::abs(cross_m));
             if (std::abs(cross_m) > runway_.width_m() * 0.5 + 1.0) {
                 add_violation(
-                    "RUNWAY_EXCURSION",
-                    "FAIL",
+                    chart::ViolationCode::RUNWAY_EXCURSION,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Lateral runway excursion during rollout (" + fmt_f(cross_m, 1) + "m)",
                     std::abs(cross_m),
@@ -900,8 +1025,10 @@ void CheckrideExaminer::update(
 
     // 6. Ground Taxi Speed & Centerline Precision Audit
     bool in_taxi_phase =
-        (pilot_phase == "TaxiToRunup" || pilot_phase == "HoldShort" || pilot_phase == "TaxiToParking");
-    if (pilot_phase.empty() && truth.weight_on_wheels) {
+        (pilot_phase == chart::FlightPhase::TaxiToRunup ||
+         pilot_phase == chart::FlightPhase::HoldShort ||
+         pilot_phase == chart::FlightPhase::TaxiToParking);
+    if (!pilot_phase.has_value() && truth.weight_on_wheels) {
         in_taxi_phase = std::abs(cross_m) > (runway_.width_m() * 0.5 + 3.0);
     }
 
@@ -918,8 +1045,8 @@ void CheckrideExaminer::update(
             metrics.taxi_max_turn_kt = std::max(metrics.taxi_max_turn_kt, gs);
             if (gs > MAX_TAXI_TURN_KT) {
                 add_violation(
-                    "TAXI_TURN_OVERSPEED",
-                    "FAIL",
+                    chart::ViolationCode::TAXI_TURN_OVERSPEED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Taxi turn speed " + fmt_f(gs, 1) + " kt exceeded " +
                         fmt_f(MAX_TAXI_TURN_KT, 1) + " kt",
@@ -930,8 +1057,8 @@ void CheckrideExaminer::update(
             metrics.taxi_max_straight_kt = std::max(metrics.taxi_max_straight_kt, gs);
             if (gs > MAX_TAXI_STRAIGHT_KT) {
                 add_violation(
-                    "TAXI_STRAIGHT_OVERSPEED",
-                    "FAIL",
+                    chart::ViolationCode::TAXI_STRAIGHT_OVERSPEED,
+                    chart::ViolationSeverity::FAIL,
                     t,
                     "Taxi straightaway speed " + fmt_f(gs, 1) + " kt exceeded " +
                         fmt_f(MAX_TAXI_STRAIGHT_KT, 1) + " kt",
@@ -941,9 +1068,9 @@ void CheckrideExaminer::update(
         }
 
         const chart::Airport& taxi_airport =
-            (pilot_phase == "TaxiToParking") ? dest_airport_ : airport_;
+            (pilot_phase == chart::FlightPhase::TaxiToParking) ? dest_airport_ : airport_;
         const auto [cl_err_m, nearest_twy_edge] =
-            taxi_airport.nearest_taxiway_distance_m(truth.lat_deg, truth.lon_deg, false);
+            taxi_airport.nearest_taxiway_distance_m(truth.latlon(), chart::RunwayAccess::EXCLUDE);
         ++metrics.taxi_samples;
         taxi_sq_err_sum_ += cl_err_m * cl_err_m;
         metrics.taxi_centerline_rms_m =
@@ -969,8 +1096,8 @@ void CheckrideExaminer::update(
                     taxi_route_dev_s_ += dt;
                     if (taxi_route_dev_s_ > 4.5) {
                         add_violation(
-                            "TAXI_ROUTE_DEVIATION",
-                            "FAIL",
+                            chart::ViolationCode::TAXI_ROUTE_DEVIATION,
+                            chart::ViolationSeverity::FAIL,
                             t,
                             "Taxied on uncleared taxiway '" + ename + "' for " +
                                 fmt_f(taxi_route_dev_s_, 1) + "s",
@@ -990,29 +1117,49 @@ void CheckrideExaminer::update(
 
     // 7. Cruise / Level Pattern Precision Audit
     const bool in_vector_or_avoid =
-        (pilot_phase == "RadarVectors" || pilot_phase == "TrafficAvoidance") ||
-        (atc_ != nullptr && atc_->radar_vector_stage != "NONE");
-    if (pilot_phase == "CruiseNavigation" && !in_vector_or_avoid && !truth.weight_on_wheels &&
-        !emergency_mode && metrics.max_airframe_ice_fraction < 0.12) {
+        (pilot_phase == chart::FlightPhase::RadarVectors ||
+         pilot_phase == chart::FlightPhase::TrafficAvoidance ||
+         pilot_phase == chart::FlightPhase::ConvectiveStormEscape) ||
+        (atc_ != nullptr && atc_->radar_vector_stage != RadarVectorStage::NONE);
+    const bool in_convective_or_thermal_turb =
+        (truth.env.turbulence_intensity >= 0.45) ||
+        (std::abs(truth.env.convective_vertical_fpm) >= 120.0) ||
+        (truth.env.nexrad_dbz >= 35.0) ||
+        (truth.env.oat_c >= 24.0 && truth.alt_agl_ft < 2800.0) ||
+        (truth.env.isa_delta_t_c.value_or(0.0) >= 20.0);
+    if (pilot_phase == chart::FlightPhase::CruiseNavigation && !in_vector_or_avoid &&
+        !truth.weight_on_wheels && !emergency_mode && metrics.max_airframe_ice_fraction < 0.12) {
         if (!cruise_entered_t_.has_value()) {
             cruise_entered_t_ = t;
         } else if ((t - *cruise_entered_t_) >= 4.0) {
             ++metrics.cruise_samples;
             if (cruise_alt_msl_ft_.has_value()) {
+                auto isa_alt_from_inhg = [](double p_inhg) noexcept -> double {
+                    const double p_clamp = std::clamp(p_inhg, 2.0, 35.0);
+                    return 145442.16 * (1.0 - std::pow(p_clamp / 29.92126, 0.190263));
+                };
+                const double true_static_inhg = truth.static_pressure_psf / 70.7262;
+                const double indicated_baro_ft =
+                    isa_alt_from_inhg(true_static_inhg) -
+                    isa_alt_from_inhg(static_cast<double>(actuators.kollsman_inhg));
                 const double isa_dt = truth.env.isa_delta_t_c.value_or(0.0);
                 const double baro_shift_ft = (*cruise_alt_msl_ft_) * (isa_dt / 288.15);
-                const double alt_err = std::min(
+                const double alt_err = std::min({
                     std::abs(truth.alt_msl_ft - *cruise_alt_msl_ft_),
-                    std::abs((truth.alt_msl_ft - baro_shift_ft) - *cruise_alt_msl_ft_));
+                    std::abs(indicated_baro_ft - *cruise_alt_msl_ft_),
+                    std::abs((truth.alt_msl_ft - baro_shift_ft) - *cruise_alt_msl_ft_),
+                });
                 metrics.cruise_max_alt_err_ft = std::max(metrics.cruise_max_alt_err_ft, alt_err);
-                const double alt_lim =
-                    (std::abs(truth.env.orographic_vertical_fpm) >= 80.0)
-                        ? (MAX_CRUISE_ALT_ERR_FT + 100.0)
-                        : MAX_CRUISE_ALT_ERR_FT;
+                double alt_lim = MAX_CRUISE_ALT_ERR_FT;
+                if (in_convective_or_thermal_turb) {
+                    alt_lim += 120.0;
+                } else if (std::abs(truth.env.orographic_vertical_fpm) >= 80.0) {
+                    alt_lim += 100.0;
+                }
                 if (alt_err > alt_lim) {
                     add_violation(
-                        "CRUISE_ALTITUDE_DEVIATION",
-                        "FAIL",
+                        chart::ViolationCode::CRUISE_ALTITUDE_DEVIATION,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Cruise altitude deviation " + fmt_f(alt_err, 1) + " ft > " +
                             fmt_f(alt_lim, 0) + " ft",
@@ -1023,10 +1170,14 @@ void CheckrideExaminer::update(
             if (cruise_ias_kt_.has_value()) {
                 const double ias_err = std::abs(truth.ias_true_kt - *cruise_ias_kt_);
                 metrics.cruise_max_ias_err_kt = std::max(metrics.cruise_max_ias_err_kt, ias_err);
-                if (ias_err > MAX_CRUISE_IAS_ERR_KT) {
+                const bool va_or_cooling_ias_reduced =
+                    (in_convective_or_thermal_turb || truth.cht_f >= 425.0 ||
+                     truth.oil_temp_f >= 215.0) &&
+                    (truth.ias_true_kt <= *cruise_ias_kt_ + MAX_CRUISE_IAS_ERR_KT);
+                if (!va_or_cooling_ias_reduced && ias_err > MAX_CRUISE_IAS_ERR_KT) {
                     add_violation(
-                        "CRUISE_AIRSPEED_DEVIATION",
-                        "FAIL",
+                        chart::ViolationCode::CRUISE_AIRSPEED_DEVIATION,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Cruise airspeed deviation " + fmt_f(ias_err, 1) + " kt > " +
                             fmt_f(MAX_CRUISE_IAS_ERR_KT, 0) + " kt",
@@ -1040,8 +1191,8 @@ void CheckrideExaminer::update(
                 metrics.cruise_max_hdg_err_deg = std::max(metrics.cruise_max_hdg_err_deg, hdg_err);
                 if (hdg_err > MAX_CRUISE_HDG_ERR_DEG) {
                     add_violation(
-                        "CRUISE_HEADING_DEVIATION",
-                        "FAIL",
+                        chart::ViolationCode::CRUISE_HEADING_DEVIATION,
+                        chart::ViolationSeverity::FAIL,
                         t,
                         "Cruise track deviation " + fmt_f(hdg_err, 1) + " deg > " +
                             fmt_f(MAX_CRUISE_HDG_ERR_DEG, 0) + " deg",
@@ -1062,16 +1213,14 @@ CheckrideReport CheckrideExaminer::snapshot() const {
     int fail_count = 0;
     int warn_count = 0;
     for (const auto& v : violations_) {
-        if (v.severity == "FAIL") ++fail_count;
-        else if (v.severity == "WARNING") ++warn_count;
+        if (v.severity == chart::ViolationSeverity::FAIL) ++fail_count;
+        else if (v.severity == chart::ViolationSeverity::WARNING) ++warn_count;
     }
     double score = std::max(0.0, 100.0 - 20.0 * fail_count - 5.0 * warn_count);
     if (!metrics.touchdowns.empty()) {
         const auto& td = metrics.touchdowns[0];
         const double cl_penalty =
-            (td.runway_end_id == "OFF_FIELD" || td.runway_end_id == "WATER_DITCHING")
-                ? 0.0
-                : std::abs(td.cross_m) * 0.5;
+            (td.kind != chart::TouchdownKind::RUNWAY) ? 0.0 : std::abs(td.cross_m) * 0.5;
         score = std::max(
             0.0, score - std::max(0.0, (td.sink_rate_fpm - 120.0) / 60.0) - cl_penalty);
     }
@@ -1084,8 +1233,8 @@ CheckrideReport CheckrideExaminer::finalize() {
 
     if (metrics.taxi_samples > 0 && metrics.taxi_centerline_rms_m >= MAX_TAXI_CENTERLINE_RMS_M) {
         add_violation(
-            "TAXI_CENTERLINE_DEVIATION",
-            "FAIL",
+            chart::ViolationCode::TAXI_CENTERLINE_DEVIATION,
+            chart::ViolationSeverity::FAIL,
             t,
             "Taxi centerline RMS error " + fmt_f(metrics.taxi_centerline_rms_m, 2) + "m >= " +
                 fmt_f(MAX_TAXI_CENTERLINE_RMS_M, 1) + "m",
@@ -1099,7 +1248,7 @@ CheckrideReport CheckrideExaminer::finalize() {
         auto nit = dest_airport_.nodes.find(parking_node_id_);
         if (nit != dest_airport_.nodes.end()) {
             const double park_dist_m = chart::distance_m(
-                lt.lat_deg, lt.lon_deg, nit->second.lat_deg, nit->second.lon_deg);
+                lt.latlon(), chart::LatLon{nit->second.lat_deg, nit->second.lon_deg});
             if (metrics.exited_runway && lt.weight_on_wheels && lt.groundspeed_kt < 0.8 &&
                 park_dist_m <= 8.0) {
                 metrics.returned_to_parking = true;
@@ -1114,8 +1263,8 @@ CheckrideReport CheckrideExaminer::finalize() {
     if (require_high_da_leaning_ && metrics.took_off && high_da_duration_s_ >= 45.0 &&
         !metrics.high_da_mixture_leaned) {
         add_violation(
-            "HIGH_DA_MIXTURE_NOT_LEANED",
-            "FAIL",
+            chart::ViolationCode::HIGH_DA_MIXTURE_NOT_LEANED,
+            chart::ViolationSeverity::FAIL,
             t,
             "Operated " + fmt_f(high_da_duration_s_, 0) + "s above 3,200 ft DA without leaning mixture",
             metrics.min_flight_mixture,
@@ -1124,32 +1273,60 @@ CheckrideReport CheckrideExaminer::finalize() {
 
     if (require_gate_to_gate_) {
         if (!metrics.started_cold_and_dark) {
-            add_violation("NOT_COLD_AND_DARK", "FAIL", 0.0, "Mission did not start cold-and-dark");
+            add_violation(
+                chart::ViolationCode::NOT_COLD_AND_DARK,
+                chart::ViolationSeverity::FAIL,
+                0.0,
+                "Mission did not start cold-and-dark");
         }
         if (!(metrics.runup_mag_right_checked && metrics.runup_mag_left_checked &&
               metrics.runup_carb_heat_checked)) {
-            add_violation("RUNUP_INCOMPLETE", "FAIL", t, "Run-up incomplete before takeoff");
+            add_violation(
+                chart::ViolationCode::RUNUP_INCOMPLETE,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Run-up incomplete before takeoff");
         }
         if (!metrics.took_off) {
-            add_violation("NO_TAKEOFF", "FAIL", t, "Aircraft never became airborne");
+            add_violation(
+                chart::ViolationCode::NO_TAKEOFF,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Aircraft never became airborne");
         }
         if (!metrics.landed_on_runway) {
-            add_violation("NO_RUNWAY_LANDING", "FAIL", t, "Aircraft did not land on target runway");
+            add_violation(
+                chart::ViolationCode::NO_RUNWAY_LANDING,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Aircraft did not land on target runway");
         } else if (!metrics.carb_heat_used_on_approach) {
             add_violation(
-                "CARB_HEAT_NOT_USED_APPROACH",
-                "FAIL",
+                chart::ViolationCode::CARB_HEAT_NOT_USED_APPROACH,
+                chart::ViolationSeverity::FAIL,
                 t,
                 "Carburetor heat was not applied during approach/descent throttle reduction");
         }
         if (!metrics.exited_runway) {
-            add_violation("NO_RUNWAY_EXIT", "FAIL", t, "Aircraft did not exit runway");
+            add_violation(
+                chart::ViolationCode::NO_RUNWAY_EXIT,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Aircraft did not exit runway");
         }
         if (!metrics.returned_to_parking) {
-            add_violation("NOT_RETURNED_TO_PARKING", "FAIL", t, "Aircraft did not return to ramp parking");
+            add_violation(
+                chart::ViolationCode::NOT_RETURNED_TO_PARKING,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Aircraft did not return to ramp parking");
         }
         if (!metrics.shutdown_secured) {
-            add_violation("NOT_SHUTDOWN_SECURED", "FAIL", t, "Aircraft was not shut down and secured");
+            add_violation(
+                chart::ViolationCode::NOT_SHUTDOWN_SECURED,
+                chart::ViolationSeverity::FAIL,
+                t,
+                "Aircraft was not shut down and secured");
         }
     }
 

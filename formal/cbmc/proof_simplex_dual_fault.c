@@ -49,10 +49,19 @@ static void check_mon_envelope(
                      voted->roll_cmd_deg <= FCC_MON_MAX_BANK_DEG,
                      "MON wings-level bank command bounded [-15, 15]");
 
-    /* 1.30 * Vs * weight_scale airspeed floor protection: [52.0, 76.375] KIAS */
-    __CPROVER_assert(voted->effective_target_ias_kt >= 51.9f &&
-                     voted->effective_target_ias_kt <= 76.5f,
-                     "MON 1.30*Vs floor in valid C172P envelope");
+    /* 1.30 * Vs * weight_scale (+ 8 kt icing margin) airspeed floor protection (< Va) */
+    {
+        uint8_t ice_on = ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u ||
+                          guidance->icing_suspected != 0u)
+                             ? 1u
+                             : 0u;
+        float min_expected = (ice_on != 0u) ? 59.9f : 51.9f;
+        float max_expected = (ice_on != 0u) ? 84.5f : 76.5f;
+        __CPROVER_assert(voted->effective_target_ias_kt >= min_expected &&
+                         voted->effective_target_ias_kt <= max_expected &&
+                         voted->effective_target_ias_kt < FCC_C172_VA_REF_KIAS,
+                         "MON 1.30*Vs(+ice) floor in valid C172P envelope strictly below Va");
+    }
     if (sensors->ias_kt < voted->effective_target_ias_kt) {
         __CPROVER_assert(voted->underspeed_active == 1u && voted->w_h_zero == 1u,
                          "MON underspeed activates nose-down unload & w_h_zero");
@@ -132,12 +141,15 @@ int main(void) {
     sensors.oat_c = 15.0f;
     sensors.healthy_count = 3u;
     sensors.channel_healthy_mask = 0x07u;
+    sensors.discrete_flags = (nondet_u8() & 1u) ? ADAHRS_DISC_ICE_SUSPECTED : 0u;
 
     fcc_guidance_cmd_init(&guidance);
     guidance.ap_engaged = 1u;
     guidance.control_mode_manual = 0u;
     guidance.direct_surface_override = 0u;
     guidance.engine_out = nondet_u8() & 1u;
+    guidance.icing_suspected = nondet_u8() & 1u;
+    guidance.turbulence_mode = nondet_u8() & 1u;
     guidance.lat_mode = (nondet_u8() & 1u) ? (uint8_t)GFC_LAT_ROL : (uint8_t)GFC_LAT_HDG;
     guidance.target_bank_deg = tgt_bank;
 
@@ -219,6 +231,7 @@ int main(void) {
     LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && voted.underspeed_active == 1u);
     LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && voted.underspeed_active == 0u);
     LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && guidance.engine_out == 1u);
+    LEFTSEAT_CBMC_COVER_GOAL(mode == 0u && voted.effective_target_ias_kt > 77.0f);
     LEFTSEAT_CBMC_COVER_GOAL(mode == 2u);
 
     return 0;

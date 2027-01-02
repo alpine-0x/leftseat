@@ -104,6 +104,8 @@ static void make_guidance(FccGuidanceCmd_t *g, uint8_t compact) {
     g->partial_panel = nondet_u8() & 1u;
     g->direct_surface_override = nondet_u8() & 1u;
     g->control_mode_manual = nondet_u8() & 1u;
+    g->icing_suspected = nondet_u8() & 1u;
+    g->turbulence_mode = nondet_u8() & 1u;
     g->flaps_detent_deg = nondet_u8();
     g->fuel_selector = nondet_u8();
     g->magneto_switch = nondet_u8();
@@ -170,6 +172,12 @@ static void assert_end_to_end_actuators_safe(
         __CPROVER_assert(out->flaps_detent_deg == 0u, "Vfe > 110 lockout");
     } else if (sensors->ias_kt > FCC_VFE_FULL_KIAS) {
         __CPROVER_assert(out->flaps_detent_deg <= 10u, "Vfe > 85 lockout");
+    }
+
+    if ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u ||
+        (guidance != NULL && guidance->icing_suspected != 0u)) {
+        __CPROVER_assert(out->flaps_detent_deg <= (uint8_t)FCC_ICE_MAX_FLAPS_DEG,
+                         "POH tailplane-ice flap lockout <= 10 deg");
     }
 
     if (isfinite(sensors->normal_g) && sensors->normal_g >= FCC_G_LIM_POS) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -88,12 +90,24 @@ struct RadioMessage {
 
 struct RadioLogEntry {
     double sim_time_s = 0.0;
-    std::uint8_t direction = 0;  // 0 = TX (pilot), 1 = RX (ATC/traffic)
+    RadioDirection direction = RadioDirection::TX;
     double freq_mhz = 0.0;
     std::string sender;
     std::string recipient;
     RadioIntent intent = RadioIntent::CTAF_ADVISORY;
     std::string phraseology;
+};
+
+struct FisbNexradCell {
+    double center_lat_deg = 0.0;
+    double center_lon_deg = 0.0;
+    double radius_nm = 10.0;
+    double drift_heading_true_deg = 0.0;
+    double drift_speed_kt = 0.0;
+    double max_dbz = 0.0;
+    double top_msl_ft = 20000.0;
+    bool convective = false;
+    bool hail_likely = false;
 };
 
 [[nodiscard]] const char* radio_facility_to_string(RadioFacility f) noexcept;

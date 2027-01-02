@@ -1,6 +1,8 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +20,7 @@ class TerrainGrid;
 
 struct VerticalObstacle {
     std::string id;
-    std::string kind;  // "TOWER" | "HANGAR" | "TERMINAL" | "SKYSCRAPER" | "BRIDGE" | "MAST" | "TREES"
+    ObstacleKind kind = ObstacleKind::TOWER;
     std::string name;
     double lat_deg = 0.0;
     double lon_deg = 0.0;
@@ -36,6 +38,12 @@ struct VerticalObstacle {
     static VerticalObstacle from_json(const nlohmann::json& j);
 };
 
+struct ClearanceQueryOptions {
+    double horiz_pad_m = 0.0;
+    double vert_pad_ft = 0.0;
+    double search_radius_m = 250.0;
+};
+
 class ObstacleCatalog {
 public:
     explicit ObstacleCatalog(
@@ -49,21 +57,16 @@ public:
     }
 
     [[nodiscard]] std::vector<std::pair<const VerticalObstacle*, double>> obstacles_near_with_gap(
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         double radius_m = 250.0,
         double pad_obb_m = 0.0) const;
 
     [[nodiscard]] std::vector<const VerticalObstacle*> obstacles_near(
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         double radius_m = 250.0) const;
 
     [[nodiscard]] std::vector<std::pair<const VerticalObstacle*, double>> obstacles_along_segment(
-        double lat1_deg,
-        double lon1_deg,
-        double lat2_deg,
-        double lon2_deg,
+        const GeoSegment2D& seg,
         double corridor_half_width_m = 120.0) const;
 
     [[nodiscard]] double max_departure_obstacle_agl_ft(
@@ -82,12 +85,8 @@ public:
     };
 
     [[nodiscard]] ClearanceResult check_clearance(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double horiz_pad_m = 0.0,
-        double vert_pad_ft = 0.0,
-        double search_radius_m = 250.0) const;
+        const GeoPosition& pos,
+        const ClearanceQueryOptions& opts = {}) const;
 
 private:
     struct BucketEntry {

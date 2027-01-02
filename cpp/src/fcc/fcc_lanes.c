@@ -101,6 +101,26 @@ static float lanes_throttle_ff(
     return ff;
 }
 
+static uint8_t lanes_is_ice_active(
+    const AdahrsVoterOutput_t *sensors,
+    const FccGuidanceCmd_t *guidance
+) {
+    if ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) {
+        return 1u;
+    }
+    return (guidance->icing_suspected != 0u) ? 1u : 0u;
+}
+
+static uint8_t lanes_is_turb_active(
+    const AdahrsVoterOutput_t *sensors,
+    const FccGuidanceCmd_t *guidance
+) {
+    if ((sensors->discrete_flags & ADAHRS_DISC_SEVERE_TURB) != 0u) {
+        return 1u;
+    }
+    return (guidance->turbulence_mode != 0u) ? 1u : 0u;
+}
+
 static float lanes_effective_target_ias_kt(
     const AdahrsVoterOutput_t *sensors,
     const FccGuidanceCmd_t *guidance,
@@ -108,12 +128,19 @@ static float lanes_effective_target_ias_kt(
 ) {
     float flaps_deg = lanes_finite_clamped(sensors->flaps_pos_deg, 0.0f, 30.0f, 0.0f);
     float w_scale = lanes_finite_clamped(sensors->weight_scale_factor, FCC_WEIGHT_SCALE_NORM_MIN, FCC_WEIGHT_SCALE_NORM_MAX, 1.0f);
-    float ice_margin = ((sensors->discrete_flags & ADAHRS_DISC_ICE_SUSPECTED) != 0u) ? 8.0f : 0.0f;
+    float ice_margin = (lanes_is_ice_active(sensors, guidance) != 0u) ? FCC_ICE_MARGIN_KIAS : 0.0f;
     float v_min_kt = FCC_NORMAL_VS_SCALE * lanes_stall_speed_kias(flaps_deg) * w_scale + ice_margin;
     float target_ias = lanes_finite_clamped(guidance->target_ias_kt, 30.0f, 180.0f, 75.0f);
     float v_cmd_kt = (target_ias > v_min_kt) ? target_ias : v_min_kt;
 
-    if (flaps_deg > 12.0f) {
+    if (lanes_is_turb_active(sensors, guidance) != 0u) {
+        float va_kt = lanes_clampf(FCC_C172_VA_REF_KIAS * w_scale, v_min_kt, FCC_C172_VA_MAX_KIAS);
+        if (v_cmd_kt > va_kt) {
+            v_cmd_kt = va_kt;
+        }
+    }
+
+    if (flaps_deg > 10.0f) {
         if (v_cmd_kt > 80.0f) { v_cmd_kt = 80.0f; }
     } else if (flaps_deg > 2.0f) {
         if (v_cmd_kt > 104.0f) { v_cmd_kt = 104.0f; }
@@ -143,7 +170,10 @@ static float lanes_compute_vs_cmd_fpm(
         guidance->vert_mode == (uint8_t)GFC_VERT_ALT ||
         guidance->vert_mode == (uint8_t)GFC_VERT_ALTS) {
         float alt_err = lanes_finite_clamped(guidance->target_alt_ft, -1500.0f, 30000.0f, sensors->alt_msl_ft) - sensors->alt_msl_ft;
-        return lanes_clampf(alt_err * 8.0f, min_vs, max_vs);
+        float alt_kp = (lanes_is_turb_active(sensors, guidance) != 0u)
+                           ? FCC_TURB_ALT_KP_FPM_PER_FT
+                           : 8.0f;
+        return lanes_clampf(alt_err * alt_kp, min_vs, max_vs);
     }
 
     return 0.0f;

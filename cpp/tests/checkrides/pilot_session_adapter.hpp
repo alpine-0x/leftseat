@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/pilot/executive/flight_mission.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
@@ -9,7 +10,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 namespace leftseat::test {
 
@@ -25,45 +25,6 @@ struct PilotAdapterHandle {
     std::shared_ptr<pilot::executive::GateToGatePilot> pilot;
     PilotAdapterOptions options{};
 };
-
-inline std::uint8_t phase_to_enum(const std::string& phase) {
-    static const std::unordered_map<std::string, std::uint8_t> kMap = {
-        {"ColdAndDark", 0},
-        {"EngineStart", 1},
-        {"FloodedStartRecovery", 2},
-        {"PostStartCheck", 3},
-        {"TaxiToRunup", 4},
-        {"RunupDiagnostics", 5},
-        {"PlugBurnoff", 6},
-        {"HoldShort", 7},
-        {"Lineup", 8},
-        {"TakeoffRoll", 9},
-        {"Climb", 10},
-        {"CruiseNavigation", 11},
-        {"ApproachAndLanding", 12},
-        {"InstrumentApproach", 13},
-        {"HoldingPattern", 14},
-        {"MissedApproach", 15},
-        {"GoAround", 16},
-        {"RolloutAndExit", 17},
-        {"TaxiToParking", 18},
-        {"ShutdownAndSecure", 19},
-        {"AbortedTakeoff", 20},
-        {"EFATOForcedLanding", 21},
-        {"EngineOutGlide", 22},
-        {"WaterDitching", 23},
-        {"WeatherDiversion", 24},
-        {"AirframeIcingEscape", 25},
-        {"TrafficAvoidance", 26},
-        {"RadarVectors", 27},
-        {"UnusualAttitudeRecovery", 28},
-        {"MissedApproachDiversion", 29},
-        {"TaxiAbortToRamp", 30},
-        {"EmergencyShutdown", 31},
-    };
-    const auto it = kMap.find(phase);
-    return (it != kMap.end()) ? it->second : 0u;
-}
 
 inline pilot::AvionicsSensorInput to_pilot_sensors(const sim::InstrumentOutput& s) {
     pilot::AvionicsSensorInput in{};
@@ -122,19 +83,32 @@ inline pilot::AvionicsSensorInput to_pilot_sensors(const sim::InstrumentOutput& 
     in.vor_to_from = s.vor_to_from;
     in.dme_nm = s.dme_nm;
     in.adsb_targets = s.adsb_targets;
-    if (s.fisb_metar.has_value()) {
+    auto convert_metar = [](const sim::FisbMetar& src) {
         pilot::FisbMetar fm;
-        fm.station_icao = s.fisb_metar->station_icao;
-        fm.wind_dir_deg = s.fisb_metar->wind_dir_deg;
-        fm.wind_speed_kt = s.fisb_metar->wind_speed_kt;
-        fm.wind_gust_kt = s.fisb_metar->wind_gust_kt;
-        fm.visibility_sm = s.fisb_metar->visibility_sm;
-        fm.ceiling_agl_ft = s.fisb_metar->ceiling_agl_ft;
-        fm.oat_c = s.fisb_metar->oat_c;
-        fm.dewpoint_c = s.fisb_metar->dewpoint_c;
-        fm.altimeter_inhg = s.fisb_metar->altimeter_inhg;
-        in.fisb_metar = std::move(fm);
+        fm.station_icao = src.station_icao;
+        fm.wind_dir_deg = src.wind_dir_deg;
+        fm.wind_speed_kt = src.wind_speed_kt;
+        fm.wind_gust_kt = src.wind_gust_kt;
+        fm.visibility_sm = src.visibility_sm;
+        fm.ceiling_agl_ft = src.ceiling_agl_ft;
+        fm.oat_c = src.oat_c;
+        fm.dewpoint_c = src.dewpoint_c;
+        fm.altimeter_inhg = src.altimeter_inhg;
+        fm.precip_type = src.precip_type;
+        fm.precip_rate_mm_hr = src.precip_rate_mm_hr;
+        fm.runway_rcc = src.runway_rcc;
+        fm.surface_contamination = src.surface_contamination;
+        fm.thunderstorm_vicinity = src.thunderstorm_vicinity;
+        return fm;
+    };
+    if (s.fisb_metar.has_value()) {
+        in.fisb_metar = convert_metar(*s.fisb_metar);
     }
+    in.fisb_regional_metars.reserve(s.fisb_regional_metars.size());
+    for (const auto& rm : s.fisb_regional_metars) {
+        in.fisb_regional_metars.push_back(convert_metar(rm));
+    }
+    in.fisb_nexrad_cells = s.fisb_nexrad_cells;
     in.radio_rx = s.radio_rx;
 
     in.weight_on_wheels = s.weight_on_wheels;
@@ -172,12 +146,11 @@ inline sim::PilotSessionTelemetry to_session_telemetry(
 
     sim::PilotSessionTelemetry t;
     t.phase = mind.phase;
-    t.phase_enum = phase_to_enum(mind.phase);
     t.active_checklist = mind.active_checklist;
     t.active_node = mind.active_node;
     t.bt_active_path = mind.bt_active_path;
     t.outcome = mind.outcome;
-    t.abort_reason = mind.abort_reason.value_or("");
+    t.abort_reason = mind.abort_reason;
     t.active_waypoint = mind.paths_and_strings.active_waypoint;
     t.departure_icao = mind.departure_icao;
     t.destination_icao = mind.destination_icao;
@@ -296,23 +269,20 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
         if (spec.weight_balance.has_value()) {
             cfg.weight_balance = *spec.weight_balance;
         }
-        if (spec.initial_fuel_left_gal.has_value()) {
-            cfg.initial_fuel_left_gal = *spec.initial_fuel_left_gal;
+        if (spec.initial_fuel.has_value()) {
+            cfg.initial_fuel_left_gal = spec.initial_fuel->left_gal;
+            cfg.initial_fuel_right_gal = spec.initial_fuel->right_gal;
         } else if (spec.start_airborne) {
             cfg.initial_fuel_left_gal = 18.0;
-        }
-        if (spec.initial_fuel_right_gal.has_value()) {
-            cfg.initial_fuel_right_gal = *spec.initial_fuel_right_gal;
-        } else if (spec.start_airborne) {
             cfg.initial_fuel_right_gal = 18.0;
         }
         cfg.field_ops_mode = spec.field_ops_mode;
-        cfg.wet_runway = spec.wet_runway;
+        cfg.surface_contamination = spec.surface_contamination;
         if (spec.wind_from_true_deg.has_value() && spec.wind_speed_kt > 0.1) {
-            const auto [vn_fps, ve_fps] =
+            const auto wind_ne =
                 chart::wind_from_to_ne_fps(*spec.wind_from_true_deg, spec.wind_speed_kt);
-            cfg.wind_east_mps = ve_fps * chart::M_PER_FT;
-            cfg.wind_north_mps = vn_fps * chart::M_PER_FT;
+            cfg.wind_east_mps = wind_ne.east_fps * chart::M_PER_FT;
+            cfg.wind_north_mps = wind_ne.north_fps * chart::M_PER_FT;
         }
         cfg.scenario_id = spec.id;
 
@@ -329,7 +299,8 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
             return out;
         }
         const auto av = to_pilot_sensors(sensors);
-        auto step_res = pilot->step(av, dt, &fcc_faults, false, true);
+        auto step_res = pilot->step(
+            av, dt, &fcc_faults, chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
         out.actuators = step_res.actuators;
         out.radio_tx = step_res.radio_tx;
         out.telemetry = to_session_telemetry(*pilot, step_res.telemetry, step_res.complete);
@@ -340,7 +311,7 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
                               const sim::InstrumentOutput& sensors,
                               const CockpitActuatorBus_t& manual_input,
                               const FccFaultInjectionBus_t& fcc_faults,
-                              bool esp_enabled,
+                              chart::EspPolicy esp_policy,
                               double dt) -> sim::PilotStepOutput {
         sim::PilotStepOutput out;
         auto pilot = handle->pilot;
@@ -349,11 +320,11 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
             return out;
         }
         const auto av = to_pilot_sensors(sensors);
-        (void)pilot->step_manual_shadow(av, manual_input, dt, &fcc_faults, esp_enabled);
+        (void)pilot->step_manual_shadow(av, manual_input, dt, &fcc_faults, esp_policy);
         out.actuators = pilot->blackboard().actuators.bus;
-        auto mind = pilot->mind_telemetry(true);
+        auto mind = pilot->mind_telemetry(chart::ControlMode::MANUAL);
         out.telemetry = to_session_telemetry(*pilot, mind, false);
-        out.telemetry.phase = "ManualTakeover";
+        out.telemetry.phase = chart::FlightPhase::ManualTakeover;
         return out;
     };
 
@@ -365,7 +336,8 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
             return false;
         }
         const auto av = to_pilot_sensors(sensors);
-        return pilot->engage_from_manual(av, last_manual);
+        return pilot->engage_from_manual(av, last_manual) ==
+               pilot::executive::EngageOutcome::UPSET_RECOVERY_ARMED;
     };
 
     adapter.reset_fcc_latches = [handle]() {
@@ -390,10 +362,11 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter(
         const_cast<pilot::RadioClient&>(pilot->radio()).mutable_state().bravo_denied_icaos.clear();
     };
 
-    adapter.on_wet_runway = [handle](bool wet) {
+    adapter.on_surface_contamination = [handle](chart::SurfaceContamination contam) {
         auto pilot = handle->pilot;
         if (!pilot) return;
-        pilot->mutable_blackboard().wet_runway_active = wet;
+        pilot->mutable_blackboard().surface_contamination = contam;
+        pilot->mutable_blackboard().runway_rcc = chart::surface_contamination_rcc(contam);
     };
 
     adapter.on_clear_radar_vector = [handle]() {

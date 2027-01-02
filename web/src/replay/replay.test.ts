@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { formatClock } from "../console/ReplayTimelineBar";
-import { LSFB_HEADER_BYTES, LSRB_PROTOCOL_VERSION, LSWB_HEADER_BYTES } from "../protocol/binaryCodec";
+import {
+  decodeLsmnManifest,
+  LSFB_HEADER_BYTES,
+  LSRB_PROTOCOL_VERSION,
+  LSWB_HEADER_BYTES,
+} from "../protocol/binaryCodec";
 import type { FlightTelemetryFrame } from "../types/telemetry";
 import {
   buildTrailUpToTime,
@@ -53,7 +58,17 @@ function makeFrame(
     airframe_ice_fraction: 0,
     orographic_vertical_fpm: 0,
     runway_surface: "ASPHALT",
-    surface_wet: false,
+    precip_type: "NONE",
+    precip_rate_norm: 0,
+    nexrad_dbz: 0,
+    turbulence_intensity: 0,
+    convective_vertical_fpm: 0,
+    lightning_intensity: 0,
+    surface_contamination: "DRY",
+    runway_rcc: 6,
+    gear_static_friction: 0.8,
+    density_altitude_ft: 100,
+    isa_delta_t_c: 0,
     prop_windmilling: false,
     fd_pitch_deg: 3.0,
     fd_roll_deg: -4.0,
@@ -211,6 +226,12 @@ function makeFrame(
       traffic_cpa_time_s: null,
       traffic_avoidance_active: false,
       ground_traffic_yield_active: false,
+      storm_avoidance_active: false,
+      turbulence_va_mode_active: false,
+      cold_temp_corr_active: false,
+      thermal_cooling_climb_active: false,
+      antiskid_active: false,
+      cold_warmup_hold_active: false,
       voter: {
         pitot_blocked: false,
         pitot_heat_recommended: false,
@@ -246,7 +267,25 @@ function makeFrame(
       },
     ],
     glide_footprint_ring: [],
-    weather_clouds: [],
+    weather_clouds: [
+      {
+        name: "SQUALL_1",
+        center_lat_deg: 37.9,
+        center_lon_deg: -121.7,
+        radius_nm: 6.0,
+        cloud_base_msl_ft: 2200,
+        cloud_top_msl_ft: 28000,
+        visibility_sm: 0.8,
+        precip_type: "THUNDERSTORM_HAIL",
+        precip_rate_norm: 0.8,
+        nexrad_dbz: 52.0,
+        drift_heading_deg: 85,
+        drift_speed_kt: 18,
+        lightning_intensity: 0.7,
+        is_convective: true,
+        hail_likely: true,
+      },
+    ],
     radio_log: [],
     checkride: {
       passed: true,
@@ -303,6 +342,11 @@ function makeFrame(
       fault_fcc_lane_a: false,
       fault_fcc_lane_b: false,
       fault_fcc_lane_c: false,
+      thunderstorm_cell_active: false,
+      freezing_rain_active: false,
+      blizzard_snow_active: false,
+      extreme_heatwave_active: false,
+      arctic_deep_freeze_active: false,
     },
     ...overrides,
   };
@@ -356,7 +400,7 @@ function buildMinimalBinaryLsrb(id: string): Uint8Array {
     wv.setUint32(LSWB_HEADER_BYTES + i * 8 + 4, 0, true);
   }
 
-  // 1 minimal 512 B LSFB frame
+  // 1 minimal 544 B LSFB v5 frame
   const lsfb = new Uint8Array(LSFB_HEADER_BYTES);
   lsfb.set(enc.encode("LSFB"), 0);
   const fv = new DataView(lsfb.buffer);
@@ -446,6 +490,25 @@ describe("replayInterpolator", () => {
           threat_level: "PROXIMITY",
         },
       ],
+      weather_clouds: [
+        {
+          name: "SQUALL_1",
+          center_lat_deg: 38.1,
+          center_lon_deg: -121.5,
+          radius_nm: 6.0,
+          cloud_base_msl_ft: 2200,
+          cloud_top_msl_ft: 28000,
+          visibility_sm: 0.8,
+          precip_type: "THUNDERSTORM_HAIL",
+          precip_rate_norm: 1.0,
+          nexrad_dbz: 56.0,
+          drift_heading_deg: 85,
+          drift_speed_kt: 18,
+          lightning_intensity: 0.9,
+          is_convective: true,
+          hail_likely: true,
+        },
+      ],
     });
 
     const mid = interpolateTelemetryFrame(f0, f1, 0.5);
@@ -464,6 +527,8 @@ describe("replayInterpolator", () => {
     expect(mid.pilot.voter.estimated_heading_true_deg).toBeCloseTo(0.0, 5);
     expect(mid.adsb_targets[0].track_deg).toBeCloseTo(0.0, 5);
     expect(mid.adsb_targets[0].alt_msl_ft).toBeCloseTo(1100, 5);
+    expect(mid.weather_clouds[0].center_lat_deg).toBeCloseTo(38.0, 5);
+    expect(mid.weather_clouds[0].nexrad_dbz).toBeCloseTo(54.0, 5);
   });
 
   it("formats replay timecodes without IEEE-754 tenth truncation artifacts", () => {
@@ -481,7 +546,7 @@ describe("replayInterpolator", () => {
   });
 });
 
-describe("replayLoader (LSRB v4)", () => {
+describe("replayLoader (LSRB v5)", () => {
   it("resolves asset URLs cleanly for relative, root, and GitHub Pages subpaths", () => {
     expect(resolveReplayAssetUrl("replays/manifest.bin", "./")).toBe("./replays/manifest.bin");
     expect(resolveReplayAssetUrl("/replays/manifest.bin", "/")).toBe("/replays/manifest.bin");
@@ -493,10 +558,10 @@ describe("replayLoader (LSRB v4)", () => {
     );
   });
 
-  it("decodes both plain and gzipped LSRB v4 archives and rejects invalid buffers", async () => {
+  it("decodes both plain and gzipped LSRB v5 archives and rejects invalid buffers", async () => {
     const raw = buildMinimalBinaryLsrb("lsrb_test");
     const decodedPlain = await decodeReplayArrayBuffer(raw.buffer as ArrayBuffer);
-    expect(decodedPlain.format_version).toBe("4.0");
+    expect(decodedPlain.format_version).toBe(`${LSRB_PROTOCOL_VERSION}.0`);
     expect(decodedPlain.meta.id).toBe("lsrb_test");
     expect(decodedPlain.frames.length).toBe(1);
 
@@ -511,6 +576,13 @@ describe("replayLoader (LSRB v4)", () => {
 
     await expect(decodeReplayArrayBuffer(new ArrayBuffer(0))).rejects.toThrow(/empty/i);
     await expect(decodeReplayArrayBuffer(new Uint8Array(64).buffer)).rejects.toThrow(/magic/i);
+
+    // Legacy LSRB v4 archive rejected cleanly without backwards-compat fallback
+    const v4Raw = raw.slice();
+    new DataView(v4Raw.buffer).setUint16(4, 4, true);
+    await expect(decodeReplayArrayBuffer(v4Raw.buffer as ArrayBuffer)).rejects.toThrow(
+      /LSRB protocol version 4/i
+    );
 
     // Corrupt gzip payload (valid gzip magic 0x1f 0x8b followed by garbage)
     const corruptGz = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
@@ -596,6 +668,55 @@ describe("replayLoader (LSRB v4)", () => {
       expect(arch.meta.id).toBe("fetch_ok");
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("decodes the real C++ exported manifest.bin and all 36 LSRB v5 .flightreplay.bin.gz archives", async () => {
+    type NodeFsSubset = {
+      existsSync(p: string): boolean;
+      readFileSync(p: string): Uint8Array;
+    };
+    const fsModName: string = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModName)) as NodeFsSubset;
+    const replaysDir = "public/replays";
+    const manifestPath = `${replaysDir}/manifest.bin`;
+    if (!fs.existsSync(manifestPath)) {
+      return;
+    }
+    const manifestBuf = fs.readFileSync(manifestPath);
+    const manifest = decodeLsmnManifest(
+      manifestBuf.buffer.slice(manifestBuf.byteOffset, manifestBuf.byteOffset + manifestBuf.byteLength) as ArrayBuffer
+    );
+    expect(manifest.format_version).toBe(`${LSRB_PROTOCOL_VERSION}.0`);
+    expect(manifest.replays.length).toBe(36);
+
+    const seenIds = new Set<string>();
+    for (const entry of manifest.replays) {
+      seenIds.add(entry.id);
+      expect(entry.checkride_passed).toBe(true);
+      const gzBuf = fs.readFileSync(`${replaysDir}/${entry.file}`);
+      const arch = await decodeReplayArrayBuffer(
+        gzBuf.buffer.slice(gzBuf.byteOffset, gzBuf.byteOffset + gzBuf.byteLength) as ArrayBuffer
+      );
+      expect(arch.meta.id).toBe(entry.id);
+      expect(arch.meta.checkride_passed).toBe(true);
+      expect(arch.frames.length).toBe(entry.frame_count);
+      expect(arch.frames.length).toBeGreaterThan(20);
+      const fLast = arch.frames[arch.frames.length - 1];
+      expect(fLast.runway_rcc).toBeGreaterThanOrEqual(0);
+      expect(fLast.runway_rcc).toBeLessThanOrEqual(6);
+      expect(Number.isFinite(fLast.density_altitude_ft)).toBe(true);
+    }
+
+    for (const p13Id of [
+      "squall_line_nexrad_reroute_xc",
+      "freezing_rain_inversion_clear_ice_escape",
+      "tahoe_blizzard_compacted_snow_rnav",
+      "arctic_cold_soak_gate_to_gate_ktrk",
+      "valley_extreme_heatwave_high_da_climb",
+      "heavy_rain_hydroplaning_short_field_kpao",
+    ]) {
+      expect(seenIds.has(p13Id)).toBe(true);
     }
   });
 });

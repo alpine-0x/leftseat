@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Export LSRB v4 Replays, Build WASM & Bundle Pages Console
+    name: Export LSRB v5 Replays, Build WASM & Bundle Pages Console
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -27,14 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build zlib1g-dev
 
-      - name: Build native leftseat_export
-        run: |
-          cmake -S . -B build-export -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DLEFTSEAT_BUILD_TESTS=OFF -DLEFTSEAT_ENABLE_FORMAL=OFF
-          cmake --build build-export --target leftseat_export --parallel
-
-      - name: Generate and verify all 30 LSRB v4 .flightreplay.bin.gz recordings
-        run: ./build-export/cpp/apps/leftseat_export --output-dir web/public/replays --verify
+      - name: Build leftseat_export and verify all 36 LSRB v5 .flightreplay.bin.gz recordings
+        run: make export-replays CMAKE_EXTRA_ARGS="-DLEFTSEAT_BUILD_TESTS=OFF -DLEFTSEAT_ENABLE_FORMAL=OFF"
 
       - name: Set up Emscripten SDK
         uses: mymindstorm/setup-emsdk@v14
@@ -43,8 +37,7 @@ jobs:
 
       - name: Build leftseat_wasm (Emscripten Worker)
         run: |
-          emcmake cmake -S . -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-wasm --target leftseat_wasm --parallel
+          make wasm
           test -f web/public/wasm/leftseat_wasm.js
           test -f web/public/wasm/leftseat_wasm.wasm
           test ! -f web/public/wasm/leftseat_wasm.data
@@ -57,17 +50,14 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install web dependencies & run Vitest
-        working-directory: web
         run: |
-          npm ci
-          npm test
+          make web-install
+          make web-test
 
       - name: Build GitHub Pages bundle (LIVE WASM + 3D REPLAYS)
-        working-directory: web
         env:
-          VITE_HOSTING_MODE: "pages"
           VITE_BASE_PATH: "./"
-        run: npm run build:pages
+        run: make web-pages
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -166,6 +166,38 @@ const CHAOS_BUTTONS: {
     isActive: (f) => Boolean(f.fault_fcc_lane_c),
     danger: true,
   },
+  {
+    type: "thunderstorm_cell",
+    label: "54 dBZ Thunderstorm",
+    hint: "Spawns an advecting 54 dBZ convective storm cell with hail, lightning & outflow; triggers 4D FIS-B NEXRAD reroute & Va mode",
+    isActive: (f) => Boolean(f.thunderstorm_cell_active),
+    danger: true,
+  },
+  {
+    type: "freezing_rain",
+    label: "Freezing Rain (FZRA)",
+    hint: "Creates warm-nose inversion aloft (+4°C over -4°C) & 2.6x clear glaze icing; DAL-A FCC locks flaps <=10° & escapes",
+    isActive: (f) => Boolean(f.freezing_rain_active),
+    danger: true,
+  },
+  {
+    type: "blizzard_snow_runway",
+    label: "Blizzard & Snow RCC 3",
+    hint: "Rolls in sub-zero snowstorm & RCC 3 compacted-snow runway (μ=0.28); activates AIM 7-3-1 cold-alt & TALPA anti-skid",
+    isActive: (f) => Boolean(f.blizzard_snow_active),
+  },
+  {
+    type: "extreme_heatwave",
+    label: "+44°C Extreme Heatwave",
+    hint: "Raises OAT to +44°C (111°F) with PBL thermal plumes & high DA; ThermalManagementSupervisor guards 500°F CHT redline",
+    isActive: (f) => Boolean(f.extreme_heatwave_active),
+  },
+  {
+    type: "arctic_deep_freeze",
+    label: "-20°C Arctic Freeze",
+    hint: "Drops OAT to -20°C with RCC 1 glare ice, cold-soaked battery sag, 6-stroke prime & 1000 RPM cold-oil warmup hold",
+    isActive: (f) => Boolean(f.arctic_deep_freeze_active),
+  },
 ];
 
 export function ChaosPanel({ activeFaults, onInjectChaos }: ChaosPanelProps) {

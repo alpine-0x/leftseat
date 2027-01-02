@@ -27,18 +27,20 @@ TECSOutput TECSController::step(
     const EstimatedState& est,
     PilotControlState& actuators,
     double dt,
-    double target_ias_kt,
-    std::optional<double> target_alt_ft,
-    std::optional<double> target_vs_fpm,
-    double min_vs_fpm,
-    double max_vs_fpm,
-    double min_pitch_deg,
-    double max_pitch_deg,
-    double min_throttle,
-    double max_throttle,
-    bool engine_out,
-    bool speed_priority,
-    GfcVerticalMode_t vert_mode_hint) {
+    const TecsTargets& targets) {
+    const double target_ias_kt = targets.target_ias_kt;
+    const std::optional<double>& target_alt_ft = targets.target_alt_ft;
+    const std::optional<double>& target_vs_fpm = targets.target_vs_fpm;
+    const double min_vs_fpm = targets.limits.min_vs_fpm;
+    const double max_vs_fpm = targets.limits.max_vs_fpm;
+    const double min_pitch_deg = targets.limits.min_pitch_deg;
+    const double max_pitch_deg = targets.limits.max_pitch_deg;
+    const double min_throttle = targets.limits.min_throttle;
+    const double max_throttle = targets.limits.max_throttle;
+    const bool engine_out = (targets.engine_condition == EngineCondition::ENGINE_OUT);
+    const bool speed_priority = (targets.priority == TecsPriority::SPEED_PRIORITY);
+    const GfcVerticalMode_t vert_mode_hint = targets.vert_mode_hint;
+
     dt = std::max(1e-4, dt);
     if (!initialized_) {
         reset(std::max(0.25, static_cast<double>(actuators.bus.throttle)),

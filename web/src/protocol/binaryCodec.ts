@@ -1,40 +1,84 @@
-import { S, TelemetryStore, U } from "../store/telemetryStore";
-import type {
-  AirportData,
-  AirportNodeData,
-  AirspaceShelfData,
-  ApproachFixData,
-  ArincSsm,
-  ChaosType,
-  CheckrideViolationSnapshot,
-  EmergencyFieldData,
-  FccActiveLane,
-  FccRedundancyMode,
-  FlightTelemetryFrame,
-  GfcLateralMode,
-  GfcVerticalMode,
-  HoldingPatternData,
-  ProcedureData,
-  RadioLogSnapshot,
-  RunwayData,
-  RunwayThresholdData,
-  ScenarioSummary,
-  TerrainPatchData,
-  TouchdownSnapshot,
-  TraconSectorData,
-  VerticalObstacleData,
-  WorldData,
+import { PRECIP_TYPE_NAMES, S, SURFACE_CONTAM_NAMES, TelemetryStore, U } from "../store/telemetryStore";
+import {
+  AIRSPACE_CLASSES,
+  APPROACH_FIX_ROLES,
+  APPROACH_TYPES,
+  ARINC_SSM_NAMES,
+  CHECKRIDE_VIOLATION_CODES,
+  FCC_LANES,
+  FCC_REDUNDANCY_MODES,
+  FIELD_OPS_MODES,
+  FIXED_ABORT_REASONS,
+  FIXED_CHECKLIST_IDS,
+  FLIGHT_PHASES,
+  FUEL_SELECTORS,
+  GFC_LAT_MODES,
+  GFC_VERT_MODES,
+  HOLDING_ENTRY_TYPES,
+  HOLDING_NAV_SOURCES,
+  MAGNETO_POSITIONS,
+  MISSION_OUTCOMES,
+  NAV_CDI_SOURCES,
+  NAV_POS_SOURCES,
+  NODE_TYPES,
+  OBSTACLE_KINDS,
+  RADIO_INTENTS,
+  RUNWAY_WIRE_SURFACES,
+  SURFACE_TYPES,
+  TRACON_SECTOR_IDS,
+  TRAFFIC_ALERT_LEVELS,
+  VOR_TO_FROM_VALUES,
+  type AbortReason,
+  type AirportData,
+  type AirportNodeData,
+  type AirspaceShelfData,
+  type ApproachFixData,
+  type ApproachFixRole,
+  type ChaosType,
+  type CheckrideViolationCode,
+  type CheckrideViolationSnapshot,
+  type ChecklistId,
+  type ControlMode,
+  type EmergencyFieldData,
+  type FlapDetentDeg,
+  type FlightTelemetryFrame,
+  type FuelSelector,
+  type HoldingEntryType,
+  type HoldingPatternData,
+  type LateralDirection,
+  type MagnetoPosition,
+  type MissionOutcome,
+  type ObstacleKind,
+  type ProcedureData,
+  type RadioDirection,
+  type RadioLogSnapshot,
+  type RunwayData,
+  type RunwayThresholdData,
+  type ScenarioSummary,
+  type SurfaceType,
+  type TerrainLod,
+  type TerrainPatchData,
+  type TouchdownRunwayId,
+  type TouchdownSnapshot,
+  type TraconFacilityType,
+  type TraconSectorData,
+  type VerticalObstacleData,
+  type ViolationSeverity,
+  type VorToFrom,
+  type WorldData,
 } from "../types/telemetry";
-import type {
-  FlightReplayArchive,
-  ReplayHighlight,
-  ReplayManifest,
-  ReplayManifestEntry,
-  ReplayMetadata,
+import {
+  REPLAY_HIGHLIGHT_KINDS,
+  type FlightReplayArchive,
+  type ReplayHighlight,
+  type ReplayManifest,
+  type ReplayManifestEntry,
+  type ReplayMetadata,
 } from "../types/replay";
 
-export const LSRB_PROTOCOL_VERSION = 4;
-export const LSFB_HEADER_BYTES = 512;
+export const LSRB_PROTOCOL_VERSION = 5;
+export const LSFB_HEADER_BYTES = 544;
+export const LSFB_CLOUD_ENTRY_BYTES = 64;
 export const LSCB_PACKET_BYTES = 64;
 export const LSWB_HEADER_BYTES = 32;
 export const LSRB_HEADER_BYTES = 48;
@@ -119,6 +163,11 @@ const CHAOS_TYPE_TO_ID: Record<ChaosType, number> = {
   fault_fcc_lane_a: 21,
   fault_fcc_lane_b: 22,
   fault_fcc_lane_c: 23,
+  thunderstorm_cell: 24,
+  freezing_rain: 25,
+  blizzard_snow_runway: 26,
+  extreme_heatwave: 27,
+  arctic_deep_freeze: 28,
   clear_faults: LSCB_CHAOS_CLEAR_FAULTS,
 };
 
@@ -126,135 +175,76 @@ export function chaosTypeToId(chaos: ChaosType): number {
   return CHAOS_TYPE_TO_ID[chaos] ?? LSCB_CHAOS_NONE;
 }
 
-const RUNWAY_SURFACES = ["ASPHALT", "CONCRETE", "TURF", "GRAVEL", "DIRT", "HIGHWAY", "WATER"] as const;
-const VOR_TO_FROM = ["OFF", "TO", "FROM"] as const;
-const FUEL_SELECTORS = ["OFF", "LEFT", "BOTH", "RIGHT"] as const;
-const MAGNETO_POSITIONS = ["OFF", "RIGHT", "LEFT", "BOTH", "START"] as const;
-const FIELD_OPS_MODES = ["NORMAL", "SHORT", "SOFT"] as const;
-const NAV_POS_SOURCES = ["GPS", "VOR_DME", "DR"] as const;
-const NAV_CDI_SOURCES = ["GPS", "ILS", "VOR", "LPV", "LNAV"] as const;
-const TRAFFIC_ALERT_LEVELS = ["NONE", "PROXIMITY", "TA", "RA"] as const;
-const FCC_REDUNDANCY_MODES: readonly FccRedundancyMode[] = [
-  "TRIPLEX",
-  "DEGRADED_DUPLEX",
-  "SIMPLEX_MON",
-];
-const FCC_LANES: readonly FccActiveLane[] = ["A", "B", "C", "MON"];
-const ARINC_SSM_NAMES: readonly ArincSsm[] = ["NO", "NCD", "FT", "FW"];
-const GFC_LAT_MODES: readonly GfcLateralMode[] = ["NONE", "ROL", "HDG", "NAV", "LOC", "BC", "TOGA"];
-const GFC_VERT_MODES: readonly GfcVerticalMode[] = [
-  "NONE",
-  "PIT",
-  "VS",
-  "ALT",
-  "ALTS",
-  "GS",
-  "GP",
-  "IAS",
-  "TOGA",
-];
-const TRACON_SECTOR_IDS = [
-  "",
-  "NCT_PENINSULA",
-  "NCT_SOUTH_BAY",
-  "NCT_EAST_BAY",
-  "NCT_NORTH_BAY",
-  "NCT_MONTEREY",
-  "NCT_VALLEY",
-  "NCT_SACRAMENTO",
-  "ZOA_SIERRA_RENO",
-] as const;
+const MISSION_OUTCOME_SET: ReadonlySet<string> = new Set(MISSION_OUTCOMES);
+const FIXED_CHECKLIST_SET: ReadonlySet<string> = new Set(FIXED_CHECKLIST_IDS);
+const FLIGHT_PHASE_SET: ReadonlySet<string> = new Set(FLIGHT_PHASES);
+const FIXED_ABORT_REASON_SET: ReadonlySet<string> = new Set(FIXED_ABORT_REASONS);
+const HOLDING_ENTRY_SET: ReadonlySet<string> = new Set(HOLDING_ENTRY_TYPES);
+const SURFACE_TYPE_SET: ReadonlySet<string> = new Set(SURFACE_TYPES);
+const OBSTACLE_KIND_SET: ReadonlySet<string> = new Set(OBSTACLE_KINDS);
+const APPROACH_FIX_ROLE_SET: ReadonlySet<string> = new Set(APPROACH_FIX_ROLES);
+const VIOLATION_CODE_SET: ReadonlySet<string> = new Set(CHECKRIDE_VIOLATION_CODES);
 
-const FLIGHT_PHASES = [
-  "ColdAndDark",
-  "EngineStart",
-  "FloodedStartRecovery",
-  "PostStartCheck",
-  "TaxiToRunup",
-  "RunupDiagnostics",
-  "PlugBurnoff",
-  "HoldShort",
-  "Lineup",
-  "TakeoffRoll",
-  "Climb",
-  "CruiseNavigation",
-  "ApproachAndLanding",
-  "InstrumentApproach",
-  "HoldingPattern",
-  "MissedApproach",
-  "GoAround",
-  "RolloutAndExit",
-  "TaxiToParking",
-  "ShutdownAndSecure",
-  "AbortedTakeoff",
-  "EFATOForcedLanding",
-  "EngineOutGlide",
-  "WaterDitching",
-  "WeatherDiversion",
-  "AirframeIcingEscape",
-  "TrafficAvoidance",
-  "RadarVectors",
-  "UnusualAttitudeRecovery",
-  "MissedApproachDiversion",
-  "TaxiAbortToRamp",
-  "EmergencyShutdown",
-] as const;
+export function parseMissionOutcome(raw: string): MissionOutcome {
+  return MISSION_OUTCOME_SET.has(raw) ? (raw as MissionOutcome) : "IN_PROGRESS";
+}
 
-const NODE_TYPES = [
-  "PARKING",
-  "TAXIWAY",
-  "RUNUP_PAD",
-  "HOLD_SHORT",
-  "RUNWAY_ENTRY",
-  "RUNWAY_EXIT",
-  "RUNWAY_THRESHOLD",
-] as const;
+function hasNonWhitespaceDetail(raw: string, prefix: string): boolean {
+  return raw.startsWith(prefix) && raw.slice(prefix.length).trim().length > 0;
+}
 
-const AIRSPACE_CLASSES = ["B", "C", "D", "RESTRICTED"] as const;
-const APPROACH_TYPES = ["ILS", "RNAV_LPV", "RNAV_LNAV", "VOR_DME"] as const;
-const HIGHLIGHT_KINDS = ["milestone", "warning", "emergency", "recovery", "success"] as const;
+export function parseChecklistId(raw: string): ChecklistId {
+  if (
+    FIXED_CHECKLIST_SET.has(raw) ||
+    FLIGHT_PHASE_SET.has(raw) ||
+    hasNonWhitespaceDetail(raw, "FAR91113_") ||
+    hasNonWhitespaceDetail(raw, "IFR_") ||
+    hasNonWhitespaceDetail(raw, "ILS_") ||
+    hasNonWhitespaceDetail(raw, "PreflightWeightAndBalance_")
+  ) {
+    return raw as ChecklistId;
+  }
+  return "";
+}
 
-const RADIO_INTENTS = [
-  "REQ_TAXI",
-  "REQ_TAKEOFF",
-  "REQ_FLIGHT_FOLLOWING",
-  "SECTOR_CHECK_IN",
-  "UNABLE_VECTOR",
-  "REQ_AIRSPACE_TRANSITION",
-  "REQ_APPROACH",
-  "REPORT_INBOUND",
-  "REPORT_DOWNWIND",
-  "REPORT_BASE",
-  "REPORT_FINAL",
-  "REPORT_GO_AROUND",
-  "REPORT_ESTABLISHED_HOLD",
-  "REPORT_MISSED_APPROACH",
-  "REPORT_CLEAR_RUNWAY",
-  "CTAF_ADVISORY",
-  "READBACK",
-  "TAXI_CLEARANCE",
-  "CONTINUE_TAXI",
-  "HOLD_SHORT",
-  "LINE_UP_AND_WAIT",
-  "CLEARED_FOR_TAKEOFF",
-  "RADAR_CONTACT",
-  "CONTACT_FREQUENCY",
-  "FREQ_CHANGE_APPROVED",
-  "RADAR_VECTOR",
-  "RESUME_OWN_NAVIGATION",
-  "CLEARED_BRAVO_TRANSITION",
-  "BRAVO_TRANSITION_DENIED",
-  "AIRSPACE_TRANSITION_ACK",
-  "HOLD_AT_FIX",
-  "CLEARED_APPROACH",
-  "ENTER_PATTERN",
-  "CLEARED_ILS",
-  "EXTEND_DOWNWIND",
-  "CLEARED_TO_LAND",
-  "GO_AROUND",
-  "TAXI_TO_PARKING",
-  "TRAFFIC_ADVISORY",
-] as const;
+export function parseAbortReason(raw: string): AbortReason | null {
+  if (!raw) return null;
+  if (FIXED_ABORT_REASON_SET.has(raw) || raw.startsWith("PREFLIGHT_WB_REJECTED: ")) {
+    return raw as AbortReason;
+  }
+  return "PREFLIGHT_WB_REJECTED";
+}
+
+export function parseHoldingEntryType(raw: string): HoldingEntryType {
+  return HOLDING_ENTRY_SET.has(raw) ? (raw as HoldingEntryType) : "";
+}
+
+export function parseSurfaceType(raw: string, fallback: SurfaceType = "ASPHALT"): SurfaceType {
+  const upper = raw.toUpperCase();
+  return SURFACE_TYPE_SET.has(upper) ? (upper as SurfaceType) : fallback;
+}
+
+export function parseObstacleKind(raw: string): ObstacleKind {
+  const upper = raw.toUpperCase();
+  return OBSTACLE_KIND_SET.has(upper) ? (upper as ObstacleKind) : "TOWER";
+}
+
+export function parseApproachFixRole(raw: string): ApproachFixRole {
+  const upper = raw.toUpperCase();
+  return APPROACH_FIX_ROLE_SET.has(upper) ? (upper as ApproachFixRole) : "IAF";
+}
+
+export function parseCheckrideViolationCode(raw: string): CheckrideViolationCode {
+  return VIOLATION_CODE_SET.has(raw) ? (raw as CheckrideViolationCode) : "VNE_EXCEEDED";
+}
+
+export function normalizeTouchdownRunwayEndId(raw: string): TouchdownRunwayId {
+  if (raw === "OFF_") return "OFF_FIELD";
+  if (raw === "WATE") return "WATER_DITCHING";
+  return raw;
+}
+
+export type LsfbCommitMode = "commit" | "suppress";
 
 const textDecoder = new TextDecoder("utf-8");
 
@@ -286,7 +276,7 @@ function matchMagic(bytes: Uint8Array, offset: number, m0: number, m1: number, m
 }
 
 /**
- * Zero-allocation DataView-backed decoder for a 512 B LSFB header + optional TLV tail (tags 1..7).
+ * Zero-allocation DataView-backed decoder for a 544 B LSFB v5 header + optional TLV tail (tags 1..7).
  * Mutates `outStore` typed arrays and `outStore.liveFrame` in-place with zero per-frame object allocations
  * in the 60/120 Hz scalar hot path.
  */
@@ -294,11 +284,11 @@ export function decodeLsfbFrame(
   buf: ArrayBuffer | Uint8Array,
   outStore: TelemetryStore,
   baseOffset = 0,
-  suppressCommit = false
+  commitMode: LsfbCommitMode = "commit"
 ): number {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (bytes.byteLength - baseOffset < LSFB_HEADER_BYTES) {
-    throw new Error(`LSFB buffer too small (${bytes.byteLength - baseOffset} B < 512 B)`);
+    throw new Error(`LSFB buffer too small (${bytes.byteLength - baseOffset} B < ${LSFB_HEADER_BYTES} B)`);
   }
   if (!matchMagic(bytes, baseOffset, 0x4c, 0x53, 0x46, 0x42)) {
     throw new Error("Invalid LSFB magic header");
@@ -317,6 +307,11 @@ export function decodeLsfbFrame(
   const cr = lf.checkride;
 
   const version = view.getUint16(0x004, true);
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSFB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const hdrFlags = view.getUint16(0x006, true);
   ui[U.HEADER_VERSION] = version;
   ui[U.HEADER_FLAGS] = hdrFlags;
@@ -370,7 +365,7 @@ export function decodeLsfbFrame(
   ui[U.TRUTH_FLAGS] = truthFlags;
   ui[U.ACTIVE_FAULTS_MASK] = faultsMask;
   const rwySurfIdx = (truthFlags >>> 4) & 0x7;
-  const phaseEnum = (truthFlags >>> 21) & 0x1f;
+  const phaseEnum = (truthFlags >>> 21) & 0x3f;
   ui[U.RUNWAY_SURFACE] = rwySurfIdx;
   ui[U.PHASE_ENUM] = phaseEnum;
 
@@ -518,6 +513,23 @@ export function decodeLsfbFrame(
   ui[U.TOUCHDOWN_CNT] = touchdownCnt;
   ui[U.VIOLATION_CNT] = violationCnt;
 
+  // 0x200..0x21F (32 B Phase 13 All-Weather & Surface State Block)
+  sc[S.PRECIP_RATE] = view.getFloat32(0x200, true);
+  sc[S.NEXRAD_DBZ] = view.getFloat32(0x204, true);
+  sc[S.TURB_INTENSITY] = view.getFloat32(0x208, true);
+  sc[S.CONVECTIVE_FPM] = view.getFloat32(0x20c, true);
+  sc[S.LIGHTNING_INTENSITY] = view.getFloat32(0x210, true);
+  sc[S.GEAR_STATIC_MU] = view.getFloat32(0x214, true);
+  sc[S.DENSITY_ALT_FT] = view.getFloat32(0x218, true);
+  const precipTypeIdx = view.getUint8(0x21c);
+  const surfContamIdx = view.getUint8(0x21d);
+  const runwayRcc = view.getUint8(0x21e);
+  const isaDeltaTC = view.getInt8(0x21f);
+  ui[U.PRECIP_TYPE] = precipTypeIdx;
+  ui[U.SURFACE_CONTAM] = surfContamIdx;
+  ui[U.RUNWAY_RCC] = runwayRcc;
+  sc[S.ISA_DELTA_T_C] = isaDeltaTC;
+
   // Populate reusable liveFrame in-place (zero object allocation!)
   lf.sim_time_s = sc[S.SIM_TIME_S];
   lf.lat_deg = sc[S.LAT_DEG];
@@ -557,9 +569,19 @@ export function decodeLsfbFrame(
 
   lf.weight_on_wheels = (truthFlags & (1 << 0)) !== 0;
   lf.paused = (truthFlags & (1 << 1)) !== 0;
-  lf.surface_wet = (truthFlags & (1 << 2)) !== 0;
   lf.prop_windmilling = (truthFlags & (1 << 3)) !== 0;
-  lf.runway_surface = RUNWAY_SURFACES[rwySurfIdx] ?? "ASPHALT";
+  lf.runway_surface = RUNWAY_WIRE_SURFACES[rwySurfIdx] ?? "ASPHALT";
+  lf.precip_type = PRECIP_TYPE_NAMES[precipTypeIdx] ?? "NONE";
+  lf.precip_rate_norm = sc[S.PRECIP_RATE];
+  lf.nexrad_dbz = sc[S.NEXRAD_DBZ];
+  lf.turbulence_intensity = sc[S.TURB_INTENSITY];
+  lf.convective_vertical_fpm = sc[S.CONVECTIVE_FPM];
+  lf.lightning_intensity = sc[S.LIGHTNING_INTENSITY];
+  lf.surface_contamination = SURFACE_CONTAM_NAMES[surfContamIdx] ?? "DRY";
+  lf.runway_rcc = runwayRcc;
+  lf.gear_static_friction = sc[S.GEAR_STATIC_MU];
+  lf.density_altitude_ft = sc[S.DENSITY_ALT_FT];
+  lf.isa_delta_t_c = isaDeltaTC;
   lf.scenario_index = ui[U.SCENARIO_INDEX];
 
   // Instruments
@@ -608,7 +630,7 @@ export function decodeLsfbFrame(
   inst.vor_valid = (instFlags & (1 << 10)) !== 0;
   inst.stall_warning_horn = (instFlags & (1 << 11)) !== 0;
   inst.weight_on_wheels = (instFlags & (1 << 12)) !== 0;
-  inst.vor_to_from = VOR_TO_FROM[(instFlags >>> 13) & 0x3] ?? "OFF";
+  inst.vor_to_from = VOR_TO_FROM_VALUES[(instFlags >>> 13) & 0x3] ?? "OFF";
   inst.ils_ident = readFixedAscii(bytes, baseOffset + 0x128, 4);
   inst.vor_ident = readFixedAscii(bytes, baseOffset + 0x12c, 4);
 
@@ -648,7 +670,7 @@ export function decodeLsfbFrame(
 
   // Pilot & Voter
   pilot.control_mode = (pLo & 1) !== 0 ? "MANUAL" : "AUTONOMOUS";
-  pilot.phase = FLIGHT_PHASES[phaseEnum] ?? pilot.phase;
+  pilot.phase = FLIGHT_PHASES[phaseEnum] ?? "ColdAndDark";
   pilot.unusual_attitude_recovery_active = (pLo & (1 << 1)) !== 0;
   pilot.pitot_fault_detected = (pLo & (1 << 2)) !== 0;
   pilot.vacuum_fault_detected = (pLo & (1 << 3)) !== 0;
@@ -694,6 +716,12 @@ export function decodeLsfbFrame(
   voter.nav_position_source = NAV_POS_SOURCES[(pHi >>> 10) & 0x3] ?? "GPS";
   pilot.nav_cdi_source = NAV_CDI_SOURCES[(pHi >>> 12) & 0x7] ?? "GPS";
   pilot.traffic_alert_level = TRAFFIC_ALERT_LEVELS[(pHi >>> 15) & 0x3] ?? "NONE";
+  pilot.storm_avoidance_active = (pHi & (1 << 18)) !== 0;
+  pilot.turbulence_va_mode_active = (pHi & (1 << 19)) !== 0;
+  pilot.cold_temp_corr_active = (pHi & (1 << 20)) !== 0;
+  pilot.thermal_cooling_climb_active = (pHi & (1 << 21)) !== 0;
+  pilot.antiskid_active = (pHi & (1 << 22)) !== 0;
+  pilot.cold_warmup_hold_active = (pHi & (1 << 23)) !== 0;
 
   voter.raw_pitot_ias_kt = sc[S.RAW_PITOT_IAS_KT];
   voter.aero_ias_kt = sc[S.AERO_IAS_KT];
@@ -767,7 +795,7 @@ export function decodeLsfbFrame(
   cr.min_airborne_traffic_sep_nm = sc[S.MIN_AIR_SEP_NM];
   cr.min_ground_traffic_sep_m = sc[S.MIN_GND_SEP_M];
 
-  // Active faults mask (24 bits)
+  // Active faults mask (29 bits)
   faults.carb_ice = (faultsMask & (1 << 0)) !== 0;
   faults.carb_ice_fraction = sc[S.CARB_ICE_FRAC];
   faults.pitot_blocked = (faultsMask & (1 << 1)) !== 0;
@@ -793,25 +821,34 @@ export function decodeLsfbFrame(
   faults.fault_fcc_lane_a = (faultsMask & (1 << 21)) !== 0;
   faults.fault_fcc_lane_b = (faultsMask & (1 << 22)) !== 0;
   faults.fault_fcc_lane_c = (faultsMask & (1 << 23)) !== 0;
+  faults.thunderstorm_cell_active = (faultsMask & (1 << 24)) !== 0;
+  faults.freezing_rain_active = (faultsMask & (1 << 25)) !== 0;
+  faults.blizzard_snow_active = (faultsMask & (1 << 26)) !== 0;
+  faults.extreme_heatwave_active = (faultsMask & (1 << 27)) !== 0;
+  faults.arctic_deep_freeze_active = (faultsMask & (1 << 28)) !== 0;
 
-  // Clear transient per-frame lists when header reports 0 entries
-  if (adsbCount === 0 && outStore.adsbCount !== 0) {
+  // Reset transient per-frame lists unconditionally before parsing TLV tail so corrupt frames
+  // missing TLV payloads never leak stale prior-frame items.
+  void adsbCount;
+  void glidePts;
+  void cloudCnt;
+  if (outStore.adsbCount !== 0) {
     outStore.adsbCount = 0;
-    lf.adsb_targets.length = 0;
     outStore.adsbVersion++;
   }
-  if (glidePts === 0 && outStore.glideRingCount !== 0) {
+  lf.adsb_targets.length = 0;
+  if (outStore.glideRingCount !== 0) {
     outStore.glideRingCount = 0;
-    lf.glide_footprint_ring.length = 0;
     outStore.glideRingVersion++;
   }
-  if (cloudCnt === 0 && outStore.cloudCount !== 0) {
+  lf.glide_footprint_ring.length = 0;
+  if (outStore.cloudCount !== 0) {
     outStore.cloudCount = 0;
-    lf.weather_clouds.length = 0;
     outStore.cloudVersion++;
   }
+  lf.weather_clouds.length = 0;
 
-  // Parse sequence-gated TLV tail (0x200 .. 0x200 + tailBytes)
+  // Parse sequence-gated TLV tail (0x220 .. 0x220 + tailBytes)
   const isKeyframe = (hdrFlags & LSFB_FLAG_KEYFRAME_FULL_TLV) !== 0;
   const maxAvailableTail = Math.max(0, bytes.byteLength - baseOffset - LSFB_HEADER_BYTES);
   const clampedTailBytes = Math.min(tailBytes, maxAvailableTail);
@@ -862,10 +899,14 @@ export function decodeLsfbFrame(
       outStore.glideRingCount = n;
       outStore.glideRingVersion++;
     } else if (tag === LSFB_TAG_CLOUDS) {
-      const n = Math.min(count, Math.floor((payloadEnd - ptr) / 44), outStore.cloudPool.length);
+      const n = Math.min(
+        count,
+        Math.floor((payloadEnd - ptr) / LSFB_CLOUD_ENTRY_BYTES),
+        outStore.cloudPool.length
+      );
       lf.weather_clouds.length = 0;
       for (let i = 0; i < n; i++) {
-        const recOff = ptr + i * 44;
+        const recOff = ptr + i * LSFB_CLOUD_ENTRY_BYTES;
         const absOff = baseOffset + recOff;
         const dst = outStore.cloudPool[i];
         dst.name = readFixedAscii(bytes, absOff, 16);
@@ -875,7 +916,15 @@ export function decodeLsfbFrame(
         dst.cloud_base_msl_ft = view.getFloat32(recOff + 28, true);
         dst.cloud_top_msl_ft = view.getFloat32(recOff + 32, true);
         dst.visibility_sm = view.getFloat32(recOff + 36, true);
-        dst.precipitation = view.getUint32(recOff + 40, true) !== 0;
+        dst.precip_rate_norm = view.getFloat32(recOff + 40, true);
+        dst.nexrad_dbz = view.getFloat32(recOff + 44, true);
+        dst.drift_heading_deg = view.getFloat32(recOff + 48, true);
+        dst.drift_speed_kt = view.getFloat32(recOff + 52, true);
+        dst.lightning_intensity = view.getFloat32(recOff + 56, true);
+        const cPrecipIdx = view.getUint8(recOff + 60);
+        dst.precip_type = PRECIP_TYPE_NAMES[cPrecipIdx] ?? "NONE";
+        dst.is_convective = view.getUint8(recOff + 61) !== 0;
+        dst.hail_likely = view.getUint8(recOff + 62) !== 0;
         lf.weather_clouds.push(dst);
       }
       outStore.cloudCount = n;
@@ -905,7 +954,7 @@ export function decodeLsfbFrame(
       for (let i = 0; i < count && p + 48 <= payloadEnd; i++) {
         const simTimeS = view.getFloat64(p, true);
         const freqMhz = view.getFloat32(p + 8, true);
-        const dir = view.getUint8(p + 12) === 0 ? "TX" : "RX";
+        const dir: RadioDirection = view.getUint8(p + 12) === 0 ? "TX" : "RX";
         const intentIdx = view.getUint8(p + 13);
         const tlen = view.getUint16(p + 14, true);
         const sender = readFixedAscii(bytes, baseOffset + p + 16, 16);
@@ -956,15 +1005,14 @@ export function decodeLsfbFrame(
       const scenarioId = readStr16();
       if (scenarioId) lf.scenario_id = scenarioId;
       pilot.active_waypoint = readStr16();
-      pilot.active_checklist = readStr16();
+      pilot.active_checklist = parseChecklistId(readStr16());
       pilot.active_node = readStr16();
-      pilot.outcome = readStr16() || "IN_PROGRESS";
-      const abortReason = readStr16();
-      pilot.abort_reason = abortReason || null;
+      pilot.outcome = parseMissionOutcome(readStr16());
+      pilot.abort_reason = parseAbortReason(readStr16());
       const activeProc = readStr16();
       pilot.active_procedure_id = activeProc || null;
       pilot.holding_fix = readStr16();
-      pilot.holding_entry_type = readStr16();
+      pilot.holding_entry_type = parseHoldingEntryType(readStr16());
       const emergSite = readStr16();
       pilot.emergency_landing_site_id = emergSite || null;
       pilot.traffic_threat_callsign = readStr16();
@@ -982,7 +1030,7 @@ export function decodeLsfbFrame(
           sink_rate_fpm: view.getFloat32(p + 16, true),
           crab_deg: view.getFloat32(p + 20, true),
           ias_kt: view.getFloat32(p + 24, true),
-          runway_end_id: readFixedAscii(bytes, baseOffset + p + 28, 4),
+          runway_end_id: normalizeTouchdownRunwayEndId(readFixedAscii(bytes, baseOffset + p + 28, 4)),
         });
         p += 32;
       }
@@ -996,15 +1044,16 @@ export function decodeLsfbFrame(
         const mlen = view.getUint16(p + 18, true);
         p += 20;
         if (p + clen + mlen > payloadEnd) break;
-        const code = readUtf8(bytes, baseOffset + p, clen);
+        const code = parseCheckrideViolationCode(readUtf8(bytes, baseOffset + p, clen));
         p += clen;
         const message = readUtf8(bytes, baseOffset + p, mlen);
         p += mlen;
+        const severity: ViolationSeverity = sev === 1 ? "CRITICAL" : "WARNING";
         outStore.violations.push({
           sim_time_s: simTimeS,
           measured,
           limit,
-          severity: sev === 1 ? "CRITICAL" : "WARNING",
+          severity,
           code,
           message,
         });
@@ -1019,7 +1068,7 @@ export function decodeLsfbFrame(
     ptr = payloadEnd;
   }
 
-  if (!suppressCommit) {
+  if (commitMode === "commit") {
     outStore.commitBinaryFrame();
   }
   return LSFB_HEADER_BYTES + clampedTailBytes;
@@ -1141,11 +1190,11 @@ function readHoldingPattern(r: BinaryReader): HoldingPatternData {
   const fix_lon_deg = r.f64();
   const inbound_course_true_deg = r.f32();
   const inbound_course_mag_deg = r.f32();
-  const turn_direction = r.u8() === 1 ? "LEFT" : "RIGHT";
+  const turn_direction: LateralDirection = r.u8() === 1 ? "LEFT" : "RIGHT";
   const leg_time_s = r.f32();
   const leg_length_nm = r.optF32();
   const min_alt_msl_ft = r.f32();
-  const nav_source = r.u8() === 1 ? "VOR" : "GPS";
+  const nav_source = HOLDING_NAV_SOURCES[r.u8()] ?? "GPS";
   const vorIdent = r.str8();
   const vor_freq_mhz = r.optF32();
   return {
@@ -1179,7 +1228,7 @@ function readProcedure(r: BinaryReader): ProcedureData {
   const min_vis_sm = r.f32();
   const vorIdent = r.str8();
   const vor_freq_mhz = r.optF32();
-  const vor_to_from_final = r.u8() === 1 ? "TO" : "FROM";
+  const vor_to_from_final: VorToFrom = VOR_TO_FROM_VALUES[r.u8()] ?? "OFF";
 
   const readFixes = (): ApproachFixData[] => {
     const n = r.u16();
@@ -1189,7 +1238,7 @@ function readProcedure(r: BinaryReader): ProcedureData {
         name: r.str8(),
         lat_deg: r.f64(),
         lon_deg: r.f64(),
-        role: r.str8(),
+        role: parseApproachFixRole(r.str8()),
         min_alt_msl_ft: r.f32(),
         dme_nm: r.optF32(),
       });
@@ -1226,7 +1275,7 @@ function readProcedure(r: BinaryReader): ProcedureData {
 }
 
 /**
- * Decode an LSWB v4 binary static world payload (`GET /api/world.bin` or embedded inside `LSRB` v4).
+ * Decode an LSWB v5 binary static world payload (`GET /api/world.bin` or embedded inside `LSRB` v5).
  */
 export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -1239,8 +1288,12 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
 
   const r = new BinaryReader(bytes);
   r.pos = 4;
-  const _version = r.u16();
-  void _version;
+  const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSWB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const world_seq = r.u16();
   const origin_lat_deg = r.f64();
   const origin_lon_deg = r.f64();
@@ -1286,7 +1339,7 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
       const id = r.str8();
       const length_ft = r.f32();
       const width_ft = r.f32();
-      const surface = r.str8();
+      const surface = parseSurfaceType(r.str8(), "ASPHALT");
 
       const readThreshold = (): RunwayThresholdData => {
         const tid = r.str8();
@@ -1297,14 +1350,17 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
         const heading_mag_deg = r.f32();
         const _displacedM = r.f32();
         void _displacedM;
-        const traffic_pattern = r.u8() === 1 ? "RIGHT" : "LEFT";
+        const traffic_pattern: LateralDirection = r.u8() === 1 ? "RIGHT" : "LEFT";
         const hasPapi = r.u8() !== 0;
+        const papiSide: LateralDirection | undefined = hasPapi
+          ? (r.u8() === 1 ? "RIGHT" : "LEFT")
+          : undefined;
         const papi = hasPapi
           ? {
               lat_deg: r.f64(),
               lon_deg: r.f64(),
               glidepath_deg: r.f32(),
-              side: r.u8() === 1 ? "RIGHT" : "LEFT",
+              side: papiSide!,
               along_m: r.f32(),
             }
           : null;
@@ -1414,7 +1470,7 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
       heading_true_deg: r.f32(),
       length_ft: r.f32(),
       width_ft: r.f32(),
-      surface: r.str8(),
+      surface: parseSurfaceType(r.str8(), "AG_FIELD"),
     });
   }
 
@@ -1423,7 +1479,7 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
   const patches: TerrainPatchData[] = [];
   for (let i = 0; i < sections[2].count; i++) {
     const pid = r.str8();
-    const lod = r.u8() === 1 ? "local" : "regional";
+    const lod: TerrainLod = r.u8() === 1 ? "local" : "regional";
     const lat_min_deg = r.f64();
     const lat_max_deg = r.f64();
     const lon_min_deg = r.f64();
@@ -1431,6 +1487,12 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
     const n_lat = r.u16();
     const n_lon = r.u16();
     const nCells = n_lat * n_lon;
+    const elevBytes = nCells * 2;
+    if (r.pos + elevBytes > bytes.byteLength) {
+      throw new Error(
+        `LSWB terrain patch elevation grid out of bounds: need ${elevBytes} bytes at ${r.pos} of ${bytes.byteLength}`
+      );
+    }
     const elev_ft_flat = new Int16Array(nCells);
     for (let c = 0; c < nCells; c++) {
       elev_ft_flat[c] = r.i16();
@@ -1457,7 +1519,7 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
   const obstacles: VerticalObstacleData[] = [];
   for (let i = 0; i < sections[3].count; i++) {
     const oid = r.str8();
-    const kind = r.str8();
+    const kind = parseObstacleKind(r.str8());
     const oname = r.str16();
     const lat_deg = r.f64();
     const lon_deg = r.f64();
@@ -1531,7 +1593,7 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
     const id = r.str8();
     const name = r.str16();
     const facility_callsign = r.str8();
-    const facility_type = r.u8() === 1 ? "CENTER" : "APPROACH";
+    const facility_type: TraconFacilityType = r.u8() === 1 ? "CENTER" : "APPROACH";
     const freq_mhz = r.f32();
     const altCount = r.u8();
     const alt_freqs_mhz: number[] = [];
@@ -1713,7 +1775,7 @@ function cloneDecodedFrame(src: FlightTelemetryFrame, radioSnapshot: RadioLogSna
 }
 
 /**
- * Decode an `LSRB` v4 binary replay archive (gzipped or plain) with keyframe carry-forward
+ * Decode an `LSRB` v5 binary replay archive (gzipped or plain) with keyframe carry-forward
  * for `bt_active_path`, `taxi_route`, accumulated `radio_log`, `touchdowns`, and `violations`.
  */
 export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array): Promise<FlightReplayArchive> {
@@ -1728,6 +1790,11 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
   const r = new BinaryReader(raw);
   r.pos = 4;
   const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSRB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const _flags = r.u16();
   void _flags;
   const duration_s = r.f64();
@@ -1748,6 +1815,9 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
 
   // MetaBlock
   const metaStart = LSRB_HEADER_BYTES;
+  if (metaStart + meta_bytes > raw.byteLength) {
+    throw new Error("LSRB metadata block exceeds buffer size.");
+  }
   const metaReader = new BinaryReader(raw, metaStart, meta_bytes);
   const id = metaReader.str16();
   const title = metaReader.str16();
@@ -1758,10 +1828,15 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
   const destination_icao = metaReader.str16();
   const departure_runway = metaReader.str16();
   const destination_runway = metaReader.str16();
-  const outcome = metaReader.str16();
+  const outcome = parseMissionOutcome(metaReader.str16());
 
   // Highlights
   r.seek(metaStart + meta_bytes);
+  if (r.pos + highlights_count * 16 > raw.byteLength) {
+    throw new Error(
+      `LSRB highlights count (${highlights_count}) exceeds remaining buffer bytes`
+    );
+  }
   const highlights: ReplayHighlight[] = [];
   for (let i = 0; i < highlights_count; i++) {
     const sim_time_s = r.f64();
@@ -1769,11 +1844,16 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
     r.u8(); // _pad0
     const labelLen = r.u16();
     r.u32(); // _pad1
+    if (r.pos + labelLen > raw.byteLength) {
+      throw new Error(
+        `LSRB highlight label out of bounds: need ${labelLen} bytes at ${r.pos} of ${raw.byteLength}`
+      );
+    }
     const label = readUtf8(raw, r.pos, labelLen);
     r.pos += labelLen;
     highlights.push({
       sim_time_s,
-      kind: HIGHLIGHT_KINDS[kindIdx] ?? "milestone",
+      kind: REPLAY_HIGHLIGHT_KINDS[kindIdx] ?? "milestone",
       label,
     });
   }
@@ -1789,6 +1869,12 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
   // Contiguous LSFB frames + keyframe carry-forward accumulation
   const framesStart = worldStart + world_bytes;
   const framesEnd = Math.min(raw.byteLength, framesStart + frames_bytes);
+  const availableFrameBytes = Math.max(0, framesEnd - framesStart);
+  if (frame_count < 0 || frame_count * LSFB_HEADER_BYTES > availableFrameBytes) {
+    throw new Error(
+      `LSRB frame_count (${frame_count}) exceeds available frame bytes (${availableFrameBytes} B)`
+    );
+  }
   const scratchStore = new TelemetryStore();
   const frames: FlightTelemetryFrame[] = new Array(frame_count);
   const keyframeIndex = new Int32Array(frame_count);
@@ -1807,7 +1893,7 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
     const prevTdLen = scratchStore.touchdowns.length;
     const prevViolLen = scratchStore.violations.length;
 
-    const frameSize = decodeLsfbFrame(raw, scratchStore, offset, true);
+    const frameSize = decodeLsfbFrame(raw, scratchStore, offset, "suppress");
     offset += frameSize;
 
     const isKeyframe = (scratchStore.uints[U.HEADER_FLAGS] & LSFB_FLAG_KEYFRAME_FULL_TLV) !== 0;
@@ -1893,6 +1979,11 @@ export function decodeLsmnManifest(buf: ArrayBuffer | Uint8Array): ReplayManifes
   const r = new BinaryReader(bytes);
   r.pos = 4;
   const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSMN protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const count = r.u16();
   const generated_epoch_s = r.u64();
 
@@ -1909,7 +2000,7 @@ export function decodeLsmnManifest(buf: ArrayBuffer | Uint8Array): ReplayManifes
     const frame_count = r.u32();
     const departure_icao = r.str16();
     const destination_icao = r.str16();
-    const outcome = r.str16();
+    const outcome = parseMissionOutcome(r.str16());
     const checkride_passed = r.u8() !== 0;
     const checkride_score = r.f32();
     replays.push({
@@ -1941,7 +2032,7 @@ export function decodeLsmnManifest(buf: ArrayBuffer | Uint8Array): ReplayManifes
 
 export interface LscbCommandInput {
   cmd_opcode?: number;
-  control_mode?: "AUTONOMOUS" | "MANUAL" | number;
+  control_mode?: ControlMode | number;
   paused?: boolean;
   esp_enabled?: boolean;
   time_warp?: number;
@@ -1973,9 +2064,9 @@ export interface LscbCommandInput {
     landing_light: boolean;
     primer_locked: boolean;
   }>;
-  flaps_detent_deg?: number;
-  fuel_selector?: string | number;
-  magneto_switch?: string | number;
+  flaps_detent_deg?: FlapDetentDeg;
+  fuel_selector?: FuelSelector | number;
+  magneto_switch?: MagnetoPosition | number;
   primer_stroke_count?: number;
   takeover?: boolean;
   chaos?: ChaosType | number;

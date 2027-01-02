@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace leftseat::chart {
@@ -30,9 +31,9 @@ bool is_tree_runway_airport(const std::string& icao) {
     return false;
 }
 
-double elev_at(const TerrainGrid* terrain, double lat_deg, double lon_deg, double fallback_ft) {
+double elev_at(const TerrainGrid* terrain, LatLon pos, double fallback_ft) {
     if (terrain != nullptr) {
-        return terrain->elevation_ft(lat_deg, lon_deg);
+        return terrain->elevation_ft(pos);
     }
     return fallback_ft;
 }
@@ -42,7 +43,7 @@ double elev_at(const TerrainGrid* terrain, double lat_deg, double lon_deg, doubl
 nlohmann::json VerticalObstacle::to_json() const {
     return nlohmann::json{
         {"id", id},
-        {"kind", kind},
+        {"kind", to_string(kind)},
         {"name", name},
         {"lat_deg", lat_deg},
         {"lon_deg", lon_deg},
@@ -59,7 +60,12 @@ nlohmann::json VerticalObstacle::to_json() const {
 VerticalObstacle VerticalObstacle::from_json(const nlohmann::json& j) {
     VerticalObstacle o;
     o.id = j.at("id").get<std::string>();
-    o.kind = j.at("kind").get<std::string>();
+    const std::string kind_str = j.at("kind").get<std::string>();
+    const auto parsed_kind = from_string<ObstacleKind>(kind_str);
+    if (!parsed_kind.has_value()) {
+        throw std::runtime_error("Unknown ObstacleKind: " + kind_str);
+    }
+    o.kind = *parsed_kind;
     o.name = j.at("name").get<std::string>();
     o.lat_deg = j.at("lat_deg").get<double>();
     o.lon_deg = j.at("lon_deg").get<double>();
@@ -114,21 +120,21 @@ ObstacleCatalog::ObstacleCatalog(std::vector<VerticalObstacle> obstacles, double
 }
 
 std::vector<std::pair<const VerticalObstacle*, double>> ObstacleCatalog::obstacles_near_with_gap(
-    double lat_deg, double lon_deg, double radius_m, double pad_obb_m) const {
+    LatLon pos, double radius_m, double pad_obb_m) const {
     std::vector<std::pair<const VerticalObstacle*, double>> out;
-    if (obstacles_.empty() || !std::isfinite(lat_deg) || !std::isfinite(lon_deg) ||
+    if (obstacles_.empty() || !std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg) ||
         !std::isfinite(radius_m) || !std::isfinite(pad_obb_m)) {
         return out;
     }
 
     const double eff_r = radius_m + pad_obb_m;
     const double pad_lat = eff_r / 110500.0;
-    const double cos_lat = std::max(0.2, std::cos(lat_deg * DEG_TO_RAD));
+    const double cos_lat = std::max(0.2, std::cos(pos.lat_deg * DEG_TO_RAD));
     const double pad_lon = eff_r / (111320.0 * cos_lat);
-    const auto ci0 = static_cast<std::int32_t>(std::floor((lat_deg - pad_lat) * inv_cell_deg_));
-    const auto ci1 = static_cast<std::int32_t>(std::floor((lat_deg + pad_lat) * inv_cell_deg_));
-    const auto cj0 = static_cast<std::int32_t>(std::floor((lon_deg - pad_lon) * inv_cell_deg_));
-    const auto cj1 = static_cast<std::int32_t>(std::floor((lon_deg + pad_lon) * inv_cell_deg_));
+    const auto ci0 = static_cast<std::int32_t>(std::floor((pos.lat_deg - pad_lat) * inv_cell_deg_));
+    const auto ci1 = static_cast<std::int32_t>(std::floor((pos.lat_deg + pad_lat) * inv_cell_deg_));
+    const auto cj0 = static_cast<std::int32_t>(std::floor((pos.lon_deg - pad_lon) * inv_cell_deg_));
+    const auto cj1 = static_cast<std::int32_t>(std::floor((pos.lon_deg + pad_lon) * inv_cell_deg_));
 
     const double r2 = radius_m * radius_m;
     const bool single_cell = (ci0 == ci1) && (cj0 == cj1);
@@ -142,8 +148,8 @@ std::vector<std::pair<const VerticalObstacle*, double>> ObstacleCatalog::obstacl
                 if (!single_cell) {
                     if (!seen.insert(b.idx).second) continue;
                 }
-                const double e_o = (lon_deg - b.lon_deg) * b.m_lon;
-                const double n_o = (lat_deg - b.lat_deg) * b.m_lat;
+                const double e_o = (pos.lon_deg - b.lon_deg) * b.m_lon;
+                const double n_o = (pos.lat_deg - b.lat_deg) * b.m_lat;
                 double dx = std::abs(e_o * b.re + n_o * b.rn) - (b.hw + pad_obb_m);
                 double dy = std::abs(e_o * b.ue + n_o * b.un) - (b.hd + pad_obb_m);
                 if (dx < 0.0) dx = 0.0;
@@ -159,8 +165,8 @@ std::vector<std::pair<const VerticalObstacle*, double>> ObstacleCatalog::obstacl
 }
 
 std::vector<const VerticalObstacle*> ObstacleCatalog::obstacles_near(
-    double lat_deg, double lon_deg, double radius_m) const {
-    const auto items = obstacles_near_with_gap(lat_deg, lon_deg, radius_m, 0.0);
+    LatLon pos, double radius_m) const {
+    const auto items = obstacles_near_with_gap(pos, radius_m, 0.0);
     std::vector<const VerticalObstacle*> out;
     out.reserve(items.size());
     for (const auto& item : items) {
@@ -170,35 +176,31 @@ std::vector<const VerticalObstacle*> ObstacleCatalog::obstacles_near(
 }
 
 std::vector<std::pair<const VerticalObstacle*, double>> ObstacleCatalog::obstacles_along_segment(
-    double lat1_deg,
-    double lon1_deg,
-    double lat2_deg,
-    double lon2_deg,
-    double corridor_half_width_m) const {
+    const GeoSegment2D& seg, double corridor_half_width_m) const {
     std::vector<std::pair<const VerticalObstacle*, double>> out;
-    if (obstacles_.empty() || !std::isfinite(lat1_deg) || !std::isfinite(lon1_deg) ||
-        !std::isfinite(lat2_deg) || !std::isfinite(lon2_deg) ||
+    if (obstacles_.empty() || !std::isfinite(seg.from.lat_deg) || !std::isfinite(seg.from.lon_deg) ||
+        !std::isfinite(seg.to.lat_deg) || !std::isfinite(seg.to.lon_deg) ||
         !std::isfinite(corridor_half_width_m)) {
         return out;
     }
 
-    const double seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg);
+    const double seg_dist_m = distance_m(seg);
     if (seg_dist_m < 1.0) {
-        for (const auto* o : obstacles_near(lat1_deg, lon1_deg, corridor_half_width_m)) {
+        for (const auto* o : obstacles_near(seg.from, corridor_half_width_m)) {
             out.emplace_back(o, 0.0);
         }
         return out;
     }
 
     const double pad_lat = (corridor_half_width_m + 50.0) / 110500.0;
-    const double mid_lat = 0.5 * (lat1_deg + lat2_deg);
+    const double mid_lat = 0.5 * (seg.from.lat_deg + seg.to.lat_deg);
     const double cos_lat = std::max(0.2, std::cos(mid_lat * DEG_TO_RAD));
     const double pad_lon = (corridor_half_width_m + 50.0) / (111320.0 * cos_lat);
 
-    const double min_lat = std::min(lat1_deg, lat2_deg);
-    const double max_lat = std::max(lat1_deg, lat2_deg);
-    const double min_lon = std::min(lon1_deg, lon2_deg);
-    const double max_lon = std::max(lon1_deg, lon2_deg);
+    const double min_lat = std::min(seg.from.lat_deg, seg.to.lat_deg);
+    const double max_lat = std::max(seg.from.lat_deg, seg.to.lat_deg);
+    const double min_lon = std::min(seg.from.lon_deg, seg.to.lon_deg);
+    const double max_lon = std::max(seg.from.lon_deg, seg.to.lon_deg);
 
     const auto ci0 = static_cast<std::int32_t>(std::floor((min_lat - pad_lat) * inv_cell_deg_));
     const auto ci1 = static_cast<std::int32_t>(std::floor((max_lat + pad_lat) * inv_cell_deg_));
@@ -216,10 +218,10 @@ std::vector<std::pair<const VerticalObstacle*, double>> ObstacleCatalog::obstacl
                 if (!single_cell) {
                     if (!seen.insert(b.idx).second) continue;
                 }
-                const double p1_e = (lon1_deg - b.lon_deg) * b.m_lon;
-                const double p1_n = (lat1_deg - b.lat_deg) * b.m_lat;
-                const double p2_e = (lon2_deg - b.lon_deg) * b.m_lon;
-                const double p2_n = (lat2_deg - b.lat_deg) * b.m_lat;
+                const double p1_e = (seg.from.lon_deg - b.lon_deg) * b.m_lon;
+                const double p1_n = (seg.from.lat_deg - b.lat_deg) * b.m_lat;
+                const double p2_e = (seg.to.lon_deg - b.lon_deg) * b.m_lon;
+                const double p2_n = (seg.to.lat_deg - b.lat_deg) * b.m_lat;
 
                 const double x1 = p1_e * b.re + p1_n * b.rn;
                 const double x2 = p2_e * b.re + p2_n * b.rn;
@@ -273,17 +275,11 @@ double ObstacleCatalog::max_departure_obstacle_agl_ft(
     }
     const auto rref = airport.get_runway_by_end(runway_end_id);
     const auto u = heading_to_unit_en(rref.thr.heading_true_deg);
+    const LatLon opp_ll{rref.opp.lat_deg, rref.opp.lon_deg};
     const LatLon end_ll = enu_to_latlon(
-        corridor_len_m * u.east_m,
-        corridor_len_m * u.north_m,
-        rref.opp.lat_deg,
-        rref.opp.lon_deg);
-    const auto hits = obstacles_along_segment(
-        rref.opp.lat_deg,
-        rref.opp.lon_deg,
-        end_ll.lat_deg,
-        end_ll.lon_deg,
-        corridor_half_width_m);
+        EnuCoord{corridor_len_m * u.east_m, corridor_len_m * u.north_m},
+        LatLonRef(opp_ll));
+    const auto hits = obstacles_along_segment(GeoSegment2D{opp_ll, end_ll}, corridor_half_width_m);
     double max_agl = 0.0;
     for (const auto& [obs, _along] : hits) {
         const double agl = obs->top_msl_ft() - rref.thr.elevation_ft;
@@ -300,7 +296,7 @@ const VerticalObstacle* ObstacleCatalog::tower_for_airport(const std::string& ic
         return nullptr;
     }
     for (std::size_t idx : it->second) {
-        if (obstacles_[idx].kind == "TOWER") {
+        if (obstacles_[idx].kind == ObstacleKind::TOWER) {
             return &obstacles_[idx];
         }
     }
@@ -308,16 +304,11 @@ const VerticalObstacle* ObstacleCatalog::tower_for_airport(const std::string& ic
 }
 
 ObstacleCatalog::ClearanceResult ObstacleCatalog::check_clearance(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double horiz_pad_m,
-    double vert_pad_ft,
-    double search_radius_m) const {
+    const GeoPosition& pos, const ClearanceQueryOptions& opts) const {
     ClearanceResult res;
-    const auto near = obstacles_near_with_gap(lat_deg, lon_deg, search_radius_m, horiz_pad_m);
+    const auto near = obstacles_near_with_gap(pos.latlon(), opts.search_radius_m, opts.horiz_pad_m);
     for (const auto& [obs, gap_m] : near) {
-        const double vclr = alt_msl_ft - (obs->top_msl_ft() + vert_pad_ft);
+        const double vclr = pos.alt_msl_ft - (obs->top_msl_ft() + opts.vert_pad_ft);
         if (gap_m < res.min_horiz_gap_m) {
             res.min_horiz_gap_m = gap_m;
             res.nearest_obstacle = obs;
@@ -326,7 +317,7 @@ ObstacleCatalog::ClearanceResult ObstacleCatalog::check_clearance(
             if (vclr < res.min_vert_clearance_ft) {
                 res.min_vert_clearance_ft = vclr;
             }
-            if (vclr <= 0.0 && alt_msl_ft >= obs->base_elev_ft - 20.0) {
+            if (vclr <= 0.0 && pos.alt_msl_ft >= obs->base_elev_ft - 20.0) {
                 res.clear = false;
                 res.nearest_obstacle = obs;
             }
@@ -357,13 +348,14 @@ ObstacleCatalog build_norcal_obstacles(
         const double un = u.north_m;
         const double re = un;
         const double rn = -ue;
+        const LatLonRef thr_ref(LatLon{thr_a.lat_deg, thr_a.lon_deg});
 
         double ramp_along = 0.4 * primary_rwy->length_m();
         double ramp_cross = -155.0;
         auto it_park = ap.nodes.find("PARK_1");
         if (it_park != ap.nodes.end()) {
             const auto pen = latlon_to_enu_m(
-                it_park->second.lat_deg, it_park->second.lon_deg, thr_a.lat_deg, thr_a.lon_deg);
+                LatLon{it_park->second.lat_deg, it_park->second.lon_deg}, thr_ref);
             ramp_along = pen.east_m * ue + pen.north_m * un;
             ramp_cross = pen.east_m * re + pen.north_m * rn;
         }
@@ -373,26 +365,28 @@ ObstacleCatalog build_norcal_obstacles(
         auto ap_pt = [&](double along_m, double cross_m) -> LatLon {
             const double e = along_m * ue + cross_m * re;
             const double n = along_m * un + cross_m * rn;
-            return enu_to_latlon(e, n, thr_a.lat_deg, thr_a.lon_deg);
+            return enu_to_latlon(EnuCoord{e, n}, thr_ref);
         };
 
-        const std::string cls_code = upper_copy(ap.frequencies.airspace_class);
+        const AirspaceClass cls_code = ap.frequencies.airspace_class;
         if (ap.frequencies.towered) {
-            const double twr_h = (cls_code == "B") ? 190.0 : ((cls_code == "C") ? 140.0 : 82.0);
+            const double twr_h = (cls_code == AirspaceClass::B)
+                                     ? 190.0
+                                     : ((cls_code == AirspaceClass::C) ? 140.0 : 82.0);
             const LatLon twr_ll = ap_pt(ramp_along + 68.0, ramp_cross + s * 48.0);
             obs_list.push_back(VerticalObstacle{
-                icao + "_TOWER", "TOWER", icao + " Control Tower",
+                icao + "_TOWER", ObstacleKind::TOWER, icao + " Control Tower",
                 twr_ll.lat_deg, twr_ll.lon_deg, base_ft, twr_h, 14.0, 14.0, hdg_a, true, icao,
             });
         }
 
-        const bool big_term = (cls_code == "B" || cls_code == "C");
+        const bool big_term = (cls_code == AirspaceClass::B || cls_code == AirspaceClass::C);
         const double term_h = big_term ? 42.0 : 28.0;
         const double term_w = big_term ? 26.0 : 20.0;
         const double term_d = big_term ? 54.0 : 34.0;
         const LatLon term_ll = ap_pt(ramp_along, ramp_cross + s * 56.0);
         obs_list.push_back(VerticalObstacle{
-            icao + "_TERMINAL", "TERMINAL", icao + " Terminal / FBO",
+            icao + "_TERMINAL", ObstacleKind::TERMINAL, icao + " Terminal / FBO",
             term_ll.lat_deg, term_ll.lon_deg, base_ft, term_h, term_w, term_d, hdg_a, false, icao,
         });
 
@@ -401,7 +395,7 @@ ObstacleCatalog build_norcal_obstacles(
             const LatLon h_ll = ap_pt(ramp_along + kHangarOffsets[h_idx], ramp_cross + s * 62.0);
             const std::string num = std::to_string(h_idx + 1);
             obs_list.push_back(VerticalObstacle{
-                icao + "_HANGAR_" + num, "HANGAR", icao + " Hangar Row " + num,
+                icao + "_HANGAR_" + num, ObstacleKind::HANGAR, icao + " Hangar Row " + num,
                 h_ll.lat_deg, h_ll.lon_deg, base_ft, 26.0 + 4.0 * static_cast<double>(h_idx % 2),
                 22.0, 32.0, hdg_a, false, icao,
             });
@@ -420,16 +414,17 @@ ObstacleCatalog build_norcal_obstacles(
                 const double e_re = eu.north_m;
                 const double e_rn = -eu.east_m;
                 const double along_beyond = 620.0 + 60.0 * static_cast<double>(end_idx);
+                const LatLonRef opp_ref(LatLon{opp->lat_deg, opp->lon_deg});
                 for (const auto& [side_tag, lat_off] :
                      {std::pair<const char*, double>{"L", -72.0}, {"R", 72.0}}) {
                     const LatLon t_ll = enu_to_latlon(
-                        along_beyond * eu.east_m + lat_off * e_re,
-                        along_beyond * eu.north_m + lat_off * e_rn,
-                        opp->lat_deg, opp->lon_deg);
-                    const double t_base = elev_at(terrain, t_ll.lat_deg, t_ll.lon_deg, base_ft);
+                        EnuCoord{along_beyond * eu.east_m + lat_off * e_re,
+                                 along_beyond * eu.north_m + lat_off * e_rn},
+                        opp_ref);
+                    const double t_base = elev_at(terrain, t_ll, base_ft);
                     obs_list.push_back(VerticalObstacle{
                         icao + "_TREES_" + thr->id + "_" + side_tag,
-                        "TREES",
+                        ObstacleKind::TREES,
                         icao + " RWY " + thr->id + " Departure Trees (" + side_tag + ")",
                         t_ll.lat_deg, t_ll.lon_deg, t_base, tree_h, 36.0, 36.0,
                         thr->heading_true_deg, false, icao,
@@ -481,9 +476,10 @@ ObstacleCatalog build_norcal_obstacles(
         {"RNO_GSR", "Grand Sierra Resort Tower", 39.5233, -119.7782, 290.0, 62.0, 42.0, 0.0, true},
     };
     for (const auto& s : kSkylines) {
-        const double base_ft = elev_at(terrain, s.lat, s.lon, 30.0);
+        const double base_ft = elev_at(terrain, LatLon{s.lat, s.lon}, 30.0);
         obs_list.push_back(VerticalObstacle{
-            s.id, "SKYSCRAPER", s.name, s.lat, s.lon, base_ft, s.h_ft, s.w_m, s.d_m, s.hdg, s.lit, std::nullopt,
+            s.id, ObstacleKind::SKYSCRAPER, s.name, s.lat, s.lon, base_ft,
+            s.h_ft, s.w_m, s.d_m, s.hdg, s.lit, std::nullopt,
         });
     }
 
@@ -501,7 +497,8 @@ ObstacleCatalog build_norcal_obstacles(
     };
     for (const auto& b : kBridges) {
         obs_list.push_back(VerticalObstacle{
-            b.id, "BRIDGE", b.name, b.lat, b.lon, 0.0, b.h_ft, b.w_m, b.d_m, b.hdg, b.lit, std::nullopt,
+            b.id, ObstacleKind::BRIDGE, b.name, b.lat, b.lon, 0.0,
+            b.h_ft, b.w_m, b.d_m, b.hdg, b.lit, std::nullopt,
         });
     }
 
@@ -521,9 +518,10 @@ ObstacleCatalog build_norcal_obstacles(
         {"MAST_LOMA_PRIETA", "Loma Prieta Radio Tower", 37.1108, -121.8442, 260.0},
     };
     for (const auto& m : kMasts) {
-        const double base_ft = elev_at(terrain, m.lat, m.lon, 1200.0);
+        const double base_ft = elev_at(terrain, LatLon{m.lat, m.lon}, 1200.0);
         obs_list.push_back(VerticalObstacle{
-            m.id, "MAST", m.name, m.lat, m.lon, base_ft, m.h_ft, 18.0, 18.0, 0.0, true, std::nullopt,
+            m.id, ObstacleKind::MAST, m.name, m.lat, m.lon, base_ft,
+            m.h_ft, 18.0, 18.0, 0.0, true, std::nullopt,
         });
     }
 

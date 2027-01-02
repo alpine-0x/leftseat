@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
                     sim_accum -= static_cast<double>(steps) * kPilotDt;
                 }
                 if (steps > 0) {
-                    session->step_n(steps, false);
+                    session->step_n(steps, leftseat::sim::StepPolicy::RESPECT_PAUSE);
                 }
             } else {
                 sim_accum = 0.0;
@@ -442,7 +442,8 @@ int main(int argc, char** argv) {
             if (bcast_accum >= bcast_dt) {
                 bcast_accum = 0.0;
                 if (ws_client_count.load() > 0) {
-                    push_broadcast_frame(session->build_lsfb_frame(true, false));
+                    push_broadcast_frame(session->build_lsfb_frame(
+                        leftseat::sim::FrameDetail::FULL_TLV, leftseat::sim::StreamMode::LIVE));
                 }
             }
 
@@ -529,7 +530,8 @@ int main(int argc, char** argv) {
             c.close_after_tx = false;
             ws_client_count.fetch_add(1);
 
-            const auto init_lsfb = session->build_lsfb_frame(true, false);
+            const auto init_lsfb = session->build_lsfb_frame(
+                leftseat::sim::FrameDetail::FULL_TLV, leftseat::sim::StreamMode::LIVE);
             append_ws_frame(c.tx_buf, 0x2u, init_lsfb.data(), init_lsfb.size());
             return false;  // remaining rx_buf bytes (if any) will be handled as WS frames
         }
@@ -542,9 +544,9 @@ int main(int argc, char** argv) {
 
         if (method == "get" && target == "/api/health") {
             std::ostringstream js;
-            js << "{\"status\":\"ok\",\"version\":4"
+            js << "{\"status\":\"ok\",\"version\":" << LSRB_PROTOCOL_VERSION
                << ",\"scenario_id\":\"" << session->scenario_id() << "\""
-               << ",\"control_mode\":\"" << session->control_mode() << "\""
+               << ",\"control_mode\":\"" << leftseat::chart::to_string(session->control_mode()) << "\""
                << ",\"sim_time_s\":" << session->sim().truth().sim_time_s
                << ",\"paused\":" << (session->paused() ? "true" : "false")
                << ",\"time_warp\":" << session->time_warp()
@@ -559,7 +561,7 @@ int main(int argc, char** argv) {
         }
 
         if (method == "get" && target == "/api/world.bin") {
-            const auto bytes = session->build_lswb_world(false);
+            const auto bytes = session->build_lswb_world(leftseat::sim::WorldCatalogMode::ACTIVE_ONLY);
             append_http_response(
                 c.tx_buf, 200, "OK", "application/octet-stream",
                 bytes.data(), bytes.size(), keep_alive);
@@ -568,7 +570,7 @@ int main(int argc, char** argv) {
         }
 
         if (method == "get" && target == "/api/scenarios.bin") {
-            const auto bytes = session->build_lswb_world(true);
+            const auto bytes = session->build_lswb_world(leftseat::sim::WorldCatalogMode::INCLUDE_SCENARIOS);
             append_http_response(
                 c.tx_buf, 200, "OK", "application/octet-stream",
                 bytes.data(), bytes.size(), keep_alive);
@@ -578,7 +580,8 @@ int main(int argc, char** argv) {
 
         if (method == "post" && target == "/api/control/lscb") {
             if (body.size() >= 64u && session->apply_lscb(body.data())) {
-                const auto lsfb = session->build_lsfb_frame(true, false);
+                const auto lsfb = session->build_lsfb_frame(
+                    leftseat::sim::FrameDetail::FULL_TLV, leftseat::sim::StreamMode::LIVE);
                 append_http_response(
                     c.tx_buf, 200, "OK", "application/octet-stream",
                     lsfb.data(), lsfb.size(), keep_alive);
@@ -711,7 +714,8 @@ int main(int argc, char** argv) {
                     const std::uint8_t cmd_op = c.ws_frag_buf[4];
                     if (session->apply_lscb(c.ws_frag_buf.data())) {
                         if (cmd_op != LSCB_OP_MANUAL_INPUT) {
-                            push_broadcast_frame(session->build_lsfb_frame(true, false));
+                            push_broadcast_frame(session->build_lsfb_frame(
+                                leftseat::sim::FrameDetail::FULL_TLV, leftseat::sim::StreamMode::LIVE));
                         }
                     }
                 }
