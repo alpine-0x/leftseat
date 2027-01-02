@@ -78,10 +78,10 @@ asan: ## Build and run ASan + UBSan + float-divide-by-zero CTest suite
 	$(CTEST) --test-dir "$(ASAN_DIR)" -E "proof_|vacuity_" --output-on-failure --parallel "$(JOBS)"
 
 static-analysis: ## Run clang-tidy, cppcheck (C++20 + MISRA C:2012), gcc/clang analyzers & .su stack audit
-	LEFTSEAT_CACHE_ROOT="$(BUILD_ROOT)" LEFTSEAT_REQUIRE_STACK_USAGE=1 ./scripts/run_static_analysis.sh
+	LEFTSEAT_CACHE_ROOT="$(abspath $(BUILD_ROOT))" LEFTSEAT_REQUIRE_STACK_USAGE=1 ./scripts/run_static_analysis.sh
 
 coverage: ## Run Clang 19 MC/DC (DAL-A) and DAL-B/C coverage threshold gates
-	LEFTSEAT_CACHE_DIR="$(BUILD_ROOT)" ./scripts/run_coverage_mcdc.sh
+	LEFTSEAT_CACHE_DIR="$(abspath $(BUILD_ROOT))" ./scripts/run_coverage_mcdc.sh
 
 # ---------------------------------------------------------------------------
 # Replays, Emscripten WASM Worker & 3D Web Console
