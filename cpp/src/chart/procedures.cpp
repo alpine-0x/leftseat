@@ -311,7 +311,6 @@ InstrumentApproachProcedure build_vor_dme_approach(
         vor_to_from_final = VorToFrom::TO;
     } else {
         crs_true = brg_v_to_thr;
-        vor_to_from_final = VorToFrom::FROM;
     }
 
     const double crs_mag = wrap_360(crs_true - vor.mag_variation_deg);
@@ -687,7 +686,6 @@ RnavGuidanceReading compute_rnav_guidance(
         mode = RnavGuidanceMode::LNAV;
         full_scale_m = 0.30 * M_PER_NM;
     } else {
-        mode = RnavGuidanceMode::TERM;
         full_scale_m = 1.00 * M_PER_NM;
     }
 

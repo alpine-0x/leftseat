@@ -188,14 +188,10 @@ ApproachStatus ApproachAndLandingController::step(
     if ((subphase_ == ApproachSubphase::FINAL || subphase_ == ApproachSubphase::FLARE) &&
         !est.weight_on_wheels &&
         (atc_go_around || (est.wheel_agl_ft <= STABILIZED_GATE_AGL_FT && runway_occupied(adsb_targets)))) {
-        GoAroundReason reason = GoAroundReason::NONE;
-        if (atc_go_around) {
-            reason = GoAroundReason::ATC_DIRECTED_GO_AROUND;
-        } else {
-            reason = (!gate_checked_)
-                         ? GoAroundReason::RUNWAY_OCCUPIED_ADSB
-                         : GoAroundReason::RUNWAY_INCURSION_ADSB;
-        }
+        const GoAroundReason reason = atc_go_around
+            ? GoAroundReason::ATC_DIRECTED_GO_AROUND
+            : ((!gate_checked_) ? GoAroundReason::RUNWAY_OCCUPIED_ADSB
+                                : GoAroundReason::RUNWAY_INCURSION_ADSB);
         gate_checked_ = true;
         gate_passed_ = false;
         trigger_go_around(reason);

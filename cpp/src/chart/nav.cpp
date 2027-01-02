@@ -218,13 +218,12 @@ VorReading compute_vor_reading(
     const double brg_to_mag = wrap_360(radial_mag + 180.0);
 
     const double to_diff = heading_diff_deg(brg_to_mag, obs_deg);
-    VorToFrom to_from = VorToFrom::OFF;
+    VorToFrom to_from = VorToFrom::FROM;
     double cdi_deg = 0.0;
     if (to_diff >= -90.0 && to_diff <= 90.0) {
         to_from = VorToFrom::TO;
         cdi_deg = to_diff;
     } else {
-        to_from = VorToFrom::FROM;
         cdi_deg = heading_diff_deg(obs_deg, radial_mag);
     }
 
