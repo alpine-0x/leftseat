@@ -102,11 +102,13 @@ IlsApproachStatus IlsApproachController::step(
     auto [along_m, cross_m] = runway.local_frame(
         runway_end_id, ac_lat, ac_lon, airport.ref_lat_deg, airport.ref_lon_deg);
 
+    const double est_airport_oat_c =
+        est.oat_c + 0.0019812 * std::max(0.0, est.alt_msl_ft - thr.elevation_ft);
     const double cold_corr_ft = compute_cold_temp_altitude_correction_ft(
-        est.oat_c, std::max(0.0, iaf_alt_msl_ft - thr.elevation_ft));
-    const bool cold_corr_active = (est.oat_c <= 0.0) && (cold_corr_ft >= 10.0);
+        est_airport_oat_c, std::max(0.0, iaf_alt_msl_ft - thr.elevation_ft), thr.elevation_ft);
+    const bool cold_corr_active = (est_airport_oat_c <= 0.0) && (cold_corr_ft >= 10.0);
     const double eff_iaf_alt_ft =
-        iaf_alt_msl_ft + (cold_corr_active ? (est.gps_valid ? (0.15 * cold_corr_ft) : cold_corr_ft) : 0.0);
+        iaf_alt_msl_ft + (cold_corr_active ? cold_corr_ft : 0.0);
 
     if (subphase_ == "FINAL_LANDING") {
         final_ctrl_->surface_contamination = surface_contamination;

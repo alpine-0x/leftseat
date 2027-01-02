@@ -468,13 +468,18 @@ void ApproachAndLandingController::step_decrab_lateral(
 
     const double crab_err_deg = chart::heading_diff_deg(rwy_hdg, est.heading_true_deg);
     const double ff_rud = std::max(-0.78, std::min(0.78, 0.088 * w_cross_mps));
-    const double rud_unsat = ff_rud + 0.48 * crab_err_deg - 0.12 * est.yaw_rate_dps + decrab_rud_int_;
+    const double k_crab =
+        (est.wheel_agl_ft < 12.0)
+            ? (0.48 + 0.14 * (1.0 - std::max(0.0, est.wheel_agl_ft) / 12.0))
+            : 0.48;
+    const double rud_unsat = ff_rud + k_crab * crab_err_deg - 0.12 * est.yaw_rate_dps + decrab_rud_int_;
     const double rud_decrab = std::max(-1.0, std::min(1.0, rud_unsat));
     const bool saturated_same_dir =
         (rud_unsat >= 1.0 && crab_err_deg > 0.0) || (rud_unsat <= -1.0 && crab_err_deg < 0.0);
+    const double ki_rud = (est.oat_c >= 34.0) ? 0.44 : 0.28;
     if (blend >= 0.35 && !saturated_same_dir) {
         decrab_rud_int_ =
-            std::max(-0.65, std::min(0.65, decrab_rud_int_ + 0.28 * crab_err_deg * dt * blend));
+            std::max(-0.65, std::min(0.65, decrab_rud_int_ + ki_rud * crab_err_deg * dt * blend));
     }
 
     double target_bank = bank_cmd_deg;
@@ -554,7 +559,10 @@ void ApproachAndLandingController::step_radar_alt_flare(
         ctrl.bus.throttle = static_cast<float>(std::min(flare_thr_start_, 0.14) * thr_frac);
     } else {
         const double thr_frac = std::max(0.0, std::min(1.0, (h_ft - 5.0) / 15.0));
-        ctrl.bus.throttle = static_cast<float>(std::min(flare_thr_start_, 0.22) * thr_frac);
+        const double hot_da_propwash =
+            (est.oat_c >= 34.0 && w_cross_kt > 3.0 && h_ft > 0.6) ? 0.08 : 0.0;
+        ctrl.bus.throttle = static_cast<float>(
+            std::max(hot_da_propwash, std::min(flare_thr_start_, 0.22) * thr_frac));
     }
 
     const bool no_flap_mode =

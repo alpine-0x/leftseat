@@ -53,38 +53,54 @@ std::vector<double> dilate_3x3_max(const std::vector<double>& arr, int nu, int n
     return out;
 }
 
-chart::LatLon advected_nexrad_pos(const chart::FisbNexradCell& cell, double dt_s) noexcept {
-    if (dt_s <= 0.0 || cell.drift_speed_kt <= 0.05) {
-        return chart::LatLon{cell.center_lat_deg, cell.center_lon_deg};
-    }
-    const double drift_m = cell.drift_speed_kt * chart::KT_TO_MPS * dt_s;
-    const auto u = chart::heading_to_unit_en(cell.drift_heading_true_deg);
-    return chart::enu_to_latlon(
-        drift_m * u.east_m, drift_m * u.north_m, cell.center_lat_deg, cell.center_lon_deg);
-}
-
 double min_dist_to_advected_cell_m(
     double lat_deg, double lon_deg, const chart::FisbNexradCell& cell, double t_eta_s) noexcept {
-    double best = 1e18;
-    for (double scale : {0.82, 1.00, 1.18}) {
-        const auto pos = advected_nexrad_pos(cell, std::max(0.0, t_eta_s * scale));
-        best = std::min(best, chart::distance_m(lat_deg, lon_deg, pos.lat_deg, pos.lon_deg));
+    const double t_pos = std::max(0.0, t_eta_s);
+    if (t_pos <= 0.0 || cell.drift_speed_kt <= 0.05) {
+        return chart::distance_m(lat_deg, lon_deg, cell.center_lat_deg, cell.center_lon_deg);
     }
-    return best;
+    // Continuous ENU point-to-segment distance across [0.78*t_eta, 1.22*t_eta] so fast-moving
+    // squall lines (>40 kt) never slip between discrete sample timestamps.
+    const auto q_en = chart::latlon_to_enu_m(lat_deg, lon_deg, cell.center_lat_deg, cell.center_lon_deg);
+    const auto u = chart::heading_to_unit_en(cell.drift_heading_true_deg);
+    const double v_mps = cell.drift_speed_kt * chart::KT_TO_MPS;
+    const double d0 = v_mps * (0.78 * t_pos);
+    const double d1 = v_mps * (1.22 * t_pos);
+    const double p0_e = d0 * u.east_m;
+    const double p0_n = d0 * u.north_m;
+    const double seg_e = (d1 - d0) * u.east_m;
+    const double seg_n = (d1 - d0) * u.north_m;
+    const double seg_len2 = seg_e * seg_e + seg_n * seg_n;
+    double tau = 0.0;
+    if (seg_len2 > 1e-6) {
+        tau = std::clamp(((q_en.east_m - p0_e) * seg_e + (q_en.north_m - p0_n) * seg_n) / seg_len2, 0.0, 1.0);
+    }
+    const double near_e = p0_e + tau * seg_e;
+    const double near_n = p0_n + tau * seg_n;
+    return std::hypot(q_en.east_m - near_e, q_en.north_m - near_n);
 }
 
 }  // namespace
 
 double compute_cold_temp_altitude_correction_ft(
-    double airport_oat_c, double height_above_airport_ft) noexcept {
+    double airport_oat_c,
+    double height_above_airport_ft,
+    double airport_elevation_ft) noexcept {
     if (!std::isfinite(airport_oat_c) || !std::isfinite(height_above_airport_ft) ||
-        airport_oat_c > 0.0 || height_above_airport_ft <= 0.0) {
+        !std::isfinite(airport_elevation_ft) || airport_oat_c > 0.0 ||
+        height_above_airport_ft <= 0.0) {
         return 0.0;
     }
     const double t0_c = std::clamp(airport_oat_c, -60.0, 0.0);
     const double h_ft = std::clamp(height_above_airport_ft, 0.0, 30000.0);
+    const double elev_ft = std::clamp(airport_elevation_ft, -1000.0, 20000.0);
+    const double t_isa_ap_c = 15.0 - 0.0019812 * elev_ft;
+    const double cold_deficit_c = t_isa_ap_c - t0_c;
+    if (cold_deficit_c <= 0.0) {
+        return 0.0;
+    }
     const double denom = std::max(180.0, 273.15 + t0_c - 0.5 * 0.0019812 * h_ft);
-    return std::max(0.0, h_ft * ((15.0 - t0_c) / denom));
+    return std::max(0.0, h_ft * (cold_deficit_c / denom));
 }
 
 bool route_intersects_advecting_nexrad(
@@ -386,7 +402,8 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     const std::vector<double> terr_dilated =
         (terrain != nullptr) ? dilate_3x3_max(terr_grid, nu, nv) : terr_grid;
 
-    std::vector<uint8_t> storm_forb_2d(grid_n, 0u);
+    std::vector<double> storm_forb_top_ft(grid_n, -1e9);
+    std::vector<double> storm_core_top_ft(grid_n, -1e9);
     std::vector<double> storm_pen_2d(grid_n, 0.0);
     if (storm_barrier) {
         for (int i = 0; i < nu; ++i) {
@@ -408,12 +425,20 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                     const double r_core_m =
                         std::max(1500.0, cell.radius_nm * chart::M_PER_NM);
                     const double d_m = min_dist_to_advected_cell_m(lat, lon, cell, t_eta_s);
+                    const double top_cap_ft = cell.top_msl_ft + 1500.0;
                     const double hard_r_m =
                         (cell.convective || cell.max_dbz >= 45.0)
                             ? (r_core_m + 3.0 * chart::M_PER_NM)
                             : ((cell.max_dbz >= 38.0) ? (r_core_m + 1.0 * chart::M_PER_NM) : 0.0);
-                    if (!near_endpoints && hard_r_m > 0.0 && d_m < hard_r_m) {
-                        storm_forb_2d[gidx] = 1u;
+                    const double core_r_m =
+                        (cell.convective || cell.max_dbz >= 48.0) ? (r_core_m + 0.75 * chart::M_PER_NM) : 0.0;
+                    if (!near_endpoints) {
+                        if (hard_r_m > 0.0 && d_m < hard_r_m) {
+                            storm_forb_top_ft[gidx] = std::max(storm_forb_top_ft[gidx], top_cap_ft);
+                        }
+                        if (core_r_m > 0.0 && d_m < core_r_m) {
+                            storm_core_top_ft[gidx] = std::max(storm_core_top_ft[gidx], top_cap_ft);
+                        }
                     }
                     const double soft_r_m = r_core_m + 6.5 * chart::M_PER_NM;
                     if (d_m < soft_r_m) {
@@ -499,6 +524,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         }
     }
 
+    std::vector<uint8_t> base_forb(total_nodes, 0u);
     for (int k = 0; k < nk; ++k) {
         const double alt_k = alts_ft[static_cast<std::size_t>(k)];
         const double eff_clr = (alt_k <= 8000.0)
@@ -508,9 +534,6 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
             for (int j = 0; j < nv; ++j) {
                 const std::size_t gidx = flat_2d(i, j, nv);
                 bool blocked = (terr_grid[gidx] + eff_clr) > alt_k;
-                if (!blocked && storm_forb_2d[gidx] != 0u) {
-                    blocked = true;
-                }
                 if (!blocked && !active_shelves.empty()) {
                     const double lat = lat_grid[gidx];
                     const double lon = lon_grid[gidx];
@@ -521,10 +544,24 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                         }
                     }
                 }
-                forb[forb_idx(k, i, j)] = blocked ? 1u : 0u;
+                base_forb[forb_idx(k, i, j)] = blocked ? 1u : 0u;
             }
         }
     }
+
+    auto populate_forb_mask = [&](const std::vector<double>& wx_top_ft) {
+        for (int k = 0; k < nk; ++k) {
+            const double alt_k = alts_ft[static_cast<std::size_t>(k)];
+            for (int i = 0; i < nu; ++i) {
+                for (int j = 0; j < nv; ++j) {
+                    const std::size_t gidx = flat_2d(i, j, nv);
+                    const std::size_t fidx = forb_idx(k, i, j);
+                    forb[fidx] = (base_forb[fidx] != 0u || alt_k <= wx_top_ft[gidx]) ? 1u : 0u;
+                }
+            }
+        }
+    };
+    populate_forb_mask(storm_forb_top_ft);
 
     auto argmin_abs = [](const std::vector<double>& vals, double target) {
         int best = 0;
@@ -597,93 +634,111 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
         int j;
         bool operator>(const QueueEntry& o) const noexcept { return f > o.f; }
     };
-    std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> heap;
+    bool used_relaxed_storm_pad = false;
+    auto run_astar = [&]() -> int {
+        std::fill(g_score.begin(), g_score.end(), INF);
+        std::fill(came_from.begin(), came_from.end(), -1);
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> heap;
+        const std::size_t start_flat = forb_idx(sk, si, sj);
+        g_score[start_flat] = 0.0;
+        heap.push(QueueEntry{
+            std::hypot(goal_u - u_vals[static_cast<std::size_t>(si)], goal_v - v_vals[static_cast<std::size_t>(sj)]),
+            0.0,
+            sk,
+            si,
+            sj});
 
-    const std::size_t start_flat = forb_idx(sk, si, sj);
-    g_score[start_flat] = 0.0;
-    heap.push(QueueEntry{
-        std::hypot(goal_u - u_vals[static_cast<std::size_t>(si)], goal_v - v_vals[static_cast<std::size_t>(sj)]),
-        0.0,
-        sk,
-        si,
-        sj});
-
-    int best_goal_flat = -1;
-    while (!heap.empty()) {
-        const QueueEntry cur = heap.top();
-        heap.pop();
-        const std::size_t cur_flat = forb_idx(cur.k, cur.i, cur.j);
-        if (cur.g > g_score[cur_flat] + 1e-6) {
-            continue;
-        }
-        if (cur.i == gi && cur.j == gj) {
-            best_goal_flat = static_cast<int>(cur_flat);
-            break;
-        }
-
-        const double cur_alt = alts_ft[static_cast<std::size_t>(cur.k)];
-        int k_choices[3] = {cur.k, -1, -1};
-        int k_cnt = 1;
-        if (cur.k > 0) {
-            k_choices[k_cnt++] = cur.k - 1;
-        }
-        if (cur.k + 1 < nk) {
-            k_choices[k_cnt++] = cur.k + 1;
-        }
-
-        for (const DirStep& d : horiz_dirs) {
-            const int ni = cur.i + d.di;
-            const int nj = cur.j + d.dj;
-            if (ni < 0 || ni >= nu || nj < 0 || nj >= nv) {
+        while (!heap.empty()) {
+            const QueueEntry cur = heap.top();
+            heap.pop();
+            const std::size_t cur_flat = forb_idx(cur.k, cur.i, cur.j);
+            if (cur.g > g_score[cur_flat] + 1e-6) {
                 continue;
             }
-            const std::size_t gidx = flat_2d(ni, nj, nv);
-            const double z_dil = terr_dilated[gidx];
-            const double z_cell = terr_grid[gidx];
-            for (int kc = 0; kc < k_cnt; ++kc) {
-                const int nk_idx = k_choices[kc];
-                const std::size_t nxt_flat = forb_idx(nk_idx, ni, nj);
-                if (forb[nxt_flat] != 0u) {
-                    continue;
-                }
-                const double nxt_alt = alts_ft[static_cast<std::size_t>(nk_idx)];
-                const double dh_ft = std::abs(nxt_alt - cur_alt);
-                if (nxt_alt > cur_alt && dh_ft > std::max(1200.0, d.dist_m * 0.42)) {
-                    continue;
-                }
-                double ridge_pen = 0.0;
-                if (mountain_barrier) {
-                    ridge_pen =
-                        std::max(0.0, z_cell - 7100.0) * 8.0 +
-                        std::max(0.0, z_dil - 8100.0) * 1.5;
-                }
-                const double clr_margin = nxt_alt - z_cell;
-                if (clr_margin < eff_min_clr_ft + 400.0) {
-                    ridge_pen += (eff_min_clr_ft + 400.0 - clr_margin) * 2.0;
-                }
-                if (use_lee) {
-                    const double lee_mps = lee_sink_grid[gidx];
-                    if (lee_mps > 0.0) {
-                        const double agl_decay = std::exp(-std::max(0.0, clr_margin) / 2600.0);
-                        ridge_pen += lee_mps * 4200.0 * agl_decay;
-                    }
-                }
-                const double ceil_pen = std::max(0.0, nxt_alt - pref_alt) * (strong_mtn_wind ? 1.2 : 4.0);
-                const double alt_chg_pen = dh_ft * 1.8;
-                const double step_cost =
-                    d.dist_m + alt_chg_pen + ceil_pen + ridge_pen + storm_pen_2d[gidx];
+            if (cur.i == gi && cur.j == gj) {
+                return static_cast<int>(cur_flat);
+            }
 
-                const double ng = cur.g + step_cost;
-                if (ng < g_score[nxt_flat]) {
-                    g_score[nxt_flat] = ng;
-                    came_from[nxt_flat] = static_cast<int>(cur_flat);
-                    const double h_val = std::hypot(
-                        goal_u - u_vals[static_cast<std::size_t>(ni)],
-                        goal_v - v_vals[static_cast<std::size_t>(nj)]);
-                    heap.push(QueueEntry{ng + h_val, ng, nk_idx, ni, nj});
+            const double cur_alt = alts_ft[static_cast<std::size_t>(cur.k)];
+            int k_choices[3] = {cur.k, -1, -1};
+            int k_cnt = 1;
+            if (cur.k > 0) {
+                k_choices[k_cnt++] = cur.k - 1;
+            }
+            if (cur.k + 1 < nk) {
+                k_choices[k_cnt++] = cur.k + 1;
+            }
+
+            for (const DirStep& d : horiz_dirs) {
+                const int ni = cur.i + d.di;
+                const int nj = cur.j + d.dj;
+                if (ni < 0 || ni >= nu || nj < 0 || nj >= nv) {
+                    continue;
+                }
+                const std::size_t gidx = flat_2d(ni, nj, nv);
+                const double z_dil = terr_dilated[gidx];
+                const double z_cell = terr_grid[gidx];
+                for (int kc = 0; kc < k_cnt; ++kc) {
+                    const int nk_idx = k_choices[kc];
+                    const std::size_t nxt_flat = forb_idx(nk_idx, ni, nj);
+                    if (forb[nxt_flat] != 0u) {
+                        continue;
+                    }
+                    const double nxt_alt = alts_ft[static_cast<std::size_t>(nk_idx)];
+                    const double dh_ft = std::abs(nxt_alt - cur_alt);
+                    if (nxt_alt > cur_alt && dh_ft > std::max(1200.0, d.dist_m * 0.42)) {
+                        continue;
+                    }
+                    double ridge_pen = 0.0;
+                    if (mountain_barrier) {
+                        ridge_pen =
+                            std::max(0.0, z_cell - 7100.0) * 8.0 +
+                            std::max(0.0, z_dil - 8100.0) * 1.5;
+                    }
+                    const double clr_margin = nxt_alt - z_cell;
+                    if (clr_margin < eff_min_clr_ft + 400.0) {
+                        ridge_pen += (eff_min_clr_ft + 400.0 - clr_margin) * 2.0;
+                    }
+                    if (use_lee) {
+                        const double lee_mps = lee_sink_grid[gidx];
+                        if (lee_mps > 0.0) {
+                            const double agl_decay = std::exp(-std::max(0.0, clr_margin) / 2600.0);
+                            ridge_pen += lee_mps * 4200.0 * agl_decay;
+                        }
+                    }
+                    const double ceil_pen = std::max(0.0, nxt_alt - pref_alt) * (strong_mtn_wind ? 1.2 : 4.0);
+                    const double alt_chg_pen = dh_ft * 1.8;
+                    const double wx_pen = (nxt_alt <= storm_forb_top_ft[gidx] + 2500.0 || storm_pen_2d[gidx] > 0.0)
+                                              ? storm_pen_2d[gidx]
+                                              : 0.0;
+                    const double step_cost =
+                        d.dist_m + alt_chg_pen + ceil_pen + ridge_pen + wx_pen;
+
+                    const double ng = cur.g + step_cost;
+                    if (ng < g_score[nxt_flat]) {
+                        g_score[nxt_flat] = ng;
+                        came_from[nxt_flat] = static_cast<int>(cur_flat);
+                        const double h_val = std::hypot(
+                            goal_u - u_vals[static_cast<std::size_t>(ni)],
+                            goal_v - v_vals[static_cast<std::size_t>(nj)]);
+                        heap.push(QueueEntry{ng + h_val, ng, nk_idx, ni, nj});
+                    }
                 }
             }
         }
+        return -1;
+    };
+
+    int best_goal_flat = run_astar();
+    if (best_goal_flat < 0 && storm_barrier) {
+        // In constrained multi-cell / Class B / terrain corridors where +3.0 nm comfort padding
+        // closes every cell, retry keeping hard terrain + hard Class B/restricted airspace +
+        // hard severe hail core (r_core + 0.75 nm) plus steep storm_pen_2d repulsion.
+        used_relaxed_storm_pad = true;
+        populate_forb_mask(storm_core_top_ft);
+        forb[forb_idx(sk, si, sj)] = 0u;
+        forb[forb_idx(gk, gi, gj)] = 0u;
+        best_goal_flat = run_astar();
     }
 
     if (best_goal_flat < 0) {
@@ -727,7 +782,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
     raw_pts.back().lon = goal_lon_deg;
 
     // 4. 3D Line-of-Sight String-Pulling
-    auto seg_clear = [&](const RawPt& a, const RawPt& b) -> bool {
+    auto seg_clear = [&](const RawPt& a, const RawPt& b, double cum_dist_to_a_m) -> bool {
         const double d_ab = chart::distance_m(a.lat, a.lon, b.lat, b.lon);
         const int n_samp = std::max(14, static_cast<int>(d_ab / 1000.0));
         if (airspace != nullptr) {
@@ -791,7 +846,7 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                 if (d_from_start < 4500.0 || d_to_goal < 4500.0) {
                     continue;
                 }
-                const double t_eta_s = d_from_start / gs_mps;
+                const double t_eta_s = (cum_dist_to_a_m + t * d_ab) / gs_mps;
                 for (const auto& cell : nexrad_cells) {
                     if (cell.max_dbz < 38.0 && !cell.convective) {
                         continue;
@@ -801,9 +856,13 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
                     }
                     const double r_core_m =
                         std::max(1500.0, cell.radius_nm * chart::M_PER_NM);
-                    const double pad_m =
-                        ((cell.convective || cell.max_dbz >= 45.0) ? 3.0 : 1.0) * chart::M_PER_NM;
-                    if (min_dist_to_advected_cell_m(slat, slon, cell, t_eta_s) < (r_core_m + pad_m)) {
+                    const double pad_nm =
+                        used_relaxed_storm_pad
+                            ? ((cell.convective || cell.max_dbz >= 48.0) ? 0.75 : 0.0)
+                            : ((cell.convective || cell.max_dbz >= 45.0) ? 3.0 : 1.0);
+                    if (pad_nm > 0.0 &&
+                        min_dist_to_advected_cell_m(slat, slon, cell, t_eta_s) <
+                            (r_core_m + pad_nm * chart::M_PER_NM)) {
                         return false;
                     }
                 }
@@ -814,16 +873,19 @@ std::vector<RouteWaypoint> plan_xc_route_3d(
 
     std::vector<RawPt> pulled;
     pulled.push_back(raw_pts.front());
+    double cum_pulled_m = 0.0;
     std::size_t idx = 0;
     while (idx < raw_pts.size() - 1) {
         std::size_t far = raw_pts.size() - 1;
         while (far > idx + 1) {
             if (std::abs(raw_pts[far].alt_ft - raw_pts[idx].alt_ft) <= 1.0 &&
-                seg_clear(raw_pts[idx], raw_pts[far])) {
+                seg_clear(raw_pts[idx], raw_pts[far], cum_pulled_m)) {
                 break;
             }
             --far;
         }
+        cum_pulled_m += chart::distance_m(
+            raw_pts[idx].lat, raw_pts[idx].lon, raw_pts[far].lat, raw_pts[far].lon);
         pulled.push_back(raw_pts[far]);
         idx = far;
     }

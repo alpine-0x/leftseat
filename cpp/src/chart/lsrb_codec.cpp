@@ -803,7 +803,7 @@ std::vector<std::uint8_t> serialize_lswb(
 }
 
 // ---------------------------------------------------------------------------
-// LSRB v4 & LSMN Packing Helpers
+// LSRB v5 & LSMN Packing Helpers
 // ---------------------------------------------------------------------------
 
 std::vector<std::uint8_t> pack_lsrb_archive(

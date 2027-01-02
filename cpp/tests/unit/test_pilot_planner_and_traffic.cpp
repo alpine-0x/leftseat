@@ -1252,6 +1252,82 @@ LS_TEST(phase13_cold_temp_aim731_4d_nexrad_avoidance_and_rcc_diversion) {
         true,
         &metars);
     LS_CHECK(div.alternate_airport.icao != "KSJC");
+
+    // 4. High-elevation ICAO Doc 8168 / AIM 7-3-1 cold-temp correction (KTVL 6,268 ft vs sea level)
+    //    At KTVL (T_ISA = +2.58 C), +2.0 C is barely below ISA (~4 ft correction on 2,500 ft HAT),
+    //    whereas -14.0 C is 16.6 C colder than ISA (~161 ft correction, NOT 300+ ft sea-level over-correction!)
+    const double ktvl_near_isa =
+        pilot::compute_cold_temp_altitude_correction_ft(-0.5, 2500.0, 6268.0);
+    const double ktvl_m14 =
+        pilot::compute_cold_temp_altitude_correction_ft(-14.0, 2532.0, 6268.0);
+    const double sl_m14 =
+        pilot::compute_cold_temp_altitude_correction_ft(-14.0, 2532.0, 0.0);
+    LS_CHECK(ktvl_near_isa < 40.0);
+    LS_CHECK(ktvl_m14 > 145.0 && ktvl_m14 < 185.0);
+    LS_CHECK(sl_m14 > ktvl_m14 + 100.0);
+
+    // 5. Fast-moving (52 kt) convective storm cell continuous 4D segment intersection & multi-cell Class B corridor
+    chart::FisbNexradCell fast_cell{};
+    fast_cell.radius_nm = 2.6;
+    fast_cell.drift_heading_true_deg = 180.0;  // fast southbound 52 kt squall!
+    fast_cell.drift_speed_kt = 52.0;
+    fast_cell.max_dbz = 55.0;
+    fast_cell.top_msl_ft = 32000.0;
+    fast_cell.convective = true;
+    fast_cell.hail_likely = true;
+    // Place cell north of midpoint so it crosses the KLVK -> KSAC track at t_eta ~ 1,100 s (where discrete
+    // {0.82, 1.00, 1.18} samples would be > 5,300 m apart, wider than 2.6 nm radius if timed at 0.91*t_eta!)
+    const double mid_lat = 0.5 * (klvk->ref_lat_deg + ksac->ref_lat_deg);
+    const double mid_lon = 0.5 * (klvk->ref_lon_deg + ksac->ref_lon_deg);
+    const double half_leg_m = 0.5 * chart::distance_m(
+        klvk->ref_lat_deg, klvk->ref_lon_deg, ksac->ref_lat_deg, ksac->ref_lon_deg);
+    const double t_mid_s = half_leg_m / (95.0 * chart::KT_TO_MPS);
+    const double offset_north_m = (52.0 * chart::KT_TO_MPS) * (0.91 * t_mid_s);
+    const auto [fc_lat, fc_lon] = chart::enu_to_latlon(0.0, offset_north_m, mid_lat, mid_lon);
+    fast_cell.center_lat_deg = fc_lat;
+    fast_cell.center_lon_deg = fc_lon;
+    LS_CHECK_MSG(
+        pilot::route_intersects_advecting_nexrad(direct_pts, 4500.0, {fast_cell}, 95.0, 45.0, 0.2),
+        "Continuous 4D ENU segment must catch fast 52 kt storm crossing at 0.91 * t_eta without sample gaps");
+
+    // Multi-cell squall competing with KSFO Class B shelves (avoid_class_b = true): must return valid non-empty
+    // route clear of both KSFO Class B and the 55 dBZ hail core!
+    const auto* kpao = world.get_airport("KPAO");
+    const auto* kccr = world.get_airport("KCCR");
+    LS_CHECK(kpao != nullptr && kccr != nullptr);
+    chart::FisbNexradCell bay_ts1{};
+    bay_ts1.center_lat_deg = 37.66;
+    bay_ts1.center_lon_deg = -122.14;
+    bay_ts1.radius_nm = 4.2;
+    bay_ts1.drift_heading_true_deg = 110.0;
+    bay_ts1.drift_speed_kt = 38.0;
+    bay_ts1.max_dbz = 54.0;
+    bay_ts1.top_msl_ft = 29000.0;
+    bay_ts1.convective = true;
+    const auto squeezed_wps = pilot::plan_xc_route_3d(
+        kpao->ref_lat_deg,
+        kpao->ref_lon_deg,
+        1500.0,
+        kccr->ref_lat_deg,
+        kccr->ref_lon_deg,
+        1500.0,
+        4500.0,
+        &world.terrain,
+        &world.obstacles,
+        &world.airspace,
+        true,
+        false,
+        {},
+        900.0,
+        10500.0,
+        2200.0,
+        600.0,
+        0.0,
+        0.0,
+        {bay_ts1},
+        95.0);
+    LS_CHECK_MSG(!squeezed_wps.empty(),
+                 "4D storm + Class B A* planner must thread tight bay/mountain corridor without returning empty");
 }
 
 }  // namespace

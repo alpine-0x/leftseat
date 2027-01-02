@@ -91,7 +91,8 @@ InstrumentOutput InstrumentSuite::step(
     const NavAidInputs& nav,
     const std::vector<chart::RadioMessage>& radio_rx,
     double weight_scale_factor,
-    const std::vector<FisbNexradCell>& fisb_nexrad_cells) {
+    const std::vector<FisbNexradCell>& fisb_nexrad_cells,
+    const std::vector<FisbMetar>& fisb_regional_metars) {
     // 1. Pitot-Static system, asymmetric per-probe icing, heavy-rain noise & static glaze icing
     const double fzra_mult =
         (env.precip_type == PrecipType::FREEZING_RAIN && env.precip_rate_norm > 0.10) ? 1.85 : 1.0;
@@ -411,6 +412,7 @@ InstrumentOutput InstrumentSuite::step(
     if (avionics_ok) {
         out.adsb_targets = adsb_targets;
         out.fisb_metar = fisb_metar;
+        out.fisb_regional_metars = fisb_regional_metars;
         out.fisb_nexrad_cells = fisb_nexrad_cells;
         out.radio_rx = radio_rx;
     }

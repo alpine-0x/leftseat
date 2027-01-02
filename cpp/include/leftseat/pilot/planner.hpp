@@ -48,7 +48,9 @@ struct FlightPlan {
 };
 
 [[nodiscard]] double compute_cold_temp_altitude_correction_ft(
-    double airport_oat_c, double height_above_airport_ft) noexcept;
+    double airport_oat_c,
+    double height_above_airport_ft,
+    double airport_elevation_ft = 0.0) noexcept;
 
 [[nodiscard]] bool route_intersects_advecting_nexrad(
     const std::vector<chart::LatLon>& route_pts,

@@ -103,6 +103,7 @@ struct AvionicsSensorInput {
     double dme_nm = 0.0;
     std::vector<LsfbAdsbEntry_t> adsb_targets;
     std::optional<FisbMetar> fisb_metar;
+    std::vector<FisbMetar> fisb_regional_metars;
     std::vector<chart::FisbNexradCell> fisb_nexrad_cells;
     std::vector<chart::RadioMessage> radio_rx;
 

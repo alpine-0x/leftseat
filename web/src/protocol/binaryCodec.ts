@@ -205,6 +205,7 @@ const FLIGHT_PHASES = [
   "TaxiAbortToRamp",
   "EmergencyShutdown",
   "ConvectiveStormEscape",
+  "ColdOilWarmup",
 ] as const;
 
 const NODE_TYPES = [
@@ -293,7 +294,7 @@ function matchMagic(bytes: Uint8Array, offset: number, m0: number, m1: number, m
 }
 
 /**
- * Zero-allocation DataView-backed decoder for a 512 B LSFB header + optional TLV tail (tags 1..7).
+ * Zero-allocation DataView-backed decoder for a 544 B LSFB v5 header + optional TLV tail (tags 1..7).
  * Mutates `outStore` typed arrays and `outStore.liveFrame` in-place with zero per-frame object allocations
  * in the 60/120 Hz scalar hot path.
  */
@@ -377,7 +378,7 @@ export function decodeLsfbFrame(
   ui[U.TRUTH_FLAGS] = truthFlags;
   ui[U.ACTIVE_FAULTS_MASK] = faultsMask;
   const rwySurfIdx = (truthFlags >>> 4) & 0x7;
-  const phaseEnum = (truthFlags >>> 21) & 0x1f;
+  const phaseEnum = (truthFlags >>> 21) & 0x3f;
   ui[U.RUNWAY_SURFACE] = rwySurfIdx;
   ui[U.PHASE_ENUM] = phaseEnum;
 
@@ -1285,7 +1286,7 @@ function readProcedure(r: BinaryReader): ProcedureData {
 }
 
 /**
- * Decode an LSWB v4 binary static world payload (`GET /api/world.bin` or embedded inside `LSRB` v4).
+ * Decode an LSWB v5 binary static world payload (`GET /api/world.bin` or embedded inside `LSRB` v5).
  */
 export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);

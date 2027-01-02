@@ -20,7 +20,6 @@ inline std::uint8_t phase_string_to_enum(const std::string& phase) {
         {"EngineStart", 1},
         {"FloodedStartRecovery", 2},
         {"PostStartCheck", 3},
-        {"ColdOilWarmup", 3},
         {"TaxiToRunup", 4},
         {"RunupDiagnostics", 5},
         {"PlugBurnoff", 6},
@@ -42,7 +41,6 @@ inline std::uint8_t phase_string_to_enum(const std::string& phase) {
         {"EngineOutGlide", 22},
         {"WaterDitching", 23},
         {"WeatherDiversion", 24},
-        {"ConvectiveStormEscape", 24},
         {"AirframeIcingEscape", 25},
         {"TrafficAvoidance", 26},
         {"RadarVectors", 27},
@@ -50,6 +48,8 @@ inline std::uint8_t phase_string_to_enum(const std::string& phase) {
         {"MissedApproachDiversion", 29},
         {"TaxiAbortToRamp", 30},
         {"EmergencyShutdown", 31},
+        {"ConvectiveStormEscape", 32},
+        {"ColdOilWarmup", 33},
     };
     const auto it = kMap.find(phase);
     return (it != kMap.end()) ? it->second : 0u;
@@ -112,23 +112,30 @@ inline pilot::AvionicsSensorInput to_avionics_sensor_input(const sim::Instrument
     in.vor_to_from = s.vor_to_from;
     in.dme_nm = s.dme_nm;
     in.adsb_targets = s.adsb_targets;
-    if (s.fisb_metar.has_value()) {
+    auto convert_metar = [](const sim::FisbMetar& src) {
         pilot::FisbMetar fm;
-        fm.station_icao = s.fisb_metar->station_icao;
-        fm.wind_dir_deg = s.fisb_metar->wind_dir_deg;
-        fm.wind_speed_kt = s.fisb_metar->wind_speed_kt;
-        fm.wind_gust_kt = s.fisb_metar->wind_gust_kt;
-        fm.visibility_sm = s.fisb_metar->visibility_sm;
-        fm.ceiling_agl_ft = s.fisb_metar->ceiling_agl_ft;
-        fm.oat_c = s.fisb_metar->oat_c;
-        fm.dewpoint_c = s.fisb_metar->dewpoint_c;
-        fm.altimeter_inhg = s.fisb_metar->altimeter_inhg;
-        fm.precip_type = s.fisb_metar->precip_type;
-        fm.precip_rate_mm_hr = s.fisb_metar->precip_rate_mm_hr;
-        fm.runway_rcc = s.fisb_metar->runway_rcc;
-        fm.surface_contamination = s.fisb_metar->surface_contamination;
-        fm.thunderstorm_vicinity = s.fisb_metar->thunderstorm_vicinity;
-        in.fisb_metar = std::move(fm);
+        fm.station_icao = src.station_icao;
+        fm.wind_dir_deg = src.wind_dir_deg;
+        fm.wind_speed_kt = src.wind_speed_kt;
+        fm.wind_gust_kt = src.wind_gust_kt;
+        fm.visibility_sm = src.visibility_sm;
+        fm.ceiling_agl_ft = src.ceiling_agl_ft;
+        fm.oat_c = src.oat_c;
+        fm.dewpoint_c = src.dewpoint_c;
+        fm.altimeter_inhg = src.altimeter_inhg;
+        fm.precip_type = src.precip_type;
+        fm.precip_rate_mm_hr = src.precip_rate_mm_hr;
+        fm.runway_rcc = src.runway_rcc;
+        fm.surface_contamination = src.surface_contamination;
+        fm.thunderstorm_vicinity = src.thunderstorm_vicinity;
+        return fm;
+    };
+    if (s.fisb_metar.has_value()) {
+        in.fisb_metar = convert_metar(*s.fisb_metar);
+    }
+    in.fisb_regional_metars.reserve(s.fisb_regional_metars.size());
+    for (const auto& rm : s.fisb_regional_metars) {
+        in.fisb_regional_metars.push_back(convert_metar(rm));
     }
     in.fisb_nexrad_cells = s.fisb_nexrad_cells;
     in.radio_rx = s.radio_rx;

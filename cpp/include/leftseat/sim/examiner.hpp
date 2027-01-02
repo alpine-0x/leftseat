@@ -146,7 +146,7 @@ public:
     static constexpr double OIL_PRESS_TIMEOUT_S = 30.0;
     static constexpr double CHT_REDLINE_F = 500.0;
     static constexpr double OIL_TEMP_REDLINE_F = 245.0;
-    static constexpr double COLD_OIL_MIN_TEMP_F = 40.0;
+    static constexpr double COLD_OIL_MIN_TEMP_F = 52.0;
     static constexpr double COLD_OIL_MAX_RPM = 1500.0;
     static constexpr double COLD_OIL_MAX_PSI = 100.0;
     static constexpr double CONVECTIVE_CORE_DBZ = 50.0;

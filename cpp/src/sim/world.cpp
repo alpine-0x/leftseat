@@ -842,60 +842,110 @@ EnvironmentState WorldModel::sample_env(
         max_dbz = 0.0;
     }
 
-    // Dynamic runway contaminant_depth_mm & SurfaceContamination integration
+    // Dynamic per-airport spatial runway contaminant_depth_mm & SurfaceContamination integration
+    if (std::abs(contaminant_depth_mm - last_seeded_contaminant_depth_mm_) > 1e-6) {
+        last_seeded_contaminant_depth_mm_ = contaminant_depth_mm;
+        for (const auto& ac : airport_coords_) {
+            if (ac.airport != nullptr) {
+                airport_contaminant_depth_mm_[ac.airport->icao] = contaminant_depth_mm;
+            }
+        }
+        airport_contaminant_depth_mm_[airport_.icao] = contaminant_depth_mm;
+    }
+
+    auto integrate_ap_depth = [&](const chart::Airport& ap, double dt_c) {
+        const auto sp = sample_airport_surface_precip(ap, sim_time_s, live_base_oat_sl);
+        double acc_mm_s = 0.0;
+        if (sp.precip_rate_norm > 0.02 && sp.precip_type != PrecipType::NONE) {
+            const double snow_mult = (sp.precip_type == PrecipType::SNOW) ? 3.0 : 1.0;
+            acc_mm_s = (0.008 + 0.045 * sp.precip_rate_norm) * snow_mult;
+        }
+        const double drain_mm_s =
+            (sp.oat_surface_c > 1.0)
+                ? (0.006 + 0.0003 * std::max(0.0, sp.oat_surface_c - 15.0))
+                : 0.0004;
+        auto it_d = airport_contaminant_depth_mm_.find(ap.icao);
+        const double cur_d =
+            (it_d != airport_contaminant_depth_mm_.end()) ? it_d->second : last_seeded_contaminant_depth_mm_;
+        airport_contaminant_depth_mm_[ap.icao] =
+            std::clamp(cur_d + (acc_mm_s - drain_mm_s) * dt_c, 0.0, 50.0);
+    };
+
     if (!last_contam_sim_time_s_.has_value()) {
         last_contam_sim_time_s_ = sim_time_s;
+        if (airport_contaminant_depth_mm_.empty()) {
+            for (const auto& ac : airport_coords_) {
+                if (ac.airport != nullptr) {
+                    airport_contaminant_depth_mm_[ac.airport->icao] = contaminant_depth_mm;
+                }
+            }
+            airport_contaminant_depth_mm_[airport_.icao] = contaminant_depth_mm;
+        }
     } else if (sim_time_s > *last_contam_sim_time_s_) {
         const double dt_c = std::min(1.0, sim_time_s - *last_contam_sim_time_s_);
         last_contam_sim_time_s_ = sim_time_s;
-        double acc_mm_s = 0.0;
-        if (eff_precip_rate > 0.02) {
-            const double snow_mult = (eff_precip_type == PrecipType::SNOW) ? 3.0 : 1.0;
-            acc_mm_s = (0.008 + 0.045 * eff_precip_rate) * snow_mult;
+        if (!airport_coords_.empty()) {
+            for (const auto& ac : airport_coords_) {
+                if (ac.airport != nullptr) {
+                    integrate_ap_depth(*ac.airport, dt_c);
+                }
+            }
+        } else {
+            integrate_ap_depth(airport_, dt_c);
         }
-        const double drain_mm_s =
-            (oat_surface_c > 1.0)
-                ? (0.006 + 0.0003 * std::max(0.0, oat_surface_c - 15.0))
-                : 0.0004;
-        contaminant_depth_mm = std::clamp(contaminant_depth_mm + (acc_mm_s - drain_mm_s) * dt_c, 0.0, 50.0);
     }
 
-    chart::SurfaceContamination eff_contam = surface_contamination;
-    const auto& near_ap = nearest_airport(lat, lon);
-    if (auto it_ovr = airport_surface_overrides.find(near_ap.icao);
-        it_ovr != airport_surface_overrides.end() &&
-        chart::distance_m(lat, lon, near_ap.ref_lat_deg, near_ap.ref_lon_deg) <= 8000.0) {
-        eff_contam = it_ovr->second;
-    } else {
-        if (eff_precip_type == PrecipType::FREEZING_RAIN && oat_surface_c <= 0.5) {
-            if (oat_surface_c >= -1.5 && eff_precip_rate >= 0.65 && contaminant_depth_mm >= 1.5) {
-                eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::WET_ICE);
-            } else if (eff_precip_rate >= 0.20 || contaminant_depth_mm >= 0.5) {
-                eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::ICE);
+    auto resolve_contam_state = [&](PrecipType pt, double rate_norm, double surf_oat_c, double depth_mm) {
+        chart::SurfaceContamination c = surface_contamination;
+        if (pt == PrecipType::FREEZING_RAIN && surf_oat_c <= 0.5) {
+            if (surf_oat_c >= -1.5 && rate_norm >= 0.65 && depth_mm >= 1.5) {
+                c = worse_contamination(c, chart::SurfaceContamination::WET_ICE);
+            } else if (rate_norm >= 0.20 || depth_mm >= 0.5) {
+                c = worse_contamination(c, chart::SurfaceContamination::ICE);
             }
-        } else if (eff_precip_type == PrecipType::SNOW || eff_precip_type == PrecipType::SLEET) {
-            if (oat_surface_c >= -0.5 && oat_surface_c <= 1.8) {
-                if (contaminant_depth_mm >= 2.0 || eff_precip_rate >= 0.35) {
-                    eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::SLUSH);
+        } else if (pt == PrecipType::SNOW || pt == PrecipType::SLEET) {
+            if (surf_oat_c >= -0.5 && surf_oat_c <= 1.8) {
+                if (depth_mm >= 2.0 || rate_norm >= 0.35) {
+                    c = worse_contamination(c, chart::SurfaceContamination::SLUSH);
                 } else {
-                    eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::WET);
+                    c = worse_contamination(c, chart::SurfaceContamination::WET);
                 }
-            } else if (oat_surface_c < -0.5) {
-                if (eff_contam != chart::SurfaceContamination::COMPACTED_SNOW &&
-                    (contaminant_depth_mm >= 2.5 || eff_precip_rate >= 0.30)) {
-                    eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::DRY_SNOW);
+            } else if (surf_oat_c < -0.5) {
+                if (c != chart::SurfaceContamination::COMPACTED_SNOW &&
+                    (depth_mm >= 2.5 || rate_norm >= 0.30)) {
+                    c = worse_contamination(c, chart::SurfaceContamination::DRY_SNOW);
                 }
             }
-        } else if (eff_precip_rate > 0.02 || contaminant_depth_mm >= 0.15) {
-            if (oat_surface_c <= -0.8) {
-                eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::ICE);
-            } else if (contaminant_depth_mm >= 3.0) {
-                eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::STANDING_WATER);
+        } else if (rate_norm > 0.02 || depth_mm >= 0.15) {
+            if (surf_oat_c <= -0.8) {
+                c = worse_contamination(c, chart::SurfaceContamination::ICE);
+            } else if (depth_mm >= 3.0) {
+                c = worse_contamination(c, chart::SurfaceContamination::STANDING_WATER);
             } else {
-                eff_contam = worse_contamination(eff_contam, chart::SurfaceContamination::WET);
+                c = worse_contamination(c, chart::SurfaceContamination::WET);
             }
         }
-    }
+        return c;
+    };
+
+    const auto& near_ap = nearest_airport(lat, lon);
+    const double near_ap_dist_m = chart::distance_m(lat, lon, near_ap.ref_lat_deg, near_ap.ref_lon_deg);
+    const double near_ap_depth_mm = airport_contaminant_depth_mm(near_ap.icao);
+    contaminant_depth_mm = near_ap_depth_mm;
+    last_seeded_contaminant_depth_mm_ = near_ap_depth_mm;
+
+    const chart::SurfaceContamination eff_contam = [&]() noexcept {
+        if (auto it_ovr = airport_surface_overrides.find(near_ap.icao);
+            it_ovr != airport_surface_overrides.end() && near_ap_dist_m <= 8000.0) {
+            return it_ovr->second;
+        }
+        if (near_ap_dist_m <= 8000.0) {
+            const auto sp_near = sample_airport_surface_precip(near_ap, sim_time_s, live_base_oat_sl);
+            return resolve_contam_state(
+                sp_near.precip_type, sp_near.precip_rate_norm, sp_near.oat_surface_c, near_ap_depth_mm);
+        }
+        return resolve_contam_state(eff_precip_type, eff_precip_rate, oat_surface_c, 0.0);
+    }();
 
     double orographic_vertical_fpm = 0.0;
     if (has_terrain_) {
@@ -978,6 +1028,87 @@ EnvironmentState WorldModel::sample_env(
     return env;
 }
 
+double WorldModel::airport_contaminant_depth_mm(const std::string& icao) const noexcept {
+    if (auto it = airport_contaminant_depth_mm_.find(icao); it != airport_contaminant_depth_mm_.end()) {
+        return it->second;
+    }
+    return contaminant_depth_mm;
+}
+
+WorldModel::SurfacePrecipSample WorldModel::sample_airport_surface_precip(
+    const chart::Airport& ap, double sim_time_s, double live_base_oat_sl) const noexcept {
+    double oat_sl_eff = live_base_oat_sl;
+    double ctop_eff = ap.elevation_ft + ceiling_agl_ft + 3000.0;
+    PrecipType raw_pt = default_precip_type;
+    double raw_rate = std::clamp(default_precip_rate_norm, 0.0, 1.0);
+    double max_dbz = synthesize_nexrad_dbz(raw_pt, raw_rate);
+    bool conv_active = false;
+
+    if (!weather_cells.empty()) {
+        double w_sum = 0.0;
+        double c_oat_sl = 0.0;
+        double c_ctop = 0.0;
+        double best_pw = 0.0;
+        for (const auto& cell : weather_cells) {
+            const double w = cell.weight_at(ap.ref_lat_deg, ap.ref_lon_deg, sim_time_s);
+            if (w <= 1e-4) {
+                continue;
+            }
+            w_sum += w;
+            c_oat_sl += w * cell.oat_sl_c;
+            c_ctop += w * cell.cloud_top_msl_ft;
+            const double cr = std::clamp(cell.precip_rate_norm, 0.0, 1.0);
+            if (w * cr > raw_rate) {
+                raw_rate = w * cr;
+            }
+            if (cr > 0.02 && w * cr > best_pw) {
+                best_pw = w * cr;
+                raw_pt = cell.precip_type;
+            }
+            const double c_dbz = cell.effective_nexrad_dbz();
+            max_dbz = std::max(max_dbz, w * c_dbz);
+            if (cell.is_convective && w >= 0.35 && c_dbz >= 45.0) {
+                conv_active = true;
+            }
+        }
+        if (w_sum > 0.0) {
+            const double blend = std::min(1.0, w_sum);
+            const double inv = 1.0 / w_sum;
+            oat_sl_eff = (1.0 - blend) * oat_sl_eff + blend * (c_oat_sl * inv);
+            ctop_eff = (1.0 - blend) * ctop_eff + blend * (c_ctop * inv);
+        }
+    }
+
+    const double h_ap = std::max(0.0, ap.elevation_ft);
+    const double oat_ap_c =
+        oat_sl_eff - 0.0019812 * h_ap + vertical_profile.temp_offset_at_msl_ft(h_ap);
+    if (raw_rate <= 0.02 || h_ap > ctop_eff + 300.0) {
+        return SurfacePrecipSample{PrecipType::NONE, 0.0, oat_ap_c};
+    }
+
+    double max_t_aloft_c = oat_ap_c;
+    const double top_check_ft = std::max(h_ap + 500.0, std::min(ctop_eff, h_ap + 6500.0));
+    for (int step = 0; step <= 10; ++step) {
+        const double z_ft = h_ap + 400.0 + 650.0 * static_cast<double>(step);
+        if (z_ft > top_check_ft) {
+            break;
+        }
+        const double t_z =
+            oat_sl_eff - 0.0019812 * z_ft + vertical_profile.temp_offset_at_msl_ft(z_ft);
+        max_t_aloft_c = std::max(max_t_aloft_c, t_z);
+    }
+    const PrecipType eff_pt = classify_hydrometeor_phase(
+        raw_pt,
+        raw_rate,
+        max_dbz,
+        conv_active,
+        oat_ap_c,
+        oat_ap_c,
+        max_t_aloft_c,
+        !vertical_profile.empty());
+    return SurfacePrecipSample{eff_pt, raw_rate, oat_ap_c};
+}
+
 double WorldModel::station_qnh_inhg(
     double p_sl_inhg, double elev_ft, double oat_sl_c) noexcept {
     if (elev_ft <= 50.0 || std::abs(oat_sl_c - 15.0) < 0.25) {
@@ -1012,23 +1143,33 @@ FisbMetar WorldModel::metar(
         ap = &nearest_airport(*lat_deg, *lon_deg);
     }
 
+    const double ap_depth_mm = airport_contaminant_depth_mm(ap->icao);
     auto resolve_ap_contam = [&](PrecipType pt, double rate_norm, double oat_ap_c) {
         if (auto it = airport_surface_overrides.find(ap->icao); it != airport_surface_overrides.end()) {
             return it->second;
         }
         chart::SurfaceContamination c = surface_contamination;
-        if (pt == PrecipType::FREEZING_RAIN && oat_ap_c <= 0.5 && rate_norm >= 0.20) {
-            c = worse_contamination(c, chart::SurfaceContamination::ICE);
-        } else if ((pt == PrecipType::SNOW || pt == PrecipType::SLEET) && rate_norm >= 0.25) {
+        if (pt == PrecipType::FREEZING_RAIN && oat_ap_c <= 0.5) {
+            if (oat_ap_c >= -1.5 && rate_norm >= 0.65 && ap_depth_mm >= 1.5) {
+                c = worse_contamination(c, chart::SurfaceContamination::WET_ICE);
+            } else if (rate_norm >= 0.20 || ap_depth_mm >= 0.5) {
+                c = worse_contamination(c, chart::SurfaceContamination::ICE);
+            }
+        } else if (pt == PrecipType::SNOW || pt == PrecipType::SLEET) {
             if (oat_ap_c >= -0.5 && oat_ap_c <= 1.8) {
-                c = worse_contamination(c, chart::SurfaceContamination::SLUSH);
-            } else if (oat_ap_c < -0.5 && c != chart::SurfaceContamination::COMPACTED_SNOW) {
+                if (ap_depth_mm >= 2.0 || rate_norm >= 0.35) {
+                    c = worse_contamination(c, chart::SurfaceContamination::SLUSH);
+                } else if (rate_norm > 0.02 || ap_depth_mm >= 0.15) {
+                    c = worse_contamination(c, chart::SurfaceContamination::WET);
+                }
+            } else if (oat_ap_c < -0.5 && c != chart::SurfaceContamination::COMPACTED_SNOW &&
+                       (ap_depth_mm >= 2.5 || rate_norm >= 0.25)) {
                 c = worse_contamination(c, chart::SurfaceContamination::DRY_SNOW);
             }
-        } else if (rate_norm > 0.02) {
+        } else if (rate_norm > 0.02 || ap_depth_mm >= 0.15) {
             if (oat_ap_c <= -0.8) {
                 c = worse_contamination(c, chart::SurfaceContamination::ICE);
-            } else if (contaminant_depth_mm >= 3.0 || rate_norm >= 0.80) {
+            } else if (ap_depth_mm >= 3.0 || rate_norm >= 0.80) {
                 c = worse_contamination(c, chart::SurfaceContamination::STANDING_WATER);
             } else {
                 c = worse_contamination(c, chart::SurfaceContamination::WET);

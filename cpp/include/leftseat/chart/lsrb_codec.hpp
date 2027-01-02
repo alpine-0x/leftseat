@@ -196,7 +196,7 @@ struct LswbScenarioSummary {
     const std::vector<LswbScenarioSummary>& scenarios = {});
 
 // ---------------------------------------------------------------------------
-// LSRB v4 & LSMN Packing Helpers
+// LSRB v5 & LSMN Packing Helpers
 // ---------------------------------------------------------------------------
 
 struct LsrbMeta {

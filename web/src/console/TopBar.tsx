@@ -60,7 +60,7 @@ export function TopBar({
         <span className="brand-title">LEFTSEAT</span>
         <span className="brand-sub">
           {isReplay
-            ? "3D FLIGHT REPLAYS (LSRB v4)"
+            ? "3D FLIGHT REPLAYS (LSRB v5)"
             : mode === "live-wasm" || fallbackFromServer
               ? "WASM C++20/DAL-A LIVE SIM"
               : "NATIVE SERVER LIVE SIM"}

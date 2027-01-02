@@ -421,7 +421,7 @@ void CheckrideExaminer::update(
                 t,
                 "High RPM/pressure (" + fmt_f(truth.rpm, 0) + " RPM, " +
                     fmt_f(truth.oil_pressure_psi, 0) + " psi) while oil cold (" +
-                    fmt_f(truth.oil_temp_f, 1) + " F < 65 F)",
+                    fmt_f(truth.oil_temp_f, 1) + " F < " + fmt_f(COLD_OIL_MIN_TEMP_F, 0) + " F)",
                 truth.oil_temp_f,
                 COLD_OIL_MIN_TEMP_F);
         }

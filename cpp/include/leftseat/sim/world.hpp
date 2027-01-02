@@ -169,6 +169,7 @@ public:
     [[nodiscard]] double terrain_elevation_ft(double lat_deg, double lon_deg) const noexcept;
     [[nodiscard]] const chart::Airport& nearest_airport(double lat_deg, double lon_deg) const noexcept;
     [[nodiscard]] std::string surface_type_at(double lat_deg, double lon_deg) const;
+    [[nodiscard]] double airport_contaminant_depth_mm(const std::string& icao) const noexcept;
 
     [[nodiscard]] EnvironmentState sample_env(
         double sim_time_s = 0.0,
@@ -245,6 +246,13 @@ private:
     void rebuild_ils_index();
     [[nodiscard]] static double station_qnh_inhg(
         double p_sl_inhg, double elev_ft, double oat_sl_c) noexcept;
+    struct SurfacePrecipSample {
+        PrecipType precip_type = PrecipType::NONE;
+        double precip_rate_norm = 0.0;
+        double oat_surface_c = 15.0;
+    };
+    [[nodiscard]] SurfacePrecipSample sample_airport_surface_precip(
+        const chart::Airport& ap, double sim_time_s, double live_base_oat_sl) const noexcept;
 
     chart::Airport airport_;
     chart::ChartWorld chart_;
@@ -255,6 +263,8 @@ private:
     double base_oat_sl_c_ = 15.0;
     double base_dew_sl_c_ = 8.0;
     std::optional<double> last_contam_sim_time_s_;
+    std::unordered_map<std::string, double> airport_contaminant_depth_mm_;
+    double last_seeded_contaminant_depth_mm_ = 0.0;
 
     std::vector<chart::IlsApproach> ils_list_;
     std::unordered_map<int, std::vector<std::size_t>> ils_by_chan_;

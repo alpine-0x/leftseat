@@ -38,7 +38,19 @@ export function ReplayInfoPanel({
   if (activeFaults.deny_bravo_active) activeFaultBadges.push("CLASS B DENIED");
   if (activeFaults.airframe_ice_active) activeFaultBadges.push("WING ICE");
   if (activeFaults.fuel_leak_active) activeFaultBadges.push("FUEL LEAK");
-  if (activeFaults.wet_runway_active) activeFaultBadges.push("WET RUNWAY");
+  if (activeFaults.thunderstorm_cell_active) activeFaultBadges.push("54 dBZ THUNDERSTORM");
+  if (activeFaults.freezing_rain_active) activeFaultBadges.push("FREEZING RAIN (FZRA)");
+  if (activeFaults.blizzard_snow_active) activeFaultBadges.push("BLIZZARD SNOW");
+  if (activeFaults.extreme_heatwave_active) activeFaultBadges.push("+44°C HEATWAVE");
+  if (activeFaults.arctic_deep_freeze_active) activeFaultBadges.push("-20°C ARCTIC FREEZE");
+  if (
+    activeFaults.wet_runway_active &&
+    !activeFaults.blizzard_snow_active &&
+    !activeFaults.freezing_rain_active &&
+    !activeFaults.arctic_deep_freeze_active
+  ) {
+    activeFaultBadges.push("WET / CONTAM RUNWAY");
+  }
   if (activeFaults.fault_fcc_lane_a) activeFaultBadges.push("FCC LANE A FAULT");
   if (activeFaults.fault_fcc_lane_b) activeFaultBadges.push("FCC LANE B FAULT");
   if (activeFaults.fault_fcc_lane_c) activeFaultBadges.push("FCC LANE C FAULT");

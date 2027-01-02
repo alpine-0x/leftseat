@@ -979,7 +979,7 @@ export class TelemetryStore {
 
     // Pack discrete state key to detect instant mode/fault/FCC/GFC/tail changes
     const discreteKey =
-      (this.uints[U.TRUTH_FLAGS] & 0xfe000003) ^
+      (this.uints[U.TRUTH_FLAGS] & 0x07e00003) ^
       this.uints[U.ACTIVE_FAULTS_MASK] ^
       (this.uints[U.PILOT_FLAGS_LO] & 1) ^
       ((this.uints[U.PILOT_FLAGS_HI] >>> 18) << 1) ^

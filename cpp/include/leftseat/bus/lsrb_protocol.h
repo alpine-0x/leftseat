@@ -76,7 +76,7 @@ typedef enum {
 #define LSFB_TRUTH_HIGH_DA_LEANED       (1u << 19)
 #define LSFB_TRUTH_FD_ACTIVE            (1u << 20)
 #define LSFB_TRUTH_PHASE_SHIFT          21u
-#define LSFB_TRUTH_PHASE_MASK           (0x1Fu << 21)
+#define LSFB_TRUTH_PHASE_MASK           (0x3Fu << 21)
 
 typedef enum {
     LSFB_SURF_ASPHALT  = 0,

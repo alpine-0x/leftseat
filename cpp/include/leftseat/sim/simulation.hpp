@@ -121,10 +121,13 @@ public:
     void invalidate_metar_cache() {
         metar_cached_.reset();
         metar_cache_t_ = -10.0;
+        regional_metars_cached_.clear();
+        regional_metars_cache_t_ = -20.0;
         nexrad_cached_.clear();
         nexrad_cache_t_ = -20.0;
         if (sensors_.avionics_powered) {
             sensors_.fisb_metar = current_metar();
+            sensors_.fisb_regional_metars = current_regional_metars();
             sensors_.fisb_nexrad_cells = current_nexrad();
         }
     }
@@ -152,6 +155,7 @@ public:
 
 private:
     std::optional<FisbMetar> current_metar();
+    const std::vector<FisbMetar>& current_regional_metars();
     const std::vector<FisbNexradCell>& current_nexrad();
     void step_atc_and_nav(
         double dt,
@@ -176,6 +180,8 @@ private:
     std::optional<chart::RadioMessage> pending_radio_tx_;
     double metar_cache_t_ = -10.0;
     std::optional<FisbMetar> metar_cached_;
+    double regional_metars_cache_t_ = -20.0;
+    std::vector<FisbMetar> regional_metars_cached_;
     double nexrad_cache_t_ = -20.0;
     std::vector<FisbNexradCell> nexrad_cached_;
 

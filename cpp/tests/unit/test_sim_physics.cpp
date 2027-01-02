@@ -608,6 +608,103 @@ LS_TEST(phase13_cold_battery_thermodynamics_fzra_inversion_and_nexrad) {
             }
         }
         LS_CHECK(saw_hail_ts);
+
+        // Per-airport spatial runway contaminant accumulation: localized downpour over KPAO floods KPAO
+        // to STANDING_WATER (RCC 2) while clear-sky KLVK 30 NM east stays DRY (RCC 6), even if aircraft
+        // flies through the KPAO rain cell enroute toward KLVK!
+        auto wx_world = WorldModel::norcal(
+            "KPAO",
+            WindModel::calm(),
+            {},
+            18.0,
+            15.0,
+            29.92,
+            0.0,
+            chart::SurfaceContamination::DRY,
+            1309,
+            leftseat::test::data_dir());
+        const auto* kpao_ap = wx_world.chart_world().get_airport("KPAO");
+        const auto* klvk_ap = wx_world.chart_world().get_airport("KLVK");
+        LS_CHECK(kpao_ap != nullptr && klvk_ap != nullptr);
+
+        WeatherCell pao_rain;
+        pao_rain.name = "PaoDownpour";
+        pao_rain.center_lat_deg = kpao_ap->ref_lat_deg;
+        pao_rain.center_lon_deg = kpao_ap->ref_lon_deg;
+        pao_rain.radius_nm = 6.0;
+        pao_rain.oat_sl_c = 17.0;
+        pao_rain.dewpoint_sl_c = 16.5;
+        pao_rain.cloud_base_msl_ft = 900.0;
+        pao_rain.cloud_top_msl_ft = 9500.0;
+        pao_rain.visibility_sm = 1.5;
+        pao_rain.precip_type = chart::PrecipType::HEAVY_RAIN;
+        pao_rain.precip_rate_norm = 0.85;
+        wx_world.add_weather_cell(pao_rain);
+
+        // Aircraft orbits in the KPAO rain cell for 110s, then arrives at clear-sky KLVK
+        for (int step = 0; step <= 110; ++step) {
+            (void)wx_world.sample_env(
+                static_cast<double>(step), 1200.0, kpao_ap->ref_lat_deg, kpao_ap->ref_lon_deg, 1210.0, 90.0);
+        }
+        LS_CHECK(wx_world.airport_contaminant_depth_mm("KPAO") >= 3.0);
+        LS_CHECK_NEAR(wx_world.airport_contaminant_depth_mm("KLVK"), 0.0, 1e-6);
+
+        const auto env_pao =
+            wx_world.sample_env(111.0, 0.0, kpao_ap->ref_lat_deg, kpao_ap->ref_lon_deg, kpao_ap->elevation_ft, 0.0);
+        const auto env_lvk =
+            wx_world.sample_env(111.0, 0.0, klvk_ap->ref_lat_deg, klvk_ap->ref_lon_deg, klvk_ap->elevation_ft, 0.0);
+        LS_CHECK_EQ(
+            static_cast<int>(env_pao.surface_contamination),
+            static_cast<int>(chart::SurfaceContamination::STANDING_WATER));
+        LS_CHECK_EQ(env_pao.runway_rcc, 2u);
+        LS_CHECK_EQ(
+            static_cast<int>(env_lvk.surface_contamination),
+            static_cast<int>(chart::SurfaceContamination::DRY));
+        LS_CHECK_EQ(env_lvk.runway_rcc, 6u);
+        LS_CHECK_EQ(wx_world.metar(std::string("KPAO"), std::nullopt, std::nullopt, 111.0).runway_rcc, 2u);
+        LS_CHECK_EQ(wx_world.metar(std::string("KLVK"), std::nullopt, std::nullopt, 111.0).runway_rcc, 6u);
+
+        // Regional FIS-B METAR datalink & cold-oil examiner guard (< 52 F)
+        C172PSimulation fisb_sim(
+            nullptr, nullptr, 42, 0.0, true, 18.0, 18.0, &wx_world, "PARK_1",
+            std::nullopt, std::nullopt, std::nullopt, nullptr, nullptr, nullptr,
+            leftseat::test::data_dir() / "aircraft");
+        CockpitActuatorBus_t act_pwr{};
+        cockpit_actuator_bus_cold_and_dark(&act_pwr);
+        act_pwr.master_bat = 1u;
+        act_pwr.master_alt = 1u;
+        act_pwr.avionics_master = 1u;
+        std::set<std::string> seen_stations;
+        for (int tick = 0; tick < 12; ++tick) {
+            const auto s_out = fisb_sim.step_pilot_tick(act_pwr);
+            LS_CHECK(s_out.fisb_metar.has_value() && s_out.fisb_metar->station_icao == "KPAO");
+            for (const auto& rm : s_out.fisb_regional_metars) {
+                seen_stations.insert(rm.station_icao);
+            }
+        }
+        LS_CHECK_MSG(seen_stations.size() >= 6u,
+                     "FIS-B regional METAR uplink must report multiple regional NorCal stations within 95 NM");
+
+        CheckrideExaminer cold_exam(*kpao_ap);
+        SimTruthState cold_truth{};
+        cold_truth.engine_running = true;
+        cold_truth.weight_on_wheels = true;
+        cold_truth.oil_temp_f = 46.0;  // 46 F < 52 F COLD_OIL_MIN_TEMP_F
+        cold_truth.rpm = 1850.0;
+        cold_truth.oil_pressure_psi = 88.0;
+        for (int k = 0; k < 25; ++k) {
+            cold_truth.sim_time_s = 0.1 * static_cast<double>(k + 1);
+            cold_exam.update(cold_truth, act_pwr, 0.1, "PostStartCheck");
+        }
+        const auto cold_rep = cold_exam.snapshot();
+        bool found_cold_oil_viol = false;
+        for (const auto& v : cold_rep.violations) {
+            if (v.code == "COLD_OIL_RPM_ABUSE") {
+                found_cold_oil_viol = true;
+                LS_CHECK(v.message.find("< 52 F") != std::string::npos);
+            }
+        }
+        LS_CHECK(found_cold_oil_viol);
     }
 }
 

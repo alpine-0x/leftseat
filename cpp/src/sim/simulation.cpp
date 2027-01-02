@@ -93,6 +93,28 @@ std::optional<FisbMetar> C172PSimulation::current_metar() {
     return metar_cached_;
 }
 
+const std::vector<FisbMetar>& C172PSimulation::current_regional_metars() {
+    if (!world_) {
+        regional_metars_cached_.clear();
+        return regional_metars_cached_;
+    }
+    const double t = truth_.sim_time_s;
+    if (regional_metars_cache_t_ < -10.0 || std::abs(t - regional_metars_cache_t_) >= 10.0) {
+        regional_metars_cache_t_ = t;
+        regional_metars_cached_.clear();
+        constexpr double kFisbRangeM = 95.0 * chart::M_PER_NM;
+        for (const auto& [icao, ap] : world_->airports()) {
+            if (chart::distance_m(
+                    truth_.lat_deg, truth_.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg) <=
+                kFisbRangeM) {
+                regional_metars_cached_.push_back(
+                    world_->metar(icao, truth_.lat_deg, truth_.lon_deg, t));
+            }
+        }
+    }
+    return regional_metars_cached_;
+}
+
 const std::vector<FisbNexradCell>& C172PSimulation::current_nexrad() {
     if (!world_) {
         nexrad_cached_.clear();
@@ -329,7 +351,8 @@ InstrumentOutput C172PSimulation::reset(
         NavAidInputs{},
         {},
         weight_scale_factor(),
-        current_nexrad());
+        current_nexrad(),
+        current_regional_metars());
     return sensors_;
 }
 
@@ -428,7 +451,8 @@ InstrumentOutput C172PSimulation::reset_airborne(
         NavAidInputs{},
         {},
         weight_scale_factor(),
-        current_nexrad());
+        current_nexrad(),
+        current_regional_metars());
     return sensors_;
 }
 
@@ -585,7 +609,8 @@ InstrumentOutput C172PSimulation::step_pilot_tick(
         nav,
         rx,
         weight_scale_factor(),
-        current_nexrad());
+        current_nexrad(),
+        current_regional_metars());
 
     if (examiner) {
         examiner->update(

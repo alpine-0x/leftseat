@@ -489,13 +489,17 @@ const EstimatedState& StateEstimator::update(
          (h_above_ref_ft > 2500.0 && std::abs(expected_non_isa_ft) > 140.0 &&
           std::abs(baro_gps_bias_ft_) > 90.0));
     st.static_port_blocked = static_port_blocked_ || (voted_adahrs && voted_adahrs->static_port_blocked != 0u);
+    st.gps_alt_valid = sensors.gps_valid;
+    st.gps_alt_msl_ft = sensors.gps_valid ? gps_alt_ft_ : baro_alt_ft_;
     if (st.static_port_blocked && sensors.gps_valid) {
         st.alt_msl_ft = gps_alt_ft_;
         st.vsi_fpm = gps_vs_fps_ * 60.0;
         st.vs_mps = gps_vs_fps_ * chart::M_PER_FT;
     } else {
-        const double non_isa_bias_ft = use_non_isa_bias ? baro_gps_bias_ft_ : 0.0;
-        st.alt_msl_ft = baro_alt_ft_ - non_isa_bias_ft;
+        // Keep alt_msl_ft on indicated barometric MSL (FAR 91.121) so TECS and DAL-A FCC
+        // track the exact same barometric reference at all altitudes; geometric GPS altitude
+        // is exposed via gps_alt_msl_ft for WAAS LPV glidepath & terrain/AGL geometry.
+        st.alt_msl_ft = baro_alt_ft_;
         st.vsi_fpm = baro_vs_fps_ * 60.0;
         st.vs_mps = baro_vs_fps_ * chart::M_PER_FT;
     }

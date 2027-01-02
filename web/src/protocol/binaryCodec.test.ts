@@ -1110,4 +1110,18 @@ describe("binaryCodec", () => {
     }
     expect(() => decodeLswbWorld(b16)).toThrow(/out of bounds|str16/i);
   });
+
+  it("decodes 6-bit LSRB v5 phase_enum values >= 32 (ConvectiveStormEscape & ColdOilWarmup)", () => {
+    const store = new TelemetryStore();
+    const f32 = buildSampleLsfbFrame({ simTimeS: 10.0, keyframe: false, includeTlv: false });
+    const dv32 = new DataView(f32.buffer, f32.byteOffset, f32.byteLength);
+    const baseFlags = dv32.getUint32(0x0a0, true) & ~(0x3f << 21);
+    dv32.setUint32(0x0a0, (baseFlags | (32 << 21)) >>> 0, true);
+    decodeLsfbFrame(f32, store);
+    expect(store.liveFrame.pilot.phase).toBe("ConvectiveStormEscape");
+
+    dv32.setUint32(0x0a0, (baseFlags | (33 << 21)) >>> 0, true);
+    decodeLsfbFrame(f32, store);
+    expect(store.liveFrame.pilot.phase).toBe("ColdOilWarmup");
+  });
 });

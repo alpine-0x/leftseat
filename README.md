@@ -113,7 +113,7 @@ Generated and verified with **0 violations** and checkride score `>= 95/100` by 
 Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev`.
 
 ```bash
-# Release build + all 15 CTest gates (4 CBMC proofs, Z3 theorems, zero-heap, boundary, 4 unit, 4 checkrides)
+# Release build + all 32 CTest gates (7 CBMC proofs + 7 vacuity, Z3 theorems, traceability, zero-heap, boundary, 9 unit/fuzz, 5 checkrides)
 cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --parallel
 ctest --test-dir "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --output-on-failure

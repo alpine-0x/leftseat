@@ -186,11 +186,12 @@ IfrProcedureStatus InstrumentProcedureController::step(
         cdi_dots = est.vor_valid ? est.vor_cdi_dots : 0.0;
     } else if (est.gps_valid) {
         const std::string leg_role = (subphase_ == "FINAL_APPROACH") ? "FINAL" : "IF";
+        const double rnav_geom_alt_ft = est.gps_alt_valid ? est.gps_alt_msl_ft : est.alt_msl_ft;
         const auto rnav = chart::compute_rnav_guidance(
             proc,
             ac_lat,
             ac_lon,
-            est.alt_msl_ft,
+            rnav_geom_alt_ft,
             leg_role,
             active_mode == lpv_str && est.gps_waas_lpv_valid);
         cdi_dots = rnav.cdi_dots;
@@ -204,18 +205,20 @@ IfrProcedureStatus InstrumentProcedureController::step(
     cdi_dot_rate_ += (dt / (0.45 + dt)) * (std::max(-3.0, std::min(3.0, raw_rate)) - cdi_dot_rate_);
 
     const double max_bank = est.partial_panel_active ? 15.0 : 20.0;
+    const double est_airport_oat_c =
+        est.oat_c + 0.0019812 * std::max(0.0, est.alt_msl_ft - thr.elevation_ft);
     const bool cold_corr_active =
-        (est.oat_c <= 0.0) &&
-        (compute_cold_temp_altitude_correction_ft(est.oat_c, 1500.0) >= 10.0);
+        (est_airport_oat_c <= 0.0) &&
+        (compute_cold_temp_altitude_correction_ft(est_airport_oat_c, 1500.0, thr.elevation_ft) >= 10.0);
     auto cold_compensated_alt = [&](double pub_alt_msl_ft) noexcept -> double {
         if (!cold_corr_active) {
             return pub_alt_msl_ft;
         }
         const double corr_ft = compute_cold_temp_altitude_correction_ft(
-            est.oat_c, std::max(0.0, pub_alt_msl_ft - thr.elevation_ft));
-        // When GPS geometric compensation is offline, apply full AIM 7-3-1 baro error correction;
-        // when GPS geometric MSL is active, retain a conservative cold-air terrain buffer.
-        return pub_alt_msl_ft + (est.gps_valid ? (0.15 * corr_ft) : corr_ft);
+            est_airport_oat_c,
+            std::max(0.0, pub_alt_msl_ft - thr.elevation_ft),
+            thr.elevation_ft);
+        return pub_alt_msl_ft + corr_ft;
     };
 
     if (subphase_ == "FINAL_LANDING" || subphase_ == "EXIT_READY") {
@@ -581,7 +584,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
         }
 
         if (use_lpv_gp && lpv_gp_captured) {
-            const double da_ft = proc.da_msl_ft.value_or(thr.elevation_ft + 250.0);
+            const double da_ft = cold_compensated_alt(proc.da_msl_ft.value_or(thr.elevation_ft + 250.0));
             const double vg_fpm = std::max(2600.0, est.groundspeed_mps * chart::FT_PER_M * 60.0);
             const double nom_vs = -vg_fpm * std::tan(proc.glidepath_deg * chart::DEG_TO_RAD);
             const double gp_corr = std::max(-280.0, std::min(280.0, 135.0 * gp_dots));
@@ -608,14 +611,15 @@ IfrProcedureStatus InstrumentProcedureController::step(
                 begin_missed_approach();
             }
         } else {
-            const double mda_ft = cold_compensated_alt(proc.mda_msl_ft.value_or(thr.elevation_ft + 450.0));
+            const double pub_mda_ft = proc.mda_msl_ft.value_or(thr.elevation_ft + 450.0);
+            const double mda_ft = cold_compensated_alt(pub_mda_ft);
             const double target_alt =
                 (!stepdowns_.empty() && !step_passed) ? cold_compensated_alt(stepdowns_[0].min_alt_msl_ft)
                                                       : mda_ft;
             (void)tecs_.step(est, ctrl, dt, cmd_ias, target_alt, std::nullopt, -620.0, 350.0, -6.5, 8.5);
             const double vdp_m = std::max(
                 1350.0,
-                ((mda_ft - thr.elevation_ft) * chart::M_PER_FT) /
+                ((pub_mda_ft - thr.elevation_ft) * chart::M_PER_FT) /
                     std::tan(proc.glidepath_deg * chart::DEG_TO_RAD));
             const double dist_thr_m = chart::distance_m(ac_lat, ac_lon, thr.lat_deg, thr.lon_deg);
             const bool near_vdp = (along_m >= -(vdp_m + 850.0) && along_m <= -250.0) ||

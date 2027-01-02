@@ -54,6 +54,8 @@ struct EstimatedState {
 
     // Altitude & vertical speed
     double alt_msl_ft = 0.0;
+    bool gps_alt_valid = false;
+    double gps_alt_msl_ft = 0.0;
     double wheel_agl_ft = 0.0;
     bool radar_alt_valid = false;
     double vsi_fpm = 0.0;

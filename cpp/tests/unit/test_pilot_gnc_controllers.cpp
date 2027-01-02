@@ -2364,7 +2364,7 @@ LS_TEST(phase13_contaminated_runway_antiskid_slush_takeoff_and_cold_temp_ifr) {
         LS_CHECK(ctrl.bus.elevator > 0.20f);  // soft-field nosewheel relief
     }
 
-        // 4. InstrumentProcedureController applies AIM 7-3-1 cold-temp correction at -18 C
+        // 4. InstrumentProcedureController applies full 100% AIM 7-3-1 cold-temp correction at -18 C even when GPS is valid
     {
         const auto* ktvl_proc = world.procedures.get("KTVL_RNAV_18");
         LS_CHECK(ktvl_proc != nullptr);
@@ -2375,9 +2375,17 @@ LS_TEST(phase13_contaminated_runway_antiskid_slush_takeoff_and_cold_temp_ifr) {
             auto e = make_est_base(iaf.lat_deg, iaf.lon_deg, iaf.min_alt_msl_ft, ktvl_proc->final_course_true_deg, 85.0);
             { const auto en = ktvl->latlon_to_enu(e.lat_deg, e.lon_deg); e.east_m = en.east_m; e.north_m = en.north_m; }
             e.oat_c = -18.0;
+            e.gps_valid = true;
+            e.gps_alt_valid = true;
+            e.gps_alt_msl_ft = iaf.min_alt_msl_ft - 165.0;
             const auto st = ipc.step(e, ctrl, 0.1);
             LS_CHECK(st.cold_alt_correction_active);
+            // Verify full 100% AIM 7-3-1 barometric altitude target (> iaf.min_alt_msl_ft + 100 ft, NOT gutted by 0.15x!)
+            LS_CHECK_MSG(
+                ctrl.guidance.target_alt_ft > static_cast<float>(iaf.min_alt_msl_ft + 100.0),
+                "Cold-weather IFR must apply 100% AIM 7-3-1 barometric altitude correction when GPS is valid");
             e.gps_valid = false;
+            e.gps_alt_valid = false;
             const auto st_ng = ipc.step(e, ctrl, 0.1);
             LS_CHECK(st_ng.cold_alt_correction_active);
         }

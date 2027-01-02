@@ -202,7 +202,9 @@ Status SyncAvionicsAndInstrumentsNode::tick(PilotBlackboard& bb) {
     const double now = bb.sensors.sim_time_s;
     if (!t0_.has_value()) {
         t0_ = now;
-        if (bb.sensors.fisb_metar.has_value()) {
+        if (bb.sensors.fisb_metar.has_value() &&
+            (bb.sensors.fisb_metar->station_icao.empty() ||
+             upper_copy(bb.sensors.fisb_metar->station_icao) == upper_copy(bb.departure_icao))) {
             bb.actuators.bus.kollsman_inhg = static_cast<float>(bb.sensors.fisb_metar->altimeter_inhg);
             bb.log_event("ALTIMETER_SET_" + fmt_double("%.2f", bb.actuators.bus.kollsman_inhg));
         }
@@ -1477,6 +1479,25 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             (void)tecs_.step(
                 est, bb.actuators, bb.dt, climb_ias, cruise_alt, std::nullopt, 150.0, 750.0, 0.0, 11.5, 0.95, 1.0, false, true);
         }
+        const bool climb_steady = std::abs(est.roll_deg) < 2.2 && std::abs(est.yaw_rate_dps) < 1.0 &&
+                                  std::abs(est.ias_dot_mps2) < 0.22 && est.wheel_agl_ft > 500.0;
+        if (climb_steady) {
+            level_unaccel_s_ += bb.dt;
+        } else {
+            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 1.5 * bb.dt);
+        }
+        if (level_unaccel_s_ >= 3.5 && (bb.sensors.sim_time_s - last_dg_sync_t_) >= 180.0) {
+            const double delta_deg = chart::heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg);
+            if (std::abs(delta_deg) <= 8.0) {
+                bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg;
+                last_dg_sync_t_ = bb.sensors.sim_time_s;
+                bb.log_event("XC_CLIMB_DG_SYNCED");
+            } else {
+                bb.actuators.dg_sync_heading_deg.reset();
+            }
+        } else {
+            bb.actuators.dg_sync_heading_deg.reset();
+        }
     } else if (stage_ == "CRUISE") {
         if (carb_heat_timer_s_ > 0.0 && !bb.thermal_climb_active) {
             carb_heat_timer_s_ = std::max(0.0, carb_heat_timer_s_ - bb.dt);
@@ -1545,15 +1566,15 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         }
     } else {
         const bool desc_steady = std::abs(est.roll_deg) < 2.5 && std::abs(est.yaw_rate_dps) < 1.2 &&
-                                 std::abs(est.ias_dot_mps2) < 0.22 && std::abs(est.vsi_fpm) < 150.0;
+                                 std::abs(est.ias_dot_mps2) < 0.22 && std::abs(est.vsi_fpm) < 650.0;
         if (desc_steady) {
             level_unaccel_s_ += bb.dt;
         } else {
-            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 2.0 * bb.dt);
+            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 1.5 * bb.dt);
         }
         if (level_unaccel_s_ >= 3.0 && (bb.sensors.sim_time_s - last_dg_sync_t_) >= 120.0) {
             const double delta_deg = chart::heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg);
-            if (std::abs(delta_deg) <= 6.0) {
+            if (std::abs(delta_deg) <= 8.0) {
                 bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg;
                 last_dg_sync_t_ = bb.sensors.sim_time_s;
                 bb.log_event("XC_DESCENT_DG_SYNCED");
@@ -1592,7 +1613,11 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                     ac_lat, ac_lon, look_lat, look_lon, 12, 0.012);
             }
             const double clr_pad_ft = (dist_to_dest_m > 4000.0) ? 650.0 : 350.0;
-            target_alt = std::max(target_alt, cached_terr_ahead_ft_ + clr_pad_ft);
+            const double cold_baro_pad_ft =
+                (est.gps_alt_valid && !est.static_port_blocked)
+                    ? std::clamp(est.alt_msl_ft - est.gps_alt_msl_ft, 0.0, 750.0)
+                    : 0.0;
+            target_alt = std::max(target_alt, cached_terr_ahead_ft_ + clr_pad_ft + cold_baro_pad_ft);
         }
         const double desc_ias = std::min(va_ias_cap, (est.flaps_deg > 12.0) ? 75.0 : 90.0);
         (void)tecs_.step(
@@ -1837,20 +1862,20 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
             }
         }
 
-        const bool level_steady = std::abs(est.roll_deg) < 2.8 && std::abs(est.yaw_rate_dps) < 1.4 &&
-                                  std::abs(est.ias_dot_mps2) < 0.25 && std::abs(est.vsi_fpm) < 180.0 &&
+        const bool level_steady = std::abs(est.roll_deg) < 3.0 && std::abs(est.yaw_rate_dps) < 1.4 &&
+                                  std::abs(est.ias_dot_mps2) < 0.28 && std::abs(est.vsi_fpm) < 320.0 &&
                                   (bb.is_cross_country || (alt_ok && ias_ok && trk_ok && lat_ok));
         if (level_steady) {
             level_unaccel_s_ += bb.dt;
         } else {
-            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 1.5 * bb.dt);
+            level_unaccel_s_ = std::max(0.0, level_unaccel_s_ - 1.2 * bb.dt);
         }
 
-        const bool sync_now_ok = std::abs(est.roll_deg) < 1.5 && std::abs(est.yaw_rate_dps) < 0.8 &&
-                                 std::abs(est.ias_dot_mps2) < 0.16 && std::abs(est.vsi_fpm) < 140.0;
-        if (!downwind_dg_synced_ && level_unaccel_s_ >= 3.5 && sync_now_ok) {
+        const bool sync_now_ok = std::abs(est.roll_deg) < 2.2 && std::abs(est.yaw_rate_dps) < 1.0 &&
+                                 std::abs(est.ias_dot_mps2) < 0.22 && std::abs(est.vsi_fpm) < 300.0;
+        if (!downwind_dg_synced_ && level_unaccel_s_ >= 3.0 && sync_now_ok) {
             const double delta_deg = chart::heading_diff_deg(est.mag_compass_avg_deg, est.heading_mag_deg);
-            if (std::abs(delta_deg) <= 6.0) {
+            if (std::abs(delta_deg) <= 8.0) {
                 bb.actuators.dg_sync_heading_deg = est.mag_compass_avg_deg;
                 downwind_dg_synced_ = true;
                 bb.log_event("BEFORE_LANDING_DG_SYNCED");
@@ -4673,6 +4698,12 @@ PilotStepOutput GateToGatePilot::step(
 
     EstimatedState est = estimator_.update(eff_sensors, dt, &shadow_voter_out);
     radio_.update(eff_sensors);
+    for (const auto& rm : eff_sensors.fisb_regional_metars) {
+        const std::string rm_u = upper_copy(rm.station_icao);
+        if (!rm_u.empty()) {
+            observed_metars_[rm_u] = rm;
+        }
+    }
     if (eff_sensors.fisb_metar.has_value()) {
         const auto& m = *eff_sensors.fisb_metar;
         const std::string st_u = upper_copy(m.station_icao);
@@ -4685,6 +4716,9 @@ PilotStepOutput GateToGatePilot::step(
         if (st_u == active_ap_u || (est.weight_on_wheels && st_u == upper_copy(estimator_.airport().icao))) {
             bb_.surface_contamination = m.surface_contamination;
             bb_.runway_rcc = m.runway_rcc;
+        } else if (auto it_act = observed_metars_.find(active_ap_u); it_act != observed_metars_.end()) {
+            bb_.surface_contamination = it_act->second.surface_contamination;
+            bb_.runway_rcc = it_act->second.runway_rcc;
         }
     }
     if (est.weight_on_wheels && bb_.phase == "TaxiToParking") {
@@ -4874,17 +4908,21 @@ PilotStepOutput GateToGatePilot::step(
         }
     }
 
-    const double roll_lim = est.valid_position ? 2.6 : 0.8;
-    const double yaw_lim = est.valid_position ? 1.0 : 0.4;
-    const double ias_dot_lim = est.valid_position ? 0.25 : 0.14;
+    const bool hot_convective_enroute =
+        est.valid_position && (est.oat_c >= 32.0) && (est.wheel_agl_ft > 650.0) &&
+        (bb_.phase == "Climb" || bb_.phase == "CruiseNavigation");
+    const double roll_lim = est.valid_position ? (hot_convective_enroute ? 3.2 : 2.6) : 0.8;
+    const double roll_rate_lim = hot_convective_enroute ? 2.8 : 1.5;
+    const double yaw_lim = est.valid_position ? (hot_convective_enroute ? 1.4 : 1.0) : 0.4;
+    const double ias_dot_lim = est.valid_position ? (hot_convective_enroute ? 0.50 : 0.25) : 0.14;
     in_dead_stick =
         dynamic_cast<EngineOutEmergencyNode*>(active_emergency_node_.get()) != nullptr;
     if ((!est.weight_on_wheels) && (!est.partial_panel_active) && (!in_dead_stick) &&
-        std::abs(est.roll_deg) < roll_lim && std::abs(est.roll_rate_dps) < 1.5 &&
+        std::abs(est.roll_deg) < roll_lim && std::abs(est.roll_rate_dps) < roll_rate_lim &&
         std::abs(est.yaw_rate_dps) < yaw_lim && std::abs(est.ias_dot_mps2) < ias_dot_lim) {
         dg_steady_s_ += dt;
         const double cd = est.valid_position ? 15.0 : 10.0;
-        const double steady_req = est.valid_position ? 1.0 : 3.8;
+        const double steady_req = hot_convective_enroute ? 2.5 : (est.valid_position ? 1.0 : 3.8);
         const double thresh = est.valid_position ? 0.35 : 0.12;
         if (dg_steady_s_ >= steady_req && dg_sync_cooldown_s_ <= 0.0 &&
             std::abs(chart::heading_diff_deg(est.heading_mag_deg, est.mag_compass_avg_deg)) > thresh) {
@@ -4894,7 +4932,7 @@ PilotStepOutput GateToGatePilot::step(
             dg_steady_s_ = 0.0;
         }
     } else {
-        dg_steady_s_ = 0.0;
+        dg_steady_s_ = hot_convective_enroute ? std::max(0.0, dg_steady_s_ - 1.5 * dt) : 0.0;
     }
 
     if (enable_emergencies && (!in_dead_stick) && bb_.actuators.bus.master_bat) {
