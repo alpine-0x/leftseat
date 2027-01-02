@@ -24,6 +24,7 @@ interface WeatherAndTrafficProps {
   origin: GeoOrigin;
   aircraftPos: [number, number, number];
   adsbTargets: AdsbTargetSnapshot[];
+  adsbVersion?: number;
   trafficCpaNm?: number | null;
   trafficThreatCallsign?: string;
 }

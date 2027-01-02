@@ -547,6 +547,7 @@ export function AirportsLayer({
     }));
   }, [airports, origin]);
 
+  const taxiRouteKey = isTaxiPhase ? activeTaxiRoute.join("|") : "";
   const clearedTaxiRibbonPts = useMemo(() => {
     if (!isTaxiPhase || activeTaxiRoute.length < 2) return null;
     let nearestIcao = "";
@@ -582,6 +583,7 @@ export function AirportsLayer({
     return null;
   }, [
     isTaxiPhase,
+    taxiRouteKey,
     activeTaxiRoute,
     airportCenters,
     aircraftPos,

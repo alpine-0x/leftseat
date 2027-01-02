@@ -577,6 +577,13 @@ describe("replayLoader (LSRB v5)", () => {
     await expect(decodeReplayArrayBuffer(new ArrayBuffer(0))).rejects.toThrow(/empty/i);
     await expect(decodeReplayArrayBuffer(new Uint8Array(64).buffer)).rejects.toThrow(/magic/i);
 
+    // Legacy LSRB v4 archive rejected cleanly without backwards-compat fallback
+    const v4Raw = raw.slice();
+    new DataView(v4Raw.buffer).setUint16(4, 4, true);
+    await expect(decodeReplayArrayBuffer(v4Raw.buffer as ArrayBuffer)).rejects.toThrow(
+      /LSRB protocol version 4/i
+    );
+
     // Corrupt gzip payload (valid gzip magic 0x1f 0x8b followed by garbage)
     const corruptGz = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
     await expect(decodeReplayArrayBuffer(corruptGz.buffer)).rejects.toThrow();

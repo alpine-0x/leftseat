@@ -671,9 +671,12 @@ describe("binaryCodec", () => {
   it("rejects malformed/truncated LSFB, LSWB, LSRB, LSMN headers and overflowing TLV tails safely", async () => {
     const store = new TelemetryStore();
 
-    // Truncated & bad-magic LSFB
+    // Truncated, bad-magic & legacy-version (v4) LSFB
     expect(() => decodeLsfbFrame(new Uint8Array(100), store)).toThrow(/too small/i);
     expect(() => decodeLsfbFrame(new Uint8Array(LSFB_HEADER_BYTES), store)).toThrow(/magic/i);
+    const v4Lsfb = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });
+    new DataView(v4Lsfb.buffer).setUint16(0x004, 4, true);
+    expect(() => decodeLsfbFrame(v4Lsfb, store)).toThrow(/LSFB protocol version 4/i);
 
     // Overflowing TLV byte_len, unknown TLV tag, truncated events/radio/paths/checkride
     const badTlvFrame = buildSampleLsfbFrame({ simTimeS: 5.0, keyframe: true, includeTlv: false });
@@ -706,15 +709,27 @@ describe("binaryCodec", () => {
     combined.set(tailBytes, LSFB_HEADER_BYTES);
     expect(decodeLsfbFrame(combined, store)).toBe(combined.length);
 
-    // Truncated & bad-magic LSWB / LSRB / LSMN
+    // Truncated, bad-magic & legacy-version (v4) LSWB / LSRB / LSMN
     expect(() => decodeLswbWorld(new Uint8Array(32))).toThrow(/too small/i);
     expect(() => decodeLswbWorld(new Uint8Array(200))).toThrow(/magic/i);
+    const v4Lswb = buildSampleLswbWorld();
+    new DataView(v4Lswb.buffer).setUint16(4, 4, true);
+    expect(() => decodeLswbWorld(v4Lswb)).toThrow(/LSWB protocol version 4/i);
+
     expect(() => decodeLsmnManifest(new Uint8Array(8))).toThrow(/too small/i);
     expect(() => decodeLsmnManifest(new Uint8Array(32))).toThrow(/magic/i);
+    const v4Lsmn = new Uint8Array(16);
+    v4Lsmn.set(new TextEncoder().encode("LSMN"), 0);
+    new DataView(v4Lsmn.buffer).setUint16(4, 4, true);
+    expect(() => decodeLsmnManifest(v4Lsmn)).toThrow(/LSMN protocol version 4/i);
 
     await expect(decodeLsrbArchive(new Uint8Array(16))).rejects.toThrow(/too small/i);
     const badMagicLsrb = new Uint8Array(64);
     await expect(decodeLsrbArchive(badMagicLsrb)).rejects.toThrow(/magic/i);
+    const v4Lsrb = new Uint8Array(48);
+    v4Lsrb.set(new TextEncoder().encode("LSRB"), 0);
+    new DataView(v4Lsrb.buffer).setUint16(4, 4, true);
+    await expect(decodeLsrbArchive(v4Lsrb)).rejects.toThrow(/LSRB protocol version 4/i);
 
     // LSRB with frame_count == 0 rejected
     const zeroFrames = new Uint8Array(48);

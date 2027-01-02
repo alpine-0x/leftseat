@@ -142,10 +142,14 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
     [world]
   );
 
+  const hasFrame = frame !== null;
+  const frameLatDeg = frame?.lat_deg ?? 0;
+  const frameLonDeg = frame?.lon_deg ?? 0;
+  const frameAltMslFt = frame?.alt_msl_ft ?? 0;
   const aircraftPos: [number, number, number] = useMemo(() => {
-    if (!frame) return [0, 2, 0];
-    return geoToScenePos(frame.lat_deg, frame.lon_deg, frame.alt_msl_ft, origin);
-  }, [frame, origin]);
+    if (!hasFrame) return [0, 2, 0];
+    return geoToScenePos(frameLatDeg, frameLonDeg, frameAltMslFt, origin);
+  }, [hasFrame, frameLatDeg, frameLonDeg, frameAltMslFt, origin]);
 
   const visMeters = useMemo(() => {
     const sm = frame?.visibility_sm ?? 10.0;
@@ -243,6 +247,7 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
           origin={origin}
           aircraftPos={aircraftPos}
           adsbTargets={frame?.adsb_targets ?? []}
+          adsbVersion={sharedTelemetryStore.adsbVersion}
           trafficCpaNm={frame?.pilot.traffic_cpa_nm ?? null}
           trafficThreatCallsign={frame?.pilot.traffic_threat_callsign ?? ""}
         />

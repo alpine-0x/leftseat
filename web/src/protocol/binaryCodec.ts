@@ -325,6 +325,11 @@ export function decodeLsfbFrame(
   const cr = lf.checkride;
 
   const version = view.getUint16(0x004, true);
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSFB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const hdrFlags = view.getUint16(0x006, true);
   ui[U.HEADER_VERSION] = version;
   ui[U.HEADER_FLAGS] = hdrFlags;
@@ -1297,8 +1302,12 @@ export function decodeLswbWorld(buf: ArrayBuffer | Uint8Array): WorldData {
 
   const r = new BinaryReader(bytes);
   r.pos = 4;
-  const _version = r.u16();
-  void _version;
+  const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSWB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const world_seq = r.u16();
   const origin_lat_deg = r.f64();
   const origin_lon_deg = r.f64();
@@ -1786,6 +1795,11 @@ export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array):
   const r = new BinaryReader(raw);
   r.pos = 4;
   const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSRB protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const _flags = r.u16();
   void _flags;
   const duration_s = r.f64();
@@ -1951,6 +1965,11 @@ export function decodeLsmnManifest(buf: ArrayBuffer | Uint8Array): ReplayManifes
   const r = new BinaryReader(bytes);
   r.pos = 4;
   const version = r.u16();
+  if (version !== LSRB_PROTOCOL_VERSION) {
+    throw new Error(
+      `Unsupported LSMN protocol version ${version} (expected v${LSRB_PROTOCOL_VERSION})`
+    );
+  }
   const count = r.u16();
   const generated_epoch_s = r.u64();
 
