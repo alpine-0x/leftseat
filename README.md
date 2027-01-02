@@ -106,65 +106,48 @@ Generated and verified with **0 violations** and checkride score `>= 95/100` by 
 
 ## Quickstart
 
-> **Android Terminal / Linux VM Cache Note:** When working in `/storage/emulated/10`, redirect CMake build trees and caches onto local VM `ext4` storage under `$HOME/.cache/projects/...` for fast builds (`cmake/Dependencies.cmake` also auto-detects cached JSBSim/nlohmann_json under `$HOME/.cache/projects/leftseat-4d5ba97d/deps/`).
+Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `make`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev` (plus Emscripten 3.1.69+ for `wasm` and Node.js 20+ for `web`).
 
-### 1. Build & Run Formal Proofs, Sanitizers & Checkrides (Native C11/C++20)
+The root [Makefile](Makefile) wraps CMake, CTest, formal/static/MC-DC scripts, Emscripten, and `web/` npm workflows (and automatically defaults `BUILD_ROOT` to `$HOME/.cache/projects/leftseat-4d5ba97d` on Android Terminal `/storage/emulated/...` shared storage, or `./build` elsewhere; override with `BUILD_ROOT=...`). Run `make help` to list all targets.
 
-Dependencies on Ubuntu 24.04+: `cmake`, `ninja-build`, `cbmc`, `z3`, `libz3-dev`, `zlib1g-dev`.
+### 1. Build, Formal Proofs, Sanitizers & Quality Gates (Native C11/C++20)
 
 ```bash
-# Release build + all 32 CTest gates (7 CBMC proofs + 7 vacuity, Z3 theorems, traceability, zero-heap, boundary, 9 unit/fuzz, 5 checkrides)
-cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --parallel
-ctest --test-dir "$HOME/.cache/projects/leftseat-4d5ba97d/build-release" --output-on-failure
-
-# ASan + UBSan build & sanitizer CTest gate
-cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" --parallel
-ctest --test-dir "$HOME/.cache/projects/leftseat-4d5ba97d/build-asan" --output-on-failure \
-  -R "test_zero_|verify_z3_theorems|test_chart_world|test_sim_physics|test_triplex_fcc_dal_a|test_lsrb_binary_protocol"
+make build            # Configure & build Release apps, tests, and formal targets
+make test             # Run all 32 CTest gates (CBMC, Z3, traceability, unit, Phases 1–13)
+make unit             # Fast native unit, fuzz, traceability, Z3, and DAL-A safety subset
+make checkrides       # Run Phases 1–13 headless checkrides + all-weather stress matrix
+make formal           # Run traceability, Z3 theorems (1–9), and CBMC proofs + vacuity checks
+make asan             # Build & run ASan + UBSan + float-divide-by-zero CTest suite
+make static-analysis  # Run clang-tidy, cppcheck (C++20 + MISRA C:2012), analyzers & .su stack audit
+make coverage         # Run Clang 19 MC/DC (DAL-A) & DAL-B/C coverage threshold gates
 ```
 
 ### 2. Export & Verify All 36 `LSRB` v5 Flight Replays
 
 ```bash
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_export" \
-  --output-dir web/public/replays --verify
+make export-replays   # Runs leftseat_export --output-dir web/public/replays --verify
 ```
 
 ### 3. Build Emscripten WASM Worker & 3D Web Console
 
 ```bash
-# Build web/public/wasm/leftseat_wasm.{js,wasm} (Emscripten 3.1.69+)
-emcmake cmake -S . -B "$HOME/.cache/projects/leftseat-4d5ba97d/build-wasm" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$HOME/.cache/projects/leftseat-4d5ba97d/build-wasm" --target leftseat_wasm --parallel
-
-# Test & build web console (use --cache "$HOME/.cache/npm" on shared storage if desired)
-cd web
-npm ci
-npm test
-npm run build         # Full bundle (LIVE WASM + LIVE SERVER + 3D REPLAYS)
-npm run build:pages   # Static GitHub Pages bundle (LIVE WASM + 3D REPLAYS)
+make wasm             # Build web/public/wasm/leftseat_wasm.{js,wasm} (Emscripten 3.1.69+)
+make web-install      # Install web/ npm dependencies (npm ci)
+make web              # Run Vitest coverage + production Live (web/dist) and Pages builds
 ```
 
 ### 4. Launch Native Live Server + Web Console
 
 ```bash
-# Serve built web/dist, binary WebSocket (/ws/telemetry), and /replays/
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_server" \
-  --host 0.0.0.0 --port 8000 --web-dir web/dist --replays-dir web/public/replays
-
-# Or run Vite dev server (proxies /api & /ws to 127.0.0.1:8000)
-cd web && npm run dev
+make serve            # Serve web/dist, binary WebSocket (/ws/telemetry), and /replays/ on :8000
+make web-dev          # Or run Vite dev server (proxies /api & /ws to 127.0.0.1:8000)
 ```
 
 ### 5. Import New Airports from X-Plane `apt.dat` / `earth_nav.dat`
 
 ```bash
-"$HOME/.cache/projects/leftseat-4d5ba97d/build-release/cpp/apps/leftseat_import_apt" \
-  --apt-dat /path/to/apt.dat --nav-dat /path/to/earth_nav.dat --icao KSQL --output data/airports/KSQL.json
+make import-apt APT_DAT=/path/to/apt.dat NAV_DAT=/path/to/earth_nav.dat ICAO=KSQL OUT=data/airports/KSQL.json
 ```
 
 ---
@@ -176,6 +159,7 @@ leftseat/
 ├── .github/workflows/
 │   ├── ci.yml                     # Release + ASan/UBSan + CBMC + Z3 + WASM + Vitest + Vite builds
 │   └── pages.yml                  # Exports 36 LSRB v5 replays + builds WASM + deploys GitHub Pages
+├── Makefile                       # Thin task-runner facade over CMake/CTest, formal scripts, WASM & web
 ├── CMakeLists.txt & cmake/        # Partitioned C11/C++20 build, strict DAL-A flags & JSBSim v1.3.3 setup
 ├── cpp/
 │   ├── include/leftseat/          # Public headers: bus/, fcc/, chart/, sim/, pilot/
