@@ -25,10 +25,17 @@ std::string fixed_cstr_to_string(const char (&arr)[N]) {
     return s;
 }
 
-int threat_rank(const std::string& level) noexcept {
-    if (level == "RA") return 3;
-    if (level == "TA") return 2;
-    if (level == "PROXIMITY") return 1;
+int threat_rank(chart::TrafficAlertLevel level) noexcept {
+    switch (level) {
+    case chart::TrafficAlertLevel::RA:
+        return 3;
+    case chart::TrafficAlertLevel::TA:
+        return 2;
+    case chart::TrafficAlertLevel::PROXIMITY:
+        return 1;
+    case chart::TrafficAlertLevel::NONE:
+        return 0;
+    }
     return 0;
 }
 
@@ -47,25 +54,20 @@ std::string upper_trim(std::string s) {
 
 }  // namespace
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 TrafficCpaAssessment compute_traffic_cpa(
-    double own_lat_deg,
-    double own_lon_deg,
-    double own_alt_msl_ft,
-    double own_gs_kt,
-    double own_track_deg,
-    double own_vs_fpm,
+    const OwnshipKinematics& own,
     const LsfbAdsbEntry_t& target) {
-// NOLINTEND(bugprone-easily-swappable-parameters)
-    auto [re, rn] = chart::latlon_to_enu_m(target.lat_deg, target.lon_deg, own_lat_deg, own_lon_deg);
+    auto [re, rn] = chart::latlon_to_enu_m(
+        chart::LatLon{target.lat_deg, target.lon_deg},
+        chart::LatLonRef{chart::LatLon{own.pos.lat_deg, own.pos.lon_deg}});
     const double range_m = std::hypot(re, rn);
     const double range_nm = range_m / chart::M_PER_NM;
-    const double rz_ft = static_cast<double>(target.alt_msl_ft) - own_alt_msl_ft;
+    const double rz_ft = static_cast<double>(target.alt_msl_ft) - own.pos.alt_msl_ft;
     const double vert_sep_ft = std::abs(rz_ft);
 
-    auto [own_ue, own_un] = chart::heading_to_unit_en(own_track_deg);
-    const double own_ve = own_gs_kt * chart::KT_TO_MPS * own_ue;
-    const double own_vn = own_gs_kt * chart::KT_TO_MPS * own_un;
+    auto [own_ue, own_un] = chart::heading_to_unit_en(own.track_deg);
+    const double own_ve = own.groundspeed_kt * chart::KT_TO_MPS * own_ue;
+    const double own_vn = own.groundspeed_kt * chart::KT_TO_MPS * own_un;
 
     auto [tgt_ue, tgt_un] = chart::heading_to_unit_en(target.track_deg);
     const double tgt_ve = static_cast<double>(target.groundspeed_kt) * chart::KT_TO_MPS * tgt_ue;
@@ -80,47 +82,48 @@ TrafficCpaAssessment compute_traffic_cpa(
     const double cpa_n = rn + t_cpa_s * v_rn;
     const double d_h_cpa_nm = std::hypot(cpa_e, cpa_n) / chart::M_PER_NM;
 
-    const double v_rz_fps = (static_cast<double>(target.vertical_rate_fpm) - own_vs_fpm) / 60.0;
+    const double v_rz_fps = (static_cast<double>(target.vertical_rate_fpm) - own.vs_fpm) / 60.0;
     const double d_v_cpa_ft = std::abs(rz_ft + t_cpa_s * v_rz_fps);
     const double range_rate_mps = (re * v_re + rn * v_rn) / std::max(range_m, 1.0);
 
     const double brg_to_tgt =
-        (range_m > 1.0) ? chart::wrap_360(std::atan2(re, rn) * chart::RAD_TO_DEG) : own_track_deg;
-    const double rel_bearing_deg = chart::heading_diff_deg(brg_to_tgt, own_track_deg);
-    const double track_diff_deg = chart::heading_diff_deg(target.track_deg, own_track_deg);
+        (range_m > 1.0) ? chart::wrap_360(std::atan2(re, rn) * chart::RAD_TO_DEG) : own.track_deg;
+    const double rel_bearing_deg = chart::heading_diff_deg(brg_to_tgt, own.track_deg);
+    const double track_diff_deg = chart::heading_diff_deg(target.track_deg, own.track_deg);
 
-    std::string geometry = "NONE";
+    TrafficGeometry geometry = TrafficGeometry::NONE;
     if (std::abs(std::abs(track_diff_deg) - 180.0) <= spec::HEAD_ON_TRACK_TOL_DEG &&
         std::abs(rel_bearing_deg) <= spec::HEAD_ON_BRG_TOL_DEG) {
-        geometry = "HEAD_ON";
+        geometry = TrafficGeometry::HEAD_ON;
     } else if (std::abs(track_diff_deg) <= spec::OVERTAKE_TRACK_TOL_DEG &&
                std::abs(rel_bearing_deg) <= spec::OVERTAKE_BRG_TOL_DEG &&
-               own_gs_kt > (static_cast<double>(target.groundspeed_kt) + spec::OVERTAKE_GS_MARGIN_KT)) {
-        geometry = "OVERTAKING";
+               own.groundspeed_kt >
+                   (static_cast<double>(target.groundspeed_kt) + spec::OVERTAKE_GS_MARGIN_KT)) {
+        geometry = TrafficGeometry::OVERTAKING;
     } else if (rel_bearing_deg > spec::CROSS_MIN_BRG_DEG && rel_bearing_deg <= spec::CROSS_MAX_BRG_DEG) {
-        geometry = "CROSSING_FROM_RIGHT";
+        geometry = TrafficGeometry::CROSSING_FROM_RIGHT;
     } else if (rel_bearing_deg >= -spec::CROSS_MAX_BRG_DEG && rel_bearing_deg < -spec::CROSS_MIN_BRG_DEG) {
-        geometry = "CROSSING_FROM_LEFT";
+        geometry = TrafficGeometry::CROSSING_FROM_LEFT;
     }
 
-    std::string threat_level = "NONE";
+    chart::TrafficAlertLevel threat_level = chart::TrafficAlertLevel::NONE;
     if (target.on_ground != 0) {
         if (range_m < 35.0) {
-            threat_level = "RA";
+            threat_level = chart::TrafficAlertLevel::RA;
         } else if (range_m < 85.0) {
-            threat_level = "TA";
+            threat_level = chart::TrafficAlertLevel::TA;
         } else if (range_m < 250.0) {
-            threat_level = "PROXIMITY";
+            threat_level = chart::TrafficAlertLevel::PROXIMITY;
         }
     } else {
         if ((t_cpa_s <= 48.0 && d_h_cpa_nm < 0.65 && d_v_cpa_ft < 450.0 && range_nm < 4.5) ||
             (range_nm < 0.60 && vert_sep_ft < 400.0)) {
-            threat_level = "RA";
+            threat_level = chart::TrafficAlertLevel::RA;
         } else if ((t_cpa_s <= 85.0 && d_h_cpa_nm < 1.10 && d_v_cpa_ft < 700.0 && range_nm < 6.5) ||
                    (range_nm < 1.25 && vert_sep_ft < 650.0)) {
-            threat_level = "TA";
+            threat_level = chart::TrafficAlertLevel::TA;
         } else if (range_nm < 4.0 && vert_sep_ft < 1200.0) {
-            threat_level = "PROXIMITY";
+            threat_level = chart::TrafficAlertLevel::PROXIMITY;
         }
     }
 
@@ -144,7 +147,7 @@ void Far91113TrafficSupervisor::reset() noexcept {
     active_ = false;
     threat_icao_.clear();
     threat_callsign_.clear();
-    geometry_ = "NONE";
+    geometry_ = TrafficGeometry::NONE;
     avoid_heading_true_deg_.reset();
     avoid_alt_offset_ft_ = 0.0;
     clear_since_s_.reset();
@@ -167,6 +170,11 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
     assessments.reserve(adsb_targets.size());
     const double own_lat = est.lat_deg;
     const double own_lon = est.lon_deg;
+    const OwnshipKinematics own_kin{
+        chart::GeoPosition{own_lat, own_lon, est.alt_msl_ft},
+        est.groundspeed_kt,
+        own_track,
+        est.vsi_fpm};
 
     for (const auto& tgt : adsb_targets) {
         if (tgt.on_ground != 0) {
@@ -175,8 +183,7 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         if (std::abs(tgt.lat_deg - own_lat) > 0.16 || std::abs(tgt.lon_deg - own_lon) > 0.20) {
             continue;
         }
-        auto a = compute_traffic_cpa(
-            own_lat, own_lon, est.alt_msl_ft, est.groundspeed_kt, own_track, est.vsi_fpm, tgt);
+        auto a = compute_traffic_cpa(own_kin, tgt);
         if (a.range_nm <= 8.0) {
             assessments.push_back(std::move(a));
         }
@@ -204,7 +211,7 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         const TrafficCpaAssessment* a = nullptr;
         double offset_deg = 0.0;
         double alt_off = 0.0;
-        std::string geom;
+        TrafficGeometry geom = TrafficGeometry::NONE;
     };
     std::optional<TriggerCand> trigger_cand;
 
@@ -212,32 +219,46 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         if (a.range_rate_mps > 2.0 && a.range_nm >= 0.70) {
             continue;
         }
-        if (a.geometry == "HEAD_ON" && a.t_cpa_s <= spec::HEAD_ON_TCPA_MAX_S &&
+        if (a.geometry == TrafficGeometry::HEAD_ON && a.t_cpa_s <= spec::HEAD_ON_TCPA_MAX_S &&
             a.d_h_cpa_nm < spec::HEAD_ON_CPA_NM && a.d_v_cpa_ft < spec::HEAD_ON_DV_FT) {
-            trigger_cand = TriggerCand{&a, spec::HEAD_ON_OFFSET_DEG, spec::HEAD_ON_ALT_OFFSET_FT, "HEAD_ON"};
+            trigger_cand = TriggerCand{
+                &a, spec::HEAD_ON_OFFSET_DEG, spec::HEAD_ON_ALT_OFFSET_FT, TrafficGeometry::HEAD_ON};
             break;
         }
-        if (a.geometry == "CROSSING_FROM_RIGHT" && a.t_cpa_s <= spec::CROSS_R_TCPA_MAX_S &&
+        if (a.geometry == TrafficGeometry::CROSSING_FROM_RIGHT &&
+            a.t_cpa_s <= spec::CROSS_R_TCPA_MAX_S &&
             a.d_h_cpa_nm < spec::CROSS_R_CPA_NM && a.d_v_cpa_ft < spec::CROSS_R_DV_FT) {
             trigger_cand = TriggerCand{
-                &a, spec::CROSSING_RIGHT_OFFSET_DEG, spec::CROSSING_RIGHT_ALT_OFFSET_FT, "CROSSING_FROM_RIGHT"};
+                &a,
+                spec::CROSSING_RIGHT_OFFSET_DEG,
+                spec::CROSSING_RIGHT_ALT_OFFSET_FT,
+                TrafficGeometry::CROSSING_FROM_RIGHT};
             break;
         }
-        if (a.geometry == "OVERTAKING" && a.t_cpa_s <= spec::OVERTAKE_TCPA_MAX_S &&
+        if (a.geometry == TrafficGeometry::OVERTAKING && a.t_cpa_s <= spec::OVERTAKE_TCPA_MAX_S &&
             a.d_h_cpa_nm < spec::OVERTAKE_CPA_NM && a.d_v_cpa_ft < spec::OVERTAKE_DV_FT) {
-            trigger_cand = TriggerCand{&a, spec::OVERTAKING_OFFSET_DEG, spec::OVERTAKING_ALT_OFFSET_FT, "OVERTAKING"};
+            trigger_cand = TriggerCand{
+                &a, spec::OVERTAKING_OFFSET_DEG, spec::OVERTAKING_ALT_OFFSET_FT, TrafficGeometry::OVERTAKING};
             break;
         }
-        if (a.geometry == "CROSSING_FROM_LEFT" && a.t_cpa_s <= spec::BLUNDER_LEFT_TCPA_MAX_S &&
+        if (a.geometry == TrafficGeometry::CROSSING_FROM_LEFT &&
+            a.t_cpa_s <= spec::BLUNDER_LEFT_TCPA_MAX_S &&
             a.d_h_cpa_nm < spec::BLUNDER_LEFT_CPA_NM && a.d_v_cpa_ft < spec::BLUNDER_LEFT_DV_FT) {
             trigger_cand = TriggerCand{
-                &a, spec::BLUNDER_LEFT_OFFSET_DEG, spec::BLUNDER_LEFT_ALT_OFFSET_FT, "BLUNDER_RA"};
+                &a,
+                spec::BLUNDER_LEFT_OFFSET_DEG,
+                spec::BLUNDER_LEFT_ALT_OFFSET_FT,
+                TrafficGeometry::BLUNDER_RA};
             break;
         }
-        if (a.threat_level == "RA" && a.range_nm < spec::BLUNDER_RA_RANGE_NM &&
+        if (a.threat_level == chart::TrafficAlertLevel::RA &&
+            a.range_nm < spec::BLUNDER_RA_RANGE_NM &&
             a.vert_sep_ft < spec::BLUNDER_RA_VERT_FT) {
             trigger_cand = TriggerCand{
-                &a, spec::BLUNDER_GENERIC_OFFSET_DEG, spec::BLUNDER_GENERIC_ALT_OFFSET_FT, "BLUNDER_RA"};
+                &a,
+                spec::BLUNDER_GENERIC_OFFSET_DEG,
+                spec::BLUNDER_GENERIC_ALT_OFFSET_FT,
+                TrafficGeometry::BLUNDER_RA};
             break;
         }
     }
@@ -262,7 +283,7 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
             }
         }
         if (trigger_cand.has_value() && trigger_cand->a->icao_hex != threat_icao_ &&
-            trigger_cand->a->threat_level == "RA" &&
+            trigger_cand->a->threat_level == chart::TrafficAlertLevel::RA &&
             (tracked == nullptr ||
              threat_rank(trigger_cand->a->threat_level) > threat_rank(tracked->threat_level) ||
              trigger_cand->a->t_cpa_s + 3.0 < tracked->t_cpa_s ||
@@ -280,7 +301,7 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         bool is_clear = false;
         if (tracked == nullptr) {
             is_clear = true;
-        } else if (geometry_ == "OVERTAKING") {
+        } else if (geometry_ == TrafficGeometry::OVERTAKING) {
             is_clear = (std::abs(tracked->rel_bearing_deg) > 105.0 && tracked->range_nm >= 0.35) ||
                        (tracked->range_rate_mps > 0.5 && tracked->range_nm >= 0.85) ||
                        tracked->vert_sep_ft >= 650.0;
@@ -310,18 +331,19 @@ Far91113AvoidanceCommand Far91113TrafficSupervisor::step(
         }
     }
 
-    std::string active_alert = worst.threat_level;
-    if (active_ && threat_rank(active_alert) < threat_rank("TA")) {
-        active_alert = "TA";
+    chart::TrafficAlertLevel active_alert = worst.threat_level;
+    if (active_ && threat_rank(active_alert) < threat_rank(chart::TrafficAlertLevel::TA)) {
+        active_alert = chart::TrafficAlertLevel::TA;
     }
 
     return Far91113AvoidanceCommand{
         active_,
         active_alert,
-        active_ ? threat_callsign_ : (worst.threat_level != "NONE" ? worst.callsign : ""),
+        active_ ? threat_callsign_
+                : (worst.threat_level != chart::TrafficAlertLevel::NONE ? worst.callsign : ""),
         active_ ? geometry_ : worst.geometry,
-        (worst.threat_level != "NONE") ? std::optional<double>(worst.d_h_cpa_nm) : std::nullopt,
-        (worst.threat_level != "NONE") ? std::optional<double>(worst.t_cpa_s) : std::nullopt,
+        (worst.threat_level != chart::TrafficAlertLevel::NONE) ? std::optional<double>(worst.d_h_cpa_nm) : std::nullopt,
+        (worst.threat_level != chart::TrafficAlertLevel::NONE) ? std::optional<double>(worst.t_cpa_s) : std::nullopt,
         active_ ? avoid_heading_true_deg_ : std::nullopt,
         active_ ? avoid_alt_offset_ft_ : 0.0,
     };
@@ -349,13 +371,13 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
         if (airport.nodes.find(n.id) != airport.nodes.end()) {
             pts.push_back(airport.node_enu(n.id));
         } else {
-            pts.push_back(airport.latlon_to_enu(n.lat_deg, n.lon_deg));
+            pts.push_back(airport.latlon_to_enu(chart::LatLon{n.lat_deg, n.lon_deg}));
         }
     }
 
     const int max_seg = static_cast<int>(pts.size()) - 2;
     const int seg_idx = std::max(0, std::min(active_seg_idx, max_seg));
-    const auto own_enu = airport.latlon_to_enu(est.lat_deg, est.lon_deg);
+    const auto own_enu = airport.latlon_to_enu(chart::LatLon{est.lat_deg, est.lon_deg});
     const double own_e = own_enu.east_m;
     const double own_n = own_enu.north_m;
     const auto seg_u = static_cast<std::size_t>(seg_idx);
@@ -363,7 +385,8 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
     const double n1 = pts[seg_u].north_m;
     const double e2 = pts[seg_u + 1u].east_m;
     const double n2 = pts[seg_u + 1u].north_m;
-    const auto cur_proj = chart::project_onto_segment_m(own_e, own_n, e1, n1, e2, n2);
+    const auto cur_proj = chart::project_onto_segment_m(
+        own_enu, chart::EnuSegment{pts[seg_u], pts[seg_u + 1u]});
     const double own_along_cur = cur_proj.along_m;
     const double cur_seg_len = cur_proj.seg_len_m;
     const double cur_seg_hdg = cur_proj.seg_heading_deg;
@@ -409,7 +432,7 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
     }
 
     std::optional<double> best_cap;
-    std::string best_reason = "CLEAR";
+    GroundYieldReason best_reason = GroundYieldReason::CLEAR;
     std::string best_callsign;
     std::optional<double> best_sep;
     std::string blocked_edge;
@@ -424,7 +447,7 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
         if ((tgt.on_ground == 0) && (static_cast<double>(tgt.alt_msl_ft) - airport.elevation_ft) >= 45.0) {
             continue;
         }
-        const auto t_enu = airport.latlon_to_enu(tgt.lat_deg, tgt.lon_deg);
+        const auto t_enu = airport.latlon_to_enu(chart::LatLon{tgt.lat_deg, tgt.lon_deg});
         const double te = t_enu.east_m;
         const double tn = t_enu.north_m;
         const double direct_d = std::hypot(te - own_e, tn - own_n);
@@ -441,7 +464,8 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
             if (ls.seg_len < 0.5) {
                 continue;
             }
-            const auto p = chart::project_onto_segment_m(te, tn, ls.e1, ls.n1, ls.e2, ls.n2);
+            const auto p = chart::project_onto_segment_m(
+                t_enu, chart::EnuSegment{{ls.e1, ls.n1}, {ls.e2, ls.n2}});
             if (p.along_m >= -4.0 && p.along_m <= ls.seg_len + 4.0) {
                 const double abs_cr = std::abs(p.cross_m);
                 if (abs_cr < min_lat_off) {
@@ -462,7 +486,8 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
 
         if (min_lat_off <= 14.0 && proj_ahead_m >= 0.5 && proj_ahead_m <= LOOKAHEAD_M) {
             if (rel_hdg >= 120.0) {
-                auto [d_ne, ne] = airport.nearest_taxiway_distance_m(tgt.lat_deg, tgt.lon_deg, false);
+                auto [d_ne, ne] = airport.nearest_taxiway_distance_m(
+                    chart::LatLon{tgt.lat_deg, tgt.lon_deg}, chart::RunwayAccess::EXCLUDE);
                 std::string cand_edge =
                     (ne != nullptr && d_ne <= 14.0) ? upper_trim(ne->name) : proj_edge_name;
                 if (cand_edge.empty() || cand_edge == "RAMP") {
@@ -474,7 +499,7 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
                     blocked_edge.clear();
                 }
                 best_cap = (direct_d <= 65.0) ? 0.0 : 3.0;
-                best_reason = "HEAD_ON_BLOCKER";
+                best_reason = GroundYieldReason::HEAD_ON_BLOCKER;
                 best_callsign = tgt_callsign;
                 best_sep = direct_d;
                 break;
@@ -491,7 +516,7 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
                 }
                 if (cap.has_value() && (!best_cap.has_value() || *cap < *best_cap)) {
                     best_cap = cap;
-                    best_reason = "QUEUE_FOLLOW";
+                    best_reason = GroundYieldReason::QUEUE_FOLLOW;
                     best_callsign = tgt_callsign;
                     best_sep = direct_d;
                 }
@@ -523,7 +548,7 @@ GroundTrafficYieldAdvice GroundTrafficYieldAdvisor::step(
                 }
                 if (cap.has_value() && (!best_cap.has_value() || *cap < *best_cap)) {
                     best_cap = cap;
-                    best_reason = "CROSSING_HOLD_SHORT";
+                    best_reason = GroundYieldReason::CROSSING_HOLD_SHORT;
                     best_callsign = tgt_callsign;
                     best_sep = direct_d;
                 }

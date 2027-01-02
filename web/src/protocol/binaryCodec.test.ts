@@ -27,8 +27,18 @@ import {
   decodeLsrbArchive,
   decodeLswbWorld,
   encodeLscbCommand,
+  normalizeTouchdownRunwayEndId,
+  parseAbortReason,
+  parseApproachFixRole,
+  parseCheckrideViolationCode,
+  parseChecklistId,
+  parseHoldingEntryType,
+  parseMissionOutcome,
+  parseObstacleKind,
+  parseSurfaceType,
 } from "./binaryCodec";
 import { S, TelemetryStore, U } from "../store/telemetryStore";
+import type { FuelSelector, MagnetoPosition } from "../types/telemetry";
 
 class BufBuilder {
   private buf: number[] = [];
@@ -258,7 +268,7 @@ function buildSampleLsfbFrame(opts: {
   const ps = new BufBuilder();
   ps.str16("triplex_fcc_single_lane_failover");
   ps.str16("KHAF");
-  ps.str16("Cruise");
+  ps.str16("CruiseNavigation");
   ps.str16("EnrouteNav");
   ps.str16("IN_PROGRESS");
   ps.str16("");
@@ -285,7 +295,7 @@ function buildSampleLsfbFrame(opts: {
   chk.f32(1.1);
   chk.f32(54);
   chk.fixedAscii("30", 4);
-  const vCode = new TextEncoder().encode("TEST_WARN");
+  const vCode = new TextEncoder().encode("FUEL_IMBALANCE_EXCESSIVE");
   const vMsg = new TextEncoder().encode("Sample warning");
   chk.f64(10.0);
   chk.f32(112);
@@ -488,10 +498,12 @@ describe("binaryCodec", () => {
     expect(store.liveFrame.active_faults.blizzard_snow_active).toBe(true);
     expect(store.liveFrame.events).toEqual(["LANE_A_ISOLATED"]);
     expect(store.liveFrame.radio_log[0].intent).toBe("SECTOR_CHECK_IN");
+    expect(store.liveFrame.pilot.active_checklist).toBe("CruiseNavigation");
     expect(store.liveFrame.pilot.bt_active_path).toEqual(["Mission", "Cruise"]);
     expect(store.liveFrame.pilot.active_taxi_route).toEqual(["A_1"]);
     expect(store.liveFrame.checkride.touchdowns[0].runway_end_id).toBe("30");
-    expect(store.liveFrame.checkride.violations[0].code).toBe("TEST_WARN");
+    expect(store.liveFrame.checkride.violations[0].code).toBe("FUEL_IMBALANCE_EXCESSIVE");
+    expect(store.liveFrame.checkride.violations[0].severity).toBe("WARNING");
   });
 
   it("decodes LSWB binary world including Dual-LOD flat terrain & scenario catalog", () => {
@@ -784,8 +796,8 @@ describe("binaryCodec", () => {
       mixture: 0.75,
       nav_freq_mhz: 114.1,
       obs_deg: -45,
-      fuel_selector: "UNKNOWN_SEL",
-      magneto_switch: "UNKNOWN_MAG",
+      fuel_selector: "UNKNOWN_SEL" as unknown as FuelSelector,
+      magneto_switch: "UNKNOWN_MAG" as unknown as MagnetoPosition,
       chaos: "carb_ice",
       switches: {
         parking_brake: true,
@@ -1134,7 +1146,7 @@ describe("binaryCodec", () => {
     expect(() => decodeLswbWorld(b16)).toThrow(/out of bounds|str16/i);
   });
 
-  it("decodes 6-bit LSRB v5 phase_enum values >= 32 (ConvectiveStormEscape & ColdOilWarmup)", () => {
+  it("decodes 6-bit LSRB v5 phase_enum values >= 32 (ConvectiveStormEscape, ColdOilWarmup, PreflightRejected, ManualTakeover)", () => {
     const store = new TelemetryStore();
     const f32 = buildSampleLsfbFrame({ simTimeS: 10.0, keyframe: false, includeTlv: false });
     const dv32 = new DataView(f32.buffer, f32.byteOffset, f32.byteLength);
@@ -1146,5 +1158,310 @@ describe("binaryCodec", () => {
     dv32.setUint32(0x0a0, (baseFlags | (33 << 21)) >>> 0, true);
     decodeLsfbFrame(f32, store);
     expect(store.liveFrame.pilot.phase).toBe("ColdOilWarmup");
+
+    dv32.setUint32(0x0a0, (baseFlags | (34 << 21)) >>> 0, true);
+    decodeLsfbFrame(f32, store);
+    expect(store.liveFrame.pilot.phase).toBe("PreflightRejected");
+
+    dv32.setUint32(0x0a0, (baseFlags | (35 << 21)) >>> 0, true);
+    decodeLsfbFrame(f32, store);
+    expect(store.liveFrame.pilot.phase).toBe("ManualTakeover");
+  });
+
+  it("supports decodeLsfbFrame commitMode='suppress' and strict wire enum parsers/normalizers", () => {
+    const store = new TelemetryStore();
+    const frameBytes = buildSampleLsfbFrame({ simTimeS: 4.0, keyframe: true, includeTlv: true });
+
+    decodeLsfbFrame(frameBytes, store, 0, "suppress");
+    expect(store.hasFrame).toBe(false);
+    expect(store.trailCount).toBe(0);
+
+    decodeLsfbFrame(frameBytes, store, 0, "commit");
+    expect(store.hasFrame).toBe(true);
+    expect(store.trailCount).toBe(1);
+
+    // Wire enum parsers & fallbacks
+    expect(parseMissionOutcome("DIVERSION_LANDING_SAFE")).toBe("DIVERSION_LANDING_SAFE");
+    expect(parseMissionOutcome("SIMPLEX_SAFE_ENVELOPE_ACTIVE")).toBe("SIMPLEX_SAFE_ENVELOPE_ACTIVE");
+    expect(parseMissionOutcome("BOGUS_OUTCOME")).toBe("IN_PROGRESS");
+
+    expect(parseChecklistId("ColdAndDarkStartup")).toBe("ColdAndDarkStartup");
+    expect(parseChecklistId("Climb")).toBe("Climb");
+    expect(parseChecklistId("FAR91113_HEAD_ON")).toBe("FAR91113_HEAD_ON");
+    expect(parseChecklistId("IFR_RNAV_LPV_Final")).toBe("IFR_RNAV_LPV_Final");
+    expect(parseChecklistId("ILS_KSJC_30L")).toBe("ILS_KSJC_30L");
+    expect(parseChecklistId("PreflightWeightAndBalance_OVER_GROSS")).toBe(
+      "PreflightWeightAndBalance_OVER_GROSS"
+    );
+    expect(parseChecklistId("PreflightWeightAndBalance_")).toBe("");
+    expect(parseChecklistId("PreflightWeightAndBalance_   ")).toBe("");
+    expect(parseChecklistId("FAR91113_   ")).toBe("");
+    expect(parseChecklistId("IFR_")).toBe("");
+    expect(parseChecklistId("ILS_  ")).toBe("");
+    expect(parseChecklistId("UNRECOGNIZED")).toBe("");
+
+    expect(parseAbortReason("")).toBeNull();
+    expect(parseAbortReason("LOW_OIL_PRESSURE")).toBe("LOW_OIL_PRESSURE");
+    expect(parseAbortReason("PREFLIGHT_WB_REJECTED: OVER_GROSS")).toBe(
+      "PREFLIGHT_WB_REJECTED: OVER_GROSS"
+    );
+    expect(parseAbortReason("OTHER_ABORT")).toBe("PREFLIGHT_WB_REJECTED");
+
+    expect(parseHoldingEntryType("TEARDROP")).toBe("TEARDROP");
+    expect(parseHoldingEntryType("INVALID")).toBe("");
+
+    expect(parseSurfaceType("turf")).toBe("TURF");
+    expect(parseSurfaceType("AG_FIELD")).toBe("AG_FIELD");
+    expect(parseSurfaceType("MUD", "DIRT")).toBe("DIRT");
+
+    expect(parseObstacleKind("bridge")).toBe("BRIDGE");
+    expect(parseObstacleKind("UNKNOWN")).toBe("TOWER");
+
+    expect(parseApproachFixRole("faf")).toBe("FAF");
+    expect(parseApproachFixRole("UNKNOWN")).toBe("IAF");
+
+    expect(parseCheckrideViolationCode("HARD_LANDING")).toBe("HARD_LANDING");
+    expect(parseCheckrideViolationCode("UNKNOWN_CODE")).toBe("VNE_EXCEEDED");
+
+    expect(normalizeTouchdownRunwayEndId("OFF_")).toBe("OFF_FIELD");
+    expect(normalizeTouchdownRunwayEndId("WATE")).toBe("WATER_DITCHING");
+    expect(normalizeTouchdownRunwayEndId("31")).toBe("31");
+  });
+
+  it("decodes AirspaceClass E/G, HoldingNavSource VOR_DME, VorToFrom OFF, and non-zero LSFB bitfields", () => {
+    // Build an LSWB with Class E & Class G airspace, VOR_DME holding pattern, and vor_to_from_final=OFF (0)
+    const w = new BufBuilder();
+    w.fixedAscii("LSWB", 4);
+    w.u16(LSRB_PROTOCOL_VERSION);
+    w.u16(10);
+    w.f64(37.5);
+    w.f64(-122.1);
+    w.f32(10);
+    w.fixedAscii("KPAO", 4);
+
+    const dirOff = LSWB_HEADER_BYTES;
+    for (let i = 0; i < 9; i++) {
+      w.u32(0);
+      w.u32(0);
+    }
+    const dir: { off: number; cnt: number }[] = [];
+    const begin = (cnt: number) => dir.push({ off: w.length, cnt });
+
+    begin(0); // 0: airports
+    begin(0); // 1: emergency fields
+    begin(0); // 2: terrain patches
+    begin(0); // 3: obstacles
+
+    // 4: airspace (E=4, G=5)
+    begin(2);
+    for (const [id, cls] of [
+      ["CLASS_E_1", 4],
+      ["CLASS_G_1", 5],
+    ] as const) {
+      w.str8(id);
+      w.str16(id);
+      w.u8(cls);
+      w.str8("");
+      w.f32(700);
+      w.f32(17999);
+      w.u8(0);
+      w.f64(37.5);
+      w.f64(-122.1);
+      w.f32(0);
+      w.f32(10);
+      w.u8(0);
+      w.u8(0);
+      w.u16(0);
+    }
+
+    begin(0); // 5: tracon
+
+    // 6: procedure with vor_to_from_final = 0 (OFF) and missed_hold nav_source = 2 (VOR_DME)
+    begin(1);
+    w.str16("KCCR_VOR_19R");
+    w.fixedAscii("KCCR", 4);
+    w.str8("19R");
+    w.u8(2); // VOR_DME
+    w.str16("VOR/DME RWY 19R");
+    w.f32(205);
+    w.f32(192);
+    w.f32(3.0);
+    w.u8(0);
+    w.u8(1);
+    w.f32(420);
+    w.f32(1.0);
+    w.str8("CCR");
+    w.u8(1);
+    w.f32(117.0);
+    w.u8(0); // vor_to_from_final = OFF
+    w.u16(0); // iaf_fixes
+    w.u16(0); // final_legs
+    // missed_hold
+    w.str8("CCR");
+    w.f64(37.98);
+    w.f64(-122.05);
+    w.f32(205);
+    w.f32(192);
+    w.u8(0);
+    w.f32(60);
+    w.u8(0);
+    w.f32(2000);
+    w.u8(2); // VOR_DME
+    w.str8("CCR");
+    w.u8(1);
+    w.f32(117.0);
+    w.u8(0); // hasIafHold
+
+    begin(0); // 7: flight_plan
+    begin(0); // 8: scenario_catalog
+
+    for (let i = 0; i < 9; i++) {
+      w.patchU32(dirOff + i * 8, dir[i].off);
+      w.patchU32(dirOff + i * 8 + 4, dir[i].cnt);
+    }
+    const world = decodeLswbWorld(w.toUint8Array());
+    expect(world.airspace[0].airspace_class).toBe("E");
+    expect(world.airspace[1].airspace_class).toBe("G");
+    expect(world.procedure?.vor_to_from_final).toBe("OFF");
+    expect(world.procedure?.missed_hold?.nav_source).toBe("VOR_DME");
+
+    // Non-zero LSFB field_ops_mode, nav_position_source, nav_cdi_source, and vor_to_from bitfields
+    const store = new TelemetryStore();
+    const frame = buildSampleLsfbFrame({ simTimeS: 5.0, keyframe: false, includeTlv: false });
+    const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    // inst_flags: vor_to_from = 2 (FROM) at bits 13..14
+    dv.setUint32(0x120, 2 << 13, true);
+    // pilot_flags_hi: field_ops_mode=2 (SOFT) bits 8..9, nav_pos_source=1 (VOR_DME) bits 10..11, nav_cdi_source=3 (LPV) bits 12..14, traffic_alert=3 (RA) bits 15..16
+    dv.setUint32(0x1ac, (2 << 8) | (1 << 10) | (3 << 12) | (3 << 15), true);
+    decodeLsfbFrame(frame, store);
+    expect(store.liveFrame.instruments.vor_to_from).toBe("FROM");
+    expect(store.liveFrame.pilot.field_ops_mode).toBe("SOFT");
+    expect(store.liveFrame.pilot.voter.nav_position_source).toBe("VOR_DME");
+    expect(store.liveFrame.pilot.nav_cdi_source).toBe("LPV");
+    expect(store.liveFrame.pilot.traffic_alert_level).toBe("RA");
+
+    // Second frame with SHORT, DR, LNAV, TO
+    dv.setUint32(0x120, 1 << 13, true);
+    dv.setUint32(0x1ac, (1 << 8) | (2 << 10) | (4 << 12) | (1 << 15), true);
+    decodeLsfbFrame(frame, store);
+    expect(store.liveFrame.instruments.vor_to_from).toBe("TO");
+    expect(store.liveFrame.pilot.field_ops_mode).toBe("SHORT");
+    expect(store.liveFrame.pilot.voter.nav_position_source).toBe("DR");
+    expect(store.liveFrame.pilot.nav_cdi_source).toBe("LNAV");
+    expect(store.liveFrame.pilot.traffic_alert_level).toBe("PROXIMITY");
+  });
+
+  it("rejects corrupt LSRB/LSWB sizes before allocation and prevents stale TLV/phase leaks on corrupt LSFB frames", async () => {
+    // 1. Out-of-range phaseEnum >= FLIGHT_PHASES.length resets to ColdAndDark without retaining stale phase,
+    //    and missing TLV tail resets transient adsb_targets / glide_footprint_ring / weather_clouds unconditionally.
+    const store = new TelemetryStore();
+    const validWithTlv = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: true, includeTlv: true });
+    decodeLsfbFrame(validWithTlv, store);
+    expect(store.liveFrame.pilot.phase).toBe("CruiseNavigation");
+    expect(store.liveFrame.adsb_targets.length).toBe(1);
+    expect(store.liveFrame.glide_footprint_ring.length).toBe(3);
+    expect(store.liveFrame.weather_clouds.length).toBe(1);
+
+    const corruptNoTlv = buildSampleLsfbFrame({ simTimeS: 2.0, keyframe: false, includeTlv: false });
+    const dv = new DataView(corruptNoTlv.buffer, corruptNoTlv.byteOffset, corruptNoTlv.byteLength);
+    // Header claims non-zero counts while tailBytes == 0, and sets phaseEnum = 63 (out of range)
+    dv.setUint16(0x1f8, 2, true);
+    corruptNoTlv[0x1fa] = 4;
+    corruptNoTlv[0x1fb] = 2;
+    const baseFlags = dv.getUint32(0x0a0, true) & ~(0x3f << 21);
+    dv.setUint32(0x0a0, (baseFlags | (63 << 21)) >>> 0, true);
+    decodeLsfbFrame(corruptNoTlv, store);
+    expect(store.liveFrame.pilot.phase).toBe("ColdAndDark");
+    expect(store.liveFrame.adsb_targets).toEqual([]);
+    expect(store.liveFrame.glide_footprint_ring).toEqual([]);
+    expect(store.liveFrame.weather_clouds).toEqual([]);
+    expect(store.adsbCount).toBe(0);
+    expect(store.glideRingCount).toBe(0);
+    expect(store.cloudCount).toBe(0);
+
+    // 2. Corrupt LSWB terrain patch with huge n_lat * n_lon rejected BEFORE Int16Array allocation
+    const w = new BufBuilder();
+    w.fixedAscii("LSWB", 4);
+    w.u16(LSRB_PROTOCOL_VERSION);
+    w.u16(1);
+    w.f64(37.4611);
+    w.f64(-122.115);
+    w.f32(4);
+    w.fixedAscii("KPAO", 4);
+    const dirOff = LSWB_HEADER_BYTES;
+    for (let i = 0; i < 9; i++) {
+      w.u32(0);
+      w.u32(0);
+    }
+    const patchOff = w.length;
+    w.str8("bad_patch");
+    w.u8(1);
+    w.f64(37.4);
+    w.f64(37.5);
+    w.f64(-122.2);
+    w.f64(-122.1);
+    w.u16(60000);
+    w.u16(60000); // 3.6e9 cells * 2 bytes!
+    const badPatchBytes = w.toUint8Array();
+    const bdv = new DataView(badPatchBytes.buffer);
+    for (let i = 0; i < 9; i++) {
+      bdv.setUint32(dirOff + i * 8, i === 2 ? patchOff : badPatchBytes.length, true);
+      bdv.setUint32(dirOff + i * 8 + 4, i === 2 ? 1 : 0, true);
+    }
+    expect(() => decodeLswbWorld(badPatchBytes)).toThrow(/elevation grid out of bounds/i);
+
+    // 3. Corrupt LSRB frame_count (e.g. 0xffffffff on tiny buffer) rejected BEFORE Array allocation
+    const lswb = buildSampleLswbWorld();
+    const lsrbBadFrames = new BufBuilder();
+    lsrbBadFrames.fixedAscii("LSRB", 4);
+    lsrbBadFrames.u16(LSRB_PROTOCOL_VERSION);
+    lsrbBadFrames.u16(0);
+    lsrbBadFrames.f64(1.0);
+    lsrbBadFrames.f32(1.0);
+    lsrbBadFrames.u32(0x10000000); // huge frame_count
+    lsrbBadFrames.u32(1);
+    lsrbBadFrames.f32(100);
+    lsrbBadFrames.u8(1);
+    lsrbBadFrames.u8(0);
+    lsrbBadFrames.u8(0);
+    lsrbBadFrames.u8(0);
+    lsrbBadFrames.u16(20); // 10 empty str16
+    lsrbBadFrames.u16(0); // 0 highlights
+    lsrbBadFrames.u32(lswb.length);
+    lsrbBadFrames.u32(LSFB_HEADER_BYTES);
+    for (let k = 0; k < 10; k++) lsrbBadFrames.u16(0);
+    lsrbBadFrames.bytes(lswb);
+    lsrbBadFrames.bytes(new Uint8Array(LSFB_HEADER_BYTES));
+    await expect(decodeLsrbArchive(lsrbBadFrames.toUint8Array())).rejects.toThrow(
+      /frame_count.*exceeds available frame bytes/i
+    );
+
+    // 4. Corrupt LSRB highlight labelLen exceeding buffer rejected cleanly
+    const lsrbBadLabel = new BufBuilder();
+    lsrbBadLabel.fixedAscii("LSRB", 4);
+    lsrbBadLabel.u16(LSRB_PROTOCOL_VERSION);
+    lsrbBadLabel.u16(0);
+    lsrbBadLabel.f64(1.0);
+    lsrbBadLabel.f32(1.0);
+    lsrbBadLabel.u32(1);
+    lsrbBadLabel.u32(1);
+    lsrbBadLabel.f32(100);
+    lsrbBadLabel.u8(1);
+    lsrbBadLabel.u8(0);
+    lsrbBadLabel.u8(0);
+    lsrbBadLabel.u8(0);
+    lsrbBadLabel.u16(20);
+    lsrbBadLabel.u16(1); // 1 highlight
+    lsrbBadLabel.u32(0);
+    lsrbBadLabel.u32(0);
+    for (let k = 0; k < 10; k++) lsrbBadLabel.u16(0);
+    lsrbBadLabel.f64(0.5);
+    lsrbBadLabel.u8(0);
+    lsrbBadLabel.u8(0);
+    lsrbBadLabel.u16(50000); // labelLen > buffer
+    lsrbBadLabel.u32(0);
+    await expect(decodeLsrbArchive(lsrbBadLabel.toUint8Array())).rejects.toThrow(
+      /highlight label out of bounds/i
+    );
   });
 });

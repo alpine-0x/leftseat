@@ -2,6 +2,8 @@
 
 #include "leftseat/bus/lsrb_protocol.h"
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/chart/tracon.hpp"
 #include "leftseat/sim/truth.hpp"
@@ -20,6 +22,44 @@
 
 namespace leftseat::sim {
 
+enum class TrafficMode : std::uint8_t {
+    PATTERN = 0,
+    ENROUTE = 1,
+    GROUND_TAXI = 2,
+};
+
+enum class TrafficPatternStage : std::uint8_t {
+    PARKED = 0,
+    HOLD_SHORT = 1,
+    TAKEOFF_ROLL = 2,
+    UPWIND = 3,
+    CROSSWIND = 4,
+    DOWNWIND = 5,
+    BASE = 6,
+    FINAL = 7,
+    LANDING_ROLLOUT = 8,
+    EXITING = 9,
+    RUNWAY_INCURSION = 10,
+    ENROUTE = 11,
+    GROUND_TAXI = 12,
+};
+
+enum class RadarVectorStage : std::uint8_t {
+    NONE = 0,
+    DOWNWIND = 1,
+    BASE = 2,
+    FINAL_INTERCEPT = 3,
+    CLEARED = 4,
+    CUSTOM = 5,
+};
+
+struct OwnshipKinematics {
+    chart::GeoPosition pos{};
+    double groundspeed_kt = 0.0;
+    double track_deg = 0.0;
+    double vs_fpm = 0.0;
+};
+
 struct EnrouteWaypoint {
     double lat_deg = 0.0;
     double lon_deg = 0.0;
@@ -27,20 +67,13 @@ struct EnrouteWaypoint {
 };
 
 struct PlayerTrafficPos {
-    double lat_deg = 0.0;
-    double lon_deg = 0.0;
-    double alt_msl_ft = 0.0;
+    chart::GeoPosition pos{};
     double heading_true_deg = 0.0;
     bool weight_on_wheels = true;
 };
 
-[[nodiscard]] std::uint8_t compute_adsb_threat_level(
-    double own_lat_deg,
-    double own_lon_deg,
-    double own_alt_msl_ft,
-    double own_gs_kt,
-    double own_track_deg,
-    double own_vs_fpm,
+[[nodiscard]] chart::TrafficAlertLevel compute_adsb_threat_level(
+    const OwnshipKinematics& own,
     const LsfbAdsbEntry_t& target) noexcept;
 
 class TrafficAircraft {
@@ -52,11 +85,11 @@ public:
         const std::string& callsign,
         const chart::Airport* airport,
         const std::string& runway_end_id,
-        const std::string& stage = "DOWNWIND",
+        TrafficPatternStage stage = TrafficPatternStage::DOWNWIND,
         std::optional<double> along_m = std::nullopt,
         std::optional<double> cross_m = std::nullopt,
         bool touch_and_go = true,
-        double pattern_side = -1.0);
+        chart::LateralDirection pattern_side = chart::LateralDirection::LEFT);
 
     static TrafficAircraft runway_intruder(
         const std::string& icao_hex,
@@ -100,7 +133,7 @@ public:
     std::string callsign;
     const chart::Airport* airport = nullptr;
     std::string runway_end_id;
-    std::string stage = "DOWNWIND";
+    TrafficPatternStage stage = TrafficPatternStage::DOWNWIND;
     double along_m = 0.0;
     double cross_m = -1150.0;
     double alt_agl_ft = 1000.0;
@@ -109,7 +142,7 @@ public:
     double vs_fpm = 0.0;
     bool on_ground = false;
     bool touch_and_go = true;
-    double pattern_side = -1.0;
+    chart::LateralDirection pattern_side = chart::LateralDirection::LEFT;
     double downwind_offset_m = 1150.0;
     double base_along_m = -2400.0;
     double crosswind_along_m = 1300.0;
@@ -117,7 +150,7 @@ public:
     double incursion_hold_s = 0.0;
     bool active = true;
 
-    std::string mode = "PATTERN";
+    TrafficMode mode = TrafficMode::PATTERN;
     double lat_deg = 37.4611;
     double lon_deg = -122.1150;
     double alt_msl_ft = 1004.0;
@@ -128,6 +161,9 @@ public:
     std::string current_taxiway_name;
 
 private:
+    [[nodiscard]] double pattern_side_sign() const noexcept {
+        return (pattern_side == chart::LateralDirection::LEFT) ? -1.0 : 1.0;
+    }
     void sync_heading_for_stage(double rwy_hdg) noexcept;
     double move_toward(double target_along, double target_cross, double spd_kt, double dt) noexcept;
     void step_enroute(double dt, const std::optional<PlayerTrafficPos>& player_pos);
@@ -137,7 +173,7 @@ private:
         const std::vector<TrafficAircraft>* other_aircraft);
 
     double incursion_elapsed_s_ = 0.0;
-    std::string stage_announced_;
+    std::optional<TrafficPatternStage> stage_announced_;
     std::vector<EnrouteWaypoint> enroute_waypoints_;
     std::size_t enroute_wp_idx_ = 0;
     std::vector<chart::AirportNode> taxi_route_;
@@ -248,7 +284,7 @@ public:
     std::string pending_handoff_facility;
     int atc_handoffs_completed = 0;
 
-    std::string radar_vector_stage = "NONE";
+    RadarVectorStage radar_vector_stage = RadarVectorStage::NONE;
     std::optional<double> radar_vector_heading_mag_deg;
     std::optional<double> radar_vector_alt_msl_ft;
     std::optional<double> custom_vector_release_t;

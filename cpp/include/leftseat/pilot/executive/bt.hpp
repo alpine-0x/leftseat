@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -9,6 +10,11 @@
 namespace leftseat::pilot::executive {
 
 struct PilotBlackboard;
+
+enum class BtMemoryPolicy : std::uint8_t {
+    STATELESS = 0,
+    WITH_MEMORY = 1,
+};
 
 enum class Status {
     SUCCESS,
@@ -82,7 +88,10 @@ private:
 
 class Sequence : public BTNode {
 public:
-    Sequence(std::string name, std::vector<BTNodePtr> children, bool memory = true);
+    Sequence(
+        std::string name,
+        std::vector<BTNodePtr> children,
+        BtMemoryPolicy memory_policy = BtMemoryPolicy::WITH_MEMORY);
     Status tick(PilotBlackboard& bb) override;
     void reset() override;
     [[nodiscard]] std::vector<std::string> active_path() const override;
@@ -97,7 +106,10 @@ private:
 
 class Selector : public BTNode {
 public:
-    Selector(std::string name, std::vector<BTNodePtr> children, bool memory = false);
+    Selector(
+        std::string name,
+        std::vector<BTNodePtr> children,
+        BtMemoryPolicy memory_policy = BtMemoryPolicy::STATELESS);
     Status tick(PilotBlackboard& bb) override;
     void reset() override;
     [[nodiscard]] std::vector<std::string> active_path() const override;

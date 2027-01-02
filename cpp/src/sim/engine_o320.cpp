@@ -3,7 +3,6 @@
 #include "leftseat/chart/geo.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 
 namespace leftseat::sim {
@@ -21,20 +20,18 @@ constexpr double f_to_c(double temp_f) noexcept {
 }  // namespace
 
 LycomingO320Engine::LycomingO320Engine(
-    double initial_fuel_left_gal,
-    double initial_fuel_right_gal,
+    FuelTankPair initial_fuel,
     double ambient_c) {
-    reset(initial_fuel_left_gal, initial_fuel_right_gal, ambient_c, nullptr, false);
+    reset(initial_fuel, ambient_c, nullptr, false);
 }
 
 void LycomingO320Engine::reset(
-    double initial_fuel_left_gal,
-    double initial_fuel_right_gal,
+    FuelTankPair initial_fuel,
     double ambient_c,
     const FaultConfig* faults,
     bool warm_start) {
-    fuel_left_gal_ = std::clamp(initial_fuel_left_gal, 0.0, TANK_CAPACITY_GAL);
-    fuel_right_gal_ = std::clamp(initial_fuel_right_gal, 0.0, TANK_CAPACITY_GAL);
+    fuel_left_gal_ = std::clamp(initial_fuel.left_gal, 0.0, TANK_CAPACITY_GAL);
+    fuel_right_gal_ = std::clamp(initial_fuel.right_gal, 0.0, TANK_CAPACITY_GAL);
     header_fuel_gal_ = HEADER_CAPACITY_GAL;
     rpm_ = 0.0;
     running_ = false;
@@ -168,13 +165,9 @@ EngineOutput LycomingO320Engine::step(
     // Phase 10: Asymmetric wing tank fuel leak
     if (faults.fuel_leak_side.has_value() && faults.fuel_leak_rate_gph > 0.0) {
         const double leak_gal = faults.fuel_leak_rate_gph * (dt / 3600.0);
-        std::string side = *faults.fuel_leak_side;
-        for (char& ch : side) {
-            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        }
-        if (side == "LEFT") {
+        if (*faults.fuel_leak_side == chart::LateralDirection::LEFT) {
             fuel_left_gal_ = std::max(0.0, fuel_left_gal_ - leak_gal);
-        } else if (side == "RIGHT") {
+        } else {
             fuel_right_gal_ = std::max(0.0, fuel_right_gal_ - leak_gal);
         }
     }

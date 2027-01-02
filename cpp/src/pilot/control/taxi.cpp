@@ -38,15 +38,15 @@ StanleyTaxiController::StanleyTaxiController(
     std::optional<double> stop_before_m,
     double straight_speed_kt,
     double turn_speed_kt,
-    bool stop_at_end,
-    bool soft_surface,
+    TaxiStopPolicy stop_policy,
+    TaxiSurfaceClass surface_class,
     chart::SurfaceContamination surface_contamination)
     : airport_(&airport),
       route_(std::move(route)),
       straight_speed_kt_(std::min(10.0, straight_speed_kt)),
       turn_speed_kt_(std::min(4.0, turn_speed_kt)),
-      stop_at_end_(stop_at_end),
-      soft_surface_(soft_surface),
+      stop_at_end_(stop_policy == TaxiStopPolicy::STOP_AT_END),
+      soft_surface_(surface_class == TaxiSurfaceClass::SOFT_UNPAVED),
       surface_contamination_(surface_contamination) {
     if (route_.size() < 2) {
         throw std::invalid_argument("Taxi route must contain at least 2 nodes");
@@ -64,16 +64,14 @@ StanleyTaxiController::StanleyTaxiController(
         if (airport_->nodes.count(n.id) > 0) {
             pts_.push_back(airport_->node_enu(n.id));
         } else {
-            pts_.push_back(airport_->latlon_to_enu(n.lat_deg, n.lon_deg));
+            pts_.push_back(airport_->latlon_to_enu(chart::LatLon{n.lat_deg, n.lon_deg}));
         }
     }
     seg_lens_.reserve(pts_.size() - 1);
     seg_hdgs_.reserve(pts_.size() - 1);
     for (std::size_t i = 0; i + 1 < pts_.size(); ++i) {
         const auto proj = chart::project_onto_segment_m(
-            pts_[i].east_m, pts_[i].north_m,
-            pts_[i].east_m, pts_[i].north_m,
-            pts_[i + 1].east_m, pts_[i + 1].north_m);
+            pts_[i], chart::EnuSegment{pts_[i], pts_[i + 1]});
         seg_lens_.push_back(proj.seg_len_m);
         seg_hdgs_.push_back(proj.seg_heading_deg);
     }
@@ -151,7 +149,7 @@ TaxiStatus StanleyTaxiController::step(
         const auto& p1 = pts_[static_cast<std::size_t>(seg_idx_)];
         const auto& p2 = pts_[static_cast<std::size_t>(seg_idx_) + 1];
         const auto proj = chart::project_onto_segment_m(
-            est.east_m, est.north_m, p1.east_m, p1.north_m, p2.east_m, p2.north_m);
+            chart::EnuCoord{est.east_m, est.north_m}, chart::EnuSegment{p1, p2});
         const double lead = (corner_deg_[static_cast<std::size_t>(seg_idx_) + 1] >= 12.0) ? 2.0 : 0.5;
         if (proj.along_m >= std::max(0.0, proj.seg_len_m - lead)) {
             ++seg_idx_;
@@ -163,12 +161,15 @@ TaxiStatus StanleyTaxiController::step(
     const auto& p1 = pts_[static_cast<std::size_t>(seg_idx_)];
     const auto& p2 = pts_[static_cast<std::size_t>(seg_idx_) + 1];
     const auto proj = chart::project_onto_segment_m(
-        est.east_m, est.north_m, p1.east_m, p1.north_m, p2.east_m, p2.north_m);
+        chart::EnuCoord{est.east_m, est.north_m}, chart::EnuSegment{p1, p2});
 
     const double rem_m = remaining_path_distance_m(seg_idx_, proj.along_m);
     const double hdg_err_deg = chart::heading_diff_deg(proj.seg_heading_deg, est.heading_true_deg);
 
-    const std::string cur_surf = est.valid_position ? airport_->surface_at(est.lat_deg, est.lon_deg) : "ASPHALT";
+    const chart::SurfaceType cur_surf =
+        est.valid_position
+            ? airport_->surface_at(chart::LatLon{est.lat_deg, est.lon_deg})
+            : chart::SurfaceType::ASPHALT;
     const auto surf_prof =
         chart::resolve_surface_friction(cur_surf, surface_contamination_, est.groundspeed_kt);
     const double mu_eff = std::clamp(surf_prof.static_friction, 0.08, 0.85);
@@ -179,7 +180,8 @@ TaxiStatus StanleyTaxiController::step(
          surface_contamination_ == chart::SurfaceContamination::COMPACTED_SNOW);
     const bool on_soft_surface =
         soft_surface_ ||
-        (cur_surf == "TURF" || cur_surf == "GRASS" || cur_surf == "GRAVEL" || cur_surf == "DIRT");
+        (cur_surf == chart::SurfaceType::TURF || cur_surf == chart::SurfaceType::GRASS ||
+         cur_surf == chart::SurfaceType::GRAVEL || cur_surf == chart::SurfaceType::DIRT);
     const bool high_drag_surface = on_soft_surface || slush_or_snow_drag;
     const auto [ail_xw, ele_xw] = compute_poh_crosswind_taxi_controls(
         est.heading_true_deg, est.wind_from_true_deg, est.wind_speed_kt);

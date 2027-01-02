@@ -4,9 +4,9 @@ interface WasmModule {
   HEAPU8: Uint8Array;
   ccall?: (
     ident: string,
-    returnType: string | null,
-    argTypes: string[],
-    args: unknown[]
+    returnType: "number" | "string" | "boolean" | null,
+    argTypes: ("string" | "number")[],
+    args: (string | number)[]
   ) => unknown;
   _malloc?: (size: number) => number;
   _free?: (ptr: number) => void;

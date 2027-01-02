@@ -14,7 +14,7 @@ struct WeatherStressCase {
     std::string case_id;
     std::string base_live_scenario_id;
     double max_sim_seconds = 1200.0;
-    std::string expected_outcome = "FLIGHT_COMPLETE";
+    chart::MissionOutcome expected_outcome = chart::MissionOutcome::FLIGHT_COMPLETE;
     std::function<void(sim::SimSession&)> configure_on_start;
     std::function<void(sim::SimSession&, double)> per_tick;
     std::function<void(const sim::SimSession&, const test::CheckrideOutcome&)> verify_post;
@@ -40,7 +40,7 @@ int main() {
     for (const auto& replay_id : phase13_curated_ids) {
         try {
             const auto res = test::run_curated_checkride(replay_id);
-            test::assert_checkride_passed(res, "FLIGHT_COMPLETE");
+            test::assert_checkride_passed(res, chart::MissionOutcome::FLIGHT_COMPLETE);
         } catch (const std::exception& ex) {
             ++failures;
             std::cerr << ex.what() << "\n";
@@ -56,7 +56,7 @@ int main() {
             "matrix_01_ksjc_ils_heavy_rain_standing_water_rcc2",
             "imc_ksjc_ils",
             650.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.surface_contamination = chart::SurfaceContamination::STANDING_WATER;
@@ -67,7 +67,8 @@ int main() {
                     c.precip_rate_norm = 0.85;
                     c.turbulence_intensity = 0.28;
                 }
-                w.wind = sim::WindModel::crosswind_for_runway(318.0, 9.0, 2.5, true, 4.0, 6.0, 1.2, 13101);
+                w.wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+                    318.0, 9.0, 2.5, chart::LateralDirection::RIGHT, 4.0, 6.0, 1.2, 13101});
                 for (auto& c : w.weather_cells) {
                     c.wind = w.wind;
                 }
@@ -87,7 +88,7 @@ int main() {
             "matrix_02_kmry_ils_slush_rcc2_pitot_blocked",
             "triplex_adahrs_ssm_isolation",
             750.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.oat_c = -4.0;
@@ -112,7 +113,7 @@ int main() {
             "matrix_03_ksjc_glare_ice_rcc1_antiskid_rollout",
             "imc_ksjc_ils",
             680.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.oat_c = -10.0;
@@ -127,7 +128,8 @@ int main() {
                     c.precip_type = chart::PrecipType::NONE;
                     c.precip_rate_norm = 0.0;
                 }
-                w.wind = sim::WindModel::crosswind_for_runway(318.0, 4.0, 1.0, true, 5.0, 6.0, 0.8, 13103);
+                w.wind = sim::WindModel::crosswind_for_runway(sim::CrosswindSpec{
+                    318.0, 4.0, 1.0, chart::LateralDirection::RIGHT, 5.0, 6.0, 0.8, 13103});
                 for (auto& c : w.weather_cells) {
                     c.wind = w.wind;
                 }
@@ -146,12 +148,12 @@ int main() {
             "matrix_04_ksjc_ils_freezing_rain_plus_fcc_lane_a_fault",
             "imc_ksjc_ils",
             650.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             {},
             [](sim::SimSession& s, double t) {
                 if (t >= 3.0 && t < 3.05) {
-                    (void)s.inject_chaos("freezing_rain");
-                    (void)s.inject_chaos("fault_fcc_lane_a");
+                    (void)s.inject_chaos(sim::ChaosFaultId::FREEZING_RAIN);
+                    (void)s.inject_chaos(sim::ChaosFaultId::FAULT_FCC_LANE_A);
                     // Keep ceiling at 450 ft AGL so Cat I ILS visual breakout succeeds
                     for (auto& c : s.world_mut().weather_cells) {
                         if (c.name == "ChaosFreezingRain") {
@@ -171,14 +173,14 @@ int main() {
             "matrix_05_live_thunderstorm_cell_chaos_enroute_reroute",
             "squall_line_nexrad_reroute_xc",
             2850.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 s.world_mut().weather_cells.clear();
                 s.sim_mut().invalidate_metar_cache();
             },
             [](sim::SimSession& s, double t) {
                 if (t >= 6.0 && t < 6.05) {
-                    (void)s.inject_chaos("thunderstorm_cell");
+                    (void)s.inject_chaos(sim::ChaosFaultId::THUNDERSTORM_CELL);
                 }
             },
             [](const sim::SimSession& s, const test::CheckrideOutcome&) {
@@ -192,9 +194,9 @@ int main() {
             "matrix_06_kpao_43c_hot_soak_gate_to_gate",
             "kpao_gate_to_gate",
             1500.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
-                (void)s.inject_chaos("extreme_heatwave");
+                (void)s.inject_chaos(sim::ChaosFaultId::EXTREME_HEATWAVE);
                 s.world_mut().oat_c = 43.0;
                 s.sim_mut().invalidate_metar_cache();
             },
@@ -210,7 +212,7 @@ int main() {
             "matrix_07_kpao_slush_sleet_gate_to_gate",
             "kpao_gate_to_gate",
             1600.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.oat_c = 2.2;
@@ -230,7 +232,7 @@ int main() {
             "matrix_08_ktvl_m22c_dry_snow_waas_lnav_downgrade",
             "tahoe_blizzard_compacted_snow_rnav",
             1150.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.oat_c = -22.0;
@@ -249,7 +251,7 @@ int main() {
             },
             [](sim::SimSession& s, double t) {
                 if (t >= 30.0 && t < 30.05) {
-                    (void)s.inject_chaos("degrade_waas");
+                    (void)s.inject_chaos(sim::ChaosFaultId::DEGRADE_WAAS);
                 }
             },
             {},
@@ -259,7 +261,7 @@ int main() {
             "matrix_09_kccr_gps_denied_vor_heavy_rain_wet_crosswind",
             "kccr_vor_dme_19r_gps_denied",
             1050.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.surface_contamination = chart::SurfaceContamination::WET;
@@ -280,7 +282,7 @@ int main() {
             "matrix_10_kpao_no_flap_rain_wet_crosswind",
             "inoperable_flaps_kpao",
             600.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 auto& w = s.world_mut();
                 w.surface_contamination = chart::SurfaceContamination::WET;
@@ -297,11 +299,11 @@ int main() {
             "matrix_11_kmry_ils_vacuum_alternator_fail_snow_rcc3",
             "triple_fault_kmry_ils",
             650.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 s.sim_mut().faults_mut().pitot_blocked = false;
                 s.sim_mut().faults_mut().alternator_failed = false;
-                (void)s.inject_chaos("blizzard_snow_runway");
+                (void)s.inject_chaos(sim::ChaosFaultId::BLIZZARD_SNOW_RUNWAY);
                 auto& w = s.world_mut();
                 w.wind = sim::WindModel::calm();
                 for (auto& c : w.weather_cells) {
@@ -319,7 +321,7 @@ int main() {
             },
             [](sim::SimSession& s, double t) {
                 if (t >= 180.0 && t < 180.05) {
-                    (void)s.inject_chaos("fail_alternator");
+                    (void)s.inject_chaos(sim::ChaosFaultId::FAIL_ALTERNATOR);
                 }
             },
             {},
@@ -329,7 +331,7 @@ int main() {
             "matrix_12_kpao_llws_vertical_shear_wet_landing",
             "inoperable_flaps_kpao",
             600.0,
-            "FLIGHT_COMPLETE",
+            chart::MissionOutcome::FLIGHT_COMPLETE,
             [](sim::SimSession& s) {
                 s.sim_mut().faults_mut().flaps_inoperable = false;
                 s.examiner_mut().emergency_mode = false;
@@ -374,7 +376,7 @@ int main() {
                 if (tc.per_tick) {
                     tc.per_tick(session, session.sim().truth().sim_time_s);
                 }
-                session.step_once(true);
+                session.step_once(sim::StepPolicy::FORCE);
                 if (session.last_pilot_telemetry().done) {
                     break;
                 }

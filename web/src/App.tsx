@@ -43,7 +43,7 @@ export function App() {
   const requestedTransport: LiveTransportKind =
     mode === "live-server" && !HOSTING_PAGES ? "server" : "wasm";
 
-  const live = useLiveTransport(!isReplay, requestedTransport);
+  const live = useLiveTransport(isReplay ? "disabled" : "live", requestedTransport);
   const replay = useReplayPlayer(isReplay);
 
   const frame = isReplay ? replay.frame : live.frame;

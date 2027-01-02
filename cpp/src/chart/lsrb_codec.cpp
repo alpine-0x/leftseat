@@ -54,7 +54,7 @@ void BinaryWriter::write_bytes(const void* data, std::size_t len) {
     buf_.insert(buf_.end(), p, p + len);
 }
 
-void BinaryWriter::write_fixed_ascii(const std::string& s, std::size_t width) {
+void BinaryWriter::write_fixed_ascii(std::string_view s, std::size_t width) {
     const std::size_t copy_len = std::min(width, s.size());
     write_bytes(s.data(), copy_len);
     for (std::size_t i = copy_len; i < width; ++i) {
@@ -62,13 +62,13 @@ void BinaryWriter::write_fixed_ascii(const std::string& s, std::size_t width) {
     }
 }
 
-void BinaryWriter::write_str16(const std::string& s) {
+void BinaryWriter::write_str16(std::string_view s) {
     const std::size_t len = std::min<std::size_t>(s.size(), 65535u);
     write_u16(static_cast<std::uint16_t>(len));
     write_bytes(s.data(), len);
 }
 
-void BinaryWriter::write_str8(const std::string& s) {
+void BinaryWriter::write_str8(std::string_view s) {
     const std::size_t len = std::min<std::size_t>(s.size(), 255u);
     write_u8(static_cast<std::uint8_t>(len));
     write_bytes(s.data(), len);
@@ -262,7 +262,7 @@ std::vector<std::uint8_t> pack_radio_tlv(const std::vector<RadioLogEntry>& entri
     for (const auto& r : entries) {
         w.write_f64(r.sim_time_s);
         w.write_f32(static_cast<float>(r.freq_mhz));
-        w.write_u8(r.direction);
+        w.write_u8(static_cast<std::uint8_t>(r.direction));
         w.write_u8(static_cast<std::uint8_t>(r.intent));
         const std::size_t tlen = std::min<std::size_t>(r.phraseology.size(), 65535u);
         w.write_u16(static_cast<std::uint16_t>(tlen));
@@ -277,13 +277,13 @@ std::vector<std::uint8_t> pack_paths_and_strings_tlv(const LsfbPathsAndStrings& 
     BinaryWriter w;
     w.write_str16(paths.scenario_id);
     w.write_str16(paths.active_waypoint);
-    w.write_str16(paths.active_checklist);
+    w.write_str16(to_wire_string(paths.active_checklist));
     w.write_str16(paths.active_node);
-    w.write_str16(paths.outcome);
-    w.write_str16(paths.abort_reason);
+    w.write_str16(to_string(paths.outcome));
+    w.write_str16(to_wire_string(paths.abort_reason));
     w.write_str16(paths.active_procedure_id);
     w.write_str16(paths.holding_fix);
-    w.write_str16(paths.holding_entry_type);
+    w.write_str16(to_wire_string(paths.holding_entry_type));
     w.write_str16(paths.emergency_site_id);
     w.write_str16(paths.traffic_threat_callsign);
 
@@ -317,12 +317,13 @@ std::vector<std::uint8_t> pack_checkride_full_tlv(
         w.write_f64(v.sim_time_s);
         w.write_f32(v.measured);
         w.write_f32(v.limit);
-        w.write_u8(v.severity);
-        const std::size_t clen = std::min<std::size_t>(v.code.size(), 255u);
+        w.write_u8(static_cast<std::uint8_t>(v.severity));
+        const std::string_view code_sv = to_string(v.code);
+        const std::size_t clen = std::min<std::size_t>(code_sv.size(), 255u);
         const std::size_t mlen = std::min<std::size_t>(v.message.size(), 65535u);
         w.write_u8(static_cast<std::uint8_t>(clen));
         w.write_u16(static_cast<std::uint16_t>(mlen));
-        w.write_bytes(v.code.data(), clen);
+        w.write_bytes(code_sv.data(), clen);
         w.write_bytes(v.message.data(), mlen);
     }
     return w.take();
@@ -348,43 +349,40 @@ std::vector<std::uint8_t> pack_lsfb_frame(
 LswbTerrainPatch sample_terrain_patch(
     const TerrainGrid& terrain,
     const std::string& patch_id,
-    const std::string& lod,
-    double lat_min,
-    double lat_max,
-    double lon_min,
-    double lon_max,
-    std::uint16_t n_lat,
-    std::uint16_t n_lon) {
-    const double la0 = std::clamp(lat_min, terrain.lat_min_deg(), terrain.lat_max_deg());
-    const double la1 = std::clamp(lat_max, terrain.lat_min_deg(), terrain.lat_max_deg());
-    const double lo0 = std::clamp(lon_min, terrain.lon_min_deg(), terrain.lon_max_deg());
-    const double lo1 = std::clamp(lon_max, terrain.lon_min_deg(), terrain.lon_max_deg());
+    TerrainLod lod,
+    const LatLonBox& bounds,
+    GridDimensions dims) {
+    const double la0 = std::clamp(bounds.lat_min_deg, terrain.lat_min_deg(), terrain.lat_max_deg());
+    const double la1 = std::clamp(bounds.lat_max_deg, terrain.lat_min_deg(), terrain.lat_max_deg());
+    const double lo0 = std::clamp(bounds.lon_min_deg, terrain.lon_min_deg(), terrain.lon_max_deg());
+    const double lo1 = std::clamp(bounds.lon_max_deg, terrain.lon_min_deg(), terrain.lon_max_deg());
 
     LswbTerrainPatch patch;
     patch.id = patch_id;
     patch.lod = lod;
-    patch.lat_min_deg = la0;
-    patch.lat_max_deg = la1;
-    patch.lon_min_deg = lo0;
-    patch.lon_max_deg = lo1;
-    patch.n_lat = n_lat;
-    patch.n_lon = n_lon;
+    patch.bounds = LatLonBox{la0, la1, lo0, lo1};
+    patch.dims = dims;
 
-    const std::size_t n_cells = static_cast<std::size_t>(n_lat) * static_cast<std::size_t>(n_lon);
+    const std::size_t n_cells =
+        static_cast<std::size_t>(dims.n_lat) * static_cast<std::size_t>(dims.n_lon);
     patch.elev_ft.resize(n_cells);
     patch.water_mask_bits.assign((n_cells + 7u) / 8u, 0u);
 
-    for (std::uint16_t i = 0; i < n_lat; ++i) {
-        const double fi = (n_lat > 1) ? (static_cast<double>(i) / static_cast<double>(n_lat - 1)) : 0.0;
+    for (std::uint16_t i = 0; i < dims.n_lat; ++i) {
+        const double fi =
+            (dims.n_lat > 1) ? (static_cast<double>(i) / static_cast<double>(dims.n_lat - 1)) : 0.0;
         const double lat = la0 + fi * (la1 - la0);
-        for (std::uint16_t j = 0; j < n_lon; ++j) {
-            const double fj = (n_lon > 1) ? (static_cast<double>(j) / static_cast<double>(n_lon - 1)) : 0.0;
+        for (std::uint16_t j = 0; j < dims.n_lon; ++j) {
+            const double fj =
+                (dims.n_lon > 1) ? (static_cast<double>(j) / static_cast<double>(dims.n_lon - 1)) : 0.0;
             const double lon = lo0 + fj * (lo1 - lo0);
-            const double z = terrain.elevation_ft(lat, lon);
+            const LatLon pt{lat, lon};
+            const double z = terrain.elevation_ft(pt);
             const long q = std::clamp(std::lround(z), -32768L, 32767L);
-            const std::size_t idx = static_cast<std::size_t>(i) * static_cast<std::size_t>(n_lon) + j;
+            const std::size_t idx =
+                static_cast<std::size_t>(i) * static_cast<std::size_t>(dims.n_lon) + j;
             patch.elev_ft[idx] = static_cast<std::int16_t>(q);
-            if (terrain.is_water(lat, lon)) {
+            if (terrain.is_water(pt)) {
                 patch.water_mask_bits[idx >> 3u] |= static_cast<std::uint8_t>(0x80u >> (idx & 7u));
             }
         }
@@ -394,8 +392,7 @@ LswbTerrainPatch sample_terrain_patch(
 
 std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
     const ChartWorld& world,
-    const std::string& dep_icao,
-    const std::string& dst_icao) {
+    const RouteEndpoints& endpoints) {
     std::vector<LswbTerrainPatch> patches;
     const auto& tg = world.terrain;
     if (tg.n_lat() < 2 || tg.n_lon() < 2) {
@@ -403,12 +400,10 @@ std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
     }
 
     patches.push_back(sample_terrain_patch(
-        tg, "regional_norcal", "regional",
-        tg.lat_min_deg(), tg.lat_max_deg(), tg.lon_min_deg(), tg.lon_max_deg(),
-        136u, 128u));
+        tg, "regional_norcal", TerrainLod::REGIONAL, tg.bounds(), GridDimensions{136u, 128u}));
 
-    const Airport* dep_ap = world.get_airport(dep_icao);
-    const Airport* dst_ap = world.get_airport(dst_icao);
+    const Airport* dep_ap = world.get_airport(endpoints.dep_icao);
+    const Airport* dst_ap = world.get_airport(endpoints.dst_icao);
     if (dep_ap == nullptr) {
         return patches;
     }
@@ -431,7 +426,8 @@ std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
     std::vector<PatchCenter> centers;
     centers.push_back({"local_" + lower_str(dep_ap->icao), dep_ap->ref_lat_deg, dep_ap->ref_lon_deg});
     const double route_dist_m = distance_m(
-        dep_ap->ref_lat_deg, dep_ap->ref_lon_deg, dst_ap->ref_lat_deg, dst_ap->ref_lon_deg);
+        LatLon{dep_ap->ref_lat_deg, dep_ap->ref_lon_deg},
+        LatLon{dst_ap->ref_lat_deg, dst_ap->ref_lon_deg});
     if (route_dist_m > 20000.0) {
         centers.push_back({"local_" + lower_str(dst_ap->icao), dst_ap->ref_lat_deg, dst_ap->ref_lon_deg});
     }
@@ -443,7 +439,7 @@ std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
             const double frac = static_cast<double>(k) / 20.0;
             const double la = dep_ap->ref_lat_deg + frac * (dst_ap->ref_lat_deg - dep_ap->ref_lat_deg);
             const double lo = dep_ap->ref_lon_deg + frac * (dst_ap->ref_lon_deg - dep_ap->ref_lon_deg);
-            const double z = tg.elevation_ft(la, lo);
+            const double z = tg.elevation_ft(LatLon{la, lo});
             if (z > best_z) {
                 best_z = z;
                 mid_lat = la;
@@ -457,9 +453,9 @@ std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
     constexpr double half_dlon = 0.16;
     for (const auto& c : centers) {
         patches.push_back(sample_terrain_patch(
-            tg, c.id, "local",
-            c.lat - half_dlat, c.lat + half_dlat, c.lon - half_dlon, c.lon + half_dlon,
-            88u, 88u));
+            tg, c.id, TerrainLod::LOCAL,
+            LatLonBox{c.lat - half_dlat, c.lat + half_dlat, c.lon - half_dlon, c.lon + half_dlon},
+            GridDimensions{88u, 88u}));
     }
     return patches;
 }
@@ -481,11 +477,11 @@ void write_holding_pattern(BinaryWriter& w, const HoldingPattern& h) {
     w.write_f64(h.fix_lon_deg);
     w.write_f32(static_cast<float>(h.inbound_course_true_deg));
     w.write_f32(static_cast<float>(h.inbound_course_mag_deg));
-    w.write_u8((h.turn_direction == "LEFT") ? 1u : 0u);
+    w.write_u8((h.turn_direction == LateralDirection::LEFT) ? 1u : 0u);
     w.write_f32(static_cast<float>(h.leg_time_s));
     write_opt_f32(w, h.leg_length_nm);
     w.write_f32(static_cast<float>(h.min_alt_msl_ft));
-    w.write_u8((h.nav_source == "VOR") ? 1u : 0u);
+    w.write_u8(static_cast<std::uint8_t>(h.nav_source));
     w.write_str8(h.vor_ident.value_or(""));
     write_opt_f32(w, h.vor_freq_mhz);
 }
@@ -504,7 +500,7 @@ void write_procedure(BinaryWriter& w, const InstrumentApproachProcedure& p) {
     w.write_f32(static_cast<float>(p.min_vis_sm));
     w.write_str8(p.vor_ident.value_or(""));
     write_opt_f32(w, p.vor_freq_mhz);
-    w.write_u8((p.vor_to_from_final == "TO") ? 1u : 0u);
+    w.write_u8(static_cast<std::uint8_t>(p.vor_to_from_final));
 
     auto write_fixes = [&](const std::vector<ApproachFix>& fixes) {
         w.write_u16(static_cast<std::uint16_t>(fixes.size()));
@@ -512,7 +508,7 @@ void write_procedure(BinaryWriter& w, const InstrumentApproachProcedure& p) {
             w.write_str8(fx.name);
             w.write_f64(fx.lat_deg);
             w.write_f64(fx.lon_deg);
-            w.write_str8(fx.role);
+            w.write_str8(to_string(fx.role));
             w.write_f32(static_cast<float>(fx.min_alt_msl_ft));
             write_opt_f32(w, fx.dme_nm);
         }
@@ -581,7 +577,7 @@ std::vector<std::uint8_t> serialize_lswb(
         w.write_f32(static_cast<float>(ap.mag_variation_deg));
         w.write_f32(static_cast<float>(ap.pattern_altitude_agl_ft));
         w.write_u8(ap.frequencies.towered ? 1u : 0u);
-        w.write_str8(ap.frequencies.airspace_class);
+        w.write_str8(to_string(ap.frequencies.airspace_class));
         write_opt_f32(w, ap.frequencies.atis_mhz);
         write_opt_f32(w, ap.frequencies.ground_mhz);
         write_opt_f32(w, ap.frequencies.tower_mhz);
@@ -593,7 +589,7 @@ std::vector<std::uint8_t> serialize_lswb(
             w.write_str8(rwy.id);
             w.write_f32(static_cast<float>(rwy.length_ft));
             w.write_f32(static_cast<float>(rwy.width_ft));
-            w.write_str8(rwy.surface);
+            w.write_str8(to_string(rwy.surface));
             for (const auto* thr : {&rwy.end_a, &rwy.end_b}) {
                 w.write_str8(thr->id);
                 w.write_f64(thr->lat_deg);
@@ -602,13 +598,13 @@ std::vector<std::uint8_t> serialize_lswb(
                 w.write_f32(static_cast<float>(thr->heading_true_deg));
                 w.write_f32(static_cast<float>(thr->heading_mag_deg));
                 w.write_f32(static_cast<float>(thr->displaced_m));
-                w.write_u8((thr->traffic_pattern == "RIGHT") ? 1u : 0u);
+                w.write_u8((thr->traffic_pattern == LateralDirection::RIGHT) ? 1u : 0u);
                 if (thr->papi.has_value()) {
                     w.write_u8(1u);
                     w.write_f64(thr->papi->lat_deg);
                     w.write_f64(thr->papi->lon_deg);
                     w.write_f32(static_cast<float>(thr->papi->glidepath_deg));
-                    w.write_u8((thr->papi->side == "RIGHT") ? 1u : 0u);
+                    w.write_u8((thr->papi->side == LateralDirection::RIGHT) ? 1u : 0u);
                     w.write_f32(static_cast<float>(thr->papi->along_m));
                 } else {
                     w.write_u8(0u);
@@ -666,23 +662,23 @@ std::vector<std::uint8_t> serialize_lswb(
         w.write_f32(static_cast<float>(ef.heading_true_deg));
         w.write_f32(static_cast<float>(ef.length_ft));
         w.write_f32(static_cast<float>(ef.width_ft));
-        w.write_str8(ef.surface);
+        w.write_str8(to_string(ef.surface));
     }
 
     // Section 2: terrain_patches
     const std::string dep_id = flight_plan.departure_icao.empty() ? origin_icao : flight_plan.departure_icao;
     const std::string dst_id = flight_plan.destination_icao.empty() ? dep_id : flight_plan.destination_icao;
-    const auto patches = build_dual_lod_terrain_patches(world, dep_id, dst_id);
+    const auto patches = build_dual_lod_terrain_patches(world, RouteEndpoints{dep_id, dst_id});
     begin_section(2, static_cast<std::uint32_t>(patches.size()));
     for (const auto& p : patches) {
         w.write_str8(p.id);
-        w.write_u8((p.lod == "local") ? 1u : 0u);
-        w.write_f64(p.lat_min_deg);
-        w.write_f64(p.lat_max_deg);
-        w.write_f64(p.lon_min_deg);
-        w.write_f64(p.lon_max_deg);
-        w.write_u16(p.n_lat);
-        w.write_u16(p.n_lon);
+        w.write_u8(static_cast<std::uint8_t>(p.lod));
+        w.write_f64(p.bounds.lat_min_deg);
+        w.write_f64(p.bounds.lat_max_deg);
+        w.write_f64(p.bounds.lon_min_deg);
+        w.write_f64(p.bounds.lon_max_deg);
+        w.write_u16(p.dims.n_lat);
+        w.write_u16(p.dims.n_lon);
         for (std::int16_t z : p.elev_ft) {
             w.write_i16(z);
         }
@@ -695,7 +691,7 @@ std::vector<std::uint8_t> serialize_lswb(
     begin_section(3, static_cast<std::uint32_t>(obs_list.size()));
     for (const auto& obs : obs_list) {
         w.write_str8(obs.id);
-        w.write_str8(obs.kind);
+        w.write_str8(to_string(obs.kind));
         w.write_str16(obs.name);
         w.write_f64(obs.lat_deg);
         w.write_f64(obs.lon_deg);
@@ -739,7 +735,7 @@ std::vector<std::uint8_t> serialize_lswb(
         w.write_str8(sec.id);
         w.write_str16(sec.name);
         w.write_str8(sec.facility_callsign);
-        w.write_u8((sec.facility_type == "CENTER") ? 1u : 0u);
+        w.write_u8((sec.facility_type == RadioFacility::CENTER) ? 1u : 0u);
         w.write_f32(static_cast<float>(sec.freq_mhz));
         w.write_u8(static_cast<std::uint8_t>(sec.alt_freqs_mhz.size()));
         for (double af : sec.alt_freqs_mhz) {
@@ -806,44 +802,33 @@ std::vector<std::uint8_t> serialize_lswb(
 // LSRB v5 & LSMN Packing Helpers
 // ---------------------------------------------------------------------------
 
-std::vector<std::uint8_t> pack_lsrb_archive(
-    const LsrbMeta& meta,
-    const std::vector<LsrbHighlight>& highlights,
-    const std::vector<std::uint8_t>& lswb_bytes,
-    const std::vector<std::uint8_t>& lsfb_frames_bytes,
-    double duration_s,
-    float sample_hz,
-    std::uint32_t frame_count,
-    std::uint32_t seed,
-    float checkride_score,
-    bool checkride_passed,
-    std::uint16_t flags) {
+std::vector<std::uint8_t> pack_lsrb_archive(const LsrbArchiveInput& input) {
     BinaryWriter meta_w;
-    meta_w.write_str16(meta.id);
-    meta_w.write_str16(meta.title);
-    meta_w.write_str16(meta.subtitle);
-    meta_w.write_str16(meta.description);
-    meta_w.write_str16(meta.category);
-    meta_w.write_str16(meta.departure_icao);
-    meta_w.write_str16(meta.destination_icao);
-    meta_w.write_str16(meta.departure_runway);
-    meta_w.write_str16(meta.destination_runway);
-    meta_w.write_str16(meta.outcome);
+    meta_w.write_str16(input.meta.id);
+    meta_w.write_str16(input.meta.title);
+    meta_w.write_str16(input.meta.subtitle);
+    meta_w.write_str16(input.meta.description);
+    meta_w.write_str16(input.meta.category);
+    meta_w.write_str16(input.meta.departure_icao);
+    meta_w.write_str16(input.meta.destination_icao);
+    meta_w.write_str16(input.meta.departure_runway);
+    meta_w.write_str16(input.meta.destination_runway);
+    meta_w.write_str16(to_string(input.meta.outcome));
     const auto meta_bytes = meta_w.take();
 
     LsrbHeader_t hdr{};
     lsrb_header_init(&hdr);
-    hdr.flags = flags;
-    hdr.duration_s = duration_s;
-    hdr.sample_hz = sample_hz;
-    hdr.frame_count = frame_count;
-    hdr.seed = seed;
-    hdr.checkride_score = checkride_score;
-    hdr.checkride_passed = checkride_passed ? 1u : 0u;
+    hdr.flags = input.flags;
+    hdr.duration_s = input.duration_s;
+    hdr.sample_hz = input.sample_hz;
+    hdr.frame_count = input.frame_count;
+    hdr.seed = input.seed;
+    hdr.checkride_score = input.checkride_score;
+    hdr.checkride_passed = input.checkride_passed ? 1u : 0u;
     hdr.meta_bytes = static_cast<std::uint16_t>(meta_bytes.size());
-    hdr.highlights_count = static_cast<std::uint16_t>(highlights.size());
-    hdr.world_bytes = static_cast<std::uint32_t>(lswb_bytes.size());
-    hdr.frames_bytes = static_cast<std::uint32_t>(lsfb_frames_bytes.size());
+    hdr.highlights_count = static_cast<std::uint16_t>(input.highlights.size());
+    hdr.world_bytes = static_cast<std::uint32_t>(input.lswb_bytes.size());
+    hdr.frames_bytes = static_cast<std::uint32_t>(input.lsfb_frames_bytes.size());
 
     BinaryWriter out;
     std::uint8_t hbuf[48]{};
@@ -851,10 +836,10 @@ std::vector<std::uint8_t> pack_lsrb_archive(
     out.write_bytes(hbuf, sizeof(hbuf));
     out.write_bytes(meta_bytes.data(), meta_bytes.size());
 
-    for (const auto& hl : highlights) {
+    for (const auto& hl : input.highlights) {
         LsrbHighlightHeader_t hh{};
         hh.sim_time_s = hl.sim_time_s;
-        hh.kind = hl.kind;
+        hh.kind = static_cast<std::uint8_t>(hl.kind);
         const std::size_t llen = std::min<std::size_t>(hl.label.size(), 65535u);
         hh.label_len = static_cast<std::uint16_t>(llen);
         out.write_f64(hh.sim_time_s);
@@ -865,8 +850,8 @@ std::vector<std::uint8_t> pack_lsrb_archive(
         out.write_bytes(hl.label.data(), llen);
     }
 
-    out.write_bytes(lswb_bytes.data(), lswb_bytes.size());
-    out.write_bytes(lsfb_frames_bytes.data(), lsfb_frames_bytes.size());
+    out.write_bytes(input.lswb_bytes.data(), input.lswb_bytes.size());
+    out.write_bytes(input.lsfb_frames_bytes.data(), input.lsfb_frames_bytes.size());
     return out.take();
 }
 
@@ -895,7 +880,7 @@ std::vector<std::uint8_t> pack_lsmn_manifest(
         out.write_u32(e.frame_count);
         out.write_str16(e.departure_icao);
         out.write_str16(e.destination_icao);
-        out.write_str16(e.outcome);
+        out.write_str16(to_string(e.outcome));
         out.write_u8(e.checkride_passed);
         out.write_f32(e.checkride_score);
     }

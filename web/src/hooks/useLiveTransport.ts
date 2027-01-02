@@ -13,15 +13,21 @@ import {
   type LscbCommandInput,
 } from "../protocol/binaryCodec";
 import { U, sharedTelemetryStore } from "../store/telemetryStore";
-import type {
-  ChaosType,
-  FlightTelemetryFrame,
-  ScenarioSummary,
-  WorldData,
+import {
+  isFlapDetentDeg,
+  isFuelSelector,
+  isMagnetoPosition,
+  type ChaosType,
+  type ControlMode,
+  type FlightTelemetryFrame,
+  type ManualInputPayload,
+  type ScenarioSummary,
+  type WorldData,
 } from "../types/telemetry";
 import type { WorkerInMessage, WorkerOutMessage } from "../workers/wasmSimWorker";
 
 export type LiveTransportKind = "wasm" | "server";
+export type LiveTransportMode = "live" | "disabled";
 
 export interface LiveTransportState {
   activeTransport: LiveTransportKind;
@@ -34,12 +40,12 @@ export interface LiveTransportState {
   trail: [number, number, number][];
   sendLscb: (cmd: LscbCommandInput) => void;
   loadScenario: (scenarioId: string) => Promise<void>;
-  setControlMode: (mode: "AUTONOMOUS" | "MANUAL") => Promise<{ ua_recovery_armed?: boolean }>;
+  setControlMode: (mode: ControlMode) => Promise<{ ua_recovery_armed?: boolean }>;
   setTimeWarp: (factor: number) => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   setEspEnabled: (enabled: boolean) => Promise<void>;
   injectChaos: (chaosType: ChaosType) => Promise<void>;
-  sendManualInput: (payload: Record<string, unknown>) => void;
+  sendManualInput: (payload: ManualInputPayload) => void;
   clearTrail: () => void;
 }
 
@@ -54,12 +60,12 @@ function resolveWorkerBaseUrl(): string {
   return new URL(rawBase, window.location.href).href;
 }
 
-export function manualPayloadToLscb(payload: Record<string, unknown>): LscbCommandInput {
+export function manualPayloadToLscb(payload: ManualInputPayload): LscbCommandInput {
   const switches: LscbCommandInput["switches"] = {};
   let hasSwitch = false;
   const checkBool = (key: keyof NonNullable<LscbCommandInput["switches"]>) => {
     if (typeof payload[key] === "boolean") {
-      switches[key] = payload[key] as boolean;
+      switches[key] = payload[key];
       hasSwitch = true;
     }
   };
@@ -92,14 +98,15 @@ export function manualPayloadToLscb(payload: Record<string, unknown>): LscbComma
     com_freq_mhz: typeof payload.com_freq_mhz === "number" ? payload.com_freq_mhz : undefined,
     nav_freq_mhz: typeof payload.nav_freq_mhz === "number" ? payload.nav_freq_mhz : undefined,
     obs_deg: typeof payload.obs_deg === "number" ? payload.obs_deg : undefined,
-    flaps_detent_deg:
-      typeof payload.flaps_detent_deg === "number" ? payload.flaps_detent_deg : undefined,
+    flaps_detent_deg: isFlapDetentDeg(payload.flaps_detent_deg)
+      ? payload.flaps_detent_deg
+      : undefined,
     fuel_selector:
-      typeof payload.fuel_selector === "string" || typeof payload.fuel_selector === "number"
+      isFuelSelector(payload.fuel_selector) || typeof payload.fuel_selector === "number"
         ? payload.fuel_selector
         : undefined,
     magneto_switch:
-      typeof payload.magneto_switch === "string" || typeof payload.magneto_switch === "number"
+      isMagnetoPosition(payload.magneto_switch) || typeof payload.magneto_switch === "number"
         ? payload.magneto_switch
         : undefined,
     primer_stroke_count:
@@ -109,9 +116,10 @@ export function manualPayloadToLscb(payload: Record<string, unknown>): LscbComma
 }
 
 export function useLiveTransport(
-  enabled: boolean,
+  mode: LiveTransportMode,
   requestedTransport: LiveTransportKind
 ): LiveTransportState {
+  const enabled = mode === "live";
   const [activeTransport, setActiveTransport] = useState<LiveTransportKind>(requestedTransport);
   const [fallbackFromServer, setFallbackFromServer] = useState(false);
   const [connected, setConnected] = useState(false);
@@ -373,7 +381,7 @@ export function useLiveTransport(
   );
 
   const setControlMode = useCallback(
-    async (mode: "AUTONOMOUS" | "MANUAL") => {
+    async (mode: ControlMode) => {
       sendLscb({
         cmd_opcode: LSCB_OP_SET_MODE,
         control_mode: mode,
@@ -424,7 +432,7 @@ export function useLiveTransport(
   );
 
   const sendManualInput = useCallback(
-    (payload: Record<string, unknown>) => {
+    (payload: ManualInputPayload) => {
       sendLscb(manualPayloadToLscb(payload));
     },
     [sendLscb]

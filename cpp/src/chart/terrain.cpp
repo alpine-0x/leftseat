@@ -53,7 +53,7 @@ nlohmann::json EmergencyField::to_json() const {
         {"heading_true_deg", heading_true_deg},
         {"length_ft", length_ft},
         {"width_ft", width_ft},
-        {"surface", surface},
+        {"surface", to_string(surface)},
     };
 }
 
@@ -67,28 +67,29 @@ EmergencyField EmergencyField::from_json(const nlohmann::json& j) {
     ef.heading_true_deg = j.at("heading_true_deg").get<double>();
     ef.length_ft = j.at("length_ft").get<double>();
     ef.width_ft = j.at("width_ft").get<double>();
-    ef.surface = j.value("surface", std::string("AG_FIELD"));
+    ef.surface = from_string<SurfaceType>(j.value("surface", std::string("AG_FIELD")))
+                     .value_or(SurfaceType::AG_FIELD);
     return ef;
 }
 
 const std::vector<EmergencyField>& default_emergency_fields() {
     static const std::vector<EmergencyField> kFields = {
-        {"EF_PAO_BAYLANDS", "Palo Alto Baylands Flat Levee", 37.4725, -122.1265, 6.0, 324.0, 2200.0, 120.0, "DIRT_LEVEE"},
-        {"EF_HAF_HWY1", "Half Moon Bay Coastal Highway 1", 37.4820, -122.4520, 45.0, 345.0, 3200.0, 80.0, "HIGHWAY"},
-        {"EF_COYOTE_VALLEY", "Coyote Valley Agricultural Field", 37.2120, -121.7450, 260.0, 325.0, 3800.0, 250.0, "AG_FIELD"},
-        {"EF_LVK_EAST_AG", "Livermore East Valley Ranch Strip", 37.6880, -121.7250, 485.0, 270.0, 3500.0, 220.0, "AG_FIELD"},
-        {"EF_SALINAS_AG", "Salinas River Valley Flat Field", 36.6420, -121.6650, 75.0, 315.0, 4200.0, 300.0, "AG_FIELD"},
-        {"EF_TVL_MEADOW", "Upper Truckee Flat Meadow", 38.9280, -119.9920, 6240.0, 11.0, 2800.0, 180.0, "MEADOW"},
-        {"EF_MARIN_PASTURE", "Novato Baylands Flat Pasture", 38.1180, -122.5250, 12.0, 315.0, 2900.0, 180.0, "PASTURE"},
-        {"EF_SONOMA_VALLEY", "Santa Rosa Plain Flat Pasture", 38.4150, -122.7450, 110.0, 330.0, 3400.0, 200.0, "PASTURE"},
-        {"EF_NAPA_VINEYARD", "Napa Valley Flat Hay Field", 38.3180, -122.3120, 65.0, 345.0, 3100.0, 170.0, "AG_FIELD"},
-        {"EF_DELTA_LEVEE", "Sacramento Delta Flat Ag Strip", 38.1250, -121.5650, 5.0, 290.0, 3600.0, 200.0, "AG_FIELD"},
-        {"EF_YOLO_BYPASS", "Yolo Bypass Agricultural Strip", 38.5550, -121.6250, 20.0, 355.0, 4500.0, 260.0, "AG_FIELD"},
-        {"EF_TRACY_AG", "Tracy San Joaquin Flat Ag Field", 37.7680, -121.4450, 55.0, 285.0, 4000.0, 240.0, "AG_FIELD"},
-        {"EF_MODESTO_WEST", "Modesto West Stanislaus Ag Strip", 37.6480, -121.1150, 68.0, 300.0, 3900.0, 240.0, "AG_FIELD"},
-        {"EF_FOOTHILL_EL_DORADO", "El Dorado Foothill Valley Pasture", 38.6850, -120.9450, 1290.0, 260.0, 2700.0, 160.0, "PASTURE"},
-        {"EF_TRUCKEE_MARTIS", "Truckee Martis Valley Meadow", 39.2980, -120.1120, 5860.0, 295.0, 3100.0, 200.0, "MEADOW"},
-        {"EF_WASHOE_VALLEY", "Washoe Valley Ranch Strip", 39.2850, -119.7950, 5045.0, 355.0, 3800.0, 220.0, "PASTURE"},
+        {"EF_PAO_BAYLANDS", "Palo Alto Baylands Flat Levee", 37.4725, -122.1265, 6.0, 324.0, 2200.0, 120.0, SurfaceType::DIRT_LEVEE},
+        {"EF_HAF_HWY1", "Half Moon Bay Coastal Highway 1", 37.4820, -122.4520, 45.0, 345.0, 3200.0, 80.0, SurfaceType::HIGHWAY},
+        {"EF_COYOTE_VALLEY", "Coyote Valley Agricultural Field", 37.2120, -121.7450, 260.0, 325.0, 3800.0, 250.0, SurfaceType::AG_FIELD},
+        {"EF_LVK_EAST_AG", "Livermore East Valley Ranch Strip", 37.6880, -121.7250, 485.0, 270.0, 3500.0, 220.0, SurfaceType::AG_FIELD},
+        {"EF_SALINAS_AG", "Salinas River Valley Flat Field", 36.6420, -121.6650, 75.0, 315.0, 4200.0, 300.0, SurfaceType::AG_FIELD},
+        {"EF_TVL_MEADOW", "Upper Truckee Flat Meadow", 38.9280, -119.9920, 6240.0, 11.0, 2800.0, 180.0, SurfaceType::MEADOW},
+        {"EF_MARIN_PASTURE", "Novato Baylands Flat Pasture", 38.1180, -122.5250, 12.0, 315.0, 2900.0, 180.0, SurfaceType::PASTURE},
+        {"EF_SONOMA_VALLEY", "Santa Rosa Plain Flat Pasture", 38.4150, -122.7450, 110.0, 330.0, 3400.0, 200.0, SurfaceType::PASTURE},
+        {"EF_NAPA_VINEYARD", "Napa Valley Flat Hay Field", 38.3180, -122.3120, 65.0, 345.0, 3100.0, 170.0, SurfaceType::AG_FIELD},
+        {"EF_DELTA_LEVEE", "Sacramento Delta Flat Ag Strip", 38.1250, -121.5650, 5.0, 290.0, 3600.0, 200.0, SurfaceType::AG_FIELD},
+        {"EF_YOLO_BYPASS", "Yolo Bypass Agricultural Strip", 38.5550, -121.6250, 20.0, 355.0, 4500.0, 260.0, SurfaceType::AG_FIELD},
+        {"EF_TRACY_AG", "Tracy San Joaquin Flat Ag Field", 37.7680, -121.4450, 55.0, 285.0, 4000.0, 240.0, SurfaceType::AG_FIELD},
+        {"EF_MODESTO_WEST", "Modesto West Stanislaus Ag Strip", 37.6480, -121.1150, 68.0, 300.0, 3900.0, 240.0, SurfaceType::AG_FIELD},
+        {"EF_FOOTHILL_EL_DORADO", "El Dorado Foothill Valley Pasture", 38.6850, -120.9450, 1290.0, 260.0, 2700.0, 160.0, SurfaceType::PASTURE},
+        {"EF_TRUCKEE_MARTIS", "Truckee Martis Valley Meadow", 39.2980, -120.1120, 5860.0, 295.0, 3100.0, 200.0, SurfaceType::MEADOW},
+        {"EF_WASHOE_VALLEY", "Washoe Valley Ranch Strip", 39.2850, -119.7950, 5045.0, 355.0, 3800.0, 220.0, SurfaceType::PASTURE},
     };
     return kFields;
 }
@@ -112,23 +113,19 @@ std::vector<EmergencyField> load_emergency_fields(const std::filesystem::path& f
 }
 
 TerrainGrid::TerrainGrid(
-    double lat_min_deg,
-    double lat_max_deg,
-    double lon_min_deg,
-    double lon_max_deg,
-    std::size_t n_lat,
-    std::size_t n_lon,
+    LatLonBox bounds,
+    GridDimensions dims,
     std::vector<float> elev_ft_grid,
     std::vector<EmergencyField> emergency_fields,
     std::vector<std::uint8_t> water_mask_bits)
-    : lat_min_deg_(lat_min_deg),
-      lat_max_deg_(lat_max_deg),
-      lon_min_deg_(lon_min_deg),
-      lon_max_deg_(lon_max_deg),
-      n_lat_(n_lat),
-      n_lon_(n_lon),
-      dlat_((n_lat > 1) ? ((lat_max_deg - lat_min_deg) / static_cast<double>(n_lat - 1)) : 0.004),
-      dlon_((n_lon > 1) ? ((lon_max_deg - lon_min_deg) / static_cast<double>(n_lon - 1)) : 0.004),
+    : lat_min_deg_(bounds.lat_min_deg),
+      lat_max_deg_(bounds.lat_max_deg),
+      lon_min_deg_(bounds.lon_min_deg),
+      lon_max_deg_(bounds.lon_max_deg),
+      n_lat_(dims.n_lat),
+      n_lon_(dims.n_lon),
+      dlat_((dims.n_lat > 1) ? ((bounds.lat_max_deg - bounds.lat_min_deg) / static_cast<double>(dims.n_lat - 1)) : 0.004),
+      dlon_((dims.n_lon > 1) ? ((bounds.lon_max_deg - bounds.lon_min_deg) / static_cast<double>(dims.n_lon - 1)) : 0.004),
       elev_ft_grid_(std::move(elev_ft_grid)),
       emergency_fields_(std::move(emergency_fields)),
       water_mask_bits_(std::move(water_mask_bits)) {
@@ -199,17 +196,17 @@ TerrainGrid TerrainGrid::load_nsrm(
         fields_path.empty() ? default_emergency_fields() : load_emergency_fields(fields_path);
 
     return TerrainGrid(
-        lat_min, lat_max, lon_min, lon_max,
-        static_cast<std::size_t>(hdr_n_lat), static_cast<std::size_t>(hdr_n_lon),
+        LatLonBox{lat_min, lat_max, lon_min, lon_max},
+        GridDimensions{static_cast<std::uint16_t>(hdr_n_lat), static_cast<std::uint16_t>(hdr_n_lon)},
         std::move(elev_grid), std::move(fields), std::move(water_bits));
 }
 
-double TerrainGrid::elevation_ft(double lat_deg, double lon_deg) const noexcept {
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) || n_lat_ < 2 || n_lon_ < 2) {
+double TerrainGrid::elevation_ft(LatLon pos) const noexcept {
+    if (!std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg) || n_lat_ < 2 || n_lon_ < 2) {
         return 0.0;
     }
-    double u = (lat_deg - lat_min_deg_) / dlat_;
-    double v = (lon_deg - lon_min_deg_) / dlon_;
+    double u = (pos.lat_deg - lat_min_deg_) / dlat_;
+    double v = (pos.lon_deg - lon_min_deg_) / dlon_;
     if (!std::isfinite(u) || !std::isfinite(v)) {
         return 0.0;
     }
@@ -246,13 +243,13 @@ bool TerrainGrid::is_water_cell(std::size_t i, std::size_t j) const noexcept {
     return (water_mask_bits_[byte_idx] & mask) != 0u;
 }
 
-bool TerrainGrid::is_water(double lat_deg, double lon_deg) const noexcept {
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) || n_lat_ < 2 || n_lon_ < 2) {
+bool TerrainGrid::is_water(LatLon pos) const noexcept {
+    if (!std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg) || n_lat_ < 2 || n_lon_ < 2) {
         return false;
     }
     if (!water_mask_bits_.empty()) {
-        double u = (lat_deg - lat_min_deg_) / dlat_;
-        double v = (lon_deg - lon_min_deg_) / dlon_;
+        double u = (pos.lat_deg - lat_min_deg_) / dlat_;
+        double v = (pos.lon_deg - lon_min_deg_) / dlon_;
         if (!std::isfinite(u) || !std::isfinite(v)) {
             return false;
         }
@@ -262,63 +259,58 @@ bool TerrainGrid::is_water(double lat_deg, double lon_deg) const noexcept {
         const auto j = static_cast<std::size_t>(std::lround(v));
         return is_water_cell(i, j);
     }
-    return elevation_ft(lat_deg, lon_deg) <= 0.5;
+    return elevation_ft(pos) <= 0.5;
 }
 
-std::pair<double, double> TerrainGrid::gradient_en(
-    double lat_deg, double lon_deg, double span_m) const noexcept {
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) || !std::isfinite(span_m)) {
+std::pair<double, double> TerrainGrid::gradient_en(LatLon pos, double span_m) const noexcept {
+    if (!std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg) || !std::isfinite(span_m)) {
         return {0.0, 0.0};
     }
     const double span = std::max(50.0, span_m);
     constexpr double m_per_deg_lat = 110992.0;
-    const double cos_lat = std::max(0.2, std::cos(lat_deg * DEG_TO_RAD));
+    const double cos_lat = std::max(0.2, std::cos(pos.lat_deg * DEG_TO_RAD));
     const double m_per_deg_lon = 111320.0 * cos_lat;
     const double delta_lat = span / m_per_deg_lat;
     const double delta_lon = span / m_per_deg_lon;
-    const double z_e = elevation_ft(lat_deg, lon_deg + delta_lon);
-    const double z_w = elevation_ft(lat_deg, lon_deg - delta_lon);
-    const double z_n = elevation_ft(lat_deg + delta_lat, lon_deg);
-    const double z_s = elevation_ft(lat_deg - delta_lat, lon_deg);
+    const double z_e = elevation_ft(LatLon{pos.lat_deg, pos.lon_deg + delta_lon});
+    const double z_w = elevation_ft(LatLon{pos.lat_deg, pos.lon_deg - delta_lon});
+    const double z_n = elevation_ft(LatLon{pos.lat_deg + delta_lat, pos.lon_deg});
+    const double z_s = elevation_ft(LatLon{pos.lat_deg - delta_lat, pos.lon_deg});
     const double inv_2span = M_PER_FT / (2.0 * span);
     return {(z_e - z_w) * inv_2span, (z_n - z_s) * inv_2span};
 }
 
-double TerrainGrid::slope_deg(double lat_deg, double lon_deg) const noexcept {
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg)) {
+double TerrainGrid::slope_deg(LatLon pos) const noexcept {
+    if (!std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg)) {
         return 0.0;
     }
-    const double z_n = elevation_ft(lat_deg + dlat_, lon_deg);
-    const double z_s = elevation_ft(lat_deg - dlat_, lon_deg);
-    const double z_e = elevation_ft(lat_deg, lon_deg + dlon_);
-    const double z_w = elevation_ft(lat_deg, lon_deg - dlon_);
+    const double z_n = elevation_ft(LatLon{pos.lat_deg + dlat_, pos.lon_deg});
+    const double z_s = elevation_ft(LatLon{pos.lat_deg - dlat_, pos.lon_deg});
+    const double z_e = elevation_ft(LatLon{pos.lat_deg, pos.lon_deg + dlon_});
+    const double z_w = elevation_ft(LatLon{pos.lat_deg, pos.lon_deg - dlon_});
     const double dy_m = std::max(1.0, 2.0 * dlat_ * 110992.0);
     const double dx_m = std::max(
-        1.0, 2.0 * dlon_ * 111320.0 * std::max(0.2, std::cos(lat_deg * DEG_TO_RAD)));
+        1.0, 2.0 * dlon_ * 111320.0 * std::max(0.2, std::cos(pos.lat_deg * DEG_TO_RAD)));
     const double dz_dn = ((z_n - z_s) * M_PER_FT) / dy_m;
     const double dz_de = ((z_e - z_w) * M_PER_FT) / dx_m;
     return std::atan(std::hypot(dz_dn, dz_de)) * RAD_TO_DEG;
 }
 
 std::pair<double, double> TerrainGrid::raycast_ridge_clearance_ft(
-    double lat1,
-    double lon1,
-    double alt1_ft,
-    double lat2,
-    double lon2,
-    double alt2_ft,
+    const GeoSegment3D& seg,
     double step_m,
     double clearance_pad_ft,
     const ObstacleCatalog* obstacle_catalog) const {
-    if (!std::isfinite(lat1) || !std::isfinite(lon1) || !std::isfinite(alt1_ft) ||
-        !std::isfinite(lat2) || !std::isfinite(lon2) || !std::isfinite(alt2_ft) ||
+    if (!std::isfinite(seg.from.lat_deg) || !std::isfinite(seg.from.lon_deg) ||
+        !std::isfinite(seg.from.alt_msl_ft) || !std::isfinite(seg.to.lat_deg) ||
+        !std::isfinite(seg.to.lon_deg) || !std::isfinite(seg.to.alt_msl_ft) ||
         !std::isfinite(step_m) || !std::isfinite(clearance_pad_ft)) {
         return {0.0, 0.0};
     }
-    const double dist_m = distance_m(lat1, lon1, lat2, lon2);
+    const double dist_m = distance_m(seg.horizontal());
     if (dist_m < 1.0) {
-        const double z = elevation_ft(lat1, lon1);
-        const double clr = alt1_ft - z;
+        const double z = elevation_ft(seg.from.latlon());
+        const double clr = seg.from.alt_msl_ft - z;
         return {clr, (clr < 0.0) ? 0.0 : dist_m};
     }
 
@@ -329,10 +321,10 @@ std::pair<double, double> TerrainGrid::raycast_ridge_clearance_ft(
 
     for (int k = 1; k < n_steps; ++k) {
         const double t = static_cast<double>(k) / static_cast<double>(n_steps);
-        const double la = lat1 + t * (lat2 - lat1);
-        const double lo = lon1 + t * (lon2 - lon1);
-        const double ray_alt = alt1_ft + t * (alt2_ft - alt1_ft);
-        const double terr_alt = elevation_ft(la, lo);
+        const double la = seg.from.lat_deg + t * (seg.to.lat_deg - seg.from.lat_deg);
+        const double lo = seg.from.lon_deg + t * (seg.to.lon_deg - seg.from.lon_deg);
+        const double ray_alt = seg.from.alt_msl_ft + t * (seg.to.alt_msl_ft - seg.from.alt_msl_ft);
+        const double terr_alt = elevation_ft(LatLon{la, lo});
         const double rem_m = (1.0 - t) * dist_m;
         const double pad = clearance_pad_ft * std::clamp(rem_m / 400.0, 0.0, 1.0);
         const double clr = ray_alt - (terr_alt + pad);
@@ -347,13 +339,13 @@ std::pair<double, double> TerrainGrid::raycast_ridge_clearance_ft(
 
     const ObstacleCatalog* cat = (obstacle_catalog != nullptr) ? obstacle_catalog : obstacle_catalog_;
     if (cat != nullptr && !cat->empty()) {
-        const auto hits = cat->obstacles_along_segment(lat1, lon1, lat2, lon2, 45.0);
+        const auto hits = cat->obstacles_along_segment(seg.horizontal(), 45.0);
         for (const auto& [obs, along_m] : hits) {
             if (along_m <= 40.0 || along_m >= dist_m - 60.0) {
                 continue;
             }
             const double t_obs = along_m / dist_m;
-            const double ray_alt_obs = alt1_ft + t_obs * (alt2_ft - alt1_ft);
+            const double ray_alt_obs = seg.from.alt_msl_ft + t_obs * (seg.to.alt_msl_ft - seg.from.alt_msl_ft);
             const double rem_obs_m = dist_m - along_m;
             const double pad_obs = clearance_pad_ft * std::clamp(rem_obs_m / 400.0, 0.0, 1.0);
             const double obs_clr = ray_alt_obs - (obs->top_msl_ft() + pad_obs);
@@ -370,42 +362,40 @@ std::pair<double, double> TerrainGrid::raycast_ridge_clearance_ft(
 }
 
 double TerrainGrid::raycast_glide_impact_m(
-    double lat_deg,
-    double lon_deg,
-    double start_alt_msl_ft,
+    const GeoPosition& start,
     double azimuth_true_deg,
     double eff_ld,
     double max_dist_m,
     double step_m,
     const ObstacleCatalog* obstacle_catalog) const {
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) || !std::isfinite(start_alt_msl_ft) ||
-        !std::isfinite(azimuth_true_deg) || !std::isfinite(eff_ld) ||
-        !std::isfinite(max_dist_m) || !std::isfinite(step_m)) {
+    if (!std::isfinite(start.lat_deg) || !std::isfinite(start.lon_deg) ||
+        !std::isfinite(start.alt_msl_ft) || !std::isfinite(azimuth_true_deg) ||
+        !std::isfinite(eff_ld) || !std::isfinite(max_dist_m) || !std::isfinite(step_m)) {
         return 0.0;
     }
     const double ld = std::max(0.5, eff_ld);
-    const double start_terr = elevation_ft(lat_deg, lon_deg);
-    if (start_alt_msl_ft <= start_terr) {
+    const double start_terr = elevation_ft(start.latlon());
+    if (start.alt_msl_ft <= start_terr) {
         return 0.0;
     }
 
-    const double sea_level_range_m = std::max(120.0, ((start_alt_msl_ft + 50.0) * M_PER_FT) * ld);
+    const double sea_level_range_m = std::max(120.0, ((start.alt_msl_ft + 50.0) * M_PER_FT) * ld);
     const double search_m = std::min(max_dist_m, sea_level_range_m);
     const int n_steps = std::max(2, static_cast<int>(std::ceil(search_m / std::max(50.0, step_m))));
 
     const auto u = heading_to_unit_en(azimuth_true_deg);
     constexpr double m_per_deg_lat = 110992.0;
-    const double m_per_deg_lon = 111320.0 * std::max(0.2, std::cos(lat_deg * DEG_TO_RAD));
+    const double m_per_deg_lon = 111320.0 * std::max(0.2, std::cos(start.lat_deg * DEG_TO_RAD));
 
     double impact_m = search_m;
-    double prev_clr = std::max(0.0, start_alt_msl_ft - start_terr);
+    double prev_clr = std::max(0.0, start.alt_msl_ft - start_terr);
     double prev_dist = 0.0;
     for (int k = 1; k <= n_steps; ++k) {
         const double dist = search_m * (static_cast<double>(k) / static_cast<double>(n_steps));
-        const double la = lat_deg + (dist * u.north_m) / m_per_deg_lat;
-        const double lo = lon_deg + (dist * u.east_m) / m_per_deg_lon;
-        const double ray_alt = start_alt_msl_ft - (dist * FT_PER_M) / ld;
-        const double clr = ray_alt - elevation_ft(la, lo);
+        const double la = start.lat_deg + (dist * u.north_m) / m_per_deg_lat;
+        const double lo = start.lon_deg + (dist * u.east_m) / m_per_deg_lon;
+        const double ray_alt = start.alt_msl_ft - (dist * FT_PER_M) / ld;
+        const double clr = ray_alt - elevation_ft(LatLon{la, lo});
         if (clr <= 0.0) {
             const double frac = std::clamp(prev_clr / std::max(1e-6, prev_clr - clr), 0.0, 1.0);
             impact_m = prev_dist + frac * (dist - prev_dist);
@@ -417,14 +407,15 @@ double TerrainGrid::raycast_glide_impact_m(
 
     const ObstacleCatalog* cat = (obstacle_catalog != nullptr) ? obstacle_catalog : obstacle_catalog_;
     if (cat != nullptr && !cat->empty() && impact_m > 50.0) {
-        const LatLon end_ll = enu_to_latlon(impact_m * u.east_m, impact_m * u.north_m, lat_deg, lon_deg);
+        const LatLon end_ll = enu_to_latlon(
+            EnuCoord{impact_m * u.east_m, impact_m * u.north_m}, LatLonRef(start.latlon()));
         const auto hits = cat->obstacles_along_segment(
-            lat_deg, lon_deg, end_ll.lat_deg, end_ll.lon_deg, 45.0);
+            GeoSegment2D{start.latlon(), end_ll}, 45.0);
         for (const auto& [obs, along_m] : hits) {
             if (along_m <= 30.0 || along_m >= impact_m) {
                 continue;
             }
-            const double ray_alt = start_alt_msl_ft - (along_m * FT_PER_M) / ld;
+            const double ray_alt = start.alt_msl_ft - (along_m * FT_PER_M) / ld;
             if (ray_alt <= obs->top_msl_ft()) {
                 impact_m = std::min(impact_m, along_m);
             }
@@ -435,23 +426,22 @@ double TerrainGrid::raycast_glide_impact_m(
 }
 
 std::array<double, 36> TerrainGrid::raycast_glide_ring_m(
-    double lat_deg,
-    double lon_deg,
+    LatLon pos,
     const std::array<double, 36>& start_alts_msl_ft,
     const std::array<double, 36>& eff_lds,
     double max_dist_m,
     double step_m,
     const ObstacleCatalog* obstacle_catalog) const {
     std::array<double, 36> impacts{};
-    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) ||
+    if (!std::isfinite(pos.lat_deg) || !std::isfinite(pos.lon_deg) ||
         !std::isfinite(max_dist_m) || !std::isfinite(step_m)) {
         return impacts;
     }
-    const double start_terr = elevation_ft(lat_deg, lon_deg);
+    const double start_terr = elevation_ft(pos);
     const auto& ue_arr = ring_ue_arr();
     const auto& un_arr = ring_un_arr();
     const double inv_lat = 1.0 / 110992.0;
-    const double inv_lon = 1.0 / (111320.0 * std::max(0.2, std::cos(lat_deg * DEG_TO_RAD)));
+    const double inv_lon = 1.0 / (111320.0 * std::max(0.2, std::cos(pos.lat_deg * DEG_TO_RAD)));
     const ObstacleCatalog* cat = (obstacle_catalog != nullptr) ? obstacle_catalog : obstacle_catalog_;
 
     std::array<double, 36> search_m{};
@@ -489,10 +479,10 @@ std::array<double, 36> TerrainGrid::raycast_glide_ring_m(
         double prev_d = 0.0;
         for (int k = 1; k <= n_steps; ++k) {
             const double d = sm * (static_cast<double>(k) / static_cast<double>(n_steps));
-            const double la = lat_deg + (d * un_arr[r]) * inv_lat;
-            const double lo = lon_deg + (d * ue_arr[r]) * inv_lon;
+            const double la = pos.lat_deg + (d * un_arr[r]) * inv_lat;
+            const double lo = pos.lon_deg + (d * ue_arr[r]) * inv_lon;
             const double ray_alt = s_alt - (d * FT_PER_M) / ld;
-            const double clr = ray_alt - elevation_ft(la, lo);
+            const double clr = ray_alt - elevation_ft(LatLon{la, lo});
             if (clr <= 0.0) {
                 const double frac = std::clamp(prev_clr / std::max(1e-6, prev_clr - clr), 0.0, 1.0);
                 imp = prev_d + frac * (d - prev_d);
@@ -503,9 +493,11 @@ std::array<double, 36> TerrainGrid::raycast_glide_ring_m(
         }
 
         if (cat != nullptr && !cat->empty() && imp > 50.0) {
-            const double end_lat = lat_deg + (imp * un_arr[r]) * inv_lat;
-            const double end_lon = lon_deg + (imp * ue_arr[r]) * inv_lon;
-            const auto hits = cat->obstacles_along_segment(lat_deg, lon_deg, end_lat, end_lon, 45.0);
+            const LatLon end_ll{
+                pos.lat_deg + (imp * un_arr[r]) * inv_lat,
+                pos.lon_deg + (imp * ue_arr[r]) * inv_lon,
+            };
+            const auto hits = cat->obstacles_along_segment(GeoSegment2D{pos, end_ll}, 45.0);
             const double inv_ld_ft = FT_PER_M / ld;
             for (const auto& [obs, along_m] : hits) {
                 if (along_m <= 30.0 || along_m >= imp) {
@@ -522,17 +514,14 @@ std::array<double, 36> TerrainGrid::raycast_glide_ring_m(
 }
 
 double TerrainGrid::max_elevation_along_segment_ft(
-    double lat1_deg,
-    double lon1_deg,
-    double lat2_deg,
-    double lon2_deg,
+    const GeoSegment2D& seg,
     int samples,
     double corridor_half_width_deg,
     const ObstacleCatalog* obstacle_catalog) const {
-    const double seg_dist_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg);
+    const double seg_dist_m = distance_m(seg);
     const int n = std::max({2, samples, static_cast<int>(std::ceil(seg_dist_m / 1200.0))});
-    const double delta_lat = lat2_deg - lat1_deg;
-    const double delta_lon = lon2_deg - lon1_deg;
+    const double delta_lat = seg.to.lat_deg - seg.from.lat_deg;
+    const double delta_lon = seg.to.lon_deg - seg.from.lon_deg;
     const double seg_len = std::hypot(delta_lat, delta_lon);
     double plat = 0.0;
     double plon = 0.0;
@@ -545,10 +534,10 @@ double TerrainGrid::max_elevation_along_segment_ft(
     constexpr std::array<double, 5> kOffsets = {-1.0, -0.5, 0.0, 0.5, 1.0};
     for (int k = 0; k <= n; ++k) {
         const double t = static_cast<double>(k) / static_cast<double>(n);
-        const double bla = lat1_deg + t * delta_lat;
-        const double blo = lon1_deg + t * delta_lon;
+        const double bla = seg.from.lat_deg + t * delta_lat;
+        const double blo = seg.from.lon_deg + t * delta_lon;
         for (double s : kOffsets) {
-            const double z = elevation_ft(bla + s * plat, blo + s * plon);
+            const double z = elevation_ft(LatLon{bla + s * plat, blo + s * plon});
             if (z > max_elev) {
                 max_elev = z;
             }
@@ -558,8 +547,7 @@ double TerrainGrid::max_elevation_along_segment_ft(
     const ObstacleCatalog* cat = (obstacle_catalog != nullptr) ? obstacle_catalog : obstacle_catalog_;
     if (cat != nullptr && !cat->empty()) {
         const double corridor_m = std::max(600.0, corridor_half_width_deg * 111000.0);
-        for (const auto& [obs, _along] :
-             cat->obstacles_along_segment(lat1_deg, lon1_deg, lat2_deg, lon2_deg, corridor_m)) {
+        for (const auto& [obs, _along] : cat->obstacles_along_segment(seg, corridor_m)) {
             if (obs->top_msl_ft() > max_elev) {
                 max_elev = obs->top_msl_ft();
             }
@@ -570,10 +558,10 @@ double TerrainGrid::max_elevation_along_segment_ft(
 }
 
 std::vector<std::pair<const EmergencyField*, double>> TerrainGrid::nearby_emergency_fields(
-    double lat_deg, double lon_deg, double radius_m) const {
+    LatLon pos, double radius_m) const {
     std::vector<std::pair<const EmergencyField*, double>> out;
     for (const auto& ef : emergency_fields_) {
-        const double d = distance_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg);
+        const double d = distance_m(pos, LatLon{ef.lat_deg, ef.lon_deg});
         if (d <= radius_m) {
             out.emplace_back(&ef, d);
         }
@@ -611,10 +599,10 @@ TerrainGrid build_norcal_terrain_grid(const std::vector<std::array<double, 3>>& 
     constexpr double lat_max = 39.8;
     constexpr double lon_min = -123.3;
     constexpr double lon_max = -119.5;
-    constexpr std::size_t n_lat = 181;
-    constexpr std::size_t n_lon = 191;
+    constexpr std::uint16_t n_lat = 181;
+    constexpr std::uint16_t n_lon = 191;
 
-    const std::size_t n_cells = n_lat * n_lon;
+    const std::size_t n_cells = static_cast<std::size_t>(n_lat) * static_cast<std::size_t>(n_lon);
     std::vector<double> elev(n_cells, 0.0);
     std::vector<std::uint8_t> water((n_cells + 7u) / 8u, 0u);
 
@@ -786,11 +774,14 @@ TerrainGrid build_norcal_terrain_grid(const std::vector<std::array<double, 3>>& 
         elev_f32[k] = static_cast<float>(elev[k]);
     }
 
-    TerrainGrid grid(lat_min, lat_max, lon_min, lon_max, n_lat, n_lon, std::move(elev_f32), ef_list, std::move(water));
+    TerrainGrid grid(
+        LatLonBox{lat_min, lat_max, lon_min, lon_max},
+        GridDimensions{n_lat, n_lon},
+        std::move(elev_f32), ef_list, std::move(water));
     std::vector<EmergencyField> synced;
     synced.reserve(ef_list.size());
     for (auto ef : ef_list) {
-        ef.elevation_ft = std::round(grid.elevation_ft(ef.lat_deg, ef.lon_deg) * 10.0) / 10.0;
+        ef.elevation_ft = std::round(grid.elevation_ft(LatLon{ef.lat_deg, ef.lon_deg}) * 10.0) / 10.0;
         synced.push_back(std::move(ef));
     }
     grid.set_emergency_fields(std::move(synced));
@@ -816,14 +807,13 @@ TerrainGrid load_norcal_terrain(const std::filesystem::path& data_dir) {
 
 double compute_effective_glide_ratio(
     double bearing_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
+    WindVectorMps wind,
     double alt_msl_ft,
     double oat_c,
     const GlidePolarParams& polar) noexcept {
     if (!std::isfinite(bearing_true_deg)) bearing_true_deg = 0.0;
-    if (!std::isfinite(wind_east_mps)) wind_east_mps = 0.0;
-    if (!std::isfinite(wind_north_mps)) wind_north_mps = 0.0;
+    if (!std::isfinite(wind.east_mps)) wind.east_mps = 0.0;
+    if (!std::isfinite(wind.north_mps)) wind.north_mps = 0.0;
     if (!std::isfinite(alt_msl_ft)) alt_msl_ft = 1500.0;
     if (!std::isfinite(oat_c)) oat_c = 15.0;
 
@@ -853,29 +843,11 @@ double compute_effective_glide_ratio(
     const auto u = heading_to_unit_en(bearing_true_deg);
     const double re = u.north_m;
     const double rn = -u.east_m;
-    const double w_along = wind_east_mps * u.east_m + wind_north_mps * u.north_m;
-    const double w_cross = wind_east_mps * re + wind_north_mps * rn;
+    const double w_along = wind.east_mps * u.east_m + wind.north_mps * u.north_m;
+    const double w_cross = wind.east_mps * re + wind.north_mps * rn;
     const double v_air_along = std::sqrt(std::max(4.0, v_tas_mps * v_tas_mps - w_cross * w_cross));
     const double v_ground = std::max(5.0, v_air_along + w_along);
     return std::max(0.8, v_ground / std::max(0.5, v_sink_mps));
-}
-
-double compute_effective_glide_ratio(
-    double bearing_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double alt_msl_ft,
-    double oat_c,
-    double flaps_deg,
-    double base_clean_ld,
-    double best_glide_ias_kt) noexcept {
-    return compute_effective_glide_ratio(
-        bearing_true_deg,
-        wind_east_mps,
-        wind_north_mps,
-        alt_msl_ft,
-        oat_c,
-        GlidePolarParams{base_clean_ld, best_glide_ias_kt, flaps_deg});
 }
 
 double compute_turn_altitude_loss_ft(
@@ -932,119 +904,85 @@ double compute_turn_altitude_loss_ft(
     return v_sink_bank_fps * turn_time_s + v_sink_level_fps * lag_s;
 }
 
-double compute_turn_altitude_loss_ft(
-    double turn_angle_deg,
-    double alt_msl_ft,
-    double oat_c,
-    double bank_deg,
-    double best_glide_ias_kt,
-    double base_clean_ld) noexcept {
-    return compute_turn_altitude_loss_ft(
-        turn_angle_deg,
-        alt_msl_ft,
-        oat_c,
-        bank_deg,
-        GlidePolarParams{base_clean_ld, best_glide_ias_kt, 0.0});
-}
-
-std::array<LatLon, 36> compute_glide_ring(
-    const TerrainGrid* terrain,
-    const ObstacleCatalog* obstacles,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double oat_c,
-    double flaps_deg,
-    bool prop_windmilling,
-    double weight_scale_factor,
-    bool airframe_icing_suspected,
-    double base_seized_ld,
-    double fallback_ground_elev_ft) {
-    double eff_base_ld = prop_windmilling ? leftseat::pilot::spec::WINDMILL_LD : base_seized_ld;
-    if (airframe_icing_suspected) {
+std::array<LatLon, 36> compute_glide_ring(const GlideQuery& query) {
+    const bool windmilling = (query.prop_state == PropState::WINDMILLING);
+    const bool iced = (query.icing_state == IcingState::AIRFRAME_ICING_SUSPECTED);
+    double eff_base_ld = windmilling ? leftseat::pilot::spec::WINDMILL_LD : query.base_seized_ld;
+    if (iced) {
         eff_base_ld *= leftseat::pilot::spec::ICING_LD_SCALE;
     }
     const double glide_ias_kt =
-        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(weight_scale_factor, 1.0, 1.15) +
-        (airframe_icing_suspected ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
+        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(query.weight_scale_factor, 1.0, 1.15) +
+        (iced ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
+    const GlidePolarParams turn_polar{eff_base_ld, glide_ias_kt, 0.0};
+    const GlidePolarParams glide_polar{eff_base_ld, glide_ias_kt, query.flaps_deg};
 
-    const auto [m_per_deg_lat, m_per_deg_lon] = wgs84_deg_to_m_scales(lat_deg);
+    const auto [m_per_deg_lat, m_per_deg_lon] = wgs84_deg_to_m_scales(query.pos.lat_deg);
     const double inv_m_lat = 1.0 / m_per_deg_lat;
     const double inv_m_lon = 1.0 / m_per_deg_lon;
     const auto& ue_arr = ring_ue_arr();
     const auto& un_arr = ring_un_arr();
 
     std::array<LatLon, 36> ring{};
-    if (terrain != nullptr) {
+    if (query.terrain != nullptr) {
         std::array<double, 36> start_alts{};
         std::array<double, 36> eff_lds{};
         for (std::size_t idx = 0; idx < 36; ++idx) {
             const double az = static_cast<double>(idx) * RING_STEP_DEG;
-            const double dpsi = std::abs(heading_diff_deg(az, heading_true_deg));
+            const double dpsi = std::abs(heading_diff_deg(az, query.heading_true_deg));
             const double t_loss = compute_turn_altitude_loss_ft(
-                dpsi, alt_msl_ft, oat_c, 30.0, glide_ias_kt, eff_base_ld);
-            start_alts[idx] = alt_msl_ft - t_loss;
+                dpsi, query.pos.alt_msl_ft, query.oat_c, 30.0, turn_polar);
+            start_alts[idx] = query.pos.alt_msl_ft - t_loss;
             eff_lds[idx] = compute_effective_glide_ratio(
-                az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, eff_base_ld, glide_ias_kt);
+                az, query.wind, query.pos.alt_msl_ft, query.oat_c, glide_polar);
         }
-        const auto r_arr = terrain->raycast_glide_ring_m(
-            lat_deg, lon_deg, start_alts, eff_lds, 45000.0, 250.0, obstacles);
+        const auto r_arr = query.terrain->raycast_glide_ring_m(
+            query.pos.latlon(), start_alts, eff_lds, 45000.0, 250.0, query.obstacles);
         for (std::size_t idx = 0; idx < 36; ++idx) {
             ring[idx] = {
-                lat_deg + (r_arr[idx] * un_arr[idx]) * inv_m_lat,
-                lon_deg + (r_arr[idx] * ue_arr[idx]) * inv_m_lon,
+                query.pos.lat_deg + (r_arr[idx] * un_arr[idx]) * inv_m_lat,
+                query.pos.lon_deg + (r_arr[idx] * ue_arr[idx]) * inv_m_lon,
             };
         }
     } else {
-        const double agl_ft = std::max(0.0, alt_msl_ft - fallback_ground_elev_ft);
+        const double agl_ft = std::max(0.0, query.pos.alt_msl_ft - query.fallback_ground_elev_ft);
         for (std::size_t idx = 0; idx < 36; ++idx) {
             const double az = static_cast<double>(idx) * RING_STEP_DEG;
-            const double dpsi = std::abs(heading_diff_deg(az, heading_true_deg));
+            const double dpsi = std::abs(heading_diff_deg(az, query.heading_true_deg));
             const double t_loss = compute_turn_altitude_loss_ft(
-                dpsi, alt_msl_ft, oat_c, 30.0, glide_ias_kt, eff_base_ld);
+                dpsi, query.pos.alt_msl_ft, query.oat_c, 30.0, turn_polar);
             const double ld_az = compute_effective_glide_ratio(
-                az, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, flaps_deg, eff_base_ld, glide_ias_kt);
+                az, query.wind, query.pos.alt_msl_ft, query.oat_c, glide_polar);
             const double h_rem_ft = std::max(0.0, agl_ft - t_loss);
             const double r_m = (h_rem_ft * M_PER_FT) * ld_az;
             ring[idx] = {
-                lat_deg + (r_m * un_arr[idx]) * inv_m_lat,
-                lon_deg + (r_m * ue_arr[idx]) * inv_m_lon,
+                query.pos.lat_deg + (r_m * un_arr[idx]) * inv_m_lat,
+                query.pos.lon_deg + (r_m * ue_arr[idx]) * inv_m_lon,
             };
         }
     }
     return ring;
 }
 
-GlideSolution score_emergency_sites(
-    const std::map<std::string, Airport>& airports,
-    const TerrainGrid* terrain,
-    const ObstacleCatalog* obstacles,
-    double sim_time_s,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double oat_c,
-    double flaps_deg,
-    bool prop_windmilling,
-    double weight_scale_factor,
-    bool airframe_icing_suspected,
-    double base_clean_ld) {
+GlideSolution score_emergency_sites(const GlideQuery& query) {
+    static const std::map<std::string, Airport> kEmptyAirports;
+    const auto& airports = (query.airports != nullptr) ? *query.airports : kEmptyAirports;
+    const TerrainGrid* terrain = query.terrain;
     const ObstacleCatalog* obs_cat =
-        (obstacles != nullptr) ? obstacles : ((terrain != nullptr) ? terrain->obstacle_catalog() : nullptr);
+        (query.obstacles != nullptr)
+            ? query.obstacles
+            : ((terrain != nullptr) ? terrain->obstacle_catalog() : nullptr);
 
-    double eff_base_ld = prop_windmilling ? leftseat::pilot::spec::WINDMILL_LD : base_clean_ld;
-    if (airframe_icing_suspected) {
+    const bool windmilling = (query.prop_state == PropState::WINDMILLING);
+    const bool iced = (query.icing_state == IcingState::AIRFRAME_ICING_SUSPECTED);
+    double eff_base_ld = windmilling ? leftseat::pilot::spec::WINDMILL_LD : query.base_clean_ld;
+    if (iced) {
         eff_base_ld *= leftseat::pilot::spec::ICING_LD_SCALE;
     }
     const double glide_ias_kt =
-        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(weight_scale_factor, 1.0, 1.15) +
-        (airframe_icing_suspected ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
+        leftseat::pilot::spec::BEST_GLIDE_IAS_KT * std::clamp(query.weight_scale_factor, 1.0, 1.15) +
+        (iced ? leftseat::pilot::spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
+    const GlidePolarParams clean_polar{eff_base_ld, glide_ias_kt, 0.0};
 
     double min_ap_elev = 0.0;
     if (!airports.empty()) {
@@ -1053,38 +991,39 @@ GlideSolution score_emergency_sites(
             min_ap_elev = std::min(min_ap_elev, ap.elevation_ft);
         }
     }
-    const double local_terr_ft = (terrain != nullptr) ? terrain->elevation_ft(lat_deg, lon_deg) : min_ap_elev;
-    const double agl_ft = std::max(0.0, alt_msl_ft - local_terr_ft);
+    const double local_terr_ft =
+        (terrain != nullptr) ? terrain->elevation_ft(query.pos.latlon()) : min_ap_elev;
+    const double agl_ft = std::max(0.0, query.pos.alt_msl_ft - local_terr_ft);
     const bool low_efato_regime = agl_ft < GlideFootprintSolver::EFATO_LOW_AGL_FT;
 
     std::vector<GlideCandidate> evaluated;
     double best_turnback_margin = -9999.0;
-    const auto scales = wgs84_deg_to_m_scales(lat_deg);
+    const auto scales = wgs84_deg_to_m_scales(query.pos.lat_deg);
     const double m_per_deg_lat = scales.first;
     const double m_per_deg_lon = scales.second;
 
     auto eval_site = [&](
         const std::string& site_id,
         const std::string& name,
-        const std::string& site_type,
+        EmergencySiteType site_type,
         std::optional<std::string> airport_icao,
         std::optional<std::string> runway_end_id,
-        double t_lat,
-        double t_lon,
-        double elev_ft,
+        GeoPosition target_pos,
         double site_hdg,
         double length_ft,
         double width_ft) {
-        const double e_m = (t_lon - lon_deg) * m_per_deg_lon;
-        const double n_m = (t_lat - lat_deg) * m_per_deg_lat;
+        const double e_m = (target_pos.lon_deg - query.pos.lon_deg) * m_per_deg_lon;
+        const double n_m = (target_pos.lat_deg - query.pos.lat_deg) * m_per_deg_lat;
         const double d2 = e_m * e_m + n_m * n_m;
         if (d2 > 2025000000.0) {
             return;
         }
         const double d_m = std::sqrt(d2);
-        const double brg = (d_m > 5.0) ? wrap_360(std::atan2(e_m, n_m) * RAD_TO_DEG) : heading_true_deg;
-        const double turn_deg = std::abs(heading_diff_deg(brg, heading_true_deg));
-        const double site_hdg_diff = std::abs(heading_diff_deg(site_hdg, heading_true_deg));
+        const double brg = (d_m > 5.0)
+                               ? wrap_360(std::atan2(e_m, n_m) * RAD_TO_DEG)
+                               : query.heading_true_deg;
+        const double turn_deg = std::abs(heading_diff_deg(brg, query.heading_true_deg));
+        const double site_hdg_diff = std::abs(heading_diff_deg(site_hdg, query.heading_true_deg));
         const double align_deg = std::abs(heading_diff_deg(site_hdg, brg));
         const bool is_turnback = (turn_deg >= leftseat::pilot::spec::TURNBACK_MIN_ANGLE_DEG) ||
                                  (site_hdg_diff >= leftseat::pilot::spec::TURNBACK_MIN_ANGLE_DEG);
@@ -1093,11 +1032,11 @@ GlideSolution score_emergency_sites(
             : (turn_deg + ((d_m < 4000.0) ? (0.35 * align_deg) : (0.20 * align_deg)));
 
         const double turn_loss_ft = compute_turn_altitude_loss_ft(
-            eff_turn_deg, alt_msl_ft, oat_c, 30.0, glide_ias_kt, eff_base_ld);
+            eff_turn_deg, query.pos.alt_msl_ft, query.oat_c, 30.0, clean_polar);
         const double eff_ld = compute_effective_glide_ratio(
-            brg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, glide_ias_kt);
+            brg, query.wind, query.pos.alt_msl_ft, query.oat_c, clean_polar);
         const double glide_req_ft = (d_m * FT_PER_M) / eff_ld;
-        const double h_avail_ft = alt_msl_ft - elev_ft;
+        const double h_avail_ft = query.pos.alt_msl_ft - target_pos.alt_msl_ft;
         double margin_ft = h_avail_ft - turn_loss_ft - glide_req_ft;
 
         bool reachable = false;
@@ -1110,29 +1049,33 @@ GlideSolution score_emergency_sites(
         }
 
         if (reachable && terrain != nullptr && d_m > 350.0) {
+            const GeoPosition ray_start{
+                query.pos.lat_deg, query.pos.lon_deg, query.pos.alt_msl_ft - turn_loss_ft};
+            const GeoPosition ray_end{
+                target_pos.lat_deg, target_pos.lon_deg, target_pos.alt_msl_ft + 35.0};
             const auto [min_clr_ft, _imp] = terrain->raycast_ridge_clearance_ft(
-                lat_deg, lon_deg, alt_msl_ft - turn_loss_ft,
-                t_lat, t_lon, elev_ft + 35.0,
-                250.0, 50.0, obs_cat);
+                GeoSegment3D{ray_start, ray_end}, 250.0, 50.0, obs_cat);
             if (min_clr_ft < 0.0) {
                 reachable = false;
                 margin_ft = std::min(margin_ft - std::abs(min_clr_ft), min_clr_ft);
             }
         }
 
-        if (is_turnback && site_type == "RUNWAY") {
+        if (is_turnback && site_type == EmergencySiteType::RUNWAY) {
             best_turnback_margin = std::max(best_turnback_margin, margin_ft);
         }
 
         const auto u = heading_to_unit_en(site_hdg);
-        const double headwind_mps = -(wind_east_mps * u.east_m + wind_north_mps * u.north_m);
+        const double headwind_mps = -(query.wind.east_mps * u.east_m + query.wind.north_mps * u.north_m);
 
         double score = 0.0;
         if (!reachable) {
             score = -10000.0 + margin_ft;
         } else {
             const double type_bonus =
-                (site_type == "RUNWAY") ? 600.0 : ((site_type == "EMERGENCY_FIELD") ? 250.0 : 0.0);
+                (site_type == EmergencySiteType::RUNWAY)
+                    ? 600.0
+                    : ((site_type == EmergencySiteType::EMERGENCY_FIELD) ? 250.0 : 0.0);
             const double margin_score = std::min(500.0, margin_ft);
             const double len_score = std::min(220.0, length_ft * 0.05);
             const double align_penalty = 1.6 * turn_deg + 1.2 * align_deg;
@@ -1142,7 +1085,8 @@ GlideSolution score_emergency_sites(
 
         evaluated.push_back(GlideCandidate{
             site_id, name, site_type, std::move(airport_icao), std::move(runway_end_id),
-            t_lat, t_lon, elev_ft, site_hdg, length_ft, width_ft,
+            target_pos.lat_deg, target_pos.lon_deg, target_pos.alt_msl_ft, site_hdg,
+            length_ft, width_ft,
             d_m, brg, turn_deg, turn_loss_ft, eff_ld, margin_ft,
             reachable, is_turnback, score,
         });
@@ -1154,12 +1098,10 @@ GlideSolution score_emergency_sites(
                 eval_site(
                     ap.icao + "_RWY_" + thr->id,
                     ap.icao + " Runway " + thr->id,
-                    "RUNWAY",
+                    EmergencySiteType::RUNWAY,
                     ap.icao,
                     thr->id,
-                    thr->lat_deg,
-                    thr->lon_deg,
-                    thr->elevation_ft,
+                    GeoPosition{thr->lat_deg, thr->lon_deg, thr->elevation_ft},
                     thr->heading_true_deg,
                     rwy.length_ft,
                     rwy.width_ft);
@@ -1174,19 +1116,18 @@ GlideSolution score_emergency_sites(
                 {"A", ef.heading_true_deg},
                 {"B", wrap_360(ef.heading_true_deg + 180.0)},
             }};
+            const LatLonRef ef_ref(LatLon{ef.lat_deg, ef.lon_deg});
             for (const auto& [suffix, hdg] : dirs) {
                 const auto u = heading_to_unit_en(hdg);
                 const LatLon entry = enu_to_latlon(
-                    -half_len_m * u.east_m, -half_len_m * u.north_m, ef.lat_deg, ef.lon_deg);
+                    EnuCoord{-half_len_m * u.east_m, -half_len_m * u.north_m}, ef_ref);
                 eval_site(
                     ef.id + "_" + suffix,
                     ef.name,
-                    "EMERGENCY_FIELD",
+                    EmergencySiteType::EMERGENCY_FIELD,
                     std::nullopt,
                     std::nullopt,
-                    entry.lat_deg,
-                    entry.lon_deg,
-                    ef.elevation_ft,
+                    GeoPosition{entry.lat_deg, entry.lon_deg, ef.elevation_ft},
                     hdg,
                     ef.length_ft,
                     ef.width_ft);
@@ -1196,24 +1137,31 @@ GlideSolution score_emergency_sites(
 
     GlideCandidate best_fwd_cand{};
     bool has_fwd_cand = false;
+    const LatLonRef own_ref(query.pos.latlon());
     for (double offset_deg : {0.0, -25.0, 25.0}) {
-        const double fwd_hdg = wrap_360(heading_true_deg + offset_deg);
+        const double fwd_hdg = wrap_360(query.heading_true_deg + offset_deg);
         const double fwd_ld = compute_effective_glide_ratio(
-            fwd_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, glide_ias_kt);
-        const double fwd_dist_m = std::clamp((std::max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72, 120.0, 1800.0);
+            fwd_hdg, query.wind, query.pos.alt_msl_ft, query.oat_c, clean_polar);
+        const double fwd_dist_m = std::clamp(
+            (std::max(40.0, agl_ft) * M_PER_FT) * fwd_ld * 0.72, 120.0, 1800.0);
         const auto uf = heading_to_unit_en(fwd_hdg);
-        const LatLon fwd_ll = enu_to_latlon(fwd_dist_m * uf.east_m, fwd_dist_m * uf.north_m, lat_deg, lon_deg);
-        const double fwd_elev_ft = (terrain != nullptr) ? terrain->elevation_ft(fwd_ll.lat_deg, fwd_ll.lon_deg) : local_terr_ft;
+        const LatLon fwd_ll = enu_to_latlon(
+            EnuCoord{fwd_dist_m * uf.east_m, fwd_dist_m * uf.north_m}, own_ref);
+        const double fwd_elev_ft =
+            (terrain != nullptr) ? terrain->elevation_ft(fwd_ll) : local_terr_ft;
         const double t_loss_f = compute_turn_altitude_loss_ft(
-            std::abs(offset_deg), alt_msl_ft, oat_c, 20.0, glide_ias_kt, eff_base_ld);
-        const bool fwd_is_water = (terrain != nullptr && terrain->is_water(fwd_ll.lat_deg, fwd_ll.lon_deg));
-        const double raw_margin_ft = (alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld;
+            std::abs(offset_deg), query.pos.alt_msl_ft, query.oat_c, 20.0, clean_polar);
+        const bool fwd_is_water = (terrain != nullptr && terrain->is_water(fwd_ll));
+        const double raw_margin_ft =
+            (query.pos.alt_msl_ft - fwd_elev_ft) - t_loss_f - (fwd_dist_m * FT_PER_M) / fwd_ld;
         const double fwd_margin_ft = std::max(0.0, raw_margin_ft);
         const double water_penalty = fwd_is_water ? -180.0 : 0.0;
-        const double fwd_score = 50.0 + std::min(180.0, raw_margin_ft) - 0.6 * std::abs(offset_deg) + water_penalty;
+        const double fwd_score =
+            50.0 + std::min(180.0, raw_margin_ft) - 0.6 * std::abs(offset_deg) + water_penalty;
 
         GlideCandidate cand{
-            "FORWARD_SECTOR", "Straight-Ahead Forced Landing Sector", "FORWARD_CORRIDOR",
+            "FORWARD_SECTOR", "Straight-Ahead Forced Landing Sector",
+            EmergencySiteType::FORWARD_CORRIDOR,
             std::nullopt, std::nullopt,
             fwd_ll.lat_deg, fwd_ll.lon_deg, fwd_elev_ft, fwd_hdg,
             1800.0, 150.0, fwd_dist_m, fwd_hdg, std::abs(offset_deg), t_loss_f,
@@ -1225,34 +1173,38 @@ GlideSolution score_emergency_sites(
         }
     }
 
-    if (terrain != nullptr && terrain->is_water(best_fwd_cand.lat_deg, best_fwd_cand.lon_deg)) {
-        const double wind_spd_mps = std::hypot(wind_east_mps, wind_north_mps);
+    if (terrain != nullptr &&
+        terrain->is_water(LatLon{best_fwd_cand.lat_deg, best_fwd_cand.lon_deg})) {
+        const double wind_spd_mps = std::hypot(query.wind.east_mps, query.wind.north_mps);
         const double wind_spd_kt = wind_spd_mps * MPS_TO_KT;
         const double wind_from_true_deg = (wind_spd_mps > 0.2)
-            ? wrap_360(std::atan2(wind_east_mps, wind_north_mps) * RAD_TO_DEG + 180.0)
-            : heading_true_deg;
+            ? wrap_360(std::atan2(query.wind.east_mps, query.wind.north_mps) * RAD_TO_DEG + 180.0)
+            : query.heading_true_deg;
         double ditch_hdg = (wind_spd_kt >= 6.0) ? wind_from_true_deg : best_fwd_cand.heading_true_deg;
         double ditch_ld = compute_effective_glide_ratio(
-            ditch_hdg, wind_east_mps, wind_north_mps, alt_msl_ft, oat_c, 0.0, eff_base_ld, glide_ias_kt);
-        double ditch_dist_m = std::clamp((std::max(40.0, agl_ft) * M_PER_FT) * ditch_ld * 0.72, 120.0, 1800.0);
+            ditch_hdg, query.wind, query.pos.alt_msl_ft, query.oat_c, clean_polar);
+        double ditch_dist_m = std::clamp(
+            (std::max(40.0, agl_ft) * M_PER_FT) * ditch_ld * 0.72, 120.0, 1800.0);
         const auto ud = heading_to_unit_en(ditch_hdg);
-        LatLon ditch_ll = enu_to_latlon(ditch_dist_m * ud.east_m, ditch_dist_m * ud.north_m, lat_deg, lon_deg);
-        if (!terrain->is_water(ditch_ll.lat_deg, ditch_ll.lon_deg)) {
+        LatLon ditch_ll = enu_to_latlon(
+            EnuCoord{ditch_dist_m * ud.east_m, ditch_dist_m * ud.north_m}, own_ref);
+        if (!terrain->is_water(ditch_ll)) {
             ditch_hdg = best_fwd_cand.heading_true_deg;
             ditch_ld = best_fwd_cand.eff_ld;
             ditch_dist_m = best_fwd_cand.distance_m;
             ditch_ll = {best_fwd_cand.lat_deg, best_fwd_cand.lon_deg};
         }
-        const double ditch_elev_ft = terrain->elevation_ft(ditch_ll.lat_deg, ditch_ll.lon_deg);
-        const double ditch_turn_deg = std::abs(heading_diff_deg(ditch_hdg, heading_true_deg));
+        const double ditch_elev_ft = terrain->elevation_ft(ditch_ll);
+        const double ditch_turn_deg = std::abs(heading_diff_deg(ditch_hdg, query.heading_true_deg));
         const double t_loss_d = compute_turn_altitude_loss_ft(
-            ditch_turn_deg, alt_msl_ft, oat_c, 25.0, glide_ias_kt, eff_base_ld);
-        const double raw_margin_d = (alt_msl_ft - ditch_elev_ft) - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld;
+            ditch_turn_deg, query.pos.alt_msl_ft, query.oat_c, 25.0, clean_polar);
+        const double raw_margin_d =
+            (query.pos.alt_msl_ft - ditch_elev_ft) - t_loss_d - (ditch_dist_m * FT_PER_M) / ditch_ld;
         best_fwd_cand = GlideCandidate{
             "WATER_DITCHING",
             (ditch_elev_ft > 100.0) ? "Emergency Alpine Lake Ditching (Into Wind)"
                                     : "Emergency Water Ditching (Into Wind)",
-            "WATER_DITCHING",
+            EmergencySiteType::WATER_DITCHING,
             std::nullopt, std::nullopt,
             ditch_ll.lat_deg, ditch_ll.lon_deg, ditch_elev_ft, ditch_hdg,
             1800.0, 150.0, ditch_dist_m, ditch_hdg, ditch_turn_deg, t_loss_d,
@@ -1270,17 +1222,17 @@ GlideSolution score_emergency_sites(
         evaluated.resize(8u);
     }
 
-    const auto ring = compute_glide_ring(
-        terrain, obs_cat, lat_deg, lon_deg, alt_msl_ft, heading_true_deg,
-        wind_east_mps, wind_north_mps, oat_c, flaps_deg,
-        prop_windmilling, weight_scale_factor, airframe_icing_suspected,
-        base_clean_ld, min_ap_elev);
+    GlideQuery ring_query = query;
+    ring_query.obstacles = obs_cat;
+    ring_query.base_seized_ld = query.base_clean_ld;
+    ring_query.fallback_ground_elev_ft = min_ap_elev;
+    const auto ring = compute_glide_ring(ring_query);
 
     const bool turnback_viable =
         (!low_efato_regime) && (best_turnback_margin >= GlideFootprintSolver::TURNBACK_RESERVE_FT);
 
     return GlideSolution{
-        sim_time_s,
+        query.sim_time_s,
         std::move(best),
         std::move(evaluated),
         turnback_viable,
@@ -1305,50 +1257,32 @@ void GlideFootprintSolver::reset() noexcept {
 }
 
 const GlideSolution& GlideFootprintSolver::maybe_update(
-    double sim_time_s,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double oat_c,
-    double flaps_deg,
-    bool force,
-    bool prop_windmilling,
-    double weight_scale_factor,
-    bool airframe_icing_suspected) {
-    if (!force && last_solution_.has_value() && (sim_time_s - last_solve_t_) < UPDATE_INTERVAL_S) {
+    const GlideQuery& query, SolvePolicy policy) {
+    if (policy == SolvePolicy::CACHED && last_solution_.has_value() &&
+        (query.sim_time_s - last_solve_t_) < UPDATE_INTERVAL_S) {
         return *last_solution_;
     }
-    last_solve_t_ = sim_time_s;
-    last_solution_ = solve(
-        sim_time_s, lat_deg, lon_deg, alt_msl_ft, heading_true_deg,
-        wind_east_mps, wind_north_mps, oat_c, flaps_deg,
-        prop_windmilling, weight_scale_factor, airframe_icing_suspected);
+    last_solve_t_ = query.sim_time_s;
+    last_solution_ = solve(query);
     return *last_solution_;
 }
 
-GlideSolution GlideFootprintSolver::solve(
-    double sim_time_s,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double oat_c,
-    double flaps_deg,
-    bool prop_windmilling,
-    double weight_scale_factor,
-    bool airframe_icing_suspected) const {
-    static const std::map<std::string, Airport> kEmptyAirports;
-    const auto& aps = (airports_ != nullptr) ? *airports_ : kEmptyAirports;
-    return score_emergency_sites(
-        aps, terrain_, obstacles_,
-        sim_time_s, lat_deg, lon_deg, alt_msl_ft, heading_true_deg,
-        wind_east_mps, wind_north_mps, oat_c, flaps_deg,
-        prop_windmilling, weight_scale_factor, airframe_icing_suspected, base_clean_ld_);
+GlideSolution GlideFootprintSolver::solve(const GlideQuery& query) const {
+    GlideQuery resolved = query;
+    if (resolved.airports == nullptr) {
+        resolved.airports = airports_;
+    }
+    if (resolved.terrain == nullptr) {
+        resolved.terrain = terrain_;
+    }
+    if (resolved.obstacles == nullptr) {
+        resolved.obstacles = obstacles_;
+    }
+    if (resolved.base_clean_ld == leftseat::pilot::spec::BASE_CLEAN_LD &&
+        base_clean_ld_ != leftseat::pilot::spec::BASE_CLEAN_LD) {
+        resolved.base_clean_ld = base_clean_ld_;
+    }
+    return score_emergency_sites(resolved);
 }
 
 }  // namespace leftseat::chart

@@ -313,7 +313,7 @@ InstrumentOutput InstrumentSuite::step(
     std::string out_vor_ident;
     double out_vor_rad = 0.0;
     double out_vor_cdi = 0.0;
-    std::string out_vor_tf = "OFF";
+    chart::VorToFrom out_vor_tf = chart::VorToFrom::OFF;
     double out_dme_nm = 0.0;
 
     if (avionics_ok) {
@@ -343,7 +343,7 @@ InstrumentOutput InstrumentSuite::step(
         out_vor_ident = nav.vor_valid ? nav.vor_ident : "";
         out_vor_rad = nav.vor_valid ? chart::wrap_360(nav.vor_radial_deg + gauss(0.25)) : 0.0;
         out_vor_cdi = nav.vor_valid ? std::clamp(nav.vor_cdi_dots + gauss(0.04), -5.0, 5.0) : 0.0;
-        out_vor_tf = nav.vor_valid ? nav.vor_to_from : "OFF";
+        out_vor_tf = nav.vor_valid ? nav.vor_to_from : chart::VorToFrom::OFF;
         out_dme_nm = nav.vor_valid ? std::max(0.0, nav.dme_nm + gauss(0.02)) : 0.0;
     } else {
         gps_initialized_ = false;

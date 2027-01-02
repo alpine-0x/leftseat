@@ -107,7 +107,7 @@ LS_TEST(fuzz_binary_protocol_100k) {
         leftseat::test::make_pilot_session_adapter(handle),
         leftseat::test::data_dir(),
         leftseat::test::aircraft_dir());
-    session.step_once(true);
+    session.step_once(sim::StepPolicy::FORCE);
 
     std::uint8_t buf544[LSFB_HEADER_BYTES]{};
     std::uint8_t buf64[64]{};
@@ -258,9 +258,10 @@ LS_TEST(fuzz_binary_protocol_100k) {
 
     // Ensure SimSession stays completely healthy & finite after 100k fuzzed commands
     session.clear_faults();
-    (void)session.set_control_mode("AUTONOMOUS");
-    session.step_once(true);
-    const auto frame = session.build_lsfb_frame(true, false);
+    (void)session.set_control_mode(chart::ControlMode::AUTONOMOUS);
+    session.step_once(sim::StepPolicy::FORCE);
+    const auto frame = session.build_lsfb_frame(
+        sim::FrameDetail::FULL_TLV, sim::StreamMode::LIVE);
     LsfbHeader_t post_hdr{};
     LS_CHECK_EQ(lsfb_header_unpack(frame.data(), &post_hdr), 0);
     LS_CHECK(std::isfinite(post_hdr.alt_msl_ft));

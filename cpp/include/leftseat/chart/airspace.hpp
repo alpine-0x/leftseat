@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 
 #include <cstddef>
@@ -15,15 +16,24 @@
 
 namespace leftseat::chart {
 
-enum class AirspaceClass : std::uint8_t {
-    B = 0,
-    C = 1,
-    D = 2,
-    RESTRICTED = 3,
-};
-
 [[nodiscard]] const char* airspace_class_to_string(AirspaceClass c) noexcept;
 [[nodiscard]] AirspaceClass airspace_class_from_string(const std::string& s);
+
+struct PaddingOptions {
+    double lateral_pad_m = 0.0;
+    double vertical_pad_ft = 0.0;
+};
+
+struct AirspaceSampleOptions {
+    int samples = 24;
+    PaddingOptions padding{};
+};
+
+struct AirspaceAvoidanceFilter {
+    bool avoid_class_b = false;
+    bool avoid_class_c = false;
+    std::unordered_set<std::string> cleared_icaos{};
+};
 
 struct AirspaceShelf {
     std::string id;
@@ -41,27 +51,14 @@ struct AirspaceShelf {
     std::optional<double> azimuth_end_deg;
     std::vector<LatLon> polygon_latlon;
 
-    [[nodiscard]] bool contains_2d(
-        double lat_deg, double lon_deg, double lateral_pad_m = 0.0) const noexcept;
+    [[nodiscard]] bool contains_2d(LatLon pos, PaddingOptions padding = {}) const noexcept;
     [[nodiscard]] bool contains_alt(
         double alt_msl_ft, double vertical_pad_ft = 0.0) const noexcept;
     [[nodiscard]] bool contains_3d(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double lateral_pad_m = 0.0,
-        double vertical_pad_ft = 0.0) const noexcept;
-    [[nodiscard]] double horizontal_distance_m(double lat_deg, double lon_deg) const noexcept;
+        const GeoPosition& pos, PaddingOptions padding = {}) const noexcept;
+    [[nodiscard]] double horizontal_distance_m(LatLon pos) const noexcept;
     [[nodiscard]] bool segment_penetrates_3d(
-        double lat1_deg,
-        double lon1_deg,
-        double alt1_msl_ft,
-        double lat2_deg,
-        double lon2_deg,
-        double alt2_msl_ft,
-        int samples = 24,
-        double lateral_pad_m = 0.0,
-        double vertical_pad_ft = 0.0) const noexcept;
+        const GeoSegment3D& seg, const AirspaceSampleOptions& opts = {}) const noexcept;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static AirspaceShelf from_json(const nlohmann::json& j);
@@ -77,40 +74,20 @@ public:
     [[nodiscard]] const AirspaceShelf* get(const std::string& shelf_id) const;
 
     [[nodiscard]] std::vector<const AirspaceShelf*> shelves_at(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double lateral_pad_m = 0.0,
-        double vertical_pad_ft = 0.0) const;
+        const GeoPosition& pos, PaddingOptions padding = {}) const;
 
-    [[nodiscard]] const AirspaceShelf* highest_class_at(
-        double lat_deg, double lon_deg, double alt_msl_ft) const;
+    [[nodiscard]] const AirspaceShelf* highest_class_at(const GeoPosition& pos) const;
 
     [[nodiscard]] std::vector<const AirspaceShelf*> segment_penetrations(
-        double lat1_deg,
-        double lon1_deg,
-        double alt1_msl_ft,
-        double lat2_deg,
-        double lon2_deg,
-        double alt2_msl_ft,
-        bool avoid_class_b = false,
-        bool avoid_class_c = false,
-        const std::unordered_set<std::string>& cleared_icaos = {},
-        int samples = 28,
-        double lateral_pad_m = 0.0,
-        double vertical_pad_ft = 0.0) const;
+        const GeoSegment3D& seg,
+        const AirspaceAvoidanceFilter& filter = {},
+        const AirspaceSampleOptions& opts = {28, {}}) const;
 
     [[nodiscard]] double min_distance_to_class_m(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        AirspaceClass airspace_class) const noexcept;
+        const GeoPosition& pos, AirspaceClass airspace_class) const noexcept;
 
     [[nodiscard]] static bool is_shelf_forbidden(
-        const AirspaceShelf& shelf,
-        bool avoid_class_b,
-        bool avoid_class_c,
-        const std::unordered_set<std::string>& cleared_upper);
+        const AirspaceShelf& shelf, const AirspaceAvoidanceFilter& filter);
 
     [[nodiscard]] nlohmann::json to_json() const;
 

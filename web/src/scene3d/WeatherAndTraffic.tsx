@@ -9,7 +9,7 @@ import {
   U,
   sharedTelemetryStore,
 } from "../store/telemetryStore";
-import type { AdsbTargetSnapshot } from "../types/telemetry";
+import type { AdsbTargetSnapshot, TrafficAlertLevel } from "../types/telemetry";
 import {
   M_PER_FT,
   M_PER_NM,
@@ -342,7 +342,7 @@ export const WeatherAndTraffic = memo(function WeatherAndTraffic({
         adsbEulerScratch.set(degToRad(pitchEst), -degToRad(tgt.track_deg), 0, "YXZ");
 
         const isIntruder = tgt.callsign === "N911RW" || tgt.icao_hex === "A99999";
-        const threat = isIntruder ? "RA" : tgt.threat_level || "NONE";
+        const threat: TrafficAlertLevel = isIntruder ? "RA" : tgt.threat_level;
         const isRa = threat === "RA";
         const isTa = threat === "TA";
         const isProx = threat === "PROXIMITY";
@@ -454,13 +454,19 @@ export const WeatherAndTraffic = memo(function WeatherAndTraffic({
       {adsbTargets.map((tgt) => {
         const pos = geoToScenePos(tgt.lat_deg, tgt.lon_deg, tgt.alt_msl_ft, origin);
         const isIntruder = tgt.callsign === "N911RW" || tgt.icao_hex === "A99999";
-        const threat = isIntruder ? "RA" : tgt.threat_level || "NONE";
+        const threat: TrafficAlertLevel = isIntruder ? "RA" : tgt.threat_level;
         const isRa = threat === "RA";
         const isTa = threat === "TA";
         const isProx = threat === "PROXIMITY";
         const bodyColor = isRa ? "#ef4444" : isTa ? "#f59e0b" : isProx ? "#38bdf8" : "#eab308";
 
-        if (!shouldShowTrafficBadge(pos, aircraftPos, isRa || isTa)) {
+        if (
+          !shouldShowTrafficBadge({
+            targetPos: pos,
+            aircraftPos,
+            priority: isRa || isTa ? "INTRUDER" : "NORMAL",
+          })
+        ) {
           return null;
         }
         const showCpa =

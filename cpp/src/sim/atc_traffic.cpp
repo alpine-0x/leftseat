@@ -120,33 +120,27 @@ std::string fmt_squawk(std::uint16_t sq) {
 
 }  // namespace
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-std::uint8_t compute_adsb_threat_level(
-    double own_lat_deg,
-    double own_lon_deg,
-    double own_alt_msl_ft,
-    double own_gs_kt,
-    double own_track_deg,
-    double own_vs_fpm,
+chart::TrafficAlertLevel compute_adsb_threat_level(
+    const OwnshipKinematics& own,
     const LsfbAdsbEntry_t& target) noexcept {
-// NOLINTEND(bugprone-easily-swappable-parameters)
-    const auto [re, rn] =
-        chart::latlon_to_enu_m(target.lat_deg, target.lon_deg, own_lat_deg, own_lon_deg);
+    const auto [re, rn] = chart::latlon_to_enu_m(
+        chart::LatLon{target.lat_deg, target.lon_deg},
+        chart::LatLonRef{own.pos.latlon()});
     const double range_m = std::hypot(re, rn);
     const double range_nm = range_m / chart::M_PER_NM;
-    const double rz_ft = static_cast<double>(target.alt_msl_ft) - own_alt_msl_ft;
+    const double rz_ft = static_cast<double>(target.alt_msl_ft) - own.pos.alt_msl_ft;
     const double vert_sep_ft = std::abs(rz_ft);
 
     if (target.on_ground != 0u) {
-        if (range_m < 35.0) return 3u;
-        if (range_m < 85.0) return 2u;
-        if (range_m < 250.0) return 1u;
-        return 0u;
+        if (range_m < 35.0) return chart::TrafficAlertLevel::RA;
+        if (range_m < 85.0) return chart::TrafficAlertLevel::TA;
+        if (range_m < 250.0) return chart::TrafficAlertLevel::PROXIMITY;
+        return chart::TrafficAlertLevel::NONE;
     }
 
-    const auto [own_ue, own_un] = chart::heading_to_unit_en(own_track_deg);
-    const double own_ve = own_gs_kt * chart::KT_TO_MPS * own_ue;
-    const double own_vn = own_gs_kt * chart::KT_TO_MPS * own_un;
+    const auto [own_ue, own_un] = chart::heading_to_unit_en(own.track_deg);
+    const double own_ve = own.groundspeed_kt * chart::KT_TO_MPS * own_ue;
+    const double own_vn = own.groundspeed_kt * chart::KT_TO_MPS * own_un;
 
     const auto [tgt_ue, tgt_un] =
         chart::heading_to_unit_en(static_cast<double>(target.track_deg));
@@ -162,21 +156,21 @@ std::uint8_t compute_adsb_threat_level(
     const double cpa_n = rn + t_cpa_s * v_rn;
     const double d_h_cpa_nm = std::hypot(cpa_e, cpa_n) / chart::M_PER_NM;
 
-    const double v_rz_fps = (static_cast<double>(target.vertical_rate_fpm) - own_vs_fpm) / 60.0;
+    const double v_rz_fps = (static_cast<double>(target.vertical_rate_fpm) - own.vs_fpm) / 60.0;
     const double d_v_cpa_ft = std::abs(rz_ft + t_cpa_s * v_rz_fps);
 
     if ((t_cpa_s <= 48.0 && d_h_cpa_nm < 0.65 && d_v_cpa_ft < 450.0 && range_nm < 4.5) ||
         (range_nm < 0.60 && vert_sep_ft < 400.0)) {
-        return 3u;
+        return chart::TrafficAlertLevel::RA;
     }
     if ((t_cpa_s <= 85.0 && d_h_cpa_nm < 1.10 && d_v_cpa_ft < 700.0 && range_nm < 6.5) ||
         (range_nm < 1.25 && vert_sep_ft < 650.0)) {
-        return 2u;
+        return chart::TrafficAlertLevel::TA;
     }
     if (range_nm < 4.0 && vert_sep_ft < 1200.0) {
-        return 1u;
+        return chart::TrafficAlertLevel::PROXIMITY;
     }
-    return 0u;
+    return chart::TrafficAlertLevel::NONE;
 }
 
 TrafficAircraft TrafficAircraft::on_pattern(
@@ -184,77 +178,84 @@ TrafficAircraft TrafficAircraft::on_pattern(
     const std::string& callsign,
     const chart::Airport* airport,
     const std::string& runway_end_id,
-    const std::string& stage,
+    TrafficPatternStage stage,
     std::optional<double> along_m_opt,
     std::optional<double> cross_m_opt,
     bool touch_and_go,
-    double pattern_side) {
+    chart::LateralDirection pattern_side) {
     TrafficAircraft ac;
-    const double s = (pattern_side < 0.0) ? -1.0 : 1.0;
+    const double s = (pattern_side == chart::LateralDirection::LEFT) ? -1.0 : 1.0;
     const double dw_cross = s * 1150.0;
     const double pat_alt = airport ? airport->pattern_altitude_agl_ft : 1000.0;
-    const std::string st = to_upper(stage);
 
     double a = 0.0;
     double c = 0.0;
     double alt = 4.0;
     double spd = 0.0;
     bool gnd = true;
-    if (st == "UPWIND") {
-        a = along_m_opt.value_or(600.0);
-        c = cross_m_opt.value_or(0.0);
-        alt = 400.0;
-        spd = 76.0;
-        gnd = false;
-    } else if (st == "CROSSWIND") {
-        a = along_m_opt.value_or(1300.0);
-        c = cross_m_opt.value_or(s * 500.0);
-        alt = 850.0;
-        spd = 80.0;
-        gnd = false;
-    } else if (st == "DOWNWIND") {
-        a = along_m_opt.value_or(200.0);
-        c = cross_m_opt.value_or(dw_cross);
-        alt = pat_alt;
-        spd = 85.0;
-        gnd = false;
-    } else if (st == "BASE") {
-        a = along_m_opt.value_or(-2400.0);
-        c = cross_m_opt.value_or(s * 650.0);
-        alt = 600.0;
-        spd = 72.0;
-        gnd = false;
-    } else if (st == "FINAL") {
-        a = along_m_opt.value_or(-1800.0);
-        c = cross_m_opt.value_or(0.0);
-        alt = std::max(40.0, (-a + 80.0) * std::tan(3.0 * chart::DEG_TO_RAD) * chart::FT_PER_M);
-        spd = 66.0;
-        gnd = false;
-    } else if (st == "TAKEOFF_ROLL") {
-        a = along_m_opt.value_or(40.0);
-        c = cross_m_opt.value_or(0.0);
-        alt = 4.0;
-        spd = 15.0;
-        gnd = true;
-    } else {
-        a = along_m_opt.value_or(0.0);
-        c = cross_m_opt.value_or(s * 40.0);
+    switch (stage) {
+        case TrafficPatternStage::UPWIND:
+            a = along_m_opt.value_or(600.0);
+            c = cross_m_opt.value_or(0.0);
+            alt = 400.0;
+            spd = 76.0;
+            gnd = false;
+            break;
+        case TrafficPatternStage::CROSSWIND:
+            a = along_m_opt.value_or(1300.0);
+            c = cross_m_opt.value_or(s * 500.0);
+            alt = 850.0;
+            spd = 80.0;
+            gnd = false;
+            break;
+        case TrafficPatternStage::DOWNWIND:
+            a = along_m_opt.value_or(200.0);
+            c = cross_m_opt.value_or(dw_cross);
+            alt = pat_alt;
+            spd = 85.0;
+            gnd = false;
+            break;
+        case TrafficPatternStage::BASE:
+            a = along_m_opt.value_or(-2400.0);
+            c = cross_m_opt.value_or(s * 650.0);
+            alt = 600.0;
+            spd = 72.0;
+            gnd = false;
+            break;
+        case TrafficPatternStage::FINAL:
+            a = along_m_opt.value_or(-1800.0);
+            c = cross_m_opt.value_or(0.0);
+            alt = std::max(40.0, (-a + 80.0) * std::tan(3.0 * chart::DEG_TO_RAD) * chart::FT_PER_M);
+            spd = 66.0;
+            gnd = false;
+            break;
+        case TrafficPatternStage::TAKEOFF_ROLL:
+            a = along_m_opt.value_or(40.0);
+            c = cross_m_opt.value_or(0.0);
+            alt = 4.0;
+            spd = 15.0;
+            gnd = true;
+            break;
+        default:
+            a = along_m_opt.value_or(0.0);
+            c = cross_m_opt.value_or(s * 40.0);
+            break;
     }
 
     ac.icao_hex = icao_hex;
     ac.callsign = callsign;
     ac.airport = airport;
     ac.runway_end_id = runway_end_id;
-    ac.stage = st;
+    ac.stage = stage;
     ac.along_m = a;
     ac.cross_m = c;
     ac.alt_agl_ft = alt;
     ac.speed_kt = spd;
     ac.on_ground = gnd;
     ac.touch_and_go = touch_and_go;
-    ac.pattern_side = s;
+    ac.pattern_side = pattern_side;
     ac.pattern_alt_agl_ft = pat_alt;
-    ac.mode = "PATTERN";
+    ac.mode = TrafficMode::PATTERN;
 
     if (airport && !runway_end_id.empty()) {
         const auto ref = airport->get_runway_by_end(runway_end_id);
@@ -275,7 +276,7 @@ TrafficAircraft TrafficAircraft::runway_intruder(
     ac.callsign = callsign;
     ac.airport = airport;
     ac.runway_end_id = runway_end_id;
-    ac.stage = "RUNWAY_INCURSION";
+    ac.stage = TrafficPatternStage::RUNWAY_INCURSION;
     ac.along_m = along_m;
     ac.cross_m = 0.0;
     ac.alt_agl_ft = 4.0;
@@ -283,7 +284,7 @@ TrafficAircraft TrafficAircraft::runway_intruder(
     ac.on_ground = true;
     ac.touch_and_go = false;
     ac.incursion_hold_s = hold_duration_s;
-    ac.mode = "PATTERN";
+    ac.mode = TrafficMode::PATTERN;
     if (airport && !runway_end_id.empty()) {
         const auto ref = airport->get_runway_by_end(runway_end_id);
         ac.sync_heading_for_stage(ref.thr.heading_true_deg);
@@ -306,11 +307,11 @@ TrafficAircraft TrafficAircraft::enroute(
     ac.icao_hex = icao_hex;
     ac.callsign = callsign;
     ac.airport = airport;
-    ac.stage = "ENROUTE";
+    ac.stage = TrafficPatternStage::ENROUTE;
     ac.speed_kt = speed_kt;
     ac.on_ground = false;
     ac.touch_and_go = false;
-    ac.mode = "ENROUTE";
+    ac.mode = TrafficMode::ENROUTE;
     ac.lat_deg = waypoints[0].lat_deg;
     ac.lon_deg = waypoints[0].lon_deg;
     ac.alt_msl_ft = waypoints[0].alt_msl_ft;
@@ -318,9 +319,9 @@ TrafficAircraft TrafficAircraft::enroute(
     ac.cooperative_far91113 = cooperative_far91113;
     ac.enroute_loop = loop;
     if (ac.enroute_waypoints_.size() >= 2) {
-        ac.heading_true_deg = chart::bearing_deg(
-            ac.lat_deg, ac.lon_deg,
-            ac.enroute_waypoints_[1].lat_deg, ac.enroute_waypoints_[1].lon_deg);
+        ac.heading_true_deg = chart::bearing_deg(chart::GeoSegment2D{
+            {ac.lat_deg, ac.lon_deg},
+            {ac.enroute_waypoints_[1].lat_deg, ac.enroute_waypoints_[1].lon_deg}});
         ac.enroute_wp_idx_ = 1;
     }
     return ac;
@@ -344,8 +345,9 @@ TrafficAircraft TrafficAircraft::on_ground_taxi(
     double hdg0 = n0.heading_deg.value_or(0.0);
     std::string twy_name;
     if (route_nodes.size() >= 2) {
-        hdg0 = chart::bearing_deg(
-            n0.lat_deg, n0.lon_deg, route_nodes[1].lat_deg, route_nodes[1].lon_deg);
+        hdg0 = chart::bearing_deg(chart::GeoSegment2D{
+            {n0.lat_deg, n0.lon_deg},
+            {route_nodes[1].lat_deg, route_nodes[1].lon_deg}});
         if (const auto* edge = airport->edge_between(n0.id, route_nodes[1].id)) {
             twy_name = to_upper(edge->name);
         }
@@ -357,12 +359,12 @@ TrafficAircraft TrafficAircraft::on_ground_taxi(
         !depart_runway_id.empty()
             ? depart_runway_id
             : (airport->runways.empty() ? std::string("") : airport->runways.begin()->second.end_a.id);
-    ac.stage = "GROUND_TAXI";
+    ac.stage = TrafficPatternStage::GROUND_TAXI;
     ac.speed_kt = (route_nodes.size() < 2) ? 0.0 : speed_kt;
     ac.heading_true_deg = hdg0;
     ac.on_ground = true;
     ac.touch_and_go = false;
-    ac.mode = "GROUND_TAXI";
+    ac.mode = TrafficMode::GROUND_TAXI;
     ac.lat_deg = n0.lat_deg;
     ac.lon_deg = n0.lon_deg;
     ac.alt_msl_ft = airport->elevation_ft + 4.0;
@@ -378,16 +380,30 @@ TrafficAircraft TrafficAircraft::on_ground_taxi(
 }
 
 void TrafficAircraft::sync_heading_for_stage(double rwy_hdg) noexcept {
-    const double s = pattern_side;
-    if (stage == "TAKEOFF_ROLL" || stage == "UPWIND" || stage == "FINAL" ||
-        stage == "LANDING_ROLLOUT" || stage == "RUNWAY_INCURSION") {
-        heading_true_deg = rwy_hdg;
-    } else if (stage == "CROSSWIND" || stage == "EXITING" || stage == "HOLD_SHORT" || stage == "PARKED") {
-        heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? 90.0 : -90.0));
-    } else if (stage == "DOWNWIND") {
-        heading_true_deg = chart::wrap_360(rwy_hdg + 180.0);
-    } else if (stage == "BASE") {
-        heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? -90.0 : 90.0));
+    const double s = pattern_side_sign();
+    switch (stage) {
+        case TrafficPatternStage::TAKEOFF_ROLL:
+        case TrafficPatternStage::UPWIND:
+        case TrafficPatternStage::FINAL:
+        case TrafficPatternStage::LANDING_ROLLOUT:
+        case TrafficPatternStage::RUNWAY_INCURSION:
+            heading_true_deg = rwy_hdg;
+            break;
+        case TrafficPatternStage::CROSSWIND:
+        case TrafficPatternStage::EXITING:
+        case TrafficPatternStage::HOLD_SHORT:
+        case TrafficPatternStage::PARKED:
+            heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? 90.0 : -90.0));
+            break;
+        case TrafficPatternStage::DOWNWIND:
+            heading_true_deg = chart::wrap_360(rwy_hdg + 180.0);
+            break;
+        case TrafficPatternStage::BASE:
+            heading_true_deg = chart::wrap_360(rwy_hdg + (s > 0.0 ? -90.0 : 90.0));
+            break;
+        case TrafficPatternStage::ENROUTE:
+        case TrafficPatternStage::GROUND_TAXI:
+            break;
     }
 }
 
@@ -408,7 +424,7 @@ double TrafficAircraft::move_toward(
 void TrafficAircraft::step_enroute(
     double dt, const std::optional<PlayerTrafficPos>& player_pos) {
     on_ground = false;
-    stage = "ENROUTE";
+    stage = TrafficPatternStage::ENROUTE;
     if (enroute_waypoints_.empty()) {
         return;
     }
@@ -416,7 +432,7 @@ void TrafficAircraft::step_enroute(
     double w_lat = enroute_waypoints_[idx].lat_deg;
     double w_lon = enroute_waypoints_[idx].lon_deg;
     double w_alt = enroute_waypoints_[idx].alt_msl_ft;
-    double dist_m = chart::distance_m(lat_deg, lon_deg, w_lat, w_lon);
+    double dist_m = chart::distance_m(chart::LatLon{lat_deg, lon_deg}, chart::LatLon{w_lat, w_lon});
 
     if (dist_m <= std::max(140.0, 2.2 * speed_kt * chart::KT_TO_MPS)) {
         if (enroute_wp_idx_ + 1 < enroute_waypoints_.size()) {
@@ -424,26 +440,28 @@ void TrafficAircraft::step_enroute(
             w_lat = enroute_waypoints_[enroute_wp_idx_].lat_deg;
             w_lon = enroute_waypoints_[enroute_wp_idx_].lon_deg;
             w_alt = enroute_waypoints_[enroute_wp_idx_].alt_msl_ft;
-            dist_m = chart::distance_m(lat_deg, lon_deg, w_lat, w_lon);
+            dist_m = chart::distance_m(chart::LatLon{lat_deg, lon_deg}, chart::LatLon{w_lat, w_lon});
         } else if (enroute_loop && enroute_waypoints_.size() >= 2) {
             enroute_wp_idx_ = 0;
             w_lat = enroute_waypoints_[0].lat_deg;
             w_lon = enroute_waypoints_[0].lon_deg;
             w_alt = enroute_waypoints_[0].alt_msl_ft;
-            dist_m = chart::distance_m(lat_deg, lon_deg, w_lat, w_lon);
+            dist_m = chart::distance_m(chart::LatLon{lat_deg, lon_deg}, chart::LatLon{w_lat, w_lon});
         }
     }
 
     double desired_hdg =
-        (dist_m > 30.0) ? chart::bearing_deg(lat_deg, lon_deg, w_lat, w_lon) : heading_true_deg;
+        (dist_m > 30.0)
+            ? chart::bearing_deg(chart::GeoSegment2D{{lat_deg, lon_deg}, {w_lat, w_lon}})
+            : heading_true_deg;
 
     if (cooperative_far91113 && player_pos.has_value() && !player_pos->weight_on_wheels) {
         const double d_p_nm =
-            chart::distance_m(lat_deg, lon_deg, player_pos->lat_deg, player_pos->lon_deg) /
+            chart::distance_m(chart::LatLon{lat_deg, lon_deg}, player_pos->pos.latlon()) /
             chart::M_PER_NM;
-        if (d_p_nm <= 2.2 && std::abs(player_pos->alt_msl_ft - alt_msl_ft) <= 500.0) {
+        if (d_p_nm <= 2.2 && std::abs(player_pos->pos.alt_msl_ft - alt_msl_ft) <= 500.0) {
             const double rel_brg = chart::heading_diff_deg(
-                chart::bearing_deg(lat_deg, lon_deg, player_pos->lat_deg, player_pos->lon_deg),
+                chart::bearing_deg(chart::GeoSegment2D{{lat_deg, lon_deg}, player_pos->pos.latlon()}),
                 heading_true_deg);
             const double hdg_opp = std::abs(chart::heading_diff_deg(
                 heading_true_deg, chart::wrap_360(player_pos->heading_true_deg + 180.0)));
@@ -463,7 +481,9 @@ void TrafficAircraft::step_enroute(
 
     const double step_m = std::max(0.0, speed_kt) * chart::KT_TO_MPS * dt;
     const auto [ue, un] = chart::heading_to_unit_en(heading_true_deg);
-    const auto next_ll = chart::enu_to_latlon(step_m * ue, step_m * un, lat_deg, lon_deg);
+    const auto next_ll = chart::enu_to_latlon(
+        chart::EnuCoord{step_m * ue, step_m * un},
+        chart::LatLonRef{chart::LatLon{lat_deg, lon_deg}});
     lat_deg = next_ll.lat_deg;
     lon_deg = next_ll.lon_deg;
 }
@@ -479,7 +499,7 @@ void TrafficAircraft::step_ground_taxi(
     }
     if (taxi_route_.size() < 2 || taxi_idx_ >= taxi_route_.size() - 1) {
         speed_kt = 0.0;
-        stage = "PARKED";
+        stage = TrafficPatternStage::PARKED;
         return;
     }
 
@@ -487,7 +507,7 @@ void TrafficAircraft::step_ground_taxi(
         taxi_hold_elapsed_s_ < taxi_hold_duration_s_) {
         taxi_hold_elapsed_s_ += dt;
         speed_kt = 0.0;
-        stage = "HOLD_SHORT";
+        stage = TrafficPatternStage::HOLD_SHORT;
         return;
     }
 
@@ -499,11 +519,11 @@ void TrafficAircraft::step_ground_taxi(
         }
     }
 
-    const double dist_to_v =
-        chart::distance_m(lat_deg, lon_deg, v_node.lat_deg, v_node.lon_deg);
+    const double dist_to_v = chart::distance_m(
+        chart::LatLon{lat_deg, lon_deg}, chart::LatLon{v_node.lat_deg, v_node.lon_deg});
     const double seg_hdg =
         (dist_to_v > 0.5)
-            ? chart::bearing_deg(lat_deg, lon_deg, v_node.lat_deg, v_node.lon_deg)
+            ? chart::bearing_deg(chart::GeoSegment2D{{lat_deg, lon_deg}, {v_node.lat_deg, v_node.lon_deg}})
             : heading_true_deg;
     heading_true_deg = seg_hdg;
 
@@ -511,10 +531,10 @@ void TrafficAircraft::step_ground_taxi(
     if (yield_to_others) {
         if (player_pos.has_value() && player_pos->weight_on_wheels) {
             const double d_p =
-                chart::distance_m(lat_deg, lon_deg, player_pos->lat_deg, player_pos->lon_deg);
+                chart::distance_m(chart::LatLon{lat_deg, lon_deg}, player_pos->pos.latlon());
             if (d_p < 22.0) {
                 const double brg_p =
-                    chart::bearing_deg(lat_deg, lon_deg, player_pos->lat_deg, player_pos->lon_deg);
+                    chart::bearing_deg(chart::GeoSegment2D{{lat_deg, lon_deg}, player_pos->pos.latlon()});
                 if (std::abs(chart::heading_diff_deg(brg_p, seg_hdg)) <= 45.0) {
                     blocked_ahead = true;
                 }
@@ -526,10 +546,11 @@ void TrafficAircraft::step_ground_taxi(
                     continue;
                 }
                 const auto& ot = other.cached_adsb_target();
-                const double d_o = chart::distance_m(lat_deg, lon_deg, ot.lat_deg, ot.lon_deg);
+                const double d_o = chart::distance_m(
+                    chart::LatLon{lat_deg, lon_deg}, chart::LatLon{ot.lat_deg, ot.lon_deg});
                 if (d_o < 22.0) {
-                    const double brg_o =
-                        chart::bearing_deg(lat_deg, lon_deg, ot.lat_deg, ot.lon_deg);
+                    const double brg_o = chart::bearing_deg(
+                        chart::GeoSegment2D{{lat_deg, lon_deg}, {ot.lat_deg, ot.lon_deg}});
                     if (std::abs(chart::heading_diff_deg(brg_o, seg_hdg)) <= 45.0) {
                         blocked_ahead = true;
                         break;
@@ -541,21 +562,21 @@ void TrafficAircraft::step_ground_taxi(
 
     if (blocked_ahead) {
         speed_kt = 0.0;
-        stage = "HOLD_SHORT";
+        stage = TrafficPatternStage::HOLD_SHORT;
         return;
     }
 
     double target_spd = taxi_nominal_speed_kt_;
     if (taxi_idx_ + 2 < taxi_route_.size() && dist_to_v <= 14.0) {
         const auto& nxt_node = taxi_route_[taxi_idx_ + 2];
-        const double nxt_hdg = chart::bearing_deg(
-            v_node.lat_deg, v_node.lon_deg, nxt_node.lat_deg, nxt_node.lon_deg);
+        const double nxt_hdg = chart::bearing_deg(chart::GeoSegment2D{
+            {v_node.lat_deg, v_node.lon_deg}, {nxt_node.lat_deg, nxt_node.lon_deg}});
         if (std::abs(chart::heading_diff_deg(nxt_hdg, seg_hdg)) >= 18.0) {
             target_spd = std::min(target_spd, 2.8);
         }
     }
     speed_kt = target_spd;
-    stage = "GROUND_TAXI";
+    stage = TrafficPatternStage::GROUND_TAXI;
 
     const double step_m = std::max(0.0, speed_kt) * chart::KT_TO_MPS * dt;
     if (step_m >= dist_to_v) {
@@ -564,9 +585,9 @@ void TrafficAircraft::step_ground_taxi(
         ++taxi_idx_;
         if (taxi_idx_ >= taxi_route_.size() - 1) {
             if (!depart_runway_id.empty() && airport) {
-                mode = "PATTERN";
+                mode = TrafficMode::PATTERN;
                 runway_end_id = depart_runway_id;
-                stage = "TAKEOFF_ROLL";
+                stage = TrafficPatternStage::TAKEOFF_ROLL;
                 along_m = 36.0;
                 cross_m = 0.0;
                 alt_agl_ft = 4.0;
@@ -576,12 +597,14 @@ void TrafficAircraft::step_ground_taxi(
                 sync_heading_for_stage(ref.thr.heading_true_deg);
             } else {
                 speed_kt = 0.0;
-                stage = "PARKED";
+                stage = TrafficPatternStage::PARKED;
             }
         }
     } else {
         const auto [ue, un] = chart::heading_to_unit_en(seg_hdg);
-        const auto next_ll = chart::enu_to_latlon(step_m * ue, step_m * un, lat_deg, lon_deg);
+        const auto next_ll = chart::enu_to_latlon(
+            chart::EnuCoord{step_m * ue, step_m * un},
+            chart::LatLonRef{chart::LatLon{lat_deg, lon_deg}});
         lat_deg = next_ll.lat_deg;
         lon_deg = next_ll.lon_deg;
     }
@@ -598,11 +621,11 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
     }
     cached_adsb_.reset();
 
-    if (mode == "ENROUTE") {
+    if (mode == TrafficMode::ENROUTE) {
         step_enroute(dt, player_pos);
         return std::nullopt;
     }
-    if (mode == "GROUND_TAXI") {
+    if (mode == TrafficMode::GROUND_TAXI) {
         step_ground_taxi(dt, player_pos, other_aircraft);
         return std::nullopt;
     }
@@ -613,10 +636,10 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
     const auto ref = airport->get_runway_by_end(runway_end_id);
     const auto& rwy = ref.runway;
     const double rwy_hdg = ref.thr.heading_true_deg;
-    const double s = pattern_side;
+    const double s = pattern_side_sign();
     const double dw_cross = s * downwind_offset_m;
 
-    if (stage == "RUNWAY_INCURSION") {
+    if (stage == TrafficPatternStage::RUNWAY_INCURSION) {
         on_ground = true;
         alt_agl_ft = 4.0;
         vs_fpm = 0.0;
@@ -625,9 +648,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         along_m = std::min(rwy.length_m() - 60.0, along_m + speed_kt * chart::KT_TO_MPS * dt * 0.2);
         sync_heading_for_stage(rwy_hdg);
         if (incursion_hold_s > 0.0 && incursion_elapsed_s_ >= incursion_hold_s) {
-            stage = "EXITING";
+            stage = TrafficPatternStage::EXITING;
         }
-    } else if (stage == "TAKEOFF_ROLL") {
+    } else if (stage == TrafficPatternStage::TAKEOFF_ROLL) {
         on_ground = true;
         alt_agl_ft = 4.0;
         vs_fpm = 0.0;
@@ -636,10 +659,10 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         cross_m *= std::max(0.0, 1.0 - 0.5 * dt);
         sync_heading_for_stage(rwy_hdg);
         if (speed_kt >= 56.0) {
-            stage = "UPWIND";
+            stage = TrafficPatternStage::UPWIND;
             on_ground = false;
         }
-    } else if (stage == "UPWIND") {
+    } else if (stage == TrafficPatternStage::UPWIND) {
         on_ground = false;
         speed_kt = 76.0;
         vs_fpm = 650.0;
@@ -647,9 +670,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         along_m += speed_kt * chart::KT_TO_MPS * dt;
         sync_heading_for_stage(rwy_hdg);
         if (along_m >= crosswind_along_m && alt_agl_ft >= 550.0) {
-            stage = "CROSSWIND";
+            stage = TrafficPatternStage::CROSSWIND;
         }
-    } else if (stage == "CROSSWIND") {
+    } else if (stage == TrafficPatternStage::CROSSWIND) {
         on_ground = false;
         speed_kt = 80.0;
         const double climb_need = pattern_alt_agl_ft - alt_agl_ft;
@@ -658,9 +681,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         const double rem = move_toward(crosswind_along_m, dw_cross, speed_kt, dt);
         sync_heading_for_stage(rwy_hdg);
         if (rem < 40.0) {
-            stage = "DOWNWIND";
+            stage = TrafficPatternStage::DOWNWIND;
         }
-    } else if (stage == "DOWNWIND") {
+    } else if (stage == TrafficPatternStage::DOWNWIND) {
         on_ground = false;
         speed_kt = 85.0;
         const double alt_target =
@@ -670,9 +693,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         const double rem = move_toward(base_along_m, dw_cross, speed_kt, dt);
         sync_heading_for_stage(rwy_hdg);
         if (rem < 40.0) {
-            stage = "BASE";
+            stage = TrafficPatternStage::BASE;
         }
-    } else if (stage == "BASE") {
+    } else if (stage == TrafficPatternStage::BASE) {
         on_ground = false;
         speed_kt = 72.0;
         const double gs_alt =
@@ -682,9 +705,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         const double rem = move_toward(base_along_m, 0.0, speed_kt, dt);
         sync_heading_for_stage(rwy_hdg);
         if (rem < 40.0) {
-            stage = "FINAL";
+            stage = TrafficPatternStage::FINAL;
         }
-    } else if (stage == "FINAL") {
+    } else if (stage == TrafficPatternStage::FINAL) {
         on_ground = false;
         speed_kt = 66.0;
         along_m += speed_kt * chart::KT_TO_MPS * dt;
@@ -702,9 +725,10 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
             alt_agl_ft = 4.0;
             vs_fpm = 0.0;
             on_ground = true;
-            stage = touch_and_go ? "TAKEOFF_ROLL" : "LANDING_ROLLOUT";
+            stage = touch_and_go ? TrafficPatternStage::TAKEOFF_ROLL
+                                 : TrafficPatternStage::LANDING_ROLLOUT;
         }
-    } else if (stage == "LANDING_ROLLOUT") {
+    } else if (stage == TrafficPatternStage::LANDING_ROLLOUT) {
         on_ground = true;
         alt_agl_ft = 4.0;
         vs_fpm = 0.0;
@@ -712,9 +736,9 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         along_m += speed_kt * chart::KT_TO_MPS * dt;
         sync_heading_for_stage(rwy_hdg);
         if (speed_kt <= 10.0 || along_m >= rwy.length_m() - 120.0) {
-            stage = "EXITING";
+            stage = TrafficPatternStage::EXITING;
         }
-    } else if (stage == "EXITING") {
+    } else if (stage == TrafficPatternStage::EXITING) {
         on_ground = true;
         alt_agl_ft = 4.0;
         vs_fpm = 0.0;
@@ -723,7 +747,7 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
         const double rem = move_toward(along_m, exit_cross, speed_kt, dt);
         sync_heading_for_stage(rwy_hdg);
         if (rem < 3.0) {
-            stage = "PARKED";
+            stage = TrafficPatternStage::PARKED;
             speed_kt = 0.0;
         }
     } else {
@@ -735,18 +759,19 @@ std::optional<chart::RadioMessage> TrafficAircraft::step(
     }
 
     if (!airport->frequencies.towered && stage != stage_announced_ &&
-        (stage == "TAKEOFF_ROLL" || stage == "DOWNWIND" || stage == "BASE" ||
-         stage == "FINAL" || stage == "EXITING")) {
+        (stage == TrafficPatternStage::TAKEOFF_ROLL || stage == TrafficPatternStage::DOWNWIND ||
+         stage == TrafficPatternStage::BASE || stage == TrafficPatternStage::FINAL ||
+         stage == TrafficPatternStage::EXITING)) {
         stage_announced_ = stage;
         const double ctaf_freq = airport->frequencies.primary_tower_freq();
         std::string phrase;
-        if (stage == "TAKEOFF_ROLL") {
+        if (stage == TrafficPatternStage::TAKEOFF_ROLL) {
             phrase = airport->icao + " traffic, " + callsign + " departing Runway " + runway_end_id + ".";
-        } else if (stage == "DOWNWIND") {
+        } else if (stage == TrafficPatternStage::DOWNWIND) {
             phrase = airport->icao + " traffic, " + callsign + " downwind Runway " + runway_end_id + ".";
-        } else if (stage == "BASE") {
+        } else if (stage == TrafficPatternStage::BASE) {
             phrase = airport->icao + " traffic, " + callsign + " turning base Runway " + runway_end_id + ".";
-        } else if (stage == "FINAL") {
+        } else if (stage == TrafficPatternStage::FINAL) {
             phrase = airport->icao + " traffic, " + callsign + " turning final Runway " + runway_end_id + ".";
         } else {
             phrase = airport->icao + " traffic, " + callsign + " clear of Runway " + runway_end_id + ".";
@@ -781,7 +806,7 @@ LsfbAdsbEntry_t TrafficAircraft::to_adsb_target() const {
     tgt.on_ground = on_ground ? 1u : 0u;
     tgt.threat_level = 0u;
 
-    if (mode == "ENROUTE" || mode == "GROUND_TAXI" || !airport) {
+    if (mode == TrafficMode::ENROUTE || mode == TrafficMode::GROUND_TAXI || !airport) {
         tgt.lat_deg = lat_deg;
         tgt.lon_deg = lon_deg;
         tgt.alt_msl_ft = static_cast<float>(alt_msl_ft);
@@ -797,8 +822,10 @@ LsfbAdsbEntry_t TrafficAircraft::to_adsb_target() const {
         cached_rwy_id_ = runway_end_id;
     }
     const auto en = cached_rwy_->enu_from_local(
-        runway_end_id, along_m, cross_m, airport->ref_lat_deg, airport->ref_lon_deg);
-    const auto ll = airport->enu_to_latlon(en.east_m, en.north_m);
+        runway_end_id,
+        chart::RunwayLocalCoord{along_m, cross_m},
+        chart::LatLonRef{chart::LatLon{airport->ref_lat_deg, airport->ref_lon_deg}});
+    const auto ll = airport->enu_to_latlon(en);
     tgt.lat_deg = ll.lat_deg;
     tgt.lon_deg = ll.lon_deg;
     tgt.alt_msl_ft = static_cast<float>(airport->elevation_ft + alt_agl_ft);
@@ -838,19 +865,20 @@ std::unordered_set<std::string> TrafficManager::occupied_taxiways(
             continue;
         }
         const auto tgt = ac.to_adsb_target();
-        if (chart::distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) >
-            4500.0) {
+        if (chart::distance_m(
+                chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+                chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}) > 4500.0) {
             continue;
         }
-        if (ac.mode == "GROUND_TAXI" && !ac.current_taxiway_name.empty()) {
+        if (ac.mode == TrafficMode::GROUND_TAXI && !ac.current_taxiway_name.empty()) {
             const std::string name = to_upper(ac.current_taxiway_name);
             if (!name.empty() && name != "RAMP" && name.rfind("RWY", 0) != 0) {
                 occ.insert(name);
                 continue;
             }
         }
-        const auto [d_m, edge] =
-            airport.nearest_taxiway_distance_m(tgt.lat_deg, tgt.lon_deg, false);
+        const auto [d_m, edge] = airport.nearest_taxiway_distance_m(
+            chart::LatLon{tgt.lat_deg, tgt.lon_deg}, chart::RunwayAccess::EXCLUDE);
         if (edge && d_m <= 16.0) {
             const std::string name = to_upper(edge->name);
             if (!name.empty() && name != "RAMP" && name.rfind("RWY", 0) != 0) {
@@ -883,12 +911,15 @@ RunwayOccupancySnapshot TrafficManager::runway_occupancy(
             continue;
         }
         const auto tgt = ac.to_adsb_target();
-        if (chart::distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) >
-            12000.0) {
+        if (chart::distance_m(
+                chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+                chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}) > 12000.0) {
             continue;
         }
-        const auto [along_m, cross_m] = rwy.local_frame(
-            runway_end_id, tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg);
+        const auto [along_m, cross_m] = rwy.local_frame(chart::LocalFrameQuery{
+            runway_end_id,
+            chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+            chart::LatLonRef{chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}}});
         const double agl_ft = static_cast<double>(tgt.alt_msl_ft) - thr.elevation_ft;
         if (-120.0 <= along_m && along_m <= (rwy.length_m() + 60.0) &&
             std::abs(cross_m) <= 32.0 && agl_ft <= 200.0) {
@@ -899,7 +930,7 @@ RunwayOccupancySnapshot TrafficManager::runway_occupancy(
             snap.base_or_final.push_back(ac.callsign);
         } else if (-3500.0 <= along_m && along_m < -120.0 &&
                    std::abs(cross_m) <= 1350.0 && agl_ft <= 1250.0) {
-            if (ac.stage == "BASE" || ac.stage == "FINAL") {
+            if (ac.stage == TrafficPatternStage::BASE || ac.stage == TrafficPatternStage::FINAL) {
                 snap.base_or_final.push_back(ac.callsign);
             }
         }
@@ -943,30 +974,30 @@ double AtcEngine::compute_terminal_mva_ft(
     double lat_deg,
     double lon_deg,
     const chart::Airport* dest_ap) const noexcept {
+    const chart::LatLon pos{lat_deg, lon_deg};
     if (dest_ap && sector.is_mountainous &&
-        chart::distance_m(lat_deg, lon_deg, dest_ap->ref_lat_deg, dest_ap->ref_lon_deg) <=
+        chart::distance_m(pos, chart::LatLon{dest_ap->ref_lat_deg, dest_ap->ref_lon_deg}) <=
             12.0 * chart::M_PER_NM) {
-        double max_terr = world->terrain_elevation_ft(lat_deg, lon_deg);
+        double max_terr = world->terrain_elevation_ft(pos);
         for (int az_deg = 0; az_deg < 360; az_deg += 60) {
             const double rad = az_deg * chart::DEG_TO_RAD;
             const auto s_ll = chart::enu_to_latlon(
-                2.0 * chart::M_PER_NM * std::sin(rad),
-                2.0 * chart::M_PER_NM * std::cos(rad),
-                lat_deg,
-                lon_deg);
-            max_terr = std::max(max_terr, world->terrain_elevation_ft(s_ll.lat_deg, s_ll.lon_deg));
+                chart::EnuCoord{2.0 * chart::M_PER_NM * std::sin(rad),
+                                2.0 * chart::M_PER_NM * std::cos(rad)},
+                chart::LatLonRef{pos});
+            max_terr = std::max(max_terr, world->terrain_elevation_ft(s_ll));
         }
         return std::ceil(std::max(dest_ap->elevation_ft + 1800.0, max_terr + 1400.0) / 100.0) * 100.0;
     }
     return world->tracon().minimum_vectoring_altitude_ft(
-        sector, lat_deg, lon_deg, world->terrain_ptr());
+        sector, pos, world->terrain_ptr());
 }
 
 void AtcEngine::credit_sector_charlie_comms(const chart::TraconSector& sector) {
     const auto& aps = world->airports();
     for (const auto& icao : sector.airports) {
         auto it = aps.find(to_upper(icao));
-        if (it != aps.end() && to_upper(it->second.frequencies.airspace_class) == "C") {
+        if (it != aps.end() && it->second.frequencies.airspace_class == chart::AirspaceClass::C) {
             charlie_comms_icaos.insert(to_upper(icao));
         }
     }
@@ -977,7 +1008,7 @@ std::pair<chart::RadioFacility, std::string> AtcEngine::sector_facility_enum(
     if (sector.id == "ZOA_SIERRA_RENO" && std::abs(freq_mhz - 119.20) <= 0.025) {
         return {chart::RadioFacility::APPROACH, "RENO APPROACH"};
     }
-    if (sector.facility_type == "CENTER") {
+    if (sector.facility_type == chart::RadioFacility::CENTER) {
         return {chart::RadioFacility::CENTER, sector.facility_callsign};
     }
     return {chart::RadioFacility::APPROACH, sector.facility_callsign};
@@ -990,7 +1021,7 @@ chart::RadioMessage AtcEngine::issue_custom_vector(
     double duration_s,
     std::optional<double> freq_mhz,
     std::optional<double> altitude_msl_ft) {
-    const auto& sec = world->tracon().sector_at(truth.lat_deg, truth.lon_deg);
+    const auto& sec = world->tracon().sector_at(truth.latlon());
     const double tx_freq =
         freq_mhz.value_or(active_sector_freq_mhz > 0.0 ? active_sector_freq_mhz : sec.freq_mhz);
     const auto [fac_enum, sender] = sector_facility_enum(sec, tx_freq);
@@ -1007,7 +1038,7 @@ chart::RadioMessage AtcEngine::issue_custom_vector(
     if (assigned_squawk == 1200) {
         assigned_squawk = 4215;
     }
-    radar_vector_stage = "CUSTOM";
+    radar_vector_stage = RadarVectorStage::CUSTOM;
     radar_vector_heading_mag_deg = vec_hdg;
     radar_vector_alt_msl_ft = vec_alt;
     custom_vector_release_t = sim_time_s + std::max(10.0, duration_s);
@@ -1046,7 +1077,8 @@ AtcEngine::match_airport_facility(double freq_mhz, double lat_deg, double lon_de
     chart::RadioFacility best_fac = chart::RadioFacility::CTAF;
     for (const auto& kv : world->airports()) {
         const auto& ap = kv.second;
-        const double d = chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+        const double d = chart::distance_m(
+            chart::LatLon{lat_deg, lon_deg}, chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg});
         if (d > 85000.0) {
             continue;
         }
@@ -1083,7 +1115,7 @@ std::string AtcEngine::choose_active_runway(
             (void)exc;
         }
     }
-    const auto m = world->metar(airport.icao);
+    const auto m = world->metar(MetarQuery{.icao = airport.icao});
     std::string best_id =
         airport.runways.empty() ? std::string("31") : airport.runways.begin()->second.end_a.id;
     double best_hw = -1e9;
@@ -1113,9 +1145,7 @@ std::pair<std::vector<LsfbAdsbEntry_t>, std::vector<chart::RadioMessage>> AtcEng
     bool avionics_powered,
     const std::optional<chart::RadioMessage>& player_tx) {
     const PlayerTrafficPos player_pos{
-        truth.lat_deg,
-        truth.lon_deg,
-        truth.alt_msl_ft,
+        truth.geo_pos(),
         truth.heading_true_deg,
         truth.weight_on_wheels,
     };
@@ -1147,14 +1177,15 @@ std::pair<std::vector<LsfbAdsbEntry_t>, std::vector<chart::RadioMessage>> AtcEng
             auto nit = ap->nodes.find(active_ground_hold_short_node);
             if (nit != ap->nodes.end()) {
                 const auto& h_node = nit->second;
-                const double d_player =
-                    chart::distance_m(truth.lat_deg, truth.lon_deg, h_node.lat_deg, h_node.lon_deg);
+                const double d_player = chart::distance_m(
+                    truth.latlon(), chart::LatLon{h_node.lat_deg, h_node.lon_deg});
                 if (d_player <= 32.0 && truth.groundspeed_kt <= 1.2) {
                     bool traffic_near_hold = false;
                     for (const auto& tgt : adsb_targets) {
                         if (tgt.on_ground != 0u &&
-                            chart::distance_m(tgt.lat_deg, tgt.lon_deg, h_node.lat_deg, h_node.lon_deg) <=
-                                35.0) {
+                            chart::distance_m(
+                                chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+                                chart::LatLon{h_node.lat_deg, h_node.lon_deg}) <= 35.0) {
                             traffic_near_hold = true;
                             break;
                         }
@@ -1247,7 +1278,7 @@ std::pair<std::vector<LsfbAdsbEntry_t>, std::vector<chart::RadioMessage>> AtcEng
     // 4. Proactive Tower runway-incursion GO-AROUND
     if (!truth.weight_on_wheels && truth.alt_agl_ft <= 700.0 && !traffic.aircraft.empty() &&
         (sim_time_s - last_go_around_t_) > 15.0) {
-        const auto& nearest = world->nearest_airport(truth.lat_deg, truth.lon_deg);
+        const auto& nearest = world->nearest_airport(truth.latlon());
         if (nearest.frequencies.towered) {
             const double twr_freq = nearest.frequencies.primary_tower_freq();
             if (std::abs(com_freq_mhz - twr_freq) <= 0.025) {
@@ -1262,9 +1293,10 @@ std::pair<std::vector<LsfbAdsbEntry_t>, std::vector<chart::RadioMessage>> AtcEng
                             35.0) {
                             continue;
                         }
-                        const auto [along_m, cross_m] = rwy.local_frame(
-                            thr->id, truth.lat_deg, truth.lon_deg,
-                            nearest.ref_lat_deg, nearest.ref_lon_deg);
+                        const auto [along_m, cross_m] = rwy.local_frame(chart::LocalFrameQuery{
+                            thr->id,
+                            truth.latlon(),
+                            chart::LatLonRef{chart::LatLon{nearest.ref_lat_deg, nearest.ref_lon_deg}}});
                         if (-2200.0 <= along_m && along_m <= -60.0 && std::abs(cross_m) <= 120.0) {
                             const auto occ = traffic.runway_occupancy(nearest, thr->id);
                             if (!occ.on_runway.empty()) {
@@ -1326,7 +1358,7 @@ void AtcEngine::step_tracon_supervision(
     const chart::TraconSector* sec_ptr =
         active_sector_id.empty() ? nullptr : world->tracon().get(active_sector_id);
     const chart::TraconSector& cur_sec =
-        sec_ptr ? *sec_ptr : world->tracon().sector_at(truth.lat_deg, truth.lon_deg);
+        sec_ptr ? *sec_ptr : world->tracon().sector_at(truth.latlon());
 
     const bool on_active_freq =
         (std::abs(com_freq_mhz - active_sector_freq_mhz) <= 0.025) ||
@@ -1337,9 +1369,9 @@ void AtcEngine::step_tracon_supervision(
     const auto [fac_enum, sender] = sector_facility_enum(cur_sec, active_tx_freq);
 
     // 5a. Release custom Chaos traffic vector once timer expires
-    if (radar_vector_stage == "CUSTOM" && custom_vector_release_t.has_value() &&
+    if (radar_vector_stage == RadarVectorStage::CUSTOM && custom_vector_release_t.has_value() &&
         sim_time_s >= *custom_vector_release_t && on_active_freq) {
-        radar_vector_stage = "NONE";
+        radar_vector_stage = RadarVectorStage::NONE;
         radar_vector_heading_mag_deg.reset();
         radar_vector_alt_msl_ft.reset();
         custom_vector_release_t.reset();
@@ -1371,7 +1403,7 @@ void AtcEngine::step_tracon_supervision(
             const double last_t = (it != last_traffic_advisory_t_.end()) ? it->second : -100.0;
             if ((sim_time_s - last_t) < 18.0) continue;
             const auto [de, dn] = chart::latlon_to_enu_m(
-                tgt.lat_deg, tgt.lon_deg, truth.lat_deg, truth.lon_deg);
+                chart::LatLon{tgt.lat_deg, tgt.lon_deg}, chart::LatLonRef{truth.latlon()});
             const double dist_m = std::hypot(de, dn);
             const double dist_nm = dist_m / chart::M_PER_NM;
             if (dist_nm < 0.2 || dist_nm > 4.5) continue;
@@ -1409,9 +1441,10 @@ void AtcEngine::step_tracon_supervision(
     }
 
     // 5c. Sector boundary crossing handoff (1.5 nm hysteresis)
-    if (radar_vector_stage == "NONE" || radar_vector_stage == "CLEARED") {
+    if (radar_vector_stage == RadarVectorStage::NONE ||
+        radar_vector_stage == RadarVectorStage::CLEARED) {
         const auto& next_sec = world->tracon().sector_at_with_hysteresis(
-            truth.lat_deg, truth.lon_deg, active_sector_id, 1.5);
+            truth.latlon(), active_sector_id, 1.5);
         if (next_sec.id != active_sector_id) {
             const double next_freq = next_sec.freq_mhz;
             const std::string& next_fac = next_sec.facility_callsign;
@@ -1443,7 +1476,7 @@ void AtcEngine::step_tracon_supervision(
         return;
     }
     const double dist_dest_nm =
-        chart::distance_m(truth.lat_deg, truth.lon_deg, dest_ap->ref_lat_deg, dest_ap->ref_lon_deg) /
+        chart::distance_m(truth.latlon(), chart::LatLon{dest_ap->ref_lat_deg, dest_ap->ref_lon_deg}) /
         chart::M_PER_NM;
 
     const bool dest_in_sector =
@@ -1455,7 +1488,8 @@ void AtcEngine::step_tracon_supervision(
     if (dest_app_freq.has_value() && dest_in_sector &&
         std::abs(*dest_app_freq - active_sector_freq_mhz) > 0.05 &&
         subsector_handoff_issued_icaos_.find(dest_ap->icao) == subsector_handoff_issued_icaos_.end() &&
-        9.5 <= dist_dest_nm && dist_dest_nm <= 24.0 && radar_vector_stage == "NONE") {
+        9.5 <= dist_dest_nm && dist_dest_nm <= 24.0 &&
+        radar_vector_stage == RadarVectorStage::NONE) {
         subsector_handoff_issued_icaos_.insert(dest_ap->icao);
         const std::string app_name =
             (dest_ap->icao == "KRNO") ? std::string("RENO APPROACH") : (dest_ap->icao + " APPROACH");
@@ -1483,14 +1517,20 @@ void AtcEngine::step_tracon_supervision(
 
     // 5e. MVA-safe terminal radar vectoring onto final approach course
     const double max_vec_dist_nm =
-        (radar_vector_stage == "DOWNWIND" || radar_vector_stage == "BASE") ? 26.0 : 18.0;
-    if (radar_vectors_arrival && dest_in_sector && radar_vector_stage != "CLEARED" &&
+        (radar_vector_stage == RadarVectorStage::DOWNWIND ||
+         radar_vector_stage == RadarVectorStage::BASE)
+            ? 26.0
+            : 18.0;
+    if (radar_vectors_arrival && dest_in_sector &&
+        radar_vector_stage != RadarVectorStage::CLEARED &&
         4.5 <= dist_dest_nm && dist_dest_nm <= max_vec_dist_nm &&
         (sim_time_s - last_vector_issue_t_) >= 4.0) {
         const std::string rwy_id = choose_active_runway(*dest_ap, destination_runway_id);
         const auto ref = dest_ap->get_runway_by_end(rwy_id);
-        const auto [along_m, cross_m] = ref.runway.local_frame(
-            rwy_id, truth.lat_deg, truth.lon_deg, dest_ap->ref_lat_deg, dest_ap->ref_lon_deg);
+        const auto [along_m, cross_m] = ref.runway.local_frame(chart::LocalFrameQuery{
+            rwy_id,
+            truth.latlon(),
+            chart::LatLonRef{chart::LatLon{dest_ap->ref_lat_deg, dest_ap->ref_lon_deg}}});
         const double side = (cross_m >= 0.0) ? 1.0 : -1.0;
         const double mva_ft = compute_terminal_mva_ft(cur_sec, truth.lat_deg, truth.lon_deg, dest_ap);
         const double intercept_alt =
@@ -1501,46 +1541,48 @@ void AtcEngine::step_tracon_supervision(
         const double max_base_m = cur_sec.is_mountainous ? 14500.0 : 16200.0;
         const double base_along_m = -std::clamp(gs_dist_m + 1800.0, 12000.0, max_base_m);
 
-        std::string desired_stage;
+        std::optional<RadarVectorStage> desired_stage;
         std::optional<double> desired_hdg;
         if (along_m > base_along_m && std::abs(cross_m) > 2200.0) {
-            desired_stage = "DOWNWIND";
+            desired_stage = RadarVectorStage::DOWNWIND;
             const double dogleg = (std::abs(cross_m) > 11000.0) ? 35.0 : 0.0;
             desired_hdg = chart::wrap_360(ref.thr.heading_mag_deg + 180.0 + side * dogleg);
         } else if (along_m <= base_along_m && std::abs(cross_m) > 2800.0) {
-            desired_stage = "BASE";
+            desired_stage = RadarVectorStage::BASE;
             desired_hdg = chart::wrap_360(ref.thr.heading_mag_deg - side * 90.0);
         } else if (along_m <= -6500.0 && std::abs(cross_m) <= 2800.0) {
-            desired_stage = "FINAL_INTERCEPT";
+            desired_stage = RadarVectorStage::FINAL_INTERCEPT;
             const double intercept_angle = (std::abs(cross_m) > 550.0) ? 30.0 : 0.0;
             desired_hdg = chart::wrap_360(ref.thr.heading_mag_deg - side * intercept_angle);
         }
 
-        if (!desired_stage.empty() && desired_hdg.has_value()) {
+        if (desired_stage.has_value() && desired_hdg.has_value()) {
             const double rounded_hdg = chart::wrap_360(std::round(*desired_hdg / 5.0) * 5.0);
             const bool mva_step_down =
-                (desired_stage == radar_vector_stage) &&
-                (desired_stage == "DOWNWIND" || desired_stage == "BASE") &&
+                (*desired_stage == radar_vector_stage) &&
+                (*desired_stage == RadarVectorStage::DOWNWIND ||
+                 *desired_stage == RadarVectorStage::BASE) &&
                 radar_vector_alt_msl_ft.has_value() &&
                 (intercept_alt <= *radar_vector_alt_msl_ft - 500.0) &&
                 (sim_time_s - last_vector_issue_t_) >= 12.0;
 
-            if (desired_stage != radar_vector_stage || mva_step_down) {
-                radar_vector_stage = desired_stage;
+            if (*desired_stage != radar_vector_stage || mva_step_down) {
+                radar_vector_stage = *desired_stage;
                 radar_vector_heading_mag_deg = rounded_hdg;
                 radar_vector_alt_msl_ft = intercept_alt;
                 last_vector_issue_t_ = sim_time_s;
-                if (desired_stage == "FINAL_INTERCEPT") {
+                if (*desired_stage == RadarVectorStage::FINAL_INTERCEPT) {
                     const bool has_ils = ref.thr.ils.has_value();
                     const std::string proc_id = dest_ap->icao + "_RNAV_" + rwy_id;
-                    radar_vector_stage = "CLEARED";
-                    if (to_upper(dest_ap->frequencies.airspace_class) == "C") {
+                    radar_vector_stage = RadarVectorStage::CLEARED;
+                    if (dest_ap->frequencies.airspace_class == chart::AirspaceClass::C) {
                         charlie_comms_icaos.insert(to_upper(dest_ap->icao));
                     }
-                    if (to_upper(dest_ap->frequencies.airspace_class) == "B" && !deny_bravo_transition) {
+                    if (dest_ap->frequencies.airspace_class == chart::AirspaceClass::B &&
+                        !deny_bravo_transition) {
                         bravo_cleared_icaos.insert(to_upper(dest_ap->icao));
                     }
-                    const auto metar = world->metar(dest_ap->icao, std::nullopt, std::nullopt, sim_time_s);
+                    const auto metar = world->metar(MetarQuery{.icao = dest_ap->icao, .sim_time_s = sim_time_s});
                     const auto clr_intent =
                         has_ils ? chart::RadioIntent::CLEARED_ILS : chart::RadioIntent::CLEARED_APPROACH;
                     const std::string clr_desc =
@@ -1592,7 +1634,8 @@ void AtcEngine::step_tracon_supervision(
 
     // 5f. Final handoff to Destination Tower or untowered CTAF
     const double handoff_dist_nm = radar_vectors_arrival ? 10.5 : 9.5;
-    const bool ready_for_tower = (!radar_vectors_arrival) || (radar_vector_stage == "CLEARED");
+    const bool ready_for_tower =
+        (!radar_vectors_arrival) || (radar_vector_stage == RadarVectorStage::CLEARED);
     if (ready_for_tower && dist_dest_nm <= handoff_dist_nm &&
         tower_handoff_issued_icaos_.find(dest_ap->icao) == tower_handoff_issued_icaos_.end()) {
         tower_handoff_issued_icaos_.insert(dest_ap->icao);
@@ -1663,9 +1706,9 @@ void AtcEngine::handle_player_tx(
         tx.intent == chart::RadioIntent::SECTOR_CHECK_IN ||
         tx.intent == chart::RadioIntent::UNABLE_VECTOR) {
         const chart::TraconSector* f_sec =
-            world->tracon().sector_for_frequency(tx.freq_mhz, truth.lat_deg, truth.lon_deg);
+            world->tracon().sector_for_frequency(tx.freq_mhz, truth.latlon());
         const chart::TraconSector& sec =
-            f_sec ? *f_sec : world->tracon().sector_at(truth.lat_deg, truth.lon_deg);
+            f_sec ? *f_sec : world->tracon().sector_at(truth.latlon());
         const auto [fac_enum, sender] = sector_facility_enum(sec, tx.freq_mhz);
         flight_following_active = true;
         active_sector_id = sec.id;
@@ -1677,8 +1720,7 @@ void AtcEngine::handle_player_tx(
                 destination_runway_id = to_upper(tx.runway_id);
             }
         }
-        const auto metar =
-            world->metar(std::nullopt, truth.lat_deg, truth.lon_deg, sim_time_s);
+        const auto metar = world->metar(MetarQuery{.pos = truth.latlon(), .sim_time_s = sim_time_s});
 
         if (tx.intent == chart::RadioIntent::UNABLE_VECTOR) {
             const double mva_ft = compute_terminal_mva_ft(sec, truth.lat_deg, truth.lon_deg);
@@ -1705,7 +1747,7 @@ void AtcEngine::handle_player_tx(
         }
 
         if (assigned_squawk == 1200) {
-            assigned_squawk = (sec.facility_type == "CENTER") ? 4521 : 4215;
+            assigned_squawk = (sec.facility_type == chart::RadioFacility::CENTER) ? 4521 : 4215;
         }
         const std::string phrase =
             (tx.intent == chart::RadioIntent::REQ_FLIGHT_FOLLOWING)
@@ -1757,7 +1799,7 @@ void AtcEngine::handle_player_tx(
                 }
             }
             if (!resolved && tx.intent == chart::RadioIntent::REQ_AIRSPACE_TRANSITION &&
-                world->tracon().sector_for_frequency(tx.freq_mhz, truth.lat_deg, truth.lon_deg) != nullptr) {
+                world->tracon().sector_for_frequency(tx.freq_mhz, truth.latlon()) != nullptr) {
                 ap = cand;
                 fac = chart::RadioFacility::APPROACH;
                 resolved = true;
@@ -1775,19 +1817,20 @@ void AtcEngine::handle_player_tx(
     }
 
     const std::string rwy_id = choose_active_runway(*ap, tx.runway_id);
-    const auto metar = world->metar(ap->icao, std::nullopt, std::nullopt, sim_time_s);
+    const auto metar = world->metar(MetarQuery{.icao = ap->icao, .sim_time_s = sim_time_s});
 
     if (fac == chart::RadioFacility::CTAF) {
         return;
     }
 
-    if (to_upper(ap->frequencies.airspace_class) == "C") {
+    if (ap->frequencies.airspace_class == chart::AirspaceClass::C) {
         charlie_comms_icaos.insert(to_upper(ap->icao));
     }
 
     if (fac == chart::RadioFacility::GROUND) {
         if (tx.intent == chart::RadioIntent::REQ_TAXI) {
-            const std::string start_node = ap->nearest_node_id(truth.lat_deg, truth.lon_deg, true);
+            const std::string start_node =
+                ap->nearest_node_id(truth.latlon(), chart::RunwayAccess::INCLUDE);
             const std::string runup_id = "RUNUP_" + rwy_id;
             const std::string hold_id = "HOLD_" + rwy_id;
             std::string goal_node = start_node;
@@ -1804,8 +1847,13 @@ void AtcEngine::handle_player_tx(
             }
             std::vector<std::string> taxi_seq;
             try {
-                const auto route = ap->route_a_star(
-                    start_node, goal_node, false, 12.0, pref_twys, blk_twys);
+                const auto route = ap->route_a_star(chart::RouteAStarOptions{
+                    .start_id = start_node,
+                    .goal_id = goal_node,
+                    .runway_access = chart::RunwayAccess::EXCLUDE,
+                    .turn_penalty_m = 12.0,
+                    .preferred_taxiways = pref_twys,
+                    .blocked_taxiways = blk_twys});
                 taxi_seq = ap->extract_taxiway_sequence(route);
             } catch (const std::exception&) {
                 taxi_seq = pref_twys.empty() ? std::vector<std::string>{"A"} : pref_twys;
@@ -1842,7 +1890,8 @@ void AtcEngine::handle_player_tx(
             msg.msg_id = next_id();
             emit(emitted, msg);
         } else if (tx.intent == chart::RadioIntent::REPORT_CLEAR_RUNWAY) {
-            const std::string start_node = ap->nearest_node_id(truth.lat_deg, truth.lon_deg, true);
+            const std::string start_node =
+                ap->nearest_node_id(truth.latlon(), chart::RunwayAccess::INCLUDE);
             const std::string goal_node =
                 (ap->nodes.find("PARK_1") != ap->nodes.end()) ? std::string("PARK_1") : start_node;
             const auto occupied = traffic.occupied_taxiways(*ap);
@@ -1853,8 +1902,13 @@ void AtcEngine::handle_player_tx(
             }
             std::vector<std::string> taxi_seq;
             try {
-                const auto route = ap->route_a_star(
-                    start_node, goal_node, false, 12.0, pref_twys, blk_twys);
+                const auto route = ap->route_a_star(chart::RouteAStarOptions{
+                    .start_id = start_node,
+                    .goal_id = goal_node,
+                    .runway_access = chart::RunwayAccess::EXCLUDE,
+                    .turn_penalty_m = 12.0,
+                    .preferred_taxiways = pref_twys,
+                    .blocked_taxiways = blk_twys});
                 taxi_seq = ap->extract_taxiway_sequence(route);
             } catch (const std::exception&) {
                 taxi_seq = pref_twys.empty() ? std::vector<std::string>{"A"} : pref_twys;
@@ -1881,8 +1935,7 @@ void AtcEngine::handle_player_tx(
 
     if (fac == chart::RadioFacility::APPROACH) {
         if (tx.intent == chart::RadioIntent::REQ_AIRSPACE_TRANSITION) {
-            const std::string ap_cls = to_upper(ap->frequencies.airspace_class);
-            if (ap_cls == "B") {
+            if (ap->frequencies.airspace_class == chart::AirspaceClass::B) {
                 if (deny_bravo_transition) {
                     bravo_cleared_icaos.erase(to_upper(ap->icao));
                     chart::RadioMessage msg;
@@ -1978,7 +2031,8 @@ void AtcEngine::handle_player_tx(
                 msg.msg_id = next_id();
                 emit(emitted, msg);
             } else {
-                if (to_upper(ap->frequencies.airspace_class) == "B" && !deny_bravo_transition) {
+                if (ap->frequencies.airspace_class == chart::AirspaceClass::B &&
+                    !deny_bravo_transition) {
                     bravo_cleared_icaos.insert(to_upper(ap->icao));
                 }
                 chart::RadioMessage msg;
@@ -2078,7 +2132,8 @@ void AtcEngine::handle_player_tx(
         if (tx.intent == chart::RadioIntent::REPORT_INBOUND) {
             const auto ref = ap->get_runway_by_end(rwy_id);
             const bool has_ils = ref.thr.ils.has_value();
-            const std::string pat_side = (ref.thr.traffic_pattern == "RIGHT") ? "right" : "left";
+            const std::string pat_side =
+                (ref.thr.traffic_pattern == chart::LateralDirection::RIGHT) ? "right" : "left";
             const auto intent = (has_ils && metar.ceiling_agl_ft < 1200.0)
                                     ? chart::RadioIntent::CLEARED_ILS
                                     : chart::RadioIntent::ENTER_PATTERN;
@@ -2147,7 +2202,8 @@ void AtcEngine::handle_player_tx(
             }
         } else if (tx.intent == chart::RadioIntent::REPORT_INBOUND) {
             const auto ref = ap->get_runway_by_end(rwy_id);
-            const std::string pat_side = (ref.thr.traffic_pattern == "RIGHT") ? "right" : "left";
+            const std::string pat_side =
+                (ref.thr.traffic_pattern == chart::LateralDirection::RIGHT) ? "right" : "left";
             chart::RadioMessage msg;
             msg.sim_time_s = sim_time_s;
             msg.freq_mhz = tx.freq_mhz;

@@ -55,18 +55,13 @@ double c172p_trim_alpha_deg(double ias_kt, double flaps_deg, double roll_deg) no
     return std::clamp(alpha, -3.5, 14.5);
 }
 
-double c172p_clean_icing_polar_ias_kt(
-    double rpm,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    double weight_scale_factor) noexcept {
-    const double f = std::clamp(flaps_deg, 0.0, 30.0);
-    const double vs_fpm = vs_mps * (60.0 / chart::M_PER_FT);
-    const double sig = std::clamp(sigma, 0.45, 1.20);
-    const double s_w = std::clamp(weight_scale_factor, 1.0, 1.20);
+double c172p_clean_icing_polar_ias_kt(const PolarFlightState& state) noexcept {
+    const double f = std::clamp(state.flaps_deg, 0.0, 30.0);
+    const double vs_fpm = state.vs_mps * (60.0 / chart::M_PER_FT);
+    const double sig = std::clamp(state.sigma, 0.45, 1.20);
+    const double s_w = std::clamp(state.weight_scale_factor, 1.0, 1.20);
 
-    const double rpm_eff = rpm * std::sqrt(sig);
+    const double rpm_eff = state.rpm * std::sqrt(sig);
     const double weight_drag_kt = 24.0 * std::max(0.0, s_w - 1.0);
     const double v_level = 73.5 + 0.068 * std::max(0.0, rpm_eff - 1680.0) - 0.42 * f - weight_drag_kt;
     const double vs_slope = (vs_fpm >= 0.0) ? (0.039 * s_w * s_w) : 0.036;
@@ -74,24 +69,19 @@ double c172p_clean_icing_polar_ias_kt(
     return std::clamp(v_clean, 45.0, 145.0);
 }
 
-double c172p_power_polar_ias_kt(
-    double rpm,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    double weight_scale_factor) noexcept {
-    const double f = std::clamp(flaps_deg, 0.0, 30.0);
-    const double vs_fpm = vs_mps * (60.0 / chart::M_PER_FT);
-    const double sig = std::clamp(sigma, 0.45, 1.20);
-    const double s_w = std::clamp(weight_scale_factor, 1.0, 1.20);
+double c172p_power_polar_ias_kt(const PolarFlightState& state) noexcept {
+    const double f = std::clamp(state.flaps_deg, 0.0, 30.0);
+    const double vs_fpm = state.vs_mps * (60.0 / chart::M_PER_FT);
+    const double sig = std::clamp(state.sigma, 0.45, 1.20);
+    const double s_w = std::clamp(state.weight_scale_factor, 1.0, 1.20);
 
     double v_power = 65.0;
-    if (rpm < 950.0) {
+    if (state.rpm < 950.0) {
         const double nominal_sink = (-720.0 - 8.2 * f) * s_w;
         const double extra_sink = std::clamp(nominal_sink - vs_fpm, -300.0, 900.0);
         v_power = 65.0 * s_w + 0.032 * extra_sink - 0.12 * f;
     } else {
-        const double rpm_eff = rpm * std::pow(sig, 0.22);
+        const double rpm_eff = state.rpm * std::pow(sig, 0.22);
         const double weight_drag_kt = 28.0 * std::max(0.0, s_w - 1.0);
         const double v_level = 65.0 + 0.088 * std::max(0.0, rpm_eff - 1780.0) - 0.42 * f - weight_drag_kt;
         v_power = v_level - 0.035 * vs_fpm;
@@ -99,29 +89,22 @@ double c172p_power_polar_ias_kt(
     return std::clamp(v_power, 45.0, 145.0);
 }
 
-double c172p_aero_model_ias_kt(
-    double rpm,
-    double pitch_deg,
-    double roll_deg,
-    double flaps_deg,
-    double vs_mps,
-    double sigma,
-    bool attitude_valid,
-    double ref_v_mps,
-    double weight_scale_factor) noexcept {
-    const double f = std::clamp(flaps_deg, 0.0, 30.0);
-    const double sig = std::clamp(sigma, 0.45, 1.20);
-    const double s_w = std::clamp(weight_scale_factor, 1.0, 1.20);
+double c172p_aero_model_ias_kt(const AeroModelInput& input) noexcept {
+    const double f = std::clamp(input.flaps_deg, 0.0, 30.0);
+    const double sig = std::clamp(input.sigma, 0.45, 1.20);
+    const double s_w = std::clamp(input.weight_scale_factor, 1.0, 1.20);
 
-    const double v_power = c172p_power_polar_ias_kt(rpm, f, vs_mps, sig, s_w);
-    if (!attitude_valid) {
+    const double v_power = c172p_power_polar_ias_kt(
+        PolarFlightState{input.rpm, f, input.vs_mps, sig, s_w});
+    if (input.attitude_validity == AttitudeValidity::INVALID) {
         return v_power;
     }
 
-    const double v_tas_ref = std::max(24.0, ref_v_mps / std::sqrt(sig));
-    const double gamma_deg = std::atan2(vs_mps, v_tas_ref) * chart::RAD_TO_DEG;
-    const double alpha_obs = pitch_deg - gamma_deg;
-    const double cos_phi = std::max(0.60, std::cos(std::clamp(roll_deg, -50.0, 50.0) * chart::DEG_TO_RAD));
+    const double v_tas_ref = std::max(24.0, input.ref_v_mps / std::sqrt(sig));
+    const double gamma_deg = std::atan2(input.vs_mps, v_tas_ref) * chart::RAD_TO_DEG;
+    const double alpha_obs = input.pitch_deg - gamma_deg;
+    const double cos_phi = std::max(
+        0.60, std::cos(std::clamp(input.roll_deg, -50.0, 50.0) * chart::DEG_TO_RAD));
     const double denom = (alpha_obs - flap_alpha_shift_deg(f) + 3.26) * cos_phi;
     if (denom >= 2.2) {
         const double v_lift = std::clamp(65.0 * s_w * std::sqrt(8.77 / denom), 45.0, 145.0);
@@ -146,8 +129,8 @@ void StateEstimator::set_reference_airport(const chart::Airport& airport) {
         return;
     }
     if (pos_initialized_) {
-        const auto ll = airport_.enu_to_latlon(state_.east_m, state_.north_m);
-        const auto en = airport.latlon_to_enu(ll.lat_deg, ll.lon_deg);
+        const auto ll = airport_.enu_to_latlon(chart::EnuCoord{state_.east_m, state_.north_m});
+        const auto en = airport.latlon_to_enu(chart::LatLon{ll.lat_deg, ll.lon_deg});
         state_.east_m = en.east_m;
         state_.north_m = en.north_m;
         state_.lat_deg = ll.lat_deg;
@@ -567,7 +550,7 @@ const EstimatedState& StateEstimator::update(
     dg_rate_dps_ += (dt / (0.20 + dt)) * ((dg_step / dt) - dg_rate_dps_);
 
     if (sensors.gps_valid) {
-        const auto gps_en = airport_.latlon_to_enu(sensors.gps_lat_deg, sensors.gps_lon_deg);
+        const auto gps_en = airport_.latlon_to_enu(chart::LatLon{sensors.gps_lat_deg, sensors.gps_lon_deg});
         const bool gps_changed =
             (!pos_initialized_) ||
             (sensors.gps_lat_deg != last_gps_lat_) ||
@@ -627,11 +610,11 @@ const EstimatedState& StateEstimator::update(
             }
         }
 
-        const auto ll = airport_.enu_to_latlon(st.east_m, st.north_m);
+        const auto ll = airport_.enu_to_latlon(chart::EnuCoord{st.east_m, st.north_m});
         st.lat_deg = ll.lat_deg;
         st.lon_deg = ll.lon_deg;
         st.valid_position = true;
-        st.nav_position_source = "GPS";
+        st.nav_position_source = chart::NavPositionSource::GPS;
     } else {
         if (pos_initialized_) {
             const double sigma_dr = air_density_ratio(st.alt_msl_ft, st.oat_c);
@@ -660,7 +643,7 @@ const EstimatedState& StateEstimator::update(
             }
             st.east_m += st.vel_east_mps * dt;
             st.north_m += st.vel_north_mps * dt;
-            const auto ll = airport_.enu_to_latlon(st.east_m, st.north_m);
+            const auto ll = airport_.enu_to_latlon(chart::EnuCoord{st.east_m, st.north_m});
             st.lat_deg = ll.lat_deg;
             st.lon_deg = ll.lon_deg;
         }
@@ -675,8 +658,9 @@ const EstimatedState& StateEstimator::update(
                 const double true_brg_from = chart::wrap_360(sensors.vor_radial_deg + vor->mag_variation_deg);
                 const auto u_v = chart::heading_to_unit_en(true_brg_from);
                 const auto vor_ll = chart::enu_to_latlon(
-                    horiz_m * u_v.east_m, horiz_m * u_v.north_m, vor->lat_deg, vor->lon_deg);
-                const auto vor_en = airport_.latlon_to_enu(vor_ll.lat_deg, vor_ll.lon_deg);
+                    chart::EnuCoord{horiz_m * u_v.east_m, horiz_m * u_v.north_m},
+                    chart::LatLonRef{chart::LatLon{vor->lat_deg, vor->lon_deg}});
+                const auto vor_en = airport_.latlon_to_enu(chart::LatLon{vor_ll.lat_deg, vor_ll.lon_deg});
                 if (!pos_initialized_) {
                     pos_initialized_ = true;
                     st.east_m = vor_en.east_m;
@@ -699,14 +683,16 @@ const EstimatedState& StateEstimator::update(
                         st.north_m += gain_v * (vor_en.north_m - st.north_m);
                     }
                 }
-                const auto ll = airport_.enu_to_latlon(st.east_m, st.north_m);
+                const auto ll = airport_.enu_to_latlon(chart::EnuCoord{st.east_m, st.north_m});
                 st.lat_deg = ll.lat_deg;
                 st.lon_deg = ll.lon_deg;
                 vor_fused = true;
             }
         }
         st.valid_position = vor_fused;
-        st.nav_position_source = vor_fused ? "VOR_DME" : "DR";
+        st.nav_position_source = vor_fused
+                                     ? chart::NavPositionSource::VOR_DME
+                                     : chart::NavPositionSource::DR;
     }
 
     // 3. Vacuum Gyro Failure Voter
@@ -899,16 +885,18 @@ const EstimatedState& StateEstimator::update(
     st.mag_compass_avg_deg = chart::wrap_360(std::atan2(compass_sin_ema_, compass_cos_ema_) * chart::RAD_TO_DEG);
 
     // 5. Synthetic Airspeed Channels & Pitot-Blockage Fault Voter
-    const double aero_raw_kt = c172p_aero_model_ias_kt(
+    const double aero_raw_kt = c172p_aero_model_ias_kt(AeroModelInput{
         st.rpm,
         st.pitch_deg,
         st.roll_deg,
         st.flaps_deg,
         st.vs_mps,
         sigma,
-        (!vacuum_gyro_failed_) && (!sensors.weight_on_wheels),
+        ((!vacuum_gyro_failed_) && (!sensors.weight_on_wheels))
+            ? AttitudeValidity::VALID
+            : AttitudeValidity::INVALID,
         std::max(22.0, ias_filt_kt_ * chart::KT_TO_MPS),
-        st.weight_scale_factor);
+        st.weight_scale_factor});
     if (sensors.weight_on_wheels) {
         aero_ias_ema_kt_ = meas_ias_kt;
     } else {
@@ -1083,8 +1071,8 @@ const EstimatedState& StateEstimator::update(
 
     // 7. Zero-Cheat Structural Airframe Icing Performance-Deficit Voter
     if ((!sensors.weight_on_wheels) && airborne_s_ >= 4.0) {
-        const double v_clean_power_kt = c172p_clean_icing_polar_ias_kt(
-            st.rpm, st.flaps_deg, st.vs_mps, sigma, st.weight_scale_factor);
+        const double v_clean_power_kt = c172p_clean_icing_polar_ias_kt(PolarFlightState{
+            st.rpm, st.flaps_deg, st.vs_mps, sigma, st.weight_scale_factor});
         const bool pitot_agrees_gps = (!has_gps_wind) || (std::abs(meas_ias_kt - gps_wind_ias_kt) < 7.0);
         const bool ias_obs_valid = ((!st.pitot_blocked) && pitot_agrees_gps) || (st.pitot_blocked && has_gps_wind);
         const double ias_meas_kt = (st.pitot_blocked && has_gps_wind) ? gps_wind_ias_kt : ias_filt_kt_;

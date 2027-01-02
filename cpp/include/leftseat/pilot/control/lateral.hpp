@@ -1,13 +1,28 @@
 #pragma once
 
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/fcc/gfc_modes.h"
 #include "leftseat/pilot/estimator.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
 namespace leftseat::pilot::control {
+
+enum class HeadingReference : std::uint8_t {
+    HEADING = 0,
+    GROUND_TRACK = 1,
+};
+
+struct L1TrackParams {
+    double l1_period_s = 19.0;
+    double l1_damping = 0.88;
+    double min_l1_m = 130.0;
+    double max_bank_deg = 22.0;
+    GfcLateralMode_t lat_mode_hint = GFC_LAT_NAV;
+};
 
 struct LateralOutput {
     double bank_cmd_deg = 0.0;
@@ -38,7 +53,7 @@ public:
         PilotControlState& actuators,
         double dt,
         double target_heading_true_deg,
-        bool use_track = true,
+        HeadingReference ref = HeadingReference::GROUND_TRACK,
         double max_bank_deg = 25.0,
         GfcLateralMode_t lat_mode_hint = GFC_LAT_HDG);
 
@@ -46,15 +61,8 @@ public:
         const EstimatedState& est,
         PilotControlState& actuators,
         double dt,
-        double e1,
-        double n1,
-        double e2,
-        double n2,
-        double l1_period_s = 19.0,
-        double l1_damping = 0.88,
-        double min_l1_m = 130.0,
-        double max_bank_deg = 22.0,
-        GfcLateralMode_t lat_mode_hint = GFC_LAT_NAV);
+        const chart::EnuSegment& seg,
+        const L1TrackParams& params = {});
 
 private:
     double roll_int_ = 0.0;

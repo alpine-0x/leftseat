@@ -1,9 +1,18 @@
-import type { FlightTelemetryFrame, WorldData } from "./telemetry";
+import type { FlightTelemetryFrame, MissionOutcome, WorldData } from "./telemetry";
+
+export const REPLAY_HIGHLIGHT_KINDS = [
+  "milestone",
+  "warning",
+  "emergency",
+  "recovery",
+  "success",
+] as const;
+export type ReplayHighlightKind = (typeof REPLAY_HIGHLIGHT_KINDS)[number];
 
 export interface ReplayHighlight {
   sim_time_s: number;
   label: string;
-  kind: "milestone" | "warning" | "emergency" | "recovery" | "success" | string;
+  kind: ReplayHighlightKind;
 }
 
 export interface ReplayMetadata {
@@ -20,7 +29,7 @@ export interface ReplayMetadata {
   sample_hz: number;
   frame_count: number;
   seed: number;
-  outcome: string;
+  outcome: MissionOutcome;
   checkride_passed: boolean;
   checkride_score: number;
   highlights: ReplayHighlight[];
@@ -47,7 +56,7 @@ export interface ReplayManifestEntry {
   frame_count: number;
   departure_icao: string;
   destination_icao: string;
-  outcome: string;
+  outcome: MissionOutcome;
   checkride_passed: boolean;
   checkride_score: number;
 }

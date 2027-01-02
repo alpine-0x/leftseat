@@ -20,6 +20,8 @@ describe("applyDeadzone & manual LSCB mapping", () => {
       flaps_detent_deg: 20,
       parking_brake: false,
       esp_enabled: true,
+      fuel_selector: "LEFT",
+      magneto_switch: "BOTH",
     });
     const pkt = encodeLscbCommand(cmd);
     expect(pkt.byteLength).toBe(LSCB_PACKET_BYTES);
@@ -27,6 +29,8 @@ describe("applyDeadzone & manual LSCB mapping", () => {
     expect(view.getInt16(0x10, true)).toBe(-5000);
     expect(view.getUint16(0x1c, true)).toBe(7500);
     expect(pkt[0x30]).toBe(20);
+    expect(pkt[0x31]).toBe(1); // LEFT
+    expect(pkt[0x32]).toBe(3); // BOTH
     expect(pkt[0x34]).toBe(1); // takeover_flag
     expect(pkt[0x07]).toBe(1); // esp_enabled
   });

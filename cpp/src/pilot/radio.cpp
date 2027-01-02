@@ -159,18 +159,25 @@ void RadioClient::tune(PilotControlState& actuators, double freq_mhz) const {
 double RadioClient::tune_facility(
     PilotControlState& actuators,
     const chart::Airport& airport,
-    const std::string& facility) const {
+    chart::RadioFacility facility) const {
     const auto& f = airport.frequencies;
-    const std::string fac = upper_str(facility);
     double freq = 0.0;
-    if (fac == "GROUND") {
+    switch (facility) {
+    case chart::RadioFacility::GROUND:
         freq = f.primary_ground_freq();
-    } else if (fac == "APPROACH" && f.approach_mhz.has_value()) {
-        freq = *f.approach_mhz;
-    } else if (fac == "CTAF") {
+        break;
+    case chart::RadioFacility::APPROACH:
+        freq = f.approach_mhz.has_value() ? *f.approach_mhz : f.primary_tower_freq();
+        break;
+    case chart::RadioFacility::CTAF:
         freq = f.ctaf_mhz.value_or(f.primary_tower_freq());
-    } else {
+        break;
+    case chart::RadioFacility::AIRCRAFT:
+    case chart::RadioFacility::TOWER:
+    case chart::RadioFacility::CENTER:
+    case chart::RadioFacility::TRAFFIC:
         freq = f.primary_tower_freq();
+        break;
     }
     tune(actuators, freq);
     return freq;
@@ -178,23 +185,22 @@ double RadioClient::tune_facility(
 
 std::optional<chart::RadioMessage> RadioClient::transmit(
     PilotControlState& actuators,
-    double sim_time_s,
-    const chart::Airport& airport,
-    const std::string& facility,
-    chart::RadioIntent intent,
-    const std::string& runway_id,
-    const std::string& phraseology,
-    double min_repeat_s,
-    const std::string& fix_name,
-    const std::string& procedure_id) {
-    const double freq = tune_facility(actuators, airport, facility);
-    const std::string key_b = chart::radio_intent_to_string(intent);
-    const std::string& key_c = !runway_id.empty() ? runway_id : (!procedure_id.empty() ? procedure_id : fix_name);
+    const RadioTransmitRequest& req) {
+    if (req.airport == nullptr) {
+        return std::nullopt;
+    }
+    const auto& airport = *req.airport;
+    const double freq = tune_facility(actuators, airport, req.facility);
+    const std::string key_b = chart::radio_intent_to_string(req.intent);
+    const std::string& key_c =
+        !req.runway_id.empty()
+            ? req.runway_id
+            : (!req.procedure_id.empty() ? req.procedure_id : req.fix_name);
     if (has_last_tx_ &&
         last_tx_a_ == airport.icao &&
         last_tx_b_ == key_b &&
         last_tx_c_ == key_c &&
-        (sim_time_s - last_tx_time_s_) < min_repeat_s) {
+        (req.sim_time_s - last_tx_time_s_) < req.min_repeat_s) {
         return std::nullopt;
     }
 
@@ -202,81 +208,79 @@ std::optional<chart::RadioMessage> RadioClient::transmit(
     last_tx_a_ = airport.icao;
     last_tx_b_ = key_b;
     last_tx_c_ = key_c;
-    last_tx_time_s_ = sim_time_s;
+    last_tx_time_s_ = req.sim_time_s;
     ++msg_seq_;
 
-    const std::string fac_u = upper_str(facility);
+    const std::string fac_u = chart::radio_facility_to_string(req.facility);
     const std::string recipient =
-        (!airport.frequencies.towered && fac_u != "APPROACH")
+        (!airport.frequencies.towered && req.facility != chart::RadioFacility::APPROACH)
             ? (airport.icao + " TRAFFIC")
             : (airport.icao + " " + fac_u);
 
     chart::RadioMessage msg;
-    msg.sim_time_s = sim_time_s;
+    msg.sim_time_s = req.sim_time_s;
     msg.freq_mhz = freq;
     msg.sender = callsign_;
     msg.recipient = recipient;
     msg.facility = chart::RadioFacility::AIRCRAFT;
-    msg.intent = intent;
+    msg.intent = req.intent;
     msg.airport_icao = airport.icao;
-    msg.runway_id = runway_id;
+    msg.runway_id = req.runway_id;
     msg.msg_id = msg_seq_;
-    msg.fix_name = fix_name;
-    msg.procedure_id = procedure_id;
-    msg.phraseology = phraseology.empty() ? format_default_phraseology(msg) : phraseology;
+    msg.fix_name = req.fix_name;
+    msg.procedure_id = req.procedure_id;
+    msg.phraseology = req.phraseology.empty() ? format_default_phraseology(msg) : req.phraseology;
 
     actuators.radio_tx = msg;
     log_.push_back(chart::RadioLogEntry{
-        sim_time_s, 0u, freq, msg.sender, msg.recipient, msg.intent, msg.phraseology});
+        req.sim_time_s,
+        chart::RadioDirection::TX,
+        freq,
+        msg.sender,
+        msg.recipient,
+        msg.intent,
+        msg.phraseology});
     return msg;
 }
 
 std::optional<chart::RadioMessage> RadioClient::transmit_on_freq(
     PilotControlState& actuators,
-    double sim_time_s,
-    double freq_mhz,
-    const std::string& recipient,
-    chart::RadioIntent intent,
-    const std::string& airport_icao,
-    const std::string& runway_id,
-    const std::string& phraseology,
-    std::optional<double> altitude_ft,
-    const std::string& sector_id,
-    std::optional<std::uint16_t> squawk_code,
-    double min_repeat_s,
-    bool enqueue_if_busy) {
-    const double freq = round_3(freq_mhz);
+    const RadioFreqTransmitRequest& req) {
+    const double freq = round_3(req.freq_mhz);
     char freq_buf[24];
     (void)std::snprintf(freq_buf, sizeof(freq_buf), "%.3f", freq);
     const std::string key_a = freq_buf;
-    const std::string key_b = chart::radio_intent_to_string(intent);
-    const std::string& key_c = !airport_icao.empty() ? airport_icao : (!sector_id.empty() ? sector_id : recipient);
-    if (min_repeat_s > 0.0 &&
+    const std::string key_b = chart::radio_intent_to_string(req.intent);
+    const std::string& key_c =
+        !req.airport_icao.empty()
+            ? req.airport_icao
+            : (!req.sector_id.empty() ? req.sector_id : req.recipient);
+    if (req.min_repeat_s > 0.0 &&
         has_last_tx_ &&
         last_tx_a_ == key_a &&
         last_tx_b_ == key_b &&
         last_tx_c_ == key_c &&
-        (sim_time_s - last_tx_time_s_) < min_repeat_s) {
+        (req.sim_time_s - last_tx_time_s_) < req.min_repeat_s) {
         return std::nullopt;
     }
 
     ++msg_seq_;
     chart::RadioMessage msg;
-    msg.sim_time_s = sim_time_s;
+    msg.sim_time_s = req.sim_time_s;
     msg.freq_mhz = freq;
     msg.sender = callsign_;
-    msg.recipient = recipient;
+    msg.recipient = req.recipient;
     msg.facility = chart::RadioFacility::AIRCRAFT;
-    msg.intent = intent;
-    msg.airport_icao = airport_icao;
-    msg.runway_id = runway_id;
-    msg.altitude_ft = altitude_ft;
+    msg.intent = req.intent;
+    msg.airport_icao = req.airport_icao;
+    msg.runway_id = req.runway_id;
+    msg.altitude_ft = req.altitude_ft;
     msg.msg_id = msg_seq_;
-    msg.sector_id = sector_id;
-    msg.squawk_code = squawk_code;
-    msg.phraseology = phraseology.empty() ? format_default_phraseology(msg) : phraseology;
+    msg.sector_id = req.sector_id;
+    msg.squawk_code = req.squawk_code;
+    msg.phraseology = req.phraseology.empty() ? format_default_phraseology(msg) : req.phraseology;
 
-    if (enqueue_if_busy) {
+    if (req.queue_policy == TxQueuePolicy::ENQUEUE_IF_BUSY) {
         pending_tx_queue_.emplace_back(freq, msg);
         return msg;
     }
@@ -285,11 +289,17 @@ std::optional<chart::RadioMessage> RadioClient::transmit_on_freq(
     last_tx_a_ = key_a;
     last_tx_b_ = key_b;
     last_tx_c_ = key_c;
-    last_tx_time_s_ = sim_time_s;
+    last_tx_time_s_ = req.sim_time_s;
     tune(actuators, freq);
     actuators.radio_tx = msg;
     log_.push_back(chart::RadioLogEntry{
-        sim_time_s, 0u, freq, msg.sender, msg.recipient, msg.intent, msg.phraseology});
+        req.sim_time_s,
+        chart::RadioDirection::TX,
+        freq,
+        msg.sender,
+        msg.recipient,
+        msg.intent,
+        msg.phraseology});
     return msg;
 }
 
@@ -312,7 +322,13 @@ std::optional<chart::RadioMessage> RadioClient::flush_pending_tx(
     msg.freq_mhz = freq;
     actuators.radio_tx = msg;
     log_.push_back(chart::RadioLogEntry{
-        sim_time_s, 0u, freq, msg.sender, msg.recipient, msg.intent, msg.phraseology});
+        sim_time_s,
+        chart::RadioDirection::TX,
+        freq,
+        msg.sender,
+        msg.recipient,
+        msg.intent,
+        msg.phraseology});
     return msg;
 }
 
@@ -329,7 +345,7 @@ std::vector<chart::RadioMessage> RadioClient::update(const AvionicsSensorInput& 
 
         log_.push_back(chart::RadioLogEntry{
             msg.sim_time_s,
-            1u,
+            chart::RadioDirection::RX,
             msg.freq_mhz,
             msg.sender,
             msg.recipient,

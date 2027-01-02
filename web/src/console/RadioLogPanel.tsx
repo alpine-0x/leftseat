@@ -1,9 +1,9 @@
-import type { RadioLogSnapshot } from "../types/telemetry";
+import type { RadioLogSnapshot, TraconSectorId } from "../types/telemetry";
 
 interface RadioLogPanelProps {
   comFreqMhz: number;
   squawkCode: number;
-  activeTraconSector: string;
+  activeTraconSector: TraconSectorId;
   entries: RadioLogSnapshot[];
 }
 

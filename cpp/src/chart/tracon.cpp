@@ -16,8 +16,14 @@ std::string upper_copy(std::string s) {
     return s;
 }
 
-bool point_in_polygon_latlon(
-    double lat_deg, double lon_deg, const std::vector<LatLon>& polygon) noexcept {
+RadioFacility parse_tracon_facility_type(const std::string& s) {
+    const std::string u = upper_copy(s);
+    if (u == "CENTER") return RadioFacility::CENTER;
+    if (u == "APPROACH") return RadioFacility::APPROACH;
+    throw std::runtime_error("Unknown TraconSector facility_type: " + s);
+}
+
+bool point_in_polygon_latlon(LatLon pos, const std::vector<LatLon>& polygon) noexcept {
     const std::size_t n = polygon.size();
     if (n < 3) return false;
     bool inside = false;
@@ -27,8 +33,8 @@ bool point_in_polygon_latlon(
         const double xi = polygon[i].lon_deg;
         const double yj = polygon[j].lat_deg;
         const double xj = polygon[j].lon_deg;
-        if (((yi > lat_deg) != (yj > lat_deg)) &&
-            (lon_deg < (xj - xi) * (lat_deg - yi) / ((yj - yi) + 1e-15) + xi)) {
+        if (((yi > pos.lat_deg) != (yj > pos.lat_deg)) &&
+            (pos.lon_deg < (xj - xi) * (pos.lat_deg - yi) / ((yj - yi) + 1e-15) + xi)) {
             inside = !inside;
         }
         j = i;
@@ -36,18 +42,17 @@ bool point_in_polygon_latlon(
     return inside;
 }
 
-double min_distance_to_polygon_edge_m(
-    double lat_deg, double lon_deg, const std::vector<LatLon>& polygon) noexcept {
-    const auto [m_lat, m_lon] = wgs84_deg_to_m_scales(lat_deg);
+double min_distance_to_polygon_edge_m(LatLon pos, const std::vector<LatLon>& polygon) noexcept {
+    const auto [m_lat, m_lon] = wgs84_deg_to_m_scales(pos.lat_deg);
     double best_d2 = std::numeric_limits<double>::infinity();
     const std::size_t n = polygon.size();
     for (std::size_t i = 0; i < n; ++i) {
         const auto& p1 = polygon[i];
         const auto& p2 = polygon[(i + 1) % n];
-        const double x1 = (p1.lon_deg - lon_deg) * m_lon;
-        const double y1 = (p1.lat_deg - lat_deg) * m_lat;
-        const double x2 = (p2.lon_deg - lon_deg) * m_lon;
-        const double y2 = (p2.lat_deg - lat_deg) * m_lat;
+        const double x1 = (p1.lon_deg - pos.lon_deg) * m_lon;
+        const double y1 = (p1.lat_deg - pos.lat_deg) * m_lat;
+        const double x2 = (p2.lon_deg - pos.lon_deg) * m_lon;
+        const double y2 = (p2.lat_deg - pos.lat_deg) * m_lat;
         const double dx = x2 - x1;
         const double dy = y2 - y1;
         const double len2 = dx * dx + dy * dy;
@@ -71,7 +76,7 @@ TraconSector make_sector(
     std::string id,
     std::string name,
     std::string facility_callsign,
-    std::string facility_type,
+    RadioFacility facility_type,
     double freq_mhz,
     std::vector<double> alt_freqs_mhz,
     std::vector<std::string> airports,
@@ -97,7 +102,7 @@ TraconSector make_sector(
     }
     const double n = static_cast<double>(std::max<std::size_t>(1, polygon_latlon.size()));
     return TraconSector{
-        std::move(id), std::move(name), std::move(facility_callsign), std::move(facility_type),
+        std::move(id), std::move(name), std::move(facility_callsign), facility_type,
         freq_mhz, std::move(alt_freqs_mhz), std::move(airports), std::move(polygon_latlon),
         base_mva_ft, is_mountainous, sum_lat / n, sum_lon / n,
         min_lat, max_lat, min_lon, max_lon,
@@ -106,11 +111,12 @@ TraconSector make_sector(
 
 }  // namespace
 
-bool TraconSector::contains(double lat_deg, double lon_deg) const noexcept {
-    if (lat_deg < min_lat || lat_deg > max_lat || lon_deg < min_lon || lon_deg > max_lon) {
+bool TraconSector::contains(LatLon pos) const noexcept {
+    if (pos.lat_deg < min_lat || pos.lat_deg > max_lat ||
+        pos.lon_deg < min_lon || pos.lon_deg > max_lon) {
         return false;
     }
-    return point_in_polygon_latlon(lat_deg, lon_deg, polygon_latlon);
+    return point_in_polygon_latlon(pos, polygon_latlon);
 }
 
 bool TraconSector::matches_frequency(double freq_mhz_q, double tol_mhz) const noexcept {
@@ -125,8 +131,8 @@ bool TraconSector::matches_frequency(double freq_mhz_q, double tol_mhz) const no
     return false;
 }
 
-double TraconSector::distance_to_boundary_nm(double lat_deg, double lon_deg) const noexcept {
-    return min_distance_to_polygon_edge_m(lat_deg, lon_deg, polygon_latlon) / M_PER_NM;
+double TraconSector::distance_to_boundary_nm(LatLon pos) const noexcept {
+    return min_distance_to_polygon_edge_m(pos, polygon_latlon) / M_PER_NM;
 }
 
 nlohmann::json TraconSector::to_json() const {
@@ -138,7 +144,7 @@ nlohmann::json TraconSector::to_json() const {
         {"id", id},
         {"name", name},
         {"facility_callsign", facility_callsign},
-        {"facility_type", facility_type},
+        {"facility_type", radio_facility_to_string(facility_type)},
         {"freq_mhz", freq_mhz},
         {"alt_freqs_mhz", alt_freqs_mhz},
         {"airports", airports},
@@ -161,7 +167,7 @@ TraconSector TraconSector::from_json(const nlohmann::json& j) {
         j.at("id").get<std::string>(),
         j.at("name").get<std::string>(),
         j.at("facility_callsign").get<std::string>(),
-        j.at("facility_type").get<std::string>(),
+        parse_tracon_facility_type(j.at("facility_type").get<std::string>()),
         j.at("freq_mhz").get<double>(),
         j.value("alt_freqs_mhz", std::vector<double>{}),
         j.value("airports", std::vector<std::string>{}),
@@ -194,19 +200,20 @@ std::uint8_t TraconSectorCatalog::sector_enum(const std::string& sector_id) cons
     return static_cast<std::uint8_t>(it->second + 1u);  // 1..8 per SPEC.md §1.4
 }
 
-const TraconSector& TraconSectorCatalog::sector_at(double lat_deg, double lon_deg) const {
+const TraconSector& TraconSectorCatalog::sector_at(LatLon pos) const {
     if (sectors_.empty()) {
         throw std::runtime_error("TraconSectorCatalog is empty");
     }
     for (const auto& sec : sectors_) {
-        if (sec.contains(lat_deg, lon_deg)) {
+        if (sec.contains(pos)) {
             return sec;
         }
     }
     const TraconSector* best = &sectors_[0];
-    double best_d = distance_m(lat_deg, lon_deg, best->centroid_lat_deg, best->centroid_lon_deg);
+    double best_d = distance_m(pos, LatLon{best->centroid_lat_deg, best->centroid_lon_deg});
     for (std::size_t i = 1; i < sectors_.size(); ++i) {
-        const double d = distance_m(lat_deg, lon_deg, sectors_[i].centroid_lat_deg, sectors_[i].centroid_lon_deg);
+        const double d = distance_m(
+            pos, LatLon{sectors_[i].centroid_lat_deg, sectors_[i].centroid_lon_deg});
         if (d < best_d) {
             best_d = d;
             best = &sectors_[i];
@@ -216,11 +223,10 @@ const TraconSector& TraconSectorCatalog::sector_at(double lat_deg, double lon_de
 }
 
 const TraconSector& TraconSectorCatalog::sector_at_with_hysteresis(
-    double lat_deg,
-    double lon_deg,
+    LatLon pos,
     const std::string& current_sector_id,
     double hysteresis_nm) const {
-    const TraconSector& raw = sector_at(lat_deg, lon_deg);
+    const TraconSector& raw = sector_at(pos);
     if (current_sector_id.empty() || current_sector_id == raw.id) {
         return raw;
     }
@@ -228,14 +234,14 @@ const TraconSector& TraconSectorCatalog::sector_at_with_hysteresis(
     if (cur == nullptr) {
         return raw;
     }
-    if (raw.distance_to_boundary_nm(lat_deg, lon_deg) < hysteresis_nm) {
+    if (raw.distance_to_boundary_nm(pos) < hysteresis_nm) {
         return *cur;
     }
     return raw;
 }
 
 const TraconSector* TraconSectorCatalog::sector_for_frequency(
-    double freq_mhz, double lat_deg, double lon_deg, double tol_mhz) const {
+    double freq_mhz, LatLon pos, double tol_mhz) const {
     std::vector<const TraconSector*> matches;
     for (const auto& s : sectors_) {
         if (s.matches_frequency(freq_mhz, tol_mhz)) {
@@ -245,12 +251,13 @@ const TraconSector* TraconSectorCatalog::sector_for_frequency(
     if (matches.empty()) return nullptr;
     if (matches.size() == 1) return matches[0];
     for (const auto* s : matches) {
-        if (s->contains(lat_deg, lon_deg)) return s;
+        if (s->contains(pos)) return s;
     }
     const TraconSector* best = matches[0];
-    double best_d = distance_m(lat_deg, lon_deg, best->centroid_lat_deg, best->centroid_lon_deg);
+    double best_d = distance_m(pos, LatLon{best->centroid_lat_deg, best->centroid_lon_deg});
     for (std::size_t i = 1; i < matches.size(); ++i) {
-        const double d = distance_m(lat_deg, lon_deg, matches[i]->centroid_lat_deg, matches[i]->centroid_lon_deg);
+        const double d = distance_m(
+            pos, LatLon{matches[i]->centroid_lat_deg, matches[i]->centroid_lon_deg});
         if (d < best_d) {
             best_d = d;
             best = matches[i];
@@ -269,18 +276,19 @@ const TraconSector& TraconSectorCatalog::sector_for_airport(const std::string& i
 
 double TraconSectorCatalog::minimum_vectoring_altitude_ft(
     const TraconSector& sector,
-    double lat_deg,
-    double lon_deg,
+    LatLon pos,
     const TerrainGrid* terrain) const noexcept {
     double mva = sector.base_mva_ft;
     if (terrain != nullptr) {
-        double max_terr_ft = terrain->elevation_ft(lat_deg, lon_deg);
+        double max_terr_ft = terrain->elevation_ft(pos);
+        const LatLonRef origin(pos);
         for (double radius_nm : {1.5, 3.0}) {
             const double r_m = radius_nm * M_PER_NM;
             for (int az_deg = 0; az_deg < 360; az_deg += 45) {
                 const double rad = static_cast<double>(az_deg) * DEG_TO_RAD;
-                const LatLon s = enu_to_latlon(r_m * std::sin(rad), r_m * std::cos(rad), lat_deg, lon_deg);
-                const double e_ft = terrain->elevation_ft(s.lat_deg, s.lon_deg);
+                const LatLon s = enu_to_latlon(
+                    EnuCoord{r_m * std::sin(rad), r_m * std::cos(rad)}, origin);
+                const double e_ft = terrain->elevation_ft(s);
                 if (e_ft > max_terr_ft) {
                     max_terr_ft = e_ft;
                 }
@@ -304,7 +312,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_PENINSULA",
             "NorCal Approach (Peninsula / SF West)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             135.65,
             {135.10},
             {"KSFO", "KSQL", "KHAF"},
@@ -317,7 +325,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_SOUTH_BAY",
             "NorCal Approach (South Bay / San Jose)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             120.10,
             {},
             {"KPAO", "KSJC", "KRHV", "1C9"},
@@ -331,7 +339,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_EAST_BAY",
             "NorCal Approach (East Bay / Tri-Valley)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             125.35,
             {119.90},
             {"KOAK", "KHWD", "KLVK", "KCCR"},
@@ -344,7 +352,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_NORTH_BAY",
             "NorCal Approach (Marin / Wine Country)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             127.80,
             {},
             {"KDVO", "KAPC", "KSTS"},
@@ -356,7 +364,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_MONTEREY",
             "NorCal Approach (Monterey Bay)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             127.15,
             {},
             {"KMRY", "KWVI"},
@@ -368,7 +376,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_VALLEY",
             "NorCal Approach (San Joaquin / Gold Country)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             125.10,
             {},
             {"KSCK", "KMOD", "O22"},
@@ -381,7 +389,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "NCT_SACRAMENTO",
             "NorCal Approach (Sacramento / Foothills)",
             "NORCAL APPROACH",
-            "APPROACH",
+            RadioFacility::APPROACH,
             125.40,
             {127.40},
             {"KSAC", "KPVF", "KGOO"},
@@ -393,7 +401,7 @@ TraconSectorCatalog build_norcal_tracon_catalog() {
             "ZOA_SIERRA_RENO",
             "Oakland Center / Reno Approach (High Sierra & Tahoe)",
             "OAKLAND CENTER",
-            "CENTER",
+            RadioFacility::CENTER,
             127.95,
             {119.20},
             {"KTVL", "KTRK", "KRNO"},

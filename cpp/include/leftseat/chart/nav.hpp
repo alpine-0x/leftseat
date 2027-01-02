@@ -1,5 +1,8 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
+
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -9,7 +12,7 @@ namespace leftseat::chart {
 
 struct AirportFrequencies {
     bool towered = true;
-    std::string airspace_class = "D";
+    AirspaceClass airspace_class = AirspaceClass::D;
     std::optional<double> atis_mhz;
     std::optional<double> ground_mhz;
     std::optional<double> tower_mhz;
@@ -69,23 +72,16 @@ struct VorReading {
     std::string ident;
     double radial_mag_deg = 0.0;
     double cdi_dots = 0.0;
-    std::string to_from = "OFF";  // "TO", "FROM", "OFF"
+    VorToFrom to_from = VorToFrom::OFF;
     double dme_nm = 0.0;
 };
 
 [[nodiscard]] const std::vector<VorBeacon>& norcal_vors();
 
 [[nodiscard]] IlsReading compute_ils_reading(
-    const IlsApproach& ils,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft) noexcept;
+    const IlsApproach& ils, const GeoPosition& pos) noexcept;
 
 [[nodiscard]] VorReading compute_vor_reading(
-    const VorBeacon& vor,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double obs_deg = 0.0) noexcept;
+    const VorBeacon& vor, const GeoPosition& pos, double obs_deg = 0.0) noexcept;
 
 }  // namespace leftseat::chart

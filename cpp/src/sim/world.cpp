@@ -102,20 +102,14 @@ WindModel WindModel::calm() {
     return WindModel();
 }
 
-WindModel WindModel::crosswind_for_runway(
-    double runway_heading_true_deg,
-    double crosswind_kt,
-    double gust_kt,
-    bool from_right,
-    double headwind_kt,
-    double dir_var_deg,
-    double vertical_gust_fps,
-    std::uint64_t seed) {
-    const double rel_rad = std::atan2(from_right ? crosswind_kt : -crosswind_kt, headwind_kt);
-    const double wind_from_deg = chart::wrap_360(runway_heading_true_deg + rel_rad * chart::RAD_TO_DEG);
-    const double total_spd = std::hypot(crosswind_kt, headwind_kt);
+WindModel WindModel::crosswind_for_runway(const CrosswindSpec& spec) {
+    const double signed_xwind =
+        (spec.from_side == chart::LateralDirection::RIGHT) ? spec.crosswind_kt : -spec.crosswind_kt;
+    const double rel_rad = std::atan2(signed_xwind, spec.headwind_kt);
+    const double wind_from_deg = chart::wrap_360(spec.runway_heading_true_deg + rel_rad * chart::RAD_TO_DEG);
+    const double total_spd = std::hypot(spec.crosswind_kt, spec.headwind_kt);
     return WindModel(
-        wind_from_deg, total_spd, gust_kt, dir_var_deg, vertical_gust_fps, seed);
+        wind_from_deg, total_spd, spec.gust_kt, spec.dir_var_deg, spec.vertical_gust_fps, spec.seed);
 }
 
 DrydenTurbulence::DrydenTurbulence(std::uint64_t seed) : rng_(seed) {}
@@ -322,9 +316,10 @@ std::optional<std::pair<double, double>> VerticalAtmosphereProfile::wind_aloft_n
     pts.reserve(layers.size());
     for (const auto& l : layers) {
         if (l.wind_from_true_deg.has_value() && l.wind_speed_kt.has_value()) {
+            const auto wne = chart::wind_from_to_ne_fps(*l.wind_from_true_deg, *l.wind_speed_kt);
             pts.emplace_back(
                 l.altitude_msl_ft,
-                chart::wind_from_to_ne_fps(*l.wind_from_true_deg, *l.wind_speed_kt));
+                std::make_pair(wne.north_fps, wne.east_fps));
         }
     }
     if (pts.empty()) {
@@ -352,13 +347,15 @@ chart::LatLon WeatherCell::position_at(double sim_time_s) const noexcept {
     }
     const double d_m = drift_speed_kt * (chart::M_PER_NM / 3600.0) * dt_s;
     const auto u = chart::heading_to_unit_en(drift_heading_true_deg);
-    return chart::enu_to_latlon(d_m * u.east_m, d_m * u.north_m, center_lat_deg, center_lon_deg);
+    return chart::enu_to_latlon(
+        chart::EnuCoord{d_m * u.east_m, d_m * u.north_m},
+        chart::LatLonRef{chart::LatLon{center_lat_deg, center_lon_deg}});
 }
 
-double WeatherCell::weight_at(double lat_deg, double lon_deg, double sim_time_s) const noexcept {
-    const auto pos = position_at(sim_time_s);
+double WeatherCell::weight_at(chart::LatLon pos, double sim_time_s) const noexcept {
+    const auto cell_pos = position_at(sim_time_s);
     const double r_m = std::max(500.0, radius_nm * chart::M_PER_NM);
-    const double d_m = chart::distance_m(lat_deg, lon_deg, pos.lat_deg, pos.lon_deg);
+    const double d_m = chart::distance_m(pos, cell_pos);
     if (d_m >= r_m) {
         return 0.0;
     }
@@ -473,9 +470,9 @@ WorldModel::WorldModel(
         false,
     };
 
-    std::string default_surf = "ASPHALT";
+    chart::SurfaceType default_surf = chart::SurfaceType::ASPHALT;
     if (!airport_.runways.empty()) {
-        default_surf = to_upper(airport_.runways.begin()->second.surface);
+        default_surf = airport_.runways.begin()->second.surface;
     }
     env_buf_ = EnvironmentState{};
     env_buf_.oat_c = oat_c;
@@ -557,23 +554,23 @@ void WorldModel::add_weather_cell(const WeatherCell& cell) {
     weather_cells.push_back(cell);
 }
 
-double WorldModel::terrain_elevation_ft(double lat_deg, double lon_deg) const noexcept {
+double WorldModel::terrain_elevation_ft(chart::LatLon pos) const noexcept {
     if (!has_terrain_) {
         return airport_.elevation_ft;
     }
-    return chart_.terrain.elevation_ft(lat_deg, lon_deg);
+    return chart_.terrain.elevation_ft(pos);
 }
 
-const chart::Airport& WorldModel::nearest_airport(double lat_deg, double lon_deg) const noexcept {
+const chart::Airport& WorldModel::nearest_airport(chart::LatLon pos) const noexcept {
     if (airport_coords_.size() <= 1) {
         return airport_coords_.empty() ? airport_ : *airport_coords_[0].airport;
     }
-    const double cos_lat = std::cos(lat_deg * chart::DEG_TO_RAD);
+    const double cos_lat = std::cos(pos.lat_deg * chart::DEG_TO_RAD);
     const chart::Airport* best_ap = &airport_;
     double best_d2 = 1e30;
     for (const auto& ac : airport_coords_) {
-        const double dlat = lat_deg - ac.lat;
-        const double dlon = (lon_deg - ac.lon) * cos_lat;
+        const double dlat = pos.lat_deg - ac.lat;
+        const double dlon = (pos.lon_deg - ac.lon) * cos_lat;
         const double d2 = dlat * dlat + dlon * dlon;
         if (d2 < best_d2) {
             best_d2 = d2;
@@ -583,29 +580,26 @@ const chart::Airport& WorldModel::nearest_airport(double lat_deg, double lon_deg
     return *best_ap;
 }
 
-std::string WorldModel::surface_type_at(double lat_deg, double lon_deg) const {
-    const auto& ap = nearest_airport(lat_deg, lon_deg);
-    if (chart::distance_m(lat_deg, lon_deg, ap.ref_lat_deg, ap.ref_lon_deg) <= 5000.0) {
-        return ap.surface_at(lat_deg, lon_deg);
+chart::SurfaceType WorldModel::surface_type_at(chart::LatLon pos) const {
+    const auto& ap = nearest_airport(pos);
+    if (chart::distance_m(pos, chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg}) <= 5000.0) {
+        return ap.surface_at(pos);
     }
     if (has_terrain_ && !chart_.terrain.emergency_fields().empty()) {
         for (const auto& ef : chart_.terrain.emergency_fields()) {
             const double rad = std::max(900.0, ef.length_ft * chart::M_PER_FT);
-            if (chart::distance_m(lat_deg, lon_deg, ef.lat_deg, ef.lon_deg) <= rad) {
-                return to_upper(ef.surface);
+            if (chart::distance_m(pos, chart::LatLon{ef.lat_deg, ef.lon_deg}) <= rad) {
+                return ef.surface;
             }
         }
     }
-    return "TURF";
+    return chart::SurfaceType::TURF;
 }
 
-EnvironmentState WorldModel::sample_env(
-    double sim_time_s,
-    double alt_agl_ft,
-    std::optional<double> lat_deg,
-    std::optional<double> lon_deg,
-    std::optional<double> alt_msl_ft,
-    double tas_kt) {
+EnvironmentState WorldModel::sample_env(const EnvSampleQuery& query) {
+    const double sim_time_s = query.sim_time_s;
+    const double alt_agl_ft = query.alt_agl_ft;
+    const double tas_kt = query.tas_kt;
     const double live_base_oat_sl = oat_c + 0.0019812 * airport_.elevation_ft;
     const double live_base_dew_sl = dewpoint_c + 0.0005 * airport_.elevation_ft;
 
@@ -629,16 +623,17 @@ EnvironmentState WorldModel::sample_env(
         env_buf_.surface_contamination = surface_contamination;
         env_buf_.runway_rcc = chart::surface_contamination_rcc(surface_contamination);
         env_buf_.contaminant_depth_mm = contaminant_depth_mm;
-        if (alt_agl_ft <= 35.0 && lat_deg.has_value() && lon_deg.has_value()) {
-            env_buf_.surface_type = airport_.surface_at(*lat_deg, *lon_deg);
+        if (alt_agl_ft <= 35.0 && query.pos.has_value()) {
+            env_buf_.surface_type = airport_.surface_at(*query.pos);
         }
         return env_buf_;
     }
 
-    const double lat = lat_deg.value_or(airport_.ref_lat_deg);
-    const double lon = lon_deg.value_or(airport_.ref_lon_deg);
-    const double terr_ft = terrain_elevation_ft(lat, lon);
-    const double h_msl = alt_msl_ft.value_or(terr_ft + alt_agl_ft);
+    const chart::LatLon pos = query.pos.value_or(chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg});
+    const double lat = pos.lat_deg;
+    const double lon = pos.lon_deg;
+    const double terr_ft = terrain_elevation_ft(pos);
+    const double h_msl = query.alt_msl_ft.value_or(terr_ft + alt_agl_ft);
     const double h_agl = std::max(0.0, h_msl - terr_ft);
 
     auto [base_vn, base_ve, base_vd] = wind.sample_ne_down_fps(sim_time_s, h_agl);
@@ -676,9 +671,9 @@ EnvironmentState WorldModel::sample_env(
         double conv_turb_boost = 0.0;
 
         for (const auto& cell : weather_cells) {
-            const auto pos = cell.position_at(sim_time_s);
+            const auto cell_pos = cell.position_at(sim_time_s);
             const double r_m = std::max(500.0, cell.radius_nm * chart::M_PER_NM);
-            const auto off_en = chart::latlon_to_enu_m(lat, lon, pos.lat_deg, pos.lon_deg);
+            const auto off_en = chart::latlon_to_enu_m(pos, chart::LatLonRef{cell_pos});
             const double d_m = std::hypot(off_en.east_m, off_en.north_m);
             const double r_frac = d_m / r_m;
 
@@ -928,8 +923,8 @@ EnvironmentState WorldModel::sample_env(
         return c;
     };
 
-    const auto& near_ap = nearest_airport(lat, lon);
-    const double near_ap_dist_m = chart::distance_m(lat, lon, near_ap.ref_lat_deg, near_ap.ref_lon_deg);
+    const auto& near_ap = nearest_airport(pos);
+    const double near_ap_dist_m = chart::distance_m(pos, chart::LatLon{near_ap.ref_lat_deg, near_ap.ref_lon_deg});
     const double near_ap_depth_mm = airport_contaminant_depth_mm(near_ap.icao);
     contaminant_depth_mm = near_ap_depth_mm;
     last_seeded_contaminant_depth_mm_ = near_ap_depth_mm;
@@ -951,7 +946,7 @@ EnvironmentState WorldModel::sample_env(
     if (has_terrain_) {
         const double v_h_fps = std::hypot(base_ve, base_vn);
         if (v_h_fps > 14.0 * chart::KT_TO_FPS && h_agl > 25.0) {
-            const auto [dz_de, dz_dn] = chart_.terrain.gradient_en(lat, lon, 1000.0);
+            const auto [dz_de, dz_dn] = chart_.terrain.gradient_en(pos, 1000.0);
             const double grad_mag = std::hypot(dz_de, dz_dn);
             if (grad_mag >= 0.02) {
                 const double w0_fps = base_ve * dz_de + base_vn * dz_dn;
@@ -998,7 +993,8 @@ EnvironmentState WorldModel::sample_env(
     const bool vis_moisture =
         visible_moisture || in_cloud || has_precip || (base_vis < 1.0);
     const double ceil_agl = std::max(0.0, base_cloud_base_msl - terr_ft);
-    const std::string surf_type = (h_agl <= 35.0) ? surface_type_at(lat, lon) : std::string("ASPHALT");
+    const chart::SurfaceType surf_type =
+        (h_agl <= 35.0) ? surface_type_at(pos) : chart::SurfaceType::ASPHALT;
 
     EnvironmentState env{};
     env.oat_c = oat_alt_c;
@@ -1050,7 +1046,7 @@ WorldModel::SurfacePrecipSample WorldModel::sample_airport_surface_precip(
         double c_ctop = 0.0;
         double best_pw = 0.0;
         for (const auto& cell : weather_cells) {
-            const double w = cell.weight_at(ap.ref_lat_deg, ap.ref_lon_deg, sim_time_s);
+            const double w = cell.weight_at(chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg}, sim_time_s);
             if (w <= 1e-4) {
                 continue;
             }
@@ -1125,22 +1121,19 @@ double WorldModel::station_qnh_inhg(
     return std::clamp(qnh, 28.00, 31.00);
 }
 
-FisbMetar WorldModel::metar(
-    const std::optional<std::string>& icao,
-    std::optional<double> lat_deg,
-    std::optional<double> lon_deg,
-    double sim_time_s) const {
+FisbMetar WorldModel::metar(const MetarQuery& query) const {
+    const double sim_time_s = query.sim_time_s;
     const double live_base_oat_sl = oat_c + 0.0019812 * airport_.elevation_ft;
     const double live_base_dew_sl = dewpoint_c + 0.0005 * airport_.elevation_ft;
 
     const chart::Airport* ap = &airport_;
-    if (icao.has_value()) {
-        const auto* found = chart_.get_airport(*icao);
+    if (query.icao.has_value()) {
+        const auto* found = chart_.get_airport(*query.icao);
         if (found) {
             ap = found;
         }
-    } else if (lat_deg.has_value() && lon_deg.has_value()) {
-        ap = &nearest_airport(*lat_deg, *lon_deg);
+    } else if (query.pos.has_value()) {
+        ap = &nearest_airport(*query.pos);
     }
 
     const double ap_depth_mm = airport_contaminant_depth_mm(ap->icao);
@@ -1237,13 +1230,13 @@ FisbMetar WorldModel::metar(
     for (const auto& cell : weather_cells) {
         const auto pos = cell.position_at(sim_time_s);
         const double d_nm =
-            chart::distance_m(ap->ref_lat_deg, ap->ref_lon_deg, pos.lat_deg, pos.lon_deg) /
+            chart::distance_m(chart::LatLon{ap->ref_lat_deg, ap->ref_lon_deg}, pos) /
             chart::M_PER_NM;
         if (cell.is_convective && cell.effective_nexrad_dbz() >= 40.0 &&
             d_nm <= cell.radius_nm + 10.0) {
             ts_vicinity = true;
         }
-        const double w = cell.weight_at(ap->ref_lat_deg, ap->ref_lon_deg, sim_time_s);
+        const double w = cell.weight_at(chart::LatLon{ap->ref_lat_deg, ap->ref_lon_deg}, sim_time_s);
         if (w <= 1e-4) {
             continue;
         }
@@ -1300,7 +1293,7 @@ FisbMetar WorldModel::metar(
         ve = b_ve;
     }
 
-    const auto [w_dir, w_spd] = chart::wind_ne_fps_to_from_kt(vn, ve);
+    const auto [w_dir, w_spd] = chart::wind_ne_fps_to_from_kt(chart::WindVectorNE{vn, ve});
     const double oat_ap = oat_sl_eff - 0.0019812 * ap->elevation_ft + prof_dt_ap;
     const double dew_ap = std::min(oat_ap, dew_sl_eff - 0.0005 * ap->elevation_ft);
     const double qnh = station_qnh_inhg(baro_eff, ap->elevation_ft, oat_sl_eff);
@@ -1362,18 +1355,17 @@ std::vector<FisbNexradCell> WorldModel::sample_fisb_nexrad(double sim_time_s) co
     return cells;
 }
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 bool WorldModel::compute_runway_in_sight(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
+    const chart::GeoPosition& pos,
     double heading_true_deg,
     const EnvironmentState& env,
     bool weight_on_wheels) const {
-// NOLINTEND(bugprone-easily-swappable-parameters)
     if (weight_on_wheels) {
         return env.visibility_sm >= 0.2;
     }
+    const double lat_deg = pos.lat_deg;
+    const double lon_deg = pos.lon_deg;
+    const double alt_msl_ft = pos.alt_msl_ft;
     const double max_vis_m = std::min(5.5 * chart::M_PER_NM, std::max(0.0, env.visibility_sm) * 1609.34);
     if (max_vis_m < 80.0) {
         return false;
@@ -1429,9 +1421,7 @@ bool WorldModel::compute_runway_in_sight(
 }
 
 std::pair<chart::IlsReading, chart::VorReading> WorldModel::sample_nav_aids(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
+    const chart::GeoPosition& pos,
     double nav_freq_mhz,
     double obs_deg) const noexcept {
     const int ch = static_cast<int>(std::llround(nav_freq_mhz * 40.0));
@@ -1442,7 +1432,7 @@ std::pair<chart::IlsReading, chart::VorReading> WorldModel::sample_nav_aids(
         for (std::size_t idx : it->second) {
             const auto& ils = ils_list_[idx];
             if (std::abs(nav_freq_mhz - ils.freq_mhz) <= 0.025) {
-                const auto rd = chart::compute_ils_reading(ils, lat_deg, lon_deg, alt_msl_ft);
+                const auto rd = chart::compute_ils_reading(ils, pos);
                 if (rd.valid && rd.distance_nm < best_dist) {
                     best_ils = rd;
                     best_dist = rd.distance_nm;
@@ -1456,16 +1446,17 @@ std::pair<chart::IlsReading, chart::VorReading> WorldModel::sample_nav_aids(
         if (it->second.size() == 1) {
             const auto& vor = chart_.vors[it->second[0]];
             if (std::abs(nav_freq_mhz - vor.freq_mhz) <= 0.025) {
-                best_vor = chart::compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg);
+                best_vor = chart::compute_vor_reading(vor, pos, obs_deg);
             }
         } else {
             double best_dist_m = 1e30;
             for (std::size_t idx : it->second) {
                 const auto& vor = chart_.vors[idx];
                 if (std::abs(nav_freq_mhz - vor.freq_mhz) <= 0.025) {
-                    const auto rd = chart::compute_vor_reading(vor, lat_deg, lon_deg, alt_msl_ft, obs_deg);
+                    const auto rd = chart::compute_vor_reading(vor, pos, obs_deg);
                     if (rd.valid) {
-                        const double d_m = chart::distance_m(vor.lat_deg, vor.lon_deg, lat_deg, lon_deg);
+                        const double d_m = chart::distance_m(
+                            chart::LatLon{vor.lat_deg, vor.lon_deg}, pos.latlon());
                         if (d_m < best_dist_m) {
                             best_vor = rd;
                             best_dist_m = d_m;

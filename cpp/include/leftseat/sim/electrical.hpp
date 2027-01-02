@@ -5,6 +5,11 @@
 
 namespace leftseat::sim {
 
+struct FuelTankPair {
+    double left_gal = 20.0;
+    double right_gal = 20.0;
+};
+
 struct ElectricalOutput {
     double bus_voltage_v = 0.0;
     double battery_soc = 0.95;

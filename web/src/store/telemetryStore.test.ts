@@ -7,6 +7,7 @@ import {
   U,
   createReusableTelemetryFrame,
 } from "./telemetryStore";
+import { getTouchdownKind, isTaxiFlightPhase } from "../types/telemetry";
 
 function makeMinimalLsfb(simTimeS: number, scenarioIndex = 0, faultsMask = 0): Uint8Array {
   const buf = new Uint8Array(LSFB_HEADER_BYTES);
@@ -34,7 +35,7 @@ describe("TelemetryStore (Zero-GC)", () => {
 
     for (let i = 0; i < MAX_TRAIL_POINTS + 250; i++) {
       const pkt = makeMinimalLsfb(i * 0.5, 0, 0);
-      decodeLsfbFrame(pkt, store, 0, true);
+      decodeLsfbFrame(pkt, store, 0, "suppress");
       store.commitBinaryFrame(i * 16);
     }
 
@@ -52,30 +53,30 @@ describe("TelemetryStore (Zero-GC)", () => {
     store.subscribePanel(listener);
 
     // Frame 0 at t=0ms -> initial notify
-    decodeLsfbFrame(makeMinimalLsfb(0.0, 0, 0), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(0.0, 0, 0), store, 0, "suppress");
     store.commitBinaryFrame(100);
     expect(listener).toHaveBeenCalledTimes(1);
 
     // Continuous frames within 80 ms throttle window -> suppressed
-    decodeLsfbFrame(makeMinimalLsfb(0.5, 0, 0), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(0.5, 0, 0), store, 0, "suppress");
     store.commitBinaryFrame(116);
-    decodeLsfbFrame(makeMinimalLsfb(1.0, 0, 0), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(1.0, 0, 0), store, 0, "suppress");
     store.commitBinaryFrame(132);
     expect(listener).toHaveBeenCalledTimes(1);
 
     // Beyond 80 ms window -> fires
-    decodeLsfbFrame(makeMinimalLsfb(1.5, 0, 0), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(1.5, 0, 0), store, 0, "suppress");
     store.commitBinaryFrame(190);
     expect(listener).toHaveBeenCalledTimes(2);
 
     // Discrete fault change within 16ms -> fires immediately
-    decodeLsfbFrame(makeMinimalLsfb(1.6, 0, 1 << 21), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(1.6, 0, 1 << 21), store, 0, "suppress");
     store.commitBinaryFrame(206);
     expect(listener).toHaveBeenCalledTimes(3);
     expect(store.uints[U.ACTIVE_FAULTS_MASK]).toBe(1 << 21);
 
     // Scenario index change resets trail and fires immediately
-    decodeLsfbFrame(makeMinimalLsfb(0.0, 1, 0), store, 0, true);
+    decodeLsfbFrame(makeMinimalLsfb(0.0, 1, 0), store, 0, "suppress");
     store.commitBinaryFrame(220);
     expect(listener).toHaveBeenCalledTimes(4);
     expect(store.trailCount).toBe(1);
@@ -154,5 +155,13 @@ describe("TelemetryStore (Zero-GC)", () => {
     expect(store.hasFrame).toBe(false);
     expect(store.cloudCount).toBe(0);
     expect(store.adsbCount).toBe(0);
+
+    expect(isTaxiFlightPhase("TaxiToRunup")).toBe(true);
+    expect(isTaxiFlightPhase("CruiseNavigation")).toBe(false);
+    expect(getTouchdownKind("OFF_")).toBe("OFF_FIELD");
+    expect(getTouchdownKind("OFF_FIELD")).toBe("OFF_FIELD");
+    expect(getTouchdownKind("WATE")).toBe("WATER_DITCHING");
+    expect(getTouchdownKind("WATER_DITCHING")).toBe("WATER_DITCHING");
+    expect(getTouchdownKind("31")).toBe("RUNWAY");
   });
 });

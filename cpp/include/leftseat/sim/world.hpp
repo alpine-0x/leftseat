@@ -3,6 +3,7 @@
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/airspace.hpp"
 #include "leftseat/chart/chart_world.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
 #include "leftseat/chart/obstacles.hpp"
@@ -31,6 +32,17 @@ struct WindSample {
     double down_fps = 0.0;
 };
 
+struct CrosswindSpec {
+    double runway_heading_true_deg = 0.0;
+    double crosswind_kt = 0.0;
+    double gust_kt = 4.0;
+    chart::LateralDirection from_side = chart::LateralDirection::RIGHT;
+    double headwind_kt = 2.0;
+    double dir_var_deg = 6.0;
+    double vertical_gust_fps = 1.2;
+    std::uint64_t seed = 42;
+};
+
 struct WindModel {
     double wind_from_true_deg = 0.0;
     double speed_kt = 0.0;
@@ -53,15 +65,7 @@ struct WindModel {
         double sim_time_s, double alt_agl_ft = 0.0) const noexcept;
 
     [[nodiscard]] static WindModel calm();
-    [[nodiscard]] static WindModel crosswind_for_runway(
-        double runway_heading_true_deg,
-        double crosswind_kt,
-        double gust_kt = 4.0,
-        bool from_right = true,
-        double headwind_kt = 2.0,
-        double dir_var_deg = 6.0,
-        double vertical_gust_fps = 1.2,
-        std::uint64_t seed = 42);
+    [[nodiscard]] static WindModel crosswind_for_runway(const CrosswindSpec& spec);
 };
 
 class DrydenTurbulence {
@@ -126,10 +130,24 @@ struct WeatherCell {
 
     [[nodiscard]] chart::LatLon position_at(double sim_time_s) const noexcept;
     [[nodiscard]] double weight_at(
-        double lat_deg, double lon_deg, double sim_time_s = 0.0) const noexcept;
+        chart::LatLon pos, double sim_time_s = 0.0) const noexcept;
     [[nodiscard]] double effective_nexrad_dbz() const noexcept;
     [[nodiscard]] WindSample wind_ne_down_fps(
         double sim_time_s, double alt_msl_ft, double alt_agl_ft) const noexcept;
+};
+
+struct EnvSampleQuery {
+    double sim_time_s = 0.0;
+    double alt_agl_ft = 0.0;
+    std::optional<chart::LatLon> pos = std::nullopt;
+    std::optional<double> alt_msl_ft = std::nullopt;
+    double tas_kt = 0.0;
+};
+
+struct MetarQuery {
+    std::optional<std::string> icao = std::nullopt;
+    std::optional<chart::LatLon> pos = std::nullopt;
+    double sim_time_s = 0.0;
 };
 
 class WorldModel {
@@ -166,40 +184,26 @@ public:
     void add_airport(const chart::Airport& airport);
     void add_weather_cell(const WeatherCell& cell);
 
-    [[nodiscard]] double terrain_elevation_ft(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] const chart::Airport& nearest_airport(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] std::string surface_type_at(double lat_deg, double lon_deg) const;
+    [[nodiscard]] double terrain_elevation_ft(chart::LatLon pos) const noexcept;
+    [[nodiscard]] const chart::Airport& nearest_airport(chart::LatLon pos) const noexcept;
+    [[nodiscard]] chart::SurfaceType surface_type_at(chart::LatLon pos) const;
     [[nodiscard]] double airport_contaminant_depth_mm(const std::string& icao) const noexcept;
 
-    [[nodiscard]] EnvironmentState sample_env(
-        double sim_time_s = 0.0,
-        double alt_agl_ft = 0.0,
-        std::optional<double> lat_deg = std::nullopt,
-        std::optional<double> lon_deg = std::nullopt,
-        std::optional<double> alt_msl_ft = std::nullopt,
-        double tas_kt = 0.0);
+    [[nodiscard]] EnvironmentState sample_env(const EnvSampleQuery& query = {});
 
-    [[nodiscard]] FisbMetar metar(
-        const std::optional<std::string>& icao = std::nullopt,
-        std::optional<double> lat_deg = std::nullopt,
-        std::optional<double> lon_deg = std::nullopt,
-        double sim_time_s = 0.0) const;
+    [[nodiscard]] FisbMetar metar(const MetarQuery& query = {}) const;
 
     [[nodiscard]] std::vector<FisbNexradCell> sample_fisb_nexrad(
         double sim_time_s = 0.0) const;
 
     [[nodiscard]] bool compute_runway_in_sight(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
+        const chart::GeoPosition& pos,
         double heading_true_deg,
         const EnvironmentState& env,
         bool weight_on_wheels = false) const;
 
     [[nodiscard]] std::pair<chart::IlsReading, chart::VorReading> sample_nav_aids(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
+        const chart::GeoPosition& pos,
         double nav_freq_mhz,
         double obs_deg = 0.0) const noexcept;
 

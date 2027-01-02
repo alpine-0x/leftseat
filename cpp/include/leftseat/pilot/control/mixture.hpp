@@ -2,16 +2,41 @@
 
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
 namespace leftseat::pilot::control {
 
+enum class MixtureMode : std::uint8_t {
+    FULL_RICH = 0,
+    SWEEPING = 1,
+    ENRICHING = 2,
+    LOCKED_ROP = 3,
+    LOCKED_BEST_POWER = 4,
+};
+
+[[nodiscard]] inline const char* to_string(MixtureMode mode) noexcept {
+    switch (mode) {
+    case MixtureMode::FULL_RICH:
+        return "FULL_RICH";
+    case MixtureMode::SWEEPING:
+        return "SWEEPING";
+    case MixtureMode::ENRICHING:
+        return "ENRICHING";
+    case MixtureMode::LOCKED_ROP:
+        return "LOCKED_ROP";
+    case MixtureMode::LOCKED_BEST_POWER:
+        return "LOCKED_BEST_POWER";
+    }
+    return "FULL_RICH";
+}
+
 [[nodiscard]] double estimate_density_altitude_ft(
     double altimeter_ft, double kollsman_inhg, double oat_c) noexcept;
 
 struct MixtureStatus {
-    std::string mode = "FULL_RICH";  // "FULL_RICH", "SWEEPING", "ENRICHING", "LOCKED_ROP", "LOCKED_BEST_POWER"
+    MixtureMode mode = MixtureMode::FULL_RICH;
     double density_alt_ft = 0.0;
     double commanded_mixture = 1.0;
     double peak_egt_f = 0.0;
@@ -28,12 +53,14 @@ public:
 
     void reset(double initial_mixture = 1.0) noexcept;
 
+    [[nodiscard]] MixtureMode mode() const noexcept { return mode_; }
     [[nodiscard]] double commanded_mixture() const noexcept { return cmd_mix_; }
     [[nodiscard]] bool is_leaned() const noexcept {
-        return (mode_ == "LOCKED_ROP" || mode_ == "LOCKED_BEST_POWER") && cmd_mix_ < 0.92;
+        return (mode_ == MixtureMode::LOCKED_ROP || mode_ == MixtureMode::LOCKED_BEST_POWER) &&
+               cmd_mix_ < 0.92;
     }
     [[nodiscard]] bool is_sweeping() const noexcept {
-        return mode_ == "SWEEPING" || mode_ == "ENRICHING";
+        return mode_ == MixtureMode::SWEEPING || mode_ == MixtureMode::ENRICHING;
     }
 
     std::pair<MixtureStatus, bool> step_takeoff_lean(
@@ -48,7 +75,7 @@ public:
         double altimeter_override_ft = -1e9);
 
 private:
-    std::string mode_ = "FULL_RICH";
+    MixtureMode mode_ = MixtureMode::FULL_RICH;
     double cmd_mix_ = 1.0;
     double sweep_start_mix_ = 1.0;
     double sweep_min_egt_f_ = 0.0;

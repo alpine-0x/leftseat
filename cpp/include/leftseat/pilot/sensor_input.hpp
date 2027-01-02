@@ -4,6 +4,7 @@
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/lsrb_protocol.h"
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/fcc/gfc_modes.h"
 
@@ -99,7 +100,7 @@ struct AvionicsSensorInput {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
     std::vector<LsfbAdsbEntry_t> adsb_targets;
     std::optional<FisbMetar> fisb_metar;

@@ -435,12 +435,17 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
         const double own_alt = 3500.0;
         const double own_gs = 100.0;
         const double own_trk = 0.0; // Northbound
+        const OwnshipKinematics own_kin{
+            leftseat::chart::GeoPosition{own_lat, own_lon, own_alt},
+            own_gs,
+            own_trk,
+            0.0};
 
         // 1. HEAD_ON: target directly ahead (~0.8 NM north), heading 180 deg
         {
             const auto tgt = make_target(own_lat + 0.013, own_lon, 3500.0f, 100.0f, 180.0f);
-            const auto cpa = compute_traffic_cpa(own_lat, own_lon, own_alt, own_gs, own_trk, 0.0, tgt);
-            require_diff(cpa.geometry == "HEAD_ON", "HEAD_ON geometry parity");
+            const auto cpa = compute_traffic_cpa(own_kin, tgt);
+            require_diff(cpa.geometry == TrafficGeometry::HEAD_ON, "HEAD_ON geometry parity");
 
             Far91113TrafficSupervisor sup;
             EstimatedState est{};
@@ -454,7 +459,7 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
             est.track_true_deg = own_trk;
             est.heading_true_deg = own_trk;
             const auto cmd = sup.step(est, {tgt}, own_trk);
-            require_diff(cmd.active && cmd.geometry == "HEAD_ON" &&
+            require_diff(cmd.active && cmd.geometry == TrafficGeometry::HEAD_ON &&
                              cmd.avoid_heading_true_deg.has_value() &&
                              std::abs(*cmd.avoid_heading_true_deg - spec::HEAD_ON_OFFSET_DEG) < 1e-6 &&
                              std::abs(cmd.avoid_alt_offset_ft - spec::HEAD_ON_ALT_OFFSET_FT) < 1e-6,
@@ -464,8 +469,8 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
         // 2. OVERTAKING: target ahead (~0.5 NM north), heading 0 deg, slower (65 kt vs 100 kt)
         {
             const auto tgt = make_target(own_lat + 0.008, own_lon, 3500.0f, 65.0f, 0.0f);
-            const auto cpa = compute_traffic_cpa(own_lat, own_lon, own_alt, own_gs, own_trk, 0.0, tgt);
-            require_diff(cpa.geometry == "OVERTAKING", "OVERTAKING geometry parity");
+            const auto cpa = compute_traffic_cpa(own_kin, tgt);
+            require_diff(cpa.geometry == TrafficGeometry::OVERTAKING, "OVERTAKING geometry parity");
 
             Far91113TrafficSupervisor sup;
             EstimatedState est{};
@@ -479,7 +484,7 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
             est.track_true_deg = own_trk;
             est.heading_true_deg = own_trk;
             const auto cmd = sup.step(est, {tgt}, own_trk);
-            require_diff(cmd.active && cmd.geometry == "OVERTAKING" &&
+            require_diff(cmd.active && cmd.geometry == TrafficGeometry::OVERTAKING &&
                              cmd.avoid_heading_true_deg.has_value() &&
                              std::abs(*cmd.avoid_heading_true_deg - spec::OVERTAKING_OFFSET_DEG) < 1e-6,
                          "OVERTAKING supervisor offset == +32 deg");
@@ -488,8 +493,8 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
         // 3. CROSSING_FROM_RIGHT: target to northeast (+45 rel brg), heading 270 deg
         {
             const auto tgt = make_target(own_lat + 0.010, own_lon + 0.012, 3500.0f, 100.0f, 270.0f);
-            const auto cpa = compute_traffic_cpa(own_lat, own_lon, own_alt, own_gs, own_trk, 0.0, tgt);
-            require_diff(cpa.geometry == "CROSSING_FROM_RIGHT", "CROSSING_FROM_RIGHT geometry parity");
+            const auto cpa = compute_traffic_cpa(own_kin, tgt);
+            require_diff(cpa.geometry == TrafficGeometry::CROSSING_FROM_RIGHT, "CROSSING_FROM_RIGHT geometry parity");
 
             Far91113TrafficSupervisor sup;
             EstimatedState est{};
@@ -503,7 +508,7 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
             est.track_true_deg = own_trk;
             est.heading_true_deg = own_trk;
             const auto cmd = sup.step(est, {tgt}, own_trk);
-            require_diff(cmd.active && cmd.geometry == "CROSSING_FROM_RIGHT" &&
+            require_diff(cmd.active && cmd.geometry == TrafficGeometry::CROSSING_FROM_RIGHT &&
                              cmd.avoid_heading_true_deg.has_value() &&
                              std::abs(*cmd.avoid_heading_true_deg - spec::CROSSING_RIGHT_OFFSET_DEG) < 1e-6 &&
                              std::abs(cmd.avoid_alt_offset_ft - spec::CROSSING_RIGHT_ALT_OFFSET_FT) < 1e-6,
@@ -513,8 +518,8 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
         // 4. CROSSING_FROM_LEFT: far stand-on (inactive) vs close-in BLUNDER_RA (+42 deg / +250 ft)
         {
             const auto far_left = make_target(own_lat + 0.025, own_lon - 0.030, 3500.0f, 100.0f, 90.0f);
-            const auto cpa_far = compute_traffic_cpa(own_lat, own_lon, own_alt, own_gs, own_trk, 0.0, far_left);
-            require_diff(cpa_far.geometry == "CROSSING_FROM_LEFT", "CROSSING_FROM_LEFT far geometry");
+            const auto cpa_far = compute_traffic_cpa(own_kin, far_left);
+            require_diff(cpa_far.geometry == TrafficGeometry::CROSSING_FROM_LEFT, "CROSSING_FROM_LEFT far geometry");
 
             Far91113TrafficSupervisor sup_far;
             EstimatedState est{};
@@ -533,7 +538,7 @@ void prove_theorem_4_far91113_partition(z3::context &ctx) {
             const auto close_left = make_target(own_lat + 0.005, own_lon - 0.006, 3500.0f, 100.0f, 90.0f);
             Far91113TrafficSupervisor sup_close;
             const auto cmd_close = sup_close.step(est, {close_left}, own_trk);
-            require_diff(cmd_close.active && cmd_close.geometry == "BLUNDER_RA" &&
+            require_diff(cmd_close.active && cmd_close.geometry == TrafficGeometry::BLUNDER_RA &&
                              cmd_close.avoid_heading_true_deg.has_value() &&
                              std::abs(*cmd_close.avoid_heading_true_deg - spec::BLUNDER_LEFT_OFFSET_DEG) < 1e-6 &&
                              std::abs(cmd_close.avoid_alt_offset_ft - spec::BLUNDER_LEFT_ALT_OFFSET_FT) < 1e-6,

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace leftseat::chart {
 namespace {
@@ -25,22 +26,17 @@ double round_up_100(double alt_ft) noexcept {
 }
 
 double sample_max_terrain_ft(
-    double lat1,
-    double lon1,
-    double lat2,
-    double lon2,
+    const GeoSegment2D& seg,
     const TerrainGrid* terrain,
     const ObstacleCatalog* obstacles,
     double fallback_elev_ft,
     int samples = 24) {
     if (terrain != nullptr) {
-        return terrain->max_elevation_along_segment_ft(
-            lat1, lon1, lat2, lon2, samples, 0.015, obstacles);
+        return terrain->max_elevation_along_segment_ft(seg, samples, 0.015, obstacles);
     }
     double max_z = fallback_elev_ft;
     if (obstacles != nullptr && !obstacles->empty()) {
-        for (const auto& [obs, _along] :
-             obstacles->obstacles_along_segment(lat1, lon1, lat2, lon2, 900.0)) {
+        for (const auto& [obs, _along] : obstacles->obstacles_along_segment(seg, 900.0)) {
             max_z = std::max(max_z, obs->top_msl_ft());
         }
     }
@@ -48,8 +44,7 @@ double sample_max_terrain_ft(
 }
 
 double sample_area_max_terrain_ft(
-    double center_lat,
-    double center_lon,
+    LatLon center,
     double radius_m,
     const TerrainGrid* terrain,
     const ObstacleCatalog* obstacles,
@@ -57,18 +52,19 @@ double sample_area_max_terrain_ft(
     if (terrain == nullptr) {
         return fallback_elev_ft;
     }
-    double max_z = terrain->elevation_ft(center_lat, center_lon);
+    double max_z = terrain->elevation_ft(center);
+    const LatLonRef origin(center);
     for (double ring_frac : {0.5, 1.0}) {
         const double r = radius_m * ring_frac;
         for (int k = 0; k < 8; ++k) {
             const double az = static_cast<double>(k) * 45.0;
             const auto u = heading_to_unit_en(az);
-            const LatLon ll = enu_to_latlon(r * u.east_m, r * u.north_m, center_lat, center_lon);
-            max_z = std::max(max_z, terrain->elevation_ft(ll.lat_deg, ll.lon_deg));
+            const LatLon ll = enu_to_latlon(EnuCoord{r * u.east_m, r * u.north_m}, origin);
+            max_z = std::max(max_z, terrain->elevation_ft(ll));
         }
     }
     if (obstacles != nullptr && !obstacles->empty()) {
-        for (const auto* obs : obstacles->obstacles_near(center_lat, center_lon, radius_m)) {
+        for (const auto* obs : obstacles->obstacles_near(center, radius_m)) {
             max_z = std::max(max_z, obs->top_msl_ft());
         }
     }
@@ -81,10 +77,12 @@ HoldingPattern build_terrain_safe_mahp(
     double final_course_true_deg,
     const TerrainGrid* terrain,
     const ObstacleCatalog* obstacles,
-    const std::string& nav_source = "GPS",
+    HoldingNavSource nav_source = HoldingNavSource::GPS,
     const VorBeacon* vor = nullptr) {
     const auto rref = airport.get_runway_by_end(runway_end_id);
     const double base_elev = rref.thr.elevation_ft;
+    const LatLon opp_ll{rref.opp.lat_deg, rref.opp.lon_deg};
+    const LatLonRef opp_ref(opp_ll);
 
     double best_score = std::numeric_limits<double>::infinity();
     double best_lat = rref.opp.lat_deg;
@@ -99,25 +97,25 @@ HoldingPattern build_terrain_safe_mahp(
         const auto u = heading_to_unit_en(az);
         const double dist_m = 5.5 * M_PER_NM;
         const LatLon cand = enu_to_latlon(
-            dist_m * u.east_m, dist_m * u.north_m, rref.opp.lat_deg, rref.opp.lon_deg);
+            EnuCoord{dist_m * u.east_m, dist_m * u.north_m}, opp_ref);
         const double seg_peak = sample_max_terrain_ft(
-            rref.opp.lat_deg, rref.opp.lon_deg, cand.lat_deg, cand.lon_deg,
-            terrain, obstacles, base_elev, 16);
+            GeoSegment2D{opp_ll, cand}, terrain, obstacles, base_elev, 16);
         double hold_peak = sample_area_max_terrain_ft(
-            cand.lat_deg, cand.lon_deg, 4800.0, terrain, obstacles, base_elev);
+            cand, 4800.0, terrain, obstacles, base_elev);
 
         const double in_true = wrap_360(az + 180.0);
         const auto ui = heading_to_unit_en(in_true);
         const double re_i = ui.north_m;
         const double rn_i = -ui.east_m;
         if (terrain != nullptr) {
+            const LatLonRef cand_ref(cand);
             for (double along : {-4800.0, -3000.0, -1500.0, 0.0, 1200.0}) {
                 for (double cross : {-1200.0, 0.0, 1800.0, 3400.0, 4600.0}) {
                     const LatLon rll = enu_to_latlon(
-                        along * ui.east_m + cross * re_i,
-                        along * ui.north_m + cross * rn_i,
-                        cand.lat_deg, cand.lon_deg);
-                    hold_peak = std::max(hold_peak, terrain->elevation_ft(rll.lat_deg, rll.lon_deg));
+                        EnuCoord{along * ui.east_m + cross * re_i,
+                                 along * ui.north_m + cross * rn_i},
+                        cand_ref);
+                    hold_peak = std::max(hold_peak, terrain->elevation_ft(rll));
                 }
             }
         }
@@ -146,7 +144,7 @@ HoldingPattern build_terrain_safe_mahp(
     hp.fix_lon_deg = best_lon;
     hp.inbound_course_true_deg = inbound_true;
     hp.inbound_course_mag_deg = inbound_mag;
-    hp.turn_direction = "RIGHT";
+    hp.turn_direction = LateralDirection::RIGHT;
     hp.leg_time_s = 60.0;
     hp.min_alt_msl_ft = min_hold_alt;
     hp.nav_source = nav_source;
@@ -171,11 +169,12 @@ InstrumentApproachProcedure build_rnav_t_approach(
     const double un = u.north_m;
     const double re = un;
     const double rn = -ue;
+    const LatLonRef thr_ref(LatLon{thr.lat_deg, thr.lon_deg});
 
     auto pt = [&](double along_nm, double cross_nm) -> LatLon {
         const double e = along_nm * M_PER_NM * ue + cross_nm * M_PER_NM * re;
         const double n = along_nm * M_PER_NM * un + cross_nm * M_PER_NM * rn;
-        return enu_to_latlon(e, n, thr.lat_deg, thr.lon_deg);
+        return enu_to_latlon(EnuCoord{e, n}, thr_ref);
     };
 
     const LatLon map_ll{thr.lat_deg, thr.lon_deg};
@@ -191,10 +190,12 @@ InstrumentApproachProcedure build_rnav_t_approach(
         for (double cand_gp : {3.0, 3.3, 3.5}) {
             const double faf_gp_alt =
                 thr.elevation_ft + 50.0 + (5.0 * M_PER_NM * std::tan(cand_gp * DEG_TO_RAD) * FT_PER_M);
+            const GeoSegment3D ray{
+                GeoPosition{faf_ll.lat_deg, faf_ll.lon_deg, faf_gp_alt},
+                GeoPosition{map_ll.lat_deg, map_ll.lon_deg, thr.elevation_ft + 50.0},
+            };
             const auto [min_clr_ft, _imp] = terrain->raycast_ridge_clearance_ft(
-                faf_ll.lat_deg, faf_ll.lon_deg, faf_gp_alt,
-                map_ll.lat_deg, map_ll.lon_deg, thr.elevation_ft + 50.0,
-                200.0, 180.0, obstacles);
+                ray, 200.0, 180.0, obstacles);
             glidepath_deg = cand_gp;
             if (min_clr_ft >= 0.0) {
                 break;
@@ -204,14 +205,11 @@ InstrumentApproachProcedure build_rnav_t_approach(
 
     const double tan_gp = std::tan(glidepath_deg * DEG_TO_RAD);
     const double terr_final_inner = sample_max_terrain_ft(
-        step_ll.lat_deg, step_ll.lon_deg, map_ll.lat_deg, map_ll.lon_deg,
-        terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{step_ll, map_ll}, terrain, obstacles, thr.elevation_ft, 16);
     const double terr_final_outer = sample_max_terrain_ft(
-        faf_ll.lat_deg, faf_ll.lon_deg, step_ll.lat_deg, step_ll.lon_deg,
-        terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{faf_ll, step_ll}, terrain, obstacles, thr.elevation_ft, 16);
     const double terr_inter = sample_max_terrain_ft(
-        if_ll.lat_deg, if_ll.lon_deg, faf_ll.lat_deg, faf_ll.lon_deg,
-        terrain, obstacles, thr.elevation_ft, 20);
+        GeoSegment2D{if_ll, faf_ll}, terrain, obstacles, thr.elevation_ft, 20);
 
     const double da_msl_ft = std::round(std::max(
         thr.elevation_ft + 250.0,
@@ -244,29 +242,30 @@ InstrumentApproachProcedure build_rnav_t_approach(
     iaf_fixes.reserve(3);
     for (const auto& spec : iaf_specs) {
         const double terr_t = sample_max_terrain_ft(
-            spec.ll.lat_deg, spec.ll.lon_deg, if_ll.lat_deg, if_ll.lon_deg,
-            terrain, obstacles, thr.elevation_ft, 16);
+            GeoSegment2D{spec.ll, if_ll}, terrain, obstacles, thr.elevation_ft, 16);
         const double iaf_alt = round_up_100(std::max(if_alt + 200.0, terr_t + 800.0));
         iaf_fixes.push_back(ApproachFix{
-            pfx + "I" + spec.suffix, spec.ll.lat_deg, spec.ll.lon_deg, "IAF", iaf_alt, std::nullopt});
+            pfx + "I" + spec.suffix, spec.ll.lat_deg, spec.ll.lon_deg,
+            ApproachFixRole::IAF, iaf_alt, std::nullopt});
     }
 
     const auto& center_iaf = iaf_fixes[1];
     HoldingPattern iaf_hold{
         center_iaf.name, center_iaf.lat_deg, center_iaf.lon_deg,
-        crs_true, crs_mag, "RIGHT", 60.0, 4.0, center_iaf.min_alt_msl_ft, "GPS",
+        crs_true, crs_mag, LateralDirection::RIGHT, 60.0, 4.0,
+        center_iaf.min_alt_msl_ft, HoldingNavSource::GPS,
         std::nullopt, std::nullopt,
     };
 
     std::vector<ApproachFix> final_legs = {
-        {pfx + "IF", if_ll.lat_deg, if_ll.lon_deg, "IF", if_alt, std::nullopt},
-        {pfx + "FA", faf_ll.lat_deg, faf_ll.lon_deg, "FAF", faf_alt, std::nullopt},
-        {pfx + "SD", step_ll.lat_deg, step_ll.lon_deg, "STEPDOWN", step_alt, std::nullopt},
-        {"RW" + runway_end_id, map_ll.lat_deg, map_ll.lon_deg, "MAP", thr.elevation_ft + 50.0, std::nullopt},
+        {pfx + "IF", if_ll.lat_deg, if_ll.lon_deg, ApproachFixRole::IF, if_alt, std::nullopt},
+        {pfx + "FA", faf_ll.lat_deg, faf_ll.lon_deg, ApproachFixRole::FAF, faf_alt, std::nullopt},
+        {pfx + "SD", step_ll.lat_deg, step_ll.lon_deg, ApproachFixRole::STEPDOWN, step_alt, std::nullopt},
+        {"RW" + runway_end_id, map_ll.lat_deg, map_ll.lon_deg, ApproachFixRole::MAP, thr.elevation_ft + 50.0, std::nullopt},
     };
 
     HoldingPattern missed_hold = build_terrain_safe_mahp(
-        airport, runway_end_id, crs_true, terrain, obstacles, "GPS", nullptr);
+        airport, runway_end_id, crs_true, terrain, obstacles, HoldingNavSource::GPS, nullptr);
 
     InstrumentApproachProcedure proc;
     proc.id = airport.icao + "_RNAV_" + runway_end_id;
@@ -295,34 +294,37 @@ InstrumentApproachProcedure build_vor_dme_approach(
     const ObstacleCatalog* obstacles) {
     const auto rref = airport.get_runway_by_end(runway_end_id);
     const auto& thr = rref.thr;
-    const double d_vor_thr_nm = distance_m(vor.lat_deg, vor.lon_deg, thr.lat_deg, thr.lon_deg) / M_PER_NM;
-    const double brg_v_to_thr = bearing_deg(vor.lat_deg, vor.lon_deg, thr.lat_deg, thr.lon_deg);
-    const double brg_thr_to_v = bearing_deg(thr.lat_deg, thr.lon_deg, vor.lat_deg, vor.lon_deg);
+    const LatLon vor_ll{vor.lat_deg, vor.lon_deg};
+    const LatLon thr_ll{thr.lat_deg, thr.lon_deg};
+    const LatLonRef vor_ref(vor_ll);
+    const double d_vor_thr_nm = distance_m(vor_ll, thr_ll) / M_PER_NM;
+    const double brg_v_to_thr = bearing_deg(GeoSegment2D{vor_ll, thr_ll});
+    const double brg_thr_to_v = bearing_deg(GeoSegment2D{thr_ll, vor_ll});
 
     double crs_true = 0.0;
-    std::string vor_to_from_final;
+    VorToFrom vor_to_from_final = VorToFrom::FROM;
     if (d_vor_thr_nm <= 0.35) {
         crs_true = thr.heading_true_deg;
-        vor_to_from_final = "TO";
+        vor_to_from_final = VorToFrom::TO;
     } else if (std::abs(heading_diff_deg(brg_thr_to_v, thr.heading_true_deg)) <= 45.0) {
         crs_true = brg_thr_to_v;
-        vor_to_from_final = "TO";
+        vor_to_from_final = VorToFrom::TO;
     } else {
         crs_true = brg_v_to_thr;
-        vor_to_from_final = "FROM";
+        vor_to_from_final = VorToFrom::FROM;
     }
 
     const double crs_mag = wrap_360(crs_true - vor.mag_variation_deg);
     const auto u = heading_to_unit_en(crs_true);
 
-    auto vor_pt = [&](double s_nm) -> std::tuple<double, double, double> {
+    auto vor_pt = [&](double s_nm) -> std::tuple<LatLon, double> {
         const LatLon ll = enu_to_latlon(
-            s_nm * M_PER_NM * u.east_m, s_nm * M_PER_NM * u.north_m, vor.lat_deg, vor.lon_deg);
-        return {ll.lat_deg, ll.lon_deg, std::abs(s_nm)};
+            EnuCoord{s_nm * M_PER_NM * u.east_m, s_nm * M_PER_NM * u.north_m}, vor_ref);
+        return {ll, std::abs(s_nm)};
     };
 
     double map_s = 0.0, step_s = 0.0, faf_s = 0.0, if_s = 0.0, iaf_s = 0.0;
-    if (vor_to_from_final == "TO") {
+    if (vor_to_from_final == VorToFrom::TO) {
         map_s = -(d_vor_thr_nm + 0.25);
         step_s = map_s - 2.2;
         faf_s = map_s - 5.0;
@@ -348,20 +350,20 @@ InstrumentApproachProcedure build_vor_dme_approach(
         }
     }
 
-    const auto [iaf_lat, iaf_lon, iaf_dme] = vor_pt(iaf_s);
-    const auto [if_lat, if_lon, if_dme] = vor_pt(if_s);
-    const auto [faf_lat, faf_lon, faf_dme] = vor_pt(faf_s);
-    const auto [step_lat, step_lon, step_dme] = vor_pt(step_s);
-    const auto [map_lat, map_lon, map_dme] = vor_pt(map_s);
+    const auto [iaf_ll, iaf_dme] = vor_pt(iaf_s);
+    const auto [if_ll, if_dme] = vor_pt(if_s);
+    const auto [faf_ll, faf_dme] = vor_pt(faf_s);
+    const auto [step_ll, step_dme] = vor_pt(step_s);
+    const auto [map_ll, map_dme] = vor_pt(map_s);
 
     const double terr_inner = sample_max_terrain_ft(
-        step_lat, step_lon, map_lat, map_lon, terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{step_ll, map_ll}, terrain, obstacles, thr.elevation_ft, 16);
     const double terr_outer = sample_max_terrain_ft(
-        faf_lat, faf_lon, step_lat, step_lon, terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{faf_ll, step_ll}, terrain, obstacles, thr.elevation_ft, 16);
     const double terr_inter = sample_max_terrain_ft(
-        if_lat, if_lon, faf_lat, faf_lon, terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{if_ll, faf_ll}, terrain, obstacles, thr.elevation_ft, 16);
     const double terr_iaf = sample_max_terrain_ft(
-        iaf_lat, iaf_lon, if_lat, if_lon, terrain, obstacles, thr.elevation_ft, 16);
+        GeoSegment2D{iaf_ll, if_ll}, terrain, obstacles, thr.elevation_ft, 16);
 
     const double mda_msl_ft = round_up_100(std::max(thr.elevation_ft + 460.0, terr_inner + 350.0));
     const double step_dist_nm = std::max(0.8, map_s - step_s);
@@ -391,33 +393,38 @@ InstrumentApproachProcedure build_vor_dme_approach(
     };
 
     const ApproachFix iaf_fix{
-        dme_name(iaf_dme), iaf_lat, iaf_lon, "IAF", iaf_alt, round2(iaf_dme)};
+        dme_name(iaf_dme), iaf_ll.lat_deg, iaf_ll.lon_deg,
+        ApproachFixRole::IAF, iaf_alt, round2(iaf_dme)};
     std::vector<ApproachFix> final_legs = {
-        {dme_name(if_dme), if_lat, if_lon, "IF", if_alt, round2(if_dme)},
-        {(faf_dme < 0.2) ? vid : (vid + "FA"), faf_lat, faf_lon, "FAF", faf_alt, round2(faf_dme)},
-        {vid + "SD", step_lat, step_lon, "STEPDOWN", step_alt, round2(step_dme)},
-        {"MAP" + runway_end_id, map_lat, map_lon, "MAP", mda_msl_ft, round2(map_dme)},
+        {dme_name(if_dme), if_ll.lat_deg, if_ll.lon_deg, ApproachFixRole::IF, if_alt, round2(if_dme)},
+        {(faf_dme < 0.2) ? vid : (vid + "FA"), faf_ll.lat_deg, faf_ll.lon_deg,
+         ApproachFixRole::FAF, faf_alt, round2(faf_dme)},
+        {vid + "SD", step_ll.lat_deg, step_ll.lon_deg,
+         ApproachFixRole::STEPDOWN, step_alt, round2(step_dme)},
+        {"MAP" + runway_end_id, map_ll.lat_deg, map_ll.lon_deg,
+         ApproachFixRole::MAP, mda_msl_ft, round2(map_dme)},
     };
 
     HoldingPattern iaf_hold{
         iaf_fix.name, iaf_fix.lat_deg, iaf_fix.lon_deg,
-        crs_true, crs_mag, "RIGHT", 60.0, 4.0, iaf_alt, "VOR",
+        crs_true, crs_mag, LateralDirection::RIGHT, 60.0, 4.0,
+        iaf_alt, HoldingNavSource::VOR,
         vor.ident, vor.freq_mhz,
     };
 
     const double vor_hold_peak = sample_area_max_terrain_ft(
-        vor.lat_deg, vor.lon_deg, 3500.0, terrain, obstacles, thr.elevation_ft);
+        vor_ll, 3500.0, terrain, obstacles, thr.elevation_ft);
     HoldingPattern missed_hold;
     if (d_vor_thr_nm <= 6.0 && vor_hold_peak < thr.elevation_ft + 2500.0) {
         missed_hold = HoldingPattern{
             vor.ident, vor.lat_deg, vor.lon_deg,
-            crs_true, crs_mag, "RIGHT", 60.0, std::nullopt,
+            crs_true, crs_mag, LateralDirection::RIGHT, 60.0, std::nullopt,
             round_up_100(std::max(thr.elevation_ft + 1800.0, vor_hold_peak + 1000.0)),
-            "VOR", vor.ident, vor.freq_mhz,
+            HoldingNavSource::VOR, vor.ident, vor.freq_mhz,
         };
     } else {
         missed_hold = build_terrain_safe_mahp(
-            airport, runway_end_id, crs_true, terrain, obstacles, "VOR", &vor);
+            airport, runway_end_id, crs_true, terrain, obstacles, HoldingNavSource::VOR, &vor);
     }
 
     char title_buf[64];
@@ -472,7 +479,7 @@ nlohmann::json ApproachFix::to_json() const {
         {"name", name},
         {"lat_deg", lat_deg},
         {"lon_deg", lon_deg},
-        {"role", role},
+        {"role", to_string(role)},
         {"min_alt_msl_ft", min_alt_msl_ft},
         {"dme_nm", dme_nm.has_value() ? nlohmann::json(*dme_nm) : nlohmann::json(nullptr)},
     };
@@ -483,7 +490,12 @@ ApproachFix ApproachFix::from_json(const nlohmann::json& j) {
     f.name = j.at("name").get<std::string>();
     f.lat_deg = j.at("lat_deg").get<double>();
     f.lon_deg = j.at("lon_deg").get<double>();
-    f.role = j.at("role").get<std::string>();
+    const std::string role_str = j.at("role").get<std::string>();
+    const auto parsed_role = from_string<ApproachFixRole>(role_str);
+    if (!parsed_role.has_value()) {
+        throw std::runtime_error("Unknown ApproachFixRole: " + role_str);
+    }
+    f.role = *parsed_role;
     f.min_alt_msl_ft = j.at("min_alt_msl_ft").get<double>();
     if (j.contains("dme_nm") && !j.at("dme_nm").is_null()) {
         f.dme_nm = j.at("dme_nm").get<double>();
@@ -498,11 +510,11 @@ nlohmann::json HoldingPattern::to_json() const {
         {"fix_lon_deg", fix_lon_deg},
         {"inbound_course_true_deg", inbound_course_true_deg},
         {"inbound_course_mag_deg", inbound_course_mag_deg},
-        {"turn_direction", turn_direction},
+        {"turn_direction", to_string(turn_direction)},
         {"leg_time_s", leg_time_s},
         {"leg_length_nm", leg_length_nm.has_value() ? nlohmann::json(*leg_length_nm) : nlohmann::json(nullptr)},
         {"min_alt_msl_ft", min_alt_msl_ft},
-        {"nav_source", nav_source},
+        {"nav_source", to_string(nav_source)},
         {"vor_ident", vor_ident.has_value() ? nlohmann::json(*vor_ident) : nlohmann::json(nullptr)},
         {"vor_freq_mhz", vor_freq_mhz.has_value() ? nlohmann::json(*vor_freq_mhz) : nlohmann::json(nullptr)},
     };
@@ -515,13 +527,16 @@ HoldingPattern HoldingPattern::from_json(const nlohmann::json& j) {
     h.fix_lon_deg = j.at("fix_lon_deg").get<double>();
     h.inbound_course_true_deg = j.at("inbound_course_true_deg").get<double>();
     h.inbound_course_mag_deg = j.at("inbound_course_mag_deg").get<double>();
-    h.turn_direction = upper_copy(j.value("turn_direction", std::string("RIGHT")));
+    h.turn_direction = from_string<LateralDirection>(
+                           j.value("turn_direction", std::string("RIGHT")))
+                           .value_or(LateralDirection::RIGHT);
     h.leg_time_s = j.value("leg_time_s", 60.0);
     if (j.contains("leg_length_nm") && !j.at("leg_length_nm").is_null()) {
         h.leg_length_nm = j.at("leg_length_nm").get<double>();
     }
     h.min_alt_msl_ft = j.value("min_alt_msl_ft", 3000.0);
-    h.nav_source = upper_copy(j.value("nav_source", std::string("GPS")));
+    h.nav_source = from_string<HoldingNavSource>(j.value("nav_source", std::string("GPS")))
+                       .value_or(HoldingNavSource::GPS);
     if (j.contains("vor_ident") && !j.at("vor_ident").is_null()) {
         h.vor_ident = j.at("vor_ident").get<std::string>();
     }
@@ -531,13 +546,12 @@ HoldingPattern HoldingPattern::from_json(const nlohmann::json& j) {
     return h;
 }
 
-const ApproachFix* InstrumentApproachProcedure::fix_by_role(const std::string& role) const {
-    const std::string role_u = upper_copy(role);
+const ApproachFix* InstrumentApproachProcedure::fix_by_role(ApproachFixRole role) const {
     for (const auto& fx : final_legs) {
-        if (upper_copy(fx.role) == role_u) return &fx;
+        if (fx.role == role) return &fx;
     }
     for (const auto& fx : iaf_fixes) {
-        if (upper_copy(fx.role) == role_u) return &fx;
+        if (fx.role == role) return &fx;
     }
     return nullptr;
 }
@@ -545,22 +559,21 @@ const ApproachFix* InstrumentApproachProcedure::fix_by_role(const std::string& r
 std::vector<ApproachFix> InstrumentApproachProcedure::stepdown_fixes() const {
     std::vector<ApproachFix> out;
     for (const auto& fx : final_legs) {
-        if (upper_copy(fx.role) == "STEPDOWN") {
+        if (fx.role == ApproachFixRole::STEPDOWN) {
             out.push_back(fx);
         }
     }
     return out;
 }
 
-const ApproachFix& InstrumentApproachProcedure::select_best_iaf(
-    double lat_deg, double lon_deg) const {
+const ApproachFix& InstrumentApproachProcedure::select_best_iaf(LatLon pos) const {
     if (iaf_fixes.empty()) {
         return final_legs.at(0);
     }
     const ApproachFix* best = &iaf_fixes[0];
-    double best_d = distance_m(lat_deg, lon_deg, best->lat_deg, best->lon_deg);
+    double best_d = distance_m(pos, LatLon{best->lat_deg, best->lon_deg});
     for (std::size_t i = 1; i < iaf_fixes.size(); ++i) {
-        const double d = distance_m(lat_deg, lon_deg, iaf_fixes[i].lat_deg, iaf_fixes[i].lon_deg);
+        const double d = distance_m(pos, LatLon{iaf_fixes[i].lat_deg, iaf_fixes[i].lon_deg});
         if (d < best_d) {
             best_d = d;
             best = &iaf_fixes[i];
@@ -590,7 +603,7 @@ nlohmann::json InstrumentApproachProcedure::to_json() const {
         {"min_vis_sm", min_vis_sm},
         {"vor_ident", vor_ident.has_value() ? nlohmann::json(*vor_ident) : nlohmann::json(nullptr)},
         {"vor_freq_mhz", vor_freq_mhz.has_value() ? nlohmann::json(*vor_freq_mhz) : nlohmann::json(nullptr)},
-        {"vor_to_from_final", vor_to_from_final},
+        {"vor_to_from_final", to_string(vor_to_from_final)},
         {"iaf_hold", iaf_hold.has_value() ? iaf_hold->to_json() : nlohmann::json(nullptr)},
         {"missed_hold", missed_hold.to_json()},
     };
@@ -625,7 +638,9 @@ InstrumentApproachProcedure InstrumentApproachProcedure::from_json(const nlohman
     if (j.contains("vor_freq_mhz") && !j.at("vor_freq_mhz").is_null()) {
         p.vor_freq_mhz = j.at("vor_freq_mhz").get<double>();
     }
-    p.vor_to_from_final = j.value("vor_to_from_final", std::string("FROM"));
+    p.vor_to_from_final = from_string<VorToFrom>(
+                              j.value("vor_to_from_final", std::string("FROM")))
+                              .value_or(VorToFrom::FROM);
     if (j.contains("iaf_hold") && !j.at("iaf_hold").is_null()) {
         p.iaf_hold = HoldingPattern::from_json(j.at("iaf_hold"));
     }
@@ -635,12 +650,10 @@ InstrumentApproachProcedure InstrumentApproachProcedure::from_json(const nlohman
 
 RnavGuidanceReading compute_rnav_guidance(
     const InstrumentApproachProcedure& proc,
-    double gps_lat_deg,
-    double gps_lon_deg,
-    double gps_alt_msl_ft,
-    const std::string& active_leg_role,
-    bool lpv_active) {
-    const ApproachFix* map_fix = proc.fix_by_role("MAP");
+    const GeoPosition& gps_pos,
+    ApproachFixRole active_leg_role,
+    LpvCapability lpv_capability) {
+    const ApproachFix* map_fix = proc.fix_by_role(ApproachFixRole::MAP);
     if (map_fix == nullptr) {
         return {};
     }
@@ -648,29 +661,33 @@ RnavGuidanceReading compute_rnav_guidance(
     const auto u = heading_to_unit_en(proc.final_course_true_deg);
     const double re = u.north_m;
     const double rn = -u.east_m;
-    const auto en = latlon_to_enu_m(gps_lat_deg, gps_lon_deg, map_fix->lat_deg, map_fix->lon_deg);
+    const auto en = latlon_to_enu_m(
+        gps_pos.latlon(), LatLonRef(LatLon{map_fix->lat_deg, map_fix->lon_deg}));
     const double along_m = en.east_m * u.east_m + en.north_m * u.north_m;
     const double cross_m = en.east_m * re + en.north_m * rn;
     const double dist_to_map_m = std::max(0.0, -along_m);
     const double dist_to_map_nm = std::hypot(en.east_m, en.north_m) / M_PER_NM;
 
-    const std::string role_u = upper_copy(active_leg_role);
     const bool is_final =
-        (role_u == "FINAL" || role_u == "FAF" || role_u == "STEPDOWN" || role_u == "MAP");
-    const bool use_lpv = is_final && lpv_active && proc.da_msl_ft.has_value() &&
+        (active_leg_role == ApproachFixRole::FINAL ||
+         active_leg_role == ApproachFixRole::FAF ||
+         active_leg_role == ApproachFixRole::STEPDOWN ||
+         active_leg_role == ApproachFixRole::MAP);
+    const bool use_lpv = is_final && (lpv_capability == LpvCapability::LPV_ACTIVE) &&
+        proc.da_msl_ft.has_value() &&
         (proc.approach_type == ApproachType::RNAV_LPV || proc.approach_type == ApproachType::RNAV_LNAV);
 
-    std::string mode;
+    RnavGuidanceMode mode = RnavGuidanceMode::TERM;
     double full_scale_m = 0.0;
     if (use_lpv) {
-        mode = "LPV";
+        mode = RnavGuidanceMode::LPV;
         const double ang_full_scale_m = (dist_to_map_m + 1800.0) * std::tan(2.0 * DEG_TO_RAD);
         full_scale_m = std::clamp(ang_full_scale_m, 0.12 * M_PER_NM, 1.0 * M_PER_NM);
     } else if (is_final) {
-        mode = "LNAV";
+        mode = RnavGuidanceMode::LNAV;
         full_scale_m = 0.30 * M_PER_NM;
     } else {
-        mode = "TERM";
+        mode = RnavGuidanceMode::TERM;
         full_scale_m = 1.00 * M_PER_NM;
     }
 
@@ -682,7 +699,7 @@ RnavGuidanceReading compute_rnav_guidance(
         gp_valid = true;
         const double aim_dist_m = std::max(40.0, 80.0 - along_m);
         const double ref_elev_ft = map_fix->min_alt_msl_ft;
-        const double dh_m = (gps_alt_msl_ft - ref_elev_ft) * M_PER_FT;
+        const double dh_m = (gps_pos.alt_msl_ft - ref_elev_ft) * M_PER_FT;
         const double elev_ang_deg = std::atan2(dh_m, aim_dist_m) * RAD_TO_DEG;
         const double gp_err_deg = proc.glidepath_deg - elev_ang_deg;
         gp_dots = std::clamp(gp_err_deg * (5.0 / 0.7), -5.0, 5.0);
@@ -781,9 +798,14 @@ ProcedureCatalog build_norcal_procedures(
         auto it = kPrimaryRnavRunways.find(upper_copy(icao));
         if (it != kPrimaryRnavRunways.end()) {
             rwy_id = it->second;
-            try {
-                (void)ap.get_runway_by_end(rwy_id);
-            } catch (...) {
+            bool has_rwy = false;
+            for (const auto& [_rid, rwy] : ap.runways) {
+                if (rwy.end_a.id == rwy_id || rwy.end_b.id == rwy_id) {
+                    has_rwy = true;
+                    break;
+                }
+            }
+            if (!has_rwy) {
                 rwy_id = ap.runways.begin()->second.end_a.id;
             }
         } else {
@@ -797,13 +819,17 @@ ProcedureCatalog build_norcal_procedures(
         auto ap_it = airports.find(spec.icao);
         auto vor_it = vor_map.find(spec.vor_ident);
         if (ap_it == airports.end() || vor_it == vor_map.end()) continue;
-        try {
-            (void)ap_it->second.get_runway_by_end(spec.rwy_id);
-        } catch (...) {
-            continue;
+        bool has_rwy = false;
+        for (const auto& [_rid, rwy] : ap_it->second.runways) {
+            if (rwy.end_a.id == spec.rwy_id || rwy.end_b.id == spec.rwy_id) {
+                has_rwy = true;
+                break;
+            }
         }
-        procs.push_back(build_vor_dme_approach(
-            ap_it->second, spec.rwy_id, *vor_it->second, terrain, obstacles));
+        if (has_rwy) {
+            procs.push_back(build_vor_dme_approach(
+                ap_it->second, spec.rwy_id, *vor_it->second, terrain, obstacles));
+        }
     }
 
     return ProcedureCatalog(std::move(procs));

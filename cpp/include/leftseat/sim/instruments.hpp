@@ -3,6 +3,7 @@
 #include "leftseat/bus/actuator_bus.h"
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/sim/electrical.hpp"
 #include "leftseat/sim/engine_o320.hpp"
@@ -26,7 +27,7 @@ struct NavAidInputs {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
     bool runway_in_sight = true;
 };
@@ -84,7 +85,7 @@ struct InstrumentOutput {
     std::string vor_ident;
     double vor_radial_deg = 0.0;
     double vor_cdi_dots = 0.0;
-    std::string vor_to_from = "OFF";
+    chart::VorToFrom vor_to_from = chart::VorToFrom::OFF;
     double dme_nm = 0.0;
 
     std::vector<LsfbAdsbEntry_t> adsb_targets;

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/pilot/control/approach.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,10 +18,10 @@ struct PilotBlackboard {
     double dt = 1.0 / 60.0;
 
     // Executive phase & telemetry
-    std::string phase = "ColdAndDark";
-    std::string active_checklist = "ColdAndDarkStartup";
-    std::string outcome = "IN_PROGRESS";
-    std::optional<std::string> abort_reason;
+    chart::FlightPhase phase = chart::FlightPhase::ColdAndDark;
+    chart::ChecklistRef active_checklist{chart::ChecklistId::COLD_AND_DARK_STARTUP, {}};
+    chart::MissionOutcome outcome = chart::MissionOutcome::IN_PROGRESS;
+    chart::AbortReason abort_reason = chart::AbortReason::NONE;
     std::vector<std::string> events;
 
     // Mission directive for Phase 1 ground operations
@@ -52,7 +55,7 @@ struct PilotBlackboard {
     double cruise_ias_kt = 90.0;
     int go_around_count = 0;
     int max_go_arounds = 2;
-    std::optional<std::string> last_go_around_reason;
+    std::optional<control::GoAroundReason> last_go_around_reason;
     std::vector<std::string> active_taxi_route;
     std::optional<std::string> selected_exit_node;
     bool flight_completed = false;
@@ -103,12 +106,12 @@ struct PilotBlackboard {
 
     // Phase 9 Complex Navigation, 3D Airspace & IFR Procedure diagnostics
     std::optional<std::string> active_procedure_id;
-    std::string nav_cdi_source = "GPS";  // "ILS" | "LPV" | "LNAV" | "VOR" | "GPS"
+    chart::NavCdiSource nav_cdi_source = chart::NavCdiSource::GPS;
     double nav_cdi_dots = 0.0;
     double nav_gp_dots = 0.0;
     bool holding_active = false;
     std::string holding_fix;
-    std::string holding_entry_type;
+    chart::HoldingEntryType holding_entry_type = chart::HoldingEntryType::NONE;
     bool bravo_cleared = false;
     bool airspace_reroute_active = false;
     bool lpv_downgraded_to_lnav = false;
@@ -120,7 +123,7 @@ struct PilotBlackboard {
     std::optional<double> icing_ceiling_msl_ft;
     bool mountain_wave_escape_active = false;
     bool fuel_balance_active = false;
-    std::string field_ops_mode = "NORMAL";  // "NORMAL" | "SHORT_FIELD" | "SOFT_FIELD"
+    chart::FieldOpsMode field_ops_mode = chart::FieldOpsMode::NORMAL;
     chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
     std::uint8_t runway_rcc = 6;
     bool wb_within_envelope = true;
@@ -141,7 +144,7 @@ struct PilotBlackboard {
     std::optional<double> vector_heading_mag_deg;
     std::optional<double> vector_alt_msl_ft;
     std::vector<std::string> assigned_taxi_route;
-    std::string traffic_alert_level = "NONE";  // "NONE" | "PROXIMITY" | "TA" | "RA"
+    chart::TrafficAlertLevel traffic_alert_level = chart::TrafficAlertLevel::NONE;
     std::string traffic_threat_callsign;
     std::optional<double> traffic_cpa_nm;
     std::optional<double> traffic_cpa_time_s;

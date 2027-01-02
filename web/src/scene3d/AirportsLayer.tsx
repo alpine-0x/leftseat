@@ -6,12 +6,14 @@ import type {
   CameraMode,
   EmergencyFieldData,
   SurfaceContamination,
+  SurfaceType,
 } from "../types/telemetry";
 import {
   M_PER_FT,
   degToRad,
   geoToScenePos,
   shouldShowAirportBadge,
+  type AirportBadgeRole,
   type GeoOrigin,
 } from "./geo3d";
 
@@ -61,11 +63,18 @@ export interface AirportsBatchData {
 }
 
 function runwaySurfaceStyle(
-  surface: string,
+  surface: SurfaceType,
   contam: SurfaceContamination = "DRY"
 ): { colorHex: number; isTurf: boolean } {
-  const s = surface.toUpperCase();
-  const isTurf = s === "TURF" || s === "GRASS" || s === "GRAVEL" || s === "DIRT";
+  const isTurf =
+    surface === "TURF" ||
+    surface === "GRASS" ||
+    surface === "GRAVEL" ||
+    surface === "DIRT" ||
+    surface === "DIRT_LEVEE" ||
+    surface === "MEADOW" ||
+    surface === "PASTURE" ||
+    surface === "AG_FIELD";
   if (contam === "DRY_SNOW" || contam === "COMPACTED_SNOW") {
     return { colorHex: contam === "DRY_SNOW" ? 0xe2e8f0 : 0xcbd5e1, isTurf };
   }
@@ -81,16 +90,25 @@ function runwaySurfaceStyle(
   if (contam === "WET" && !isTurf) {
     return { colorHex: 0x111827, isTurf: false };
   }
-  if (s === "TURF" || s === "GRASS") {
-    return { colorHex: 0x166534, isTurf: true };
+  switch (surface) {
+    case "TURF":
+    case "GRASS":
+    case "MEADOW":
+    case "PASTURE":
+    case "AG_FIELD":
+      return { colorHex: 0x166534, isTurf: true };
+    case "GRAVEL":
+    case "DIRT":
+    case "DIRT_LEVEE":
+      return { colorHex: 0x785c3a, isTurf: true };
+    case "CONCRETE":
+      return { colorHex: 0x334155, isTurf: false };
+    case "WATER":
+      return { colorHex: 0x0d2f4b, isTurf: false };
+    case "ASPHALT":
+    case "HIGHWAY":
+      return { colorHex: 0x1f2937, isTurf: false };
   }
-  if (s === "GRAVEL" || s === "DIRT") {
-    return { colorHex: 0x785c3a, isTurf: true };
-  }
-  if (s === "CONCRETE") {
-    return { colorHex: 0x334155, isTurf: false };
-  }
-  return { colorHex: 0x1f2937, isTurf: false };
 }
 
 /**
@@ -620,15 +638,20 @@ export function AirportsLayer({
         const isDiversion = diversionIcao === icao;
         const isDest = activeDestinationIcao === icao;
         const isDeparture = departureIcao === icao;
+        const role: AirportBadgeRole = isDiversion
+          ? "DIVERSION"
+          : isDest
+            ? "DESTINATION"
+            : isDeparture
+              ? "DEPARTURE"
+              : "NEARBY";
         if (
-          !shouldShowAirportBadge(
-            apCenter,
+          !shouldShowAirportBadge({
+            airportPos: apCenter,
             aircraftPos,
-            isDest,
-            isDiversion,
-            isDeparture,
-            cameraMode
-          )
+            role,
+            cameraMode,
+          })
         ) {
           return null;
         }

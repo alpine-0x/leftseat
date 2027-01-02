@@ -22,7 +22,7 @@ DeadStickGlideController::DeadStickGlideController(
 void DeadStickGlideController::reset(double initial_agl_ft_in) noexcept {
     initial_agl_ft = initial_agl_ft_in;
     is_efato = initial_agl_ft_in < spec::EFATO_LOW_AGL_FT;
-    subphase_ = "GLIDE_ENROUTE";
+    subphase_ = DeadStickSubphase::GLIDE_ENROUTE;
     orbiting_ = false;
     sturn_side_ = -1.0;
     slip_active_ = false;
@@ -47,7 +47,8 @@ DeadStickGlideController::LocalFrameResult DeadStickGlideController::site_local_
     double ac_lat,
     double ac_lon,
     const chart::GlideCandidate& target) noexcept {
-    auto [e_ac, n_ac] = chart::latlon_to_enu_m(ac_lat, ac_lon, target.lat_deg, target.lon_deg);
+    auto [e_ac, n_ac] = chart::latlon_to_enu_m(
+        chart::LatLon{ac_lat, ac_lon}, chart::LatLonRef{chart::LatLon{target.lat_deg, target.lon_deg}});
     auto [ue, un] = chart::heading_to_unit_en(target.heading_true_deg);
     const double re = un;
     const double rn = -ue;
@@ -61,7 +62,8 @@ DeadStickStatus DeadStickGlideController::step(
     PilotControlState& ctrl,
     double dt,
     const chart::GlideCandidate& target,
-    bool allow_flaps) {
+    FlapAvailability flap_availability) {
+    const bool allow_flaps = (flap_availability == FlapAvailability::AVAILABLE);
     dt = std::max(1e-4, dt);
     if (!tecs_seeded_) {
         tecs_seeded_ = true;
@@ -85,9 +87,11 @@ DeadStickStatus DeadStickGlideController::step(
         h_agl_ft = std::max(0.0, baro_h_ft - rad_baro_bias_ft_);
     }
 
-    const double brg_aim = (dist_aim_m > 10.0)
-                               ? chart::bearing_deg(ac_lat, ac_lon, target.lat_deg, target.lon_deg)
-                               : target.heading_true_deg;
+    const double brg_aim =
+        (dist_aim_m > 10.0)
+            ? chart::bearing_deg(chart::GeoSegment2D{
+                  chart::LatLon{ac_lat, ac_lon}, chart::LatLon{target.lat_deg, target.lon_deg}})
+            : target.heading_true_deg;
     double base_ld = est.prop_windmilling ? spec::WINDMILL_LD : spec::SEIZED_PROP_LD;
     if (est.airframe_icing_suspected) {
         base_ld *= spec::ICING_LD_SCALE;
@@ -97,22 +101,22 @@ DeadStickStatus DeadStickGlideController::step(
         BEST_GLIDE_KIAS * w_scale + (est.airframe_icing_suspected ? spec::ICING_GLIDE_IAS_PENALTY_KT : 0.0);
     const double eff_ld = chart::compute_effective_glide_ratio(
         brg_aim,
-        est.wind_east_mps,
-        est.wind_north_mps,
+        chart::WindVectorMps{est.wind_east_mps, est.wind_north_mps},
         est.alt_msl_ft,
         est.oat_c,
         chart::GlidePolarParams{base_ld, eff_best_glide_kt, 0.0});
     const double h_req_ft = (dist_aim_m * chart::FT_PER_M) / eff_ld;
     const double h_excess_ft = h_agl_ft - h_req_ft;
 
-    if (subphase_ == "ROLLOUT" || subphase_ == "STOPPED") {
+    if (subphase_ == DeadStickSubphase::ROLLOUT || subphase_ == DeadStickSubphase::STOPPED) {
         return step_rollout(est, ctrl, dt, target, dist_aim_m, h_agl_ft, h_excess_ft);
     }
 
-    if (est.weight_on_wheels && (h_agl_ft < 12.0 || (!est.radar_alt_valid) || subphase_ == "FLARE")) {
+    if (est.weight_on_wheels &&
+        (h_agl_ft < 12.0 || (!est.radar_alt_valid) || subphase_ == DeadStickSubphase::FLARE)) {
         wow_s_ += dt;
         if (wow_s_ >= 0.08) {
-            subphase_ = "ROLLOUT";
+            subphase_ = DeadStickSubphase::ROLLOUT;
             touchdown_detected = true;
             rollout_s_ = 0.0;
             return step_rollout(est, ctrl, dt, target, dist_aim_m, h_agl_ft, h_excess_ft);
@@ -128,8 +132,8 @@ DeadStickStatus DeadStickGlideController::step(
     const double eff_flare_start_agl =
         (da_scale > 1.08 && est.vsi_fpm < -480.0) ? 34.0 : 27.5;
 
-    if (subphase_ != "FLARE" && h_agl_ft <= eff_flare_start_agl) {
-        subphase_ = "FLARE";
+    if (subphase_ != DeadStickSubphase::FLARE && h_agl_ft <= eff_flare_start_agl) {
+        subphase_ = DeadStickSubphase::FLARE;
         slip_active_ = false;
         flare_entry_h_ft_ = std::max(12.0, h_agl_ft);
         const double vs_entry = est.radar_alt_valid ? est.flare_vs_fpm : est.vsi_fpm;
@@ -140,7 +144,7 @@ DeadStickStatus DeadStickGlideController::step(
         flare_ele_prev_ = std::max(0.0, static_cast<double>(ctrl.bus.elevator));
     }
 
-    if (subphase_ == "FLARE") {
+    if (subphase_ == DeadStickSubphase::FLARE) {
         return step_flare(est, ctrl, dt, target, dist_aim_m, h_agl_ft, h_excess_ft);
     }
 
@@ -150,34 +154,36 @@ DeadStickStatus DeadStickGlideController::step(
     const double hdg_align_err =
         std::abs(chart::heading_diff_deg(target.heading_true_deg, est.track_true_deg));
 
-    if (is_efato || target.site_type == "FORWARD_CORRIDOR" || target.site_type == "WATER_DITCHING") {
-        subphase_ = "FINAL_GLIDE";
+    if (is_efato ||
+        target.site_type == chart::EmergencySiteType::FORWARD_CORRIDOR ||
+        target.site_type == chart::EmergencySiteType::WATER_DITCHING) {
+        subphase_ = DeadStickSubphase::FINAL_GLIDE;
         orbiting_ = false;
     } else {
         if (orbiting_) {
             if (h_excess_ft <= 220.0 || h_agl_ft <= 700.0 || along_m >= -2100.0) {
                 orbiting_ = false;
-                subphase_ = "FINAL_GLIDE";
+                subphase_ = DeadStickSubphase::FINAL_GLIDE;
             }
         } else {
             if (dist_aim_m <= 4200.0 && along_m <= -2300.0 && h_excess_ft >= 420.0 && h_agl_ft >= 900.0) {
                 orbiting_ = true;
                 high_key_orbit_used = true;
-                subphase_ = "HIGH_KEY_ORBIT";
+                subphase_ = DeadStickSubphase::HIGH_KEY_ORBIT;
             } else if (dist_aim_m <= 4200.0 && along_m < target.length_ft * chart::M_PER_FT * 0.85 &&
                        std::abs(cross_m) < 1200.0) {
-                subphase_ = "FINAL_GLIDE";
+                subphase_ = DeadStickSubphase::FINAL_GLIDE;
             } else {
-                subphase_ = "GLIDE_ENROUTE";
+                subphase_ = DeadStickSubphase::GLIDE_ENROUTE;
             }
         }
     }
 
     int desired_flaps = static_cast<int>(ctrl.bus.flaps_detent_deg);
     if (allow_flaps && (!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
-        if (subphase_ == "FINAL_GLIDE") {
+        if (subphase_ == DeadStickSubphase::FINAL_GLIDE) {
             // NOLINTBEGIN(bugprone-branch-clone)
-            if (target.site_type != "RUNWAY" && h_agl_ft <= 165.0 && est.ias_kt < 80.0) {
+            if (target.site_type != chart::EmergencySiteType::RUNWAY && h_agl_ft <= 165.0 && est.ias_kt < 80.0) {
                 desired_flaps = 30;
                 flaps_energy_mgmt_used = true;
             } else if (h_excess_ft >= 190.0 && dist_aim_m < 2200.0 && est.ias_kt < 79.0) {
@@ -207,7 +213,7 @@ DeadStickStatus DeadStickGlideController::step(
     }
 
     const bool slip_ok =
-        (subphase_ == "FINAL_GLIDE") &&
+        (subphase_ == DeadStickSubphase::FINAL_GLIDE) &&
         (ctrl.bus.flaps_detent_deg >= 20) &&
         (h_excess_ft >= 85.0) &&
         (h_agl_ft >= 200.0) &&
@@ -238,26 +244,24 @@ DeadStickStatus DeadStickGlideController::step(
         est,
         ctrl,
         dt,
-        target_ias,
-        std::nullopt,
-        std::nullopt,
-        -2500.0,
-        1500.0,
-        -9.5,
-        6.0,
-        0.0,
-        1.0,
-        true,
-        true);
+        TecsTargets{
+            target_ias,
+            std::nullopt,
+            std::nullopt,
+            TecsLimits{-2500.0, 1500.0, -9.5, 6.0, 0.0, 1.0},
+            EngineCondition::ENGINE_OUT,
+            TecsPriority::SPEED_PRIORITY,
+            GFC_VERT_NONE});
 
-    if (subphase_ == "HIGH_KEY_ORBIT") {
+    if (subphase_ == DeadStickSubphase::HIGH_KEY_ORBIT) {
         if (cross_m <= -280.0) {
             sturn_side_ = 1.0;
         } else if (cross_m >= 280.0) {
             sturn_side_ = -1.0;
         }
         const double sturn_hdg = chart::wrap_360(target.heading_true_deg + sturn_side_ * 52.0);
-        (void)lateral_.track_heading(est, ctrl, dt, sturn_hdg, true, max_bank);
+        (void)lateral_.track_heading(
+            est, ctrl, dt, sturn_hdg, HeadingReference::GROUND_TRACK, max_bank);
     } else if (slip_active_) {
         const double cross_corr = std::max(-14.0, std::min(14.0, -0.09 * cross_m));
         const double trk_err = chart::heading_diff_deg(
@@ -268,43 +272,55 @@ DeadStickStatus DeadStickGlideController::step(
         ctrl.bus.aileron = static_cast<float>(ail_cmd);
         ctrl.bus.rudder = static_cast<float>(rud_cmd);
         ctrl.guidance.direct_surface_override = 1;
-    } else if (subphase_ == "FINAL_GLIDE" &&
+    } else if (subphase_ == DeadStickSubphase::FINAL_GLIDE &&
                (is_efato || h_agl_ft <= 220.0 || along_m < target.length_ft * chart::M_PER_FT * 0.85)) {
         auto [ue, un] = chart::heading_to_unit_en(target.heading_true_deg);
-        auto [e_ac, n_ac] = chart::latlon_to_enu_m(ac_lat, ac_lon, target.lat_deg, target.lon_deg);
+        auto [e_ac, n_ac] = chart::latlon_to_enu_m(
+            chart::LatLon{ac_lat, ac_lon}, chart::LatLonRef{chart::LatLon{target.lat_deg, target.lon_deg}});
         const double rwy_len_m = std::max(600.0, target.length_ft * chart::M_PER_FT);
         const double e1 = -3000.0 * ue;
         const double n1 = -3000.0 * un;
         const double e2 = rwy_len_m * ue;
         const double n2 = rwy_len_m * un;
         if (is_efato && (along_m >= aim_along_m - 40.0 || h_agl_ft <= 120.0)) {
-            (void)lateral_.track_heading(est, ctrl, dt, target.heading_true_deg, true, 10.0);
+            (void)lateral_.track_heading(
+                est, ctrl, dt, target.heading_true_deg, HeadingReference::GROUND_TRACK, 10.0);
         } else if (is_efato && std::abs(cross_m) < 90.0) {
-            auto [aim_lat, aim_lon] =
-                chart::enu_to_latlon(aim_along_m * ue, aim_along_m * un, target.lat_deg, target.lon_deg);
-            const double brg = (dist_aim_m > 30.0)
-                                   ? chart::bearing_deg(ac_lat, ac_lon, aim_lat, aim_lon)
-                                   : target.heading_true_deg;
-            (void)lateral_.track_heading(est, ctrl, dt, brg, true, max_bank);
+            auto [aim_lat, aim_lon] = chart::enu_to_latlon(
+                chart::EnuCoord{aim_along_m * ue, aim_along_m * un},
+                chart::LatLonRef{chart::LatLon{target.lat_deg, target.lon_deg}});
+            const double brg =
+                (dist_aim_m > 30.0)
+                    ? chart::bearing_deg(chart::GeoSegment2D{
+                          chart::LatLon{ac_lat, ac_lon}, chart::LatLon{aim_lat, aim_lon}})
+                    : target.heading_true_deg;
+            (void)lateral_.track_heading(
+                est, ctrl, dt, brg, HeadingReference::GROUND_TRACK, max_bank);
         } else {
-            auto proj = chart::project_onto_segment_m(e_ac, n_ac, e1, n1, e2, n2);
+            auto proj = chart::project_onto_segment_m(
+                chart::EnuCoord{e_ac, n_ac}, chart::EnuSegment{{e1, n1}, {e2, n2}});
             const double la_m = std::max(140.0, std::min(320.0, 1.45 * std::abs(proj.cross_m) + 140.0));
             const double la_e = e1 + (proj.along_m + la_m) * ue;
             const double la_n = n1 + (proj.along_m + la_m) * un;
             const double brg_la = chart::wrap_360(std::atan2(la_e - e_ac, la_n - n_ac) * chart::RAD_TO_DEG);
-            (void)lateral_.track_heading(est, ctrl, dt, brg_la, true, max_bank);
+            (void)lateral_.track_heading(
+                est, ctrl, dt, brg_la, HeadingReference::GROUND_TRACK, max_bank);
         }
     } else {
         auto [ue, un] = chart::heading_to_unit_en(target.heading_true_deg);
         double brg_tgt = 0.0;
         if (h_excess_ft > 280.0 && dist_aim_m > 1600.0) {
-            auto [ip_lat, ip_lon] =
-                chart::enu_to_latlon(-1350.0 * ue, -1350.0 * un, target.lat_deg, target.lon_deg);
-            brg_tgt = chart::bearing_deg(ac_lat, ac_lon, ip_lat, ip_lon);
+            auto [ip_lat, ip_lon] = chart::enu_to_latlon(
+                chart::EnuCoord{-1350.0 * ue, -1350.0 * un},
+                chart::LatLonRef{chart::LatLon{target.lat_deg, target.lon_deg}});
+            brg_tgt = chart::bearing_deg(chart::GeoSegment2D{
+                chart::LatLon{ac_lat, ac_lon}, chart::LatLon{ip_lat, ip_lon}});
         } else {
-            brg_tgt = chart::bearing_deg(ac_lat, ac_lon, target.lat_deg, target.lon_deg);
+            brg_tgt = chart::bearing_deg(chart::GeoSegment2D{
+                chart::LatLon{ac_lat, ac_lon}, chart::LatLon{target.lat_deg, target.lon_deg}});
         }
-        (void)lateral_.track_heading(est, ctrl, dt, brg_tgt, true, max_bank);
+        (void)lateral_.track_heading(
+            est, ctrl, dt, brg_tgt, HeadingReference::GROUND_TRACK, max_bank);
     }
 
     return DeadStickStatus{
@@ -387,7 +403,7 @@ DeadStickStatus DeadStickGlideController::step_flare(
     ctrl.bus.elevator_trim = std::clamp(ctrl.bus.elevator_trim, -0.35f, 0.45f);
 
     double flare_hdg_target = target.heading_true_deg;
-    if (target.site_type == "RUNWAY" && est.valid_position && !est.partial_panel_active) {
+    if (target.site_type == chart::EmergencySiteType::RUNWAY && est.valid_position && !est.partial_panel_active) {
         const auto lf = site_local_frame(est.lat_deg, est.lon_deg, target);
         if (std::abs(lf.cross_m) < 40.0) {
             flare_hdg_target = chart::wrap_360(
@@ -405,7 +421,7 @@ DeadStickStatus DeadStickGlideController::step_flare(
     ctrl.guidance.direct_surface_override = 1;
 
     return DeadStickStatus{
-        "FLARE",
+        DeadStickSubphase::FLARE,
         target.site_id,
         dist_aim_m,
         h_agl_ft,
@@ -451,7 +467,7 @@ DeadStickStatus DeadStickGlideController::step_rollout(
     ctrl.bus.aileron = 0.0f;
 
     double ct_corr_deg = 0.0;
-    if (target.site_type == "RUNWAY" && est.valid_position) {
+    if (target.site_type == chart::EmergencySiteType::RUNWAY && est.valid_position) {
         const auto lf = site_local_frame(est.lat_deg, est.lon_deg, target);
         const double v_mps = std::max(4.0, est.groundspeed_mps);
         ct_corr_deg = std::max(-14.0, std::min(14.0, std::atan2(0.55 * lf.cross_m, v_mps + 4.0) * chart::RAD_TO_DEG));
@@ -469,7 +485,7 @@ DeadStickStatus DeadStickGlideController::step_rollout(
         ctrl.bus.left_brake = 0.0f;
         ctrl.bus.right_brake = 0.0f;
         ctrl.bus.parking_brake = 1;
-        subphase_ = "STOPPED";
+        subphase_ = DeadStickSubphase::STOPPED;
     } else {
         ctrl.bus.parking_brake = 0;
         double brk = 0.75;
@@ -478,7 +494,7 @@ DeadStickStatus DeadStickGlideController::step_rollout(
                 ctrl.bus.elevator = std::max(ctrl.bus.elevator, 0.42f);
             }
             const auto fp = chart::resolve_surface_friction(
-                "ASPHALT", surface_contamination, est.groundspeed_kt);
+                chart::SurfaceType::ASPHALT, surface_contamination, est.groundspeed_kt);
             const double mu_scale = std::clamp(fp.static_friction / 0.80, 0.12, 1.0);
             brk = ((est.groundspeed_kt > 28.0) ? 0.45 : 0.62) * std::max(0.32, mu_scale);
         }
@@ -496,7 +512,7 @@ DeadStickStatus DeadStickGlideController::step_rollout(
         static_cast<int>(ctrl.bus.flaps_detent_deg),
         false,
         true,
-        subphase_ == "STOPPED",
+        subphase_ == DeadStickSubphase::STOPPED,
     };
 }
 

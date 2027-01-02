@@ -75,22 +75,29 @@ LS_TEST(estimator_aerodynamic_polars_and_trim_alpha) {
     LS_CHECK(abank > a0);
 
     // 2. c172p_power_polar_ias_kt for low RPM (< 950) & cruise RPM (>= 950)
-    const double v_idle = pilot::c172p_power_polar_ias_kt(700.0, 10.0, -4.0, 1.0, 1.0);
-    const double v_cruise = pilot::c172p_power_polar_ias_kt(2400.0, 0.0, 0.0, 1.0, 1.0);
+    const double v_idle = pilot::c172p_power_polar_ias_kt(
+        pilot::PolarFlightState{700.0, 10.0, -4.0, 1.0, 1.0});
+    const double v_cruise = pilot::c172p_power_polar_ias_kt(
+        pilot::PolarFlightState{2400.0, 0.0, 0.0, 1.0, 1.0});
     LS_CHECK(v_idle >= 45.0 && v_idle <= 145.0);
     LS_CHECK(v_cruise > 100.0 && v_cruise <= 145.0);
 
     // 3. c172p_aero_model_ias_kt with attitude_valid=true vs false, steep/low denom
-    const double v_att_on = pilot::c172p_aero_model_ias_kt(2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, true, 50.0, 1.0);
-    const double v_att_off = pilot::c172p_aero_model_ias_kt(2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, false, 50.0, 1.0);
-    const double v_low_denom = pilot::c172p_aero_model_ias_kt(2400.0, -15.0, 0.0, 0.0, 0.0, 1.0, true, 50.0, 1.0);
+    const double v_att_on = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::VALID, 50.0, 1.0});
+    const double v_att_off = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, 2.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::INVALID, 50.0, 1.0});
+    const double v_low_denom = pilot::c172p_aero_model_ias_kt(
+        pilot::AeroModelInput{2400.0, -15.0, 0.0, 0.0, 0.0, 1.0, pilot::AttitudeValidity::VALID, 50.0, 1.0});
     LS_CHECK(v_att_on >= 45.0 && v_att_on <= 145.0);
     LS_CHECK_NEAR(v_att_off, v_cruise, 1e-6);
     LS_CHECK_NEAR(v_low_denom, v_cruise, 1e-6);
 
     // 4. c172p_clean_icing_polar_ias_kt climb vs descent
-    const double v_climb = pilot::c172p_clean_icing_polar_ias_kt(2500.0, 0.0, 3.0, 0.90, 1.05);
-    const double v_desc = pilot::c172p_clean_icing_polar_ias_kt(2100.0, 0.0, -2.5, 0.90, 1.05);
+    const double v_climb = pilot::c172p_clean_icing_polar_ias_kt(
+        pilot::PolarFlightState{2500.0, 0.0, 3.0, 0.90, 1.05});
+    const double v_desc = pilot::c172p_clean_icing_polar_ias_kt(
+        pilot::PolarFlightState{2100.0, 0.0, -2.5, 0.90, 1.05});
     LS_CHECK(v_desc > v_climb);
 }
 
@@ -208,7 +215,7 @@ LS_TEST(estimator_gps_denied_vor_dme_and_dr_fusion) {
         s.radar_alt_valid = true;
         s.radar_alt_agl_ft = 3496.0;
         const auto& st = est.update(s, dt);
-        LS_CHECK_EQ(st.nav_position_source, "VOR_DME");
+        LS_CHECK(st.nav_position_source == chart::NavPositionSource::VOR_DME);
         LS_CHECK(st.valid_position);
     }
 
@@ -219,7 +226,7 @@ LS_TEST(estimator_gps_denied_vor_dme_and_dr_fusion) {
         s.gps_valid = false;
         s.vor_valid = false;
         const auto& st = est.update(s, dt);
-        LS_CHECK_EQ(st.nav_position_source, "DR");
+        LS_CHECK(st.nav_position_source == chart::NavPositionSource::DR);
         LS_CHECK(!st.valid_position);
     }
 
@@ -507,15 +514,16 @@ LS_TEST(estimator_vacuum_adsb_compass_mcdc) {
         sv.vor_ident = "ZZZ";
         sv.dme_nm = 5.0;
         (void)est.update(sv, dt);  // missing VOR ident -> DR
-        LS_CHECK_EQ(est.state().nav_position_source, "DR");
+        LS_CHECK(est.state().nav_position_source == chart::NavPositionSource::DR);
 
         sv.sim_time_s = 0.2;
         sv.vor_ident = "SJC";
         sv.vor_radial_deg = 290.0;
         sv.dme_nm = 8.0;
+        sv.vor_to_from = chart::VorToFrom::TO;
         const auto st_v = est.update(sv, dt);  // pos_initialized_=false VOR cold acquire!
         LS_CHECK(st_v.valid_position);
-        LS_CHECK_EQ(st_v.nav_position_source, "VOR_DME");
+        LS_CHECK(st_v.nav_position_source == chart::NavPositionSource::VOR_DME);
     }
 
     // 3. Vacuum gyro failure via rate_disagree (|roll|>18 + yaw_rate disagree), dg_disagree, and frozen_ai

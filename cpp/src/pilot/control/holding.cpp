@@ -4,43 +4,25 @@
 #include "leftseat/chart/nav.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 
 namespace leftseat::pilot::control {
 
-namespace {
-
-std::string upper_trim(std::string s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
-        s.erase(s.begin());
-    }
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
-        s.pop_back();
-    }
-    for (auto& ch : s) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    return s;
-}
-
-}  // namespace
-
-std::string select_hold_entry(
+chart::HoldingEntryType select_hold_entry(
     double track_true_deg,
     double inbound_course_true_deg,
-    const std::string& turn_direction) {
+    chart::LateralDirection turn_direction) noexcept {
     const double outbound_deg = chart::wrap_360(inbound_course_true_deg + 180.0);
     const double rel = chart::heading_diff_deg(track_true_deg, outbound_deg);
-    const double signed_rel = (upper_trim(turn_direction) != "LEFT") ? rel : -rel;
+    const double signed_rel = (turn_direction != chart::LateralDirection::LEFT) ? rel : -rel;
 
     if (signed_rel >= -70.0 && signed_rel <= 0.0) {
-        return "TEARDROP";
+        return chart::HoldingEntryType::TEARDROP;
     }
     if (signed_rel > 0.0 && signed_rel <= 110.0) {
-        return "PARALLEL";
+        return chart::HoldingEntryType::PARALLEL;
     }
-    return "DIRECT";
+    return chart::HoldingEntryType::DIRECT;
 }
 
 HoldingPatternController::HoldingPatternController(
@@ -58,29 +40,27 @@ HoldingPatternController::HoldingPatternController(
                             : hold_in.min_alt_msl_ft),
       hold_ias_kt(hold_ias_kt_in),
       approach_mixture(std::max(0.55, std::min(1.0, approach_mixture_in))),
-      turn_sign((upper_trim(hold_in.turn_direction) == "LEFT") ? -1.0 : 1.0),
+      turn_sign((hold_in.turn_direction == chart::LateralDirection::LEFT) ? -1.0 : 1.0),
       inbound_true(chart::wrap_360(hold_in.inbound_course_true_deg)),
       outbound_true(chart::wrap_360(inbound_true + 180.0)),
       tecs_(tecs),
       lateral_(lateral) {
     auto [ue, un] = chart::heading_to_unit_en(inbound_true);
     auto [in_lat, in_lon] = chart::enu_to_latlon(
-        -4.0 * chart::M_PER_NM * ue,
-        -4.0 * chart::M_PER_NM * un,
-        hold.fix_lat_deg,
-        hold.fix_lon_deg);
+        chart::EnuCoord{-4.0 * chart::M_PER_NM * ue, -4.0 * chart::M_PER_NM * un},
+        chart::LatLonRef{chart::LatLon{hold.fix_lat_deg, hold.fix_lon_deg}});
     in_start_lat_ = in_lat;
     in_start_lon_ = in_lon;
 }
 
 void HoldingPatternController::reset() noexcept {
-    subphase_ = "ENROUTE_TO_FIX";
-    entry_type_.clear();
+    subphase_ = HoldingSubphase::ENROUTE_TO_FIX;
+    entry_type_ = chart::HoldingEntryType::NONE;
     circuits_completed_ = 0;
     established_ = false;
     leg_timer_s_ = 0.0;
     abeam_passed_ = false;
-    prev_vor_tf_ = "OFF";
+    prev_vor_tf_ = chart::VorToFrom::OFF;
     vor_cdi_int_ = 0.0;
     prev_vor_cdi_ = 0.0;
     vor_cdi_rate_ = 0.0;
@@ -115,7 +95,8 @@ double HoldingPatternController::turn_toward_heading(
         const double bank_cmd = (*forced_turn_sign) * max_bank_deg;
         (void)lateral_.apply_bank_and_yaw(est, ctrl, dt, bank_cmd, max_bank_deg);
     } else {
-        (void)lateral_.track_heading(est, ctrl, dt, target_hdg_deg, false, max_bank_deg);
+        (void)lateral_.track_heading(
+            est, ctrl, dt, target_hdg_deg, HeadingReference::HEADING, max_bank_deg);
     }
     return std::abs(err);
 }
@@ -124,10 +105,12 @@ HoldingStatus HoldingPatternController::step(
     const EstimatedState& est,
     PilotControlState& ctrl,
     double dt,
-    bool exit_requested) {
+    HoldDirective directive) {
+    const bool exit_requested = (directive == HoldDirective::EXIT_AT_FIX);
     dt = std::max(1e-4, dt);
     const bool use_vor_nav =
-        (hold.nav_source == "VOR" || !est.gps_valid) && hold.vor_freq_mhz.has_value();
+        (hold.nav_source == chart::HoldingNavSource::VOR || !est.gps_valid) &&
+        hold.vor_freq_mhz.has_value();
     if (hold.vor_freq_mhz.has_value()) {
         ctrl.bus.nav_freq_mhz = static_cast<float>(*hold.vor_freq_mhz);
         ctrl.bus.obs_deg = static_cast<float>(hold.inbound_course_mag_deg);
@@ -142,7 +125,9 @@ HoldingStatus HoldingPatternController::step(
 
     const double ac_lat = est.lat_deg;
     const double ac_lon = est.lon_deg;
-    auto [e_fix, n_fix] = chart::latlon_to_enu_m(ac_lat, ac_lon, hold.fix_lat_deg, hold.fix_lon_deg);
+    auto [e_fix, n_fix] = chart::latlon_to_enu_m(
+        chart::LatLon{ac_lat, ac_lon},
+        chart::LatLonRef{chart::LatLon{hold.fix_lat_deg, hold.fix_lon_deg}});
     auto [ue, un] = chart::heading_to_unit_en(inbound_true);
     const double re = un;
     const double rn = -ue;
@@ -161,7 +146,9 @@ HoldingStatus HoldingPatternController::step(
     }
 
     const bool vor_flipped_to_from =
-        use_vor_nav && est.vor_valid && prev_vor_tf_ == "TO" && est.vor_to_from == "FROM" &&
+        use_vor_nav && est.vor_valid &&
+        prev_vor_tf_ == chart::VorToFrom::TO &&
+        est.vor_to_from == chart::VorToFrom::FROM &&
         dist_fix_nm < 1.2;
     if (est.vor_valid) {
         prev_vor_tf_ = est.vor_to_from;
@@ -172,62 +159,74 @@ HoldingStatus HoldingPatternController::step(
     const double outbound_hdg_deg = chart::wrap_360(outbound_true + outbound_wca_deg);
     bool exit_ready = false;
 
-    if (subphase_ == "ENROUTE_TO_FIX") {
-        const double brg_fix = chart::bearing_deg(ac_lat, ac_lon, hold.fix_lat_deg, hold.fix_lon_deg);
-        (void)lateral_.track_heading(est, ctrl, dt, brg_fix, est.gps_valid, max_bank);
+    if (subphase_ == HoldingSubphase::ENROUTE_TO_FIX) {
+        const double brg_fix = chart::bearing_deg(chart::GeoSegment2D{
+            chart::LatLon{ac_lat, ac_lon}, chart::LatLon{hold.fix_lat_deg, hold.fix_lon_deg}});
+        (void)lateral_.track_heading(
+            est,
+            ctrl,
+            dt,
+            brg_fix,
+            est.gps_valid ? HeadingReference::GROUND_TRACK : HeadingReference::HEADING,
+            max_bank);
         const bool at_fix = (dist_fix_m <= 480.0) || vor_flipped_to_from;
         if (at_fix) {
             const double arr_trk = (est.groundspeed_kt > 15.0) ? est.track_true_deg : est.heading_true_deg;
             entry_type_ = select_hold_entry(arr_trk, inbound_true, hold.turn_direction);
             leg_timer_s_ = 0.0;
             abeam_passed_ = false;
-            if (entry_type_ == "TEARDROP") {
-                subphase_ = "ENTRY_TEARDROP";
-            } else if (entry_type_ == "PARALLEL") {
-                subphase_ = "ENTRY_PARALLEL";
-            } else {
-                subphase_ = "TURN_OUTBOUND";
+            switch (entry_type_) {
+            case chart::HoldingEntryType::TEARDROP:
+                subphase_ = HoldingSubphase::ENTRY_TEARDROP;
+                break;
+            case chart::HoldingEntryType::PARALLEL:
+                subphase_ = HoldingSubphase::ENTRY_PARALLEL;
+                break;
+            case chart::HoldingEntryType::NONE:
+            case chart::HoldingEntryType::DIRECT:
+                subphase_ = HoldingSubphase::TURN_OUTBOUND;
+                break;
             }
         }
-    } else if (subphase_ == "ENTRY_TEARDROP") {
+    } else if (subphase_ == HoldingSubphase::ENTRY_TEARDROP) {
         const double td_hdg = chart::wrap_360(outbound_true - turn_sign * 30.0 + 0.5 * outbound_wca_deg);
-        (void)lateral_.track_heading(est, ctrl, dt, td_hdg, false, max_bank);
+        (void)lateral_.track_heading(est, ctrl, dt, td_hdg, HeadingReference::HEADING, max_bank);
         leg_timer_s_ += dt;
         const bool leg_done =
             (hold.leg_length_nm.has_value() && dist_fix_nm >= *hold.leg_length_nm) ||
             (!hold.leg_length_nm.has_value() && leg_timer_s_ >= target_out_s) ||
             (leg_timer_s_ >= 90.0);
         if (leg_done) {
-            subphase_ = "TURN_INBOUND";
+            subphase_ = HoldingSubphase::TURN_INBOUND;
             leg_timer_s_ = 0.0;
         }
-    } else if (subphase_ == "ENTRY_PARALLEL") {
-        (void)lateral_.track_heading(est, ctrl, dt, outbound_hdg_deg, false, max_bank);
+    } else if (subphase_ == HoldingSubphase::ENTRY_PARALLEL) {
+        (void)lateral_.track_heading(est, ctrl, dt, outbound_hdg_deg, HeadingReference::HEADING, max_bank);
         leg_timer_s_ += dt;
         const bool leg_done =
             (hold.leg_length_nm.has_value() && dist_fix_nm >= *hold.leg_length_nm) ||
             (!hold.leg_length_nm.has_value() && leg_timer_s_ >= target_out_s) ||
             (leg_timer_s_ >= 90.0);
         if (leg_done) {
-            subphase_ = "PARALLEL_TURN_INBOUND";
+            subphase_ = HoldingSubphase::PARALLEL_TURN_INBOUND;
             leg_timer_s_ = 0.0;
         }
-    } else if (subphase_ == "PARALLEL_TURN_INBOUND") {
+    } else if (subphase_ == HoldingSubphase::PARALLEL_TURN_INBOUND) {
         const double intercept_hdg = chart::wrap_360(inbound_true - turn_sign * 35.0);
         const double err = turn_toward_heading(est, ctrl, dt, intercept_hdg, -turn_sign, max_bank);
         if (err <= 28.0) {
-            subphase_ = "INBOUND";
+            subphase_ = HoldingSubphase::INBOUND;
             leg_timer_s_ = 0.0;
         }
-    } else if (subphase_ == "TURN_OUTBOUND") {
+    } else if (subphase_ == HoldingSubphase::TURN_OUTBOUND) {
         const double err = turn_toward_heading(est, ctrl, dt, outbound_hdg_deg, turn_sign, max_bank);
         if (err <= 22.0) {
-            subphase_ = "OUTBOUND";
+            subphase_ = HoldingSubphase::OUTBOUND;
             leg_timer_s_ = 0.0;
             abeam_passed_ = (along_fix_m <= 150.0);
         }
-    } else if (subphase_ == "OUTBOUND") {
-        (void)lateral_.track_heading(est, ctrl, dt, outbound_hdg_deg, false, max_bank);
+    } else if (subphase_ == HoldingSubphase::OUTBOUND) {
+        (void)lateral_.track_heading(est, ctrl, dt, outbound_hdg_deg, HeadingReference::HEADING, max_bank);
         if (!abeam_passed_ && along_fix_m <= 100.0) {
             abeam_passed_ = true;
             leg_timer_s_ = 0.0;
@@ -244,13 +243,13 @@ HoldingStatus HoldingPatternController::step(
             leg_done = (abeam_passed_ && leg_timer_s_ >= target_out_s) || (leg_timer_s_ >= 95.0);
         }
         if (leg_done) {
-            subphase_ = "TURN_INBOUND";
+            subphase_ = HoldingSubphase::TURN_INBOUND;
             leg_timer_s_ = 0.0;
         }
-    } else if (subphase_ == "TURN_INBOUND") {
+    } else if (subphase_ == HoldingSubphase::TURN_INBOUND) {
         const double err = turn_toward_heading(est, ctrl, dt, inbound_true, turn_sign, max_bank);
         if (err <= 35.0) {
-            subphase_ = "INBOUND";
+            subphase_ = HoldingSubphase::INBOUND;
             leg_timer_s_ = 0.0;
             vor_cdi_int_ = 0.0;
         }
@@ -268,12 +267,16 @@ HoldingStatus HoldingPatternController::step(
                     std::min(35.0, 9.5 * est.vor_cdi_dots + 12.0 * vor_cdi_rate_ + vor_cdi_int_));
                 tgt_hdg = chart::wrap_360(inbound_true + delta);
             }
-            (void)lateral_.track_heading(est, ctrl, dt, tgt_hdg, false, max_bank);
+            (void)lateral_.track_heading(est, ctrl, dt, tgt_hdg, HeadingReference::HEADING, max_bank);
         } else {
-            const auto c1 = airport.latlon_to_enu(in_start_lat_, in_start_lon_);
-            const auto c2 = airport.latlon_to_enu(hold.fix_lat_deg, hold.fix_lon_deg);
+            const auto c1 = airport.latlon_to_enu(chart::LatLon{in_start_lat_, in_start_lon_});
+            const auto c2 = airport.latlon_to_enu(chart::LatLon{hold.fix_lat_deg, hold.fix_lon_deg});
             (void)lateral_.track_line(
-                est, ctrl, dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 20.0, 0.90, 160.0, max_bank);
+                est,
+                ctrl,
+                dt,
+                chart::EnuSegment{c1, c2},
+                L1TrackParams{20.0, 0.90, 160.0, max_bank, GFC_LAT_NAV});
         }
 
         const bool passed_fix =
@@ -286,7 +289,7 @@ HoldingStatus HoldingPatternController::step(
             if (exit_requested) {
                 exit_ready = true;
             } else {
-                subphase_ = "TURN_OUTBOUND";
+                subphase_ = HoldingSubphase::TURN_OUTBOUND;
                 leg_timer_s_ = 0.0;
                 abeam_passed_ = false;
             }
@@ -300,11 +303,21 @@ HoldingStatus HoldingPatternController::step(
         cmd_ias = std::min(cmd_ias, 98.0);
     }
     (void)tecs_.step(
-        est, ctrl, dt, cmd_ias, target_alt_msl_ft, std::nullopt, -500.0, 650.0, -6.0, 10.0);
+        est,
+        ctrl,
+        dt,
+        TecsTargets{
+            cmd_ias,
+            target_alt_msl_ft,
+            std::nullopt,
+            TecsLimits{-500.0, 650.0, -6.0, 10.0, 0.0, 1.0},
+            EngineCondition::OPERATING,
+            TecsPriority::BALANCED,
+            GFC_VERT_NONE});
 
     return HoldingStatus{
         subphase_,
-        entry_type_.empty() ? "PENDING" : entry_type_,
+        entry_type_,
         circuits_completed_,
         established_,
         dist_fix_nm,

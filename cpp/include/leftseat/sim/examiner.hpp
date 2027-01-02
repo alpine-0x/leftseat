@@ -4,6 +4,8 @@
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/chart/airport.hpp"
 #include "leftseat/chart/airspace.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/obstacles.hpp"
 #include "leftseat/chart/terrain.hpp"
 #include "leftseat/sim/atc_traffic.hpp"
@@ -19,8 +21,8 @@
 namespace leftseat::sim {
 
 struct CheckrideViolation {
-    std::string code;
-    std::string severity;  // "FAIL" or "WARNING"
+    chart::ViolationCode code = chart::ViolationCode::VNE_EXCEEDED;
+    chart::ViolationSeverity severity = chart::ViolationSeverity::FAIL;
     double sim_time_s = 0.0;
     std::string message;
     double measured = 0.0;
@@ -29,6 +31,7 @@ struct CheckrideViolation {
 
 struct TouchdownRecord {
     double sim_time_s = 0.0;
+    chart::TouchdownKind kind = chart::TouchdownKind::RUNWAY;
     std::string runway_end_id;
     double along_m = 0.0;
     double cross_m = 0.0;
@@ -177,7 +180,7 @@ public:
         const SimTruthState& truth,
         const CockpitActuatorBus_t& actuators,
         double dt,
-        const std::string& pilot_phase = "",
+        std::optional<chart::FlightPhase> pilot_phase = std::nullopt,
         const FccAuditSnapshot* fcc_audit = nullptr,
         const FccFaultInjectionBus_t* fcc_faults = nullptr);
 
@@ -189,11 +192,11 @@ public:
     CheckrideMetrics metrics;
 
 private:
-    [[nodiscard]] bool is_on_any_airport_surface(double lat_deg, double lon_deg) const;
-    [[nodiscard]] bool is_on_emergency_field(double lat_deg, double lon_deg) const;
+    [[nodiscard]] bool is_on_any_airport_surface(chart::LatLon pos) const;
+    [[nodiscard]] bool is_on_emergency_field(chart::LatLon pos) const;
     void add_violation(
-        const std::string& code,
-        const std::string& severity,
+        chart::ViolationCode code,
+        chart::ViolationSeverity severity,
         double sim_time_s,
         const std::string& message,
         double measured = 0.0,
@@ -224,7 +227,7 @@ private:
     double severe_ice_s_ = 0.0;
     double taxi_route_dev_s_ = 0.0;
     std::vector<CheckrideViolation> violations_;
-    std::unordered_set<std::string> recorded_codes_;
+    std::unordered_set<chart::ViolationCode> recorded_codes_;
 
     bool initialized_ = false;
     bool prev_wow_ = true;

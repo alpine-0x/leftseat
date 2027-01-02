@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/pilot/gnc_spec_constants.hpp"
 
@@ -19,6 +20,21 @@ namespace leftseat::chart {
 
 class ObstacleCatalog;
 
+enum class PropState : std::uint8_t {
+    SEIZED = 0,
+    WINDMILLING = 1,
+};
+
+enum class IcingState : std::uint8_t {
+    CLEAN = 0,
+    AIRFRAME_ICING_SUSPECTED = 1,
+};
+
+enum class SolvePolicy : std::uint8_t {
+    CACHED = 0,
+    FORCE_RECOMPUTE = 1,
+};
+
 struct EmergencyField {
     std::string id;
     std::string name;
@@ -28,7 +44,7 @@ struct EmergencyField {
     double heading_true_deg = 0.0;
     double length_ft = 0.0;
     double width_ft = 0.0;
-    std::string surface = "AG_FIELD";
+    SurfaceType surface = SurfaceType::AG_FIELD;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static EmergencyField from_json(const nlohmann::json& j);
@@ -42,12 +58,8 @@ class TerrainGrid {
 public:
     TerrainGrid() = default;
     TerrainGrid(
-        double lat_min_deg,
-        double lat_max_deg,
-        double lon_min_deg,
-        double lon_max_deg,
-        std::size_t n_lat,
-        std::size_t n_lon,
+        LatLonBox bounds,
+        GridDimensions dims,
         std::vector<float> elev_ft_grid,
         std::vector<EmergencyField> emergency_fields = {},
         std::vector<std::uint8_t> water_mask_bits = {});
@@ -63,6 +75,12 @@ public:
         return obstacle_catalog_;
     }
 
+    [[nodiscard]] LatLonBox bounds() const noexcept {
+        return {lat_min_deg_, lat_max_deg_, lon_min_deg_, lon_max_deg_};
+    }
+    [[nodiscard]] GridDimensions dims() const noexcept {
+        return {static_cast<std::uint16_t>(n_lat_), static_cast<std::uint16_t>(n_lon_)};
+    }
     [[nodiscard]] double lat_min_deg() const noexcept { return lat_min_deg_; }
     [[nodiscard]] double lat_max_deg() const noexcept { return lat_max_deg_; }
     [[nodiscard]] double lon_min_deg() const noexcept { return lon_min_deg_; }
@@ -85,28 +103,21 @@ public:
         emergency_fields_ = std::move(fields);
     }
 
-    [[nodiscard]] double elevation_ft(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] bool is_water(double lat_deg, double lon_deg) const noexcept;
+    [[nodiscard]] double elevation_ft(LatLon pos) const noexcept;
+    [[nodiscard]] bool is_water(LatLon pos) const noexcept;
     [[nodiscard]] bool is_water_cell(std::size_t i, std::size_t j) const noexcept;
     [[nodiscard]] std::pair<double, double> gradient_en(
-        double lat_deg, double lon_deg, double span_m = 1000.0) const noexcept;
-    [[nodiscard]] double slope_deg(double lat_deg, double lon_deg) const noexcept;
+        LatLon pos, double span_m = 1000.0) const noexcept;
+    [[nodiscard]] double slope_deg(LatLon pos) const noexcept;
 
     [[nodiscard]] std::pair<double, double> raycast_ridge_clearance_ft(
-        double lat1,
-        double lon1,
-        double alt1_ft,
-        double lat2,
-        double lon2,
-        double alt2_ft,
+        const GeoSegment3D& seg,
         double step_m = 250.0,
         double clearance_pad_ft = 50.0,
         const ObstacleCatalog* obstacle_catalog = nullptr) const;
 
     [[nodiscard]] double raycast_glide_impact_m(
-        double lat_deg,
-        double lon_deg,
-        double start_alt_msl_ft,
+        const GeoPosition& start,
         double azimuth_true_deg,
         double eff_ld,
         double max_dist_m = 45000.0,
@@ -114,8 +125,7 @@ public:
         const ObstacleCatalog* obstacle_catalog = nullptr) const;
 
     [[nodiscard]] std::array<double, 36> raycast_glide_ring_m(
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         const std::array<double, 36>& start_alts_msl_ft,
         const std::array<double, 36>& eff_lds,
         double max_dist_m = 45000.0,
@@ -123,16 +133,13 @@ public:
         const ObstacleCatalog* obstacle_catalog = nullptr) const;
 
     [[nodiscard]] double max_elevation_along_segment_ft(
-        double lat1_deg,
-        double lon1_deg,
-        double lat2_deg,
-        double lon2_deg,
+        const GeoSegment2D& seg,
         int samples = 40,
         double corridor_half_width_deg = 0.025,
         const ObstacleCatalog* obstacle_catalog = nullptr) const;
 
     [[nodiscard]] std::vector<std::pair<const EmergencyField*, double>> nearby_emergency_fields(
-        double lat_deg, double lon_deg, double radius_m = 30000.0) const;
+        LatLon pos, double radius_m = 30000.0) const;
 
     [[nodiscard]] std::size_t water_cell_count() const noexcept;
     [[nodiscard]] float min_elevation_ft() const noexcept;
@@ -171,58 +178,42 @@ struct GlidePolarParams {
 
 [[nodiscard]] double compute_effective_glide_ratio(
     double bearing_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
-    double alt_msl_ft,
-    double oat_c,
-    const GlidePolarParams& polar) noexcept;
-
-[[nodiscard]] double compute_effective_glide_ratio(
-    double bearing_true_deg,
-    double wind_east_mps,
-    double wind_north_mps,
+    WindVectorMps wind,
     double alt_msl_ft = 1500.0,
     double oat_c = 15.0,
-    double flaps_deg = 0.0,
-    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD,
-    double best_glide_ias_kt = leftseat::pilot::spec::BEST_GLIDE_IAS_KT) noexcept;
-
-[[nodiscard]] double compute_turn_altitude_loss_ft(
-    double turn_angle_deg,
-    double alt_msl_ft,
-    double oat_c,
-    double bank_deg,
-    const GlidePolarParams& polar) noexcept;
+    const GlidePolarParams& polar = {}) noexcept;
 
 [[nodiscard]] double compute_turn_altitude_loss_ft(
     double turn_angle_deg,
     double alt_msl_ft = 1500.0,
     double oat_c = 15.0,
     double bank_deg = 30.0,
-    double best_glide_ias_kt = leftseat::pilot::spec::BEST_GLIDE_IAS_KT,
-    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD) noexcept;
+    const GlidePolarParams& polar = {}) noexcept;
 
-[[nodiscard]] std::array<LatLon, 36> compute_glide_ring(
-    const TerrainGrid* terrain,
-    const ObstacleCatalog* obstacles,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps = 0.0,
-    double wind_north_mps = 0.0,
-    double oat_c = 15.0,
-    double flaps_deg = 0.0,
-    bool prop_windmilling = false,
-    double weight_scale_factor = 1.0,
-    bool airframe_icing_suspected = false,
-    double base_seized_ld = leftseat::pilot::spec::SEIZED_PROP_LD,
-    double fallback_ground_elev_ft = 0.0);
+struct GlideQuery {
+    const std::map<std::string, Airport>* airports = nullptr;
+    const TerrainGrid* terrain = nullptr;
+    const ObstacleCatalog* obstacles = nullptr;
+    double sim_time_s = 0.0;
+    GeoPosition pos{};
+    double heading_true_deg = 0.0;
+    WindVectorMps wind{};
+    double oat_c = 15.0;
+    double flaps_deg = 0.0;
+    PropState prop_state = PropState::SEIZED;
+    double weight_scale_factor = 1.0;
+    IcingState icing_state = IcingState::CLEAN;
+    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD;
+    double base_seized_ld = leftseat::pilot::spec::SEIZED_PROP_LD;
+    double fallback_ground_elev_ft = 0.0;
+};
+
+[[nodiscard]] std::array<LatLon, 36> compute_glide_ring(const GlideQuery& query);
 
 struct GlideCandidate {
     std::string site_id;
     std::string name;
-    std::string site_type;  // "RUNWAY", "EMERGENCY_FIELD", "FORWARD_CORRIDOR", "WATER_DITCHING"
+    EmergencySiteType site_type = EmergencySiteType::RUNWAY;
     std::optional<std::string> airport_icao;
     std::optional<std::string> runway_end_id;
     double lat_deg = 0.0;
@@ -251,23 +242,7 @@ struct GlideSolution {
     std::array<LatLon, 36> footprint_ring_latlon{};
 };
 
-[[nodiscard]] GlideSolution score_emergency_sites(
-    const std::map<std::string, Airport>& airports,
-    const TerrainGrid* terrain,
-    const ObstacleCatalog* obstacles,
-    double sim_time_s,
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double heading_true_deg,
-    double wind_east_mps = 0.0,
-    double wind_north_mps = 0.0,
-    double oat_c = 15.0,
-    double flaps_deg = 0.0,
-    bool prop_windmilling = false,
-    double weight_scale_factor = 1.0,
-    bool airframe_icing_suspected = false,
-    double base_clean_ld = leftseat::pilot::spec::BASE_CLEAN_LD);
+[[nodiscard]] GlideSolution score_emergency_sites(const GlideQuery& query);
 
 class GlideFootprintSolver {
 public:
@@ -284,33 +259,10 @@ public:
     void reset() noexcept;
 
     [[nodiscard]] const GlideSolution& maybe_update(
-        double sim_time_s,
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double heading_true_deg,
-        double wind_east_mps = 0.0,
-        double wind_north_mps = 0.0,
-        double oat_c = 15.0,
-        double flaps_deg = 0.0,
-        bool force = false,
-        bool prop_windmilling = false,
-        double weight_scale_factor = 1.0,
-        bool airframe_icing_suspected = false);
+        const GlideQuery& query,
+        SolvePolicy policy = SolvePolicy::CACHED);
 
-    [[nodiscard]] GlideSolution solve(
-        double sim_time_s,
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double heading_true_deg,
-        double wind_east_mps = 0.0,
-        double wind_north_mps = 0.0,
-        double oat_c = 15.0,
-        double flaps_deg = 0.0,
-        bool prop_windmilling = false,
-        double weight_scale_factor = 1.0,
-        bool airframe_icing_suspected = false) const;
+    [[nodiscard]] GlideSolution solve(const GlideQuery& query) const;
 
     [[nodiscard]] const std::optional<GlideSolution>& last_solution() const noexcept {
         return last_solution_;

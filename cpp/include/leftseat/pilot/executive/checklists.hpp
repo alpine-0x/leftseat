@@ -3,22 +3,66 @@
 #include "leftseat/pilot/executive/blackboard.hpp"
 #include "leftseat/pilot/executive/bt.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
 namespace leftseat::pilot::executive {
 
+enum class NormalCrankPhase : std::uint8_t {
+    INIT = 0,
+    CRANKING = 1,
+    VERIFY_RUN = 2,
+};
+
+enum class FloodedRecoveryStage : std::uint8_t {
+    REST = 0,
+    PURGE_CRANK = 1,
+    CATCH = 2,
+    VERIFY = 3,
+};
+
+enum class CarbHeatCheckStage : std::uint8_t {
+    INIT = 0,
+    HEAT_ON = 1,
+    HEAT_OFF_VERIFY = 2,
+};
+
+enum class MagnetoCheckStage : std::uint8_t {
+    INIT = 0,
+    SAMPLE_BASE = 1,
+    TEST_RIGHT = 2,
+    RECOVER_BOTH_1 = 3,
+    TEST_LEFT = 4,
+    RECOVER_BOTH_2 = 5,
+};
+
+enum class PlugBurnoffStage : std::uint8_t {
+    INIT = 0,
+    SET_2100 = 1,
+    LEAN_TO_PEAK_EGT = 2,
+    HOLD_BURN = 3,
+    ENRICH_RECOVER = 4,
+};
+
+enum class StallFailPolicy : std::uint8_t {
+    CONTINUE = 0,
+    FAIL_ON_STALL = 1,
+};
+
+struct SetTargetRpmSpec {
+    double target_rpm = 1700.0;
+    double tolerance_rpm = 30.0;
+    double hold_s = 1.5;
+    double timeout_s = 15.0;
+    double min_throttle = 0.0;
+    double max_throttle = 0.90;
+    StallFailPolicy stall_policy = StallFailPolicy::FAIL_ON_STALL;
+};
+
 class SetTargetRpm : public BTNode {
 public:
-    SetTargetRpm(
-        std::string name,
-        double target_rpm,
-        double tolerance_rpm = 30.0,
-        double hold_s = 1.5,
-        double timeout_s = 15.0,
-        double min_throttle = 0.0,
-        double max_throttle = 0.90,
-        bool fail_on_stall = true);
+    explicit SetTargetRpm(std::string name, SetTargetRpmSpec spec = {});
 
     Status tick(PilotBlackboard& bb) override;
     void reset() override;
@@ -29,7 +73,7 @@ public:
     double timeout_s = 15.0;
     double min_throttle = 0.0;
     double max_throttle = 0.90;
-    bool fail_on_stall = true;
+    StallFailPolicy stall_policy = StallFailPolicy::FAIL_ON_STALL;
 
 private:
     std::optional<double> start_t_;
@@ -62,7 +106,7 @@ public:
     double max_crank_s = 5.0;
 
 private:
-    std::string phase_ = "INIT";
+    NormalCrankPhase phase_ = NormalCrankPhase::INIT;
     std::optional<double> t0_;
 };
 
@@ -77,7 +121,7 @@ public:
     double max_purge_s = 9.0;
 
 private:
-    std::string stage_ = "REST";
+    FloodedRecoveryStage stage_ = FloodedRecoveryStage::REST;
     std::optional<double> t0_;
     int purge_cycles_ = 0;
 };
@@ -144,7 +188,7 @@ public:
     double max_clear_s = 35.0;
 
 private:
-    std::string stage_ = "INIT";
+    CarbHeatCheckStage stage_ = CarbHeatCheckStage::INIT;
     std::optional<double> t0_;
     double rpm_ema_ = 0.0;
     double rough_ema_ = 0.0;
@@ -170,7 +214,7 @@ public:
 private:
     std::optional<Status> check_both_stall(PilotBlackboard& bb, double now, double grace_s);
 
-    std::string stage_ = "INIT";
+    MagnetoCheckStage stage_ = MagnetoCheckStage::INIT;
     std::optional<double> t0_;
     double rpm_ema_ = 1700.0;
     double rough_ema_ = 0.0;
@@ -196,7 +240,7 @@ public:
     double burn_duration_s = 20.0;
 
 private:
-    std::string stage_ = "INIT";
+    PlugBurnoffStage stage_ = PlugBurnoffStage::INIT;
     std::optional<double> t0_;
     double egt_ema_ = 0.0;
     double rpm_ema_ = 1700.0;

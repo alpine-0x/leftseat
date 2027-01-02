@@ -26,8 +26,7 @@ bool azimuth_in_arc(double az_deg, double start_deg, double end_deg) noexcept {
 }
 
 bool point_in_polygon_2d(
-    double e_m,
-    double n_m,
+    EnuCoord pt,
     const std::vector<EnuCoord>& poly_en,
     double lateral_pad_m) noexcept {
     const std::size_t n_pts = poly_en.size();
@@ -41,8 +40,8 @@ bool point_in_polygon_2d(
         const double ni = poly_en[i].north_m;
         const double ej = poly_en[j].east_m;
         const double nj = poly_en[j].north_m;
-        if (((ni > n_m) != (nj > n_m)) &&
-            (e_m < (ej - ei) * (n_m - ni) / (nj - ni + 1e-12) + ei)) {
+        if (((ni > pt.north_m) != (nj > pt.north_m)) &&
+            (pt.east_m < (ej - ei) * (pt.north_m - ni) / (nj - ni + 1e-12) + ei)) {
             inside = !inside;
         }
         j = i;
@@ -56,8 +55,7 @@ bool point_in_polygon_2d(
     for (std::size_t i = 0; i < n_pts; ++i) {
         const auto& p1 = poly_en[i];
         const auto& p2 = poly_en[(i + 1) % n_pts];
-        if (point_to_segment_distance_m(e_m, n_m, p1.east_m, p1.north_m, p2.east_m, p2.north_m) <=
-            lateral_pad_m) {
+        if (point_to_segment_distance_m(pt, EnuSegment{p1, p2}) <= lateral_pad_m) {
             return true;
         }
     }
@@ -70,6 +68,9 @@ int class_priority(AirspaceClass c) noexcept {
         case AirspaceClass::B: return 3;
         case AirspaceClass::C: return 2;
         case AirspaceClass::D: return 1;
+        case AirspaceClass::E:
+        case AirspaceClass::G:
+            return 0;
     }
     return 0;
 }
@@ -77,39 +78,33 @@ int class_priority(AirspaceClass c) noexcept {
 }  // namespace
 
 const char* airspace_class_to_string(AirspaceClass c) noexcept {
-    switch (c) {
-        case AirspaceClass::B: return "B";
-        case AirspaceClass::C: return "C";
-        case AirspaceClass::D: return "D";
-        case AirspaceClass::RESTRICTED: return "RESTRICTED";
-    }
-    return "B";
+    return to_string(c).data();
 }
 
 AirspaceClass airspace_class_from_string(const std::string& s) {
-    const std::string u = upper_copy(s);
-    if (u == "B") return AirspaceClass::B;
-    if (u == "C") return AirspaceClass::C;
-    if (u == "D") return AirspaceClass::D;
-    if (u == "RESTRICTED") return AirspaceClass::RESTRICTED;
-    throw std::runtime_error("Unknown AirspaceClass: " + s);
+    const auto parsed = from_string<AirspaceClass>(s);
+    if (!parsed.has_value()) {
+        throw std::runtime_error("Unknown AirspaceClass: " + s);
+    }
+    return *parsed;
 }
 
-bool AirspaceShelf::contains_2d(
-    double lat_deg, double lon_deg, double lateral_pad_m) const noexcept {
+bool AirspaceShelf::contains_2d(LatLon pos, PaddingOptions padding) const noexcept {
+    const double lateral_pad_m = padding.lateral_pad_m;
     if (!polygon_latlon.empty()) {
         const double c_lat = (center_lat_deg != 0.0) ? center_lat_deg : polygon_latlon[0].lat_deg;
         const double c_lon = (center_lon_deg != 0.0) ? center_lon_deg : polygon_latlon[0].lon_deg;
-        const EnuCoord pt = latlon_to_enu_m(lat_deg, lon_deg, c_lat, c_lon);
+        const LatLonRef origin(LatLon{c_lat, c_lon});
+        const EnuCoord pt = latlon_to_enu_m(pos, origin);
         std::vector<EnuCoord> poly_en;
         poly_en.reserve(polygon_latlon.size());
         for (const auto& p : polygon_latlon) {
-            poly_en.push_back(latlon_to_enu_m(p.lat_deg, p.lon_deg, c_lat, c_lon));
+            poly_en.push_back(latlon_to_enu_m(p, origin));
         }
-        return point_in_polygon_2d(pt.east_m, pt.north_m, poly_en, lateral_pad_m);
+        return point_in_polygon_2d(pt, poly_en, lateral_pad_m);
     }
 
-    const EnuCoord en = latlon_to_enu_m(lat_deg, lon_deg, center_lat_deg, center_lon_deg);
+    const EnuCoord en = latlon_to_enu_m(pos, LatLonRef(LatLon{center_lat_deg, center_lon_deg}));
     const double r_m = std::hypot(en.east_m, en.north_m);
     const double inner_m = std::max(0.0, inner_radius_nm * M_PER_NM - lateral_pad_m);
     const double outer_m = outer_radius_nm * M_PER_NM + lateral_pad_m;
@@ -142,37 +137,32 @@ bool AirspaceShelf::contains_alt(double alt_msl_ft, double vertical_pad_ft) cons
     return alt_msl_ft >= (floor_msl_ft - vertical_pad_ft);
 }
 
-bool AirspaceShelf::contains_3d(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double lateral_pad_m,
-    double vertical_pad_ft) const noexcept {
-    if (!contains_alt(alt_msl_ft, vertical_pad_ft)) {
+bool AirspaceShelf::contains_3d(const GeoPosition& pos, PaddingOptions padding) const noexcept {
+    if (!contains_alt(pos.alt_msl_ft, padding.vertical_pad_ft)) {
         return false;
     }
-    return contains_2d(lat_deg, lon_deg, lateral_pad_m);
+    return contains_2d(pos.latlon(), padding);
 }
 
-double AirspaceShelf::horizontal_distance_m(double lat_deg, double lon_deg) const noexcept {
-    if (contains_2d(lat_deg, lon_deg, 0.0)) {
+double AirspaceShelf::horizontal_distance_m(LatLon pos) const noexcept {
+    if (contains_2d(pos)) {
         return 0.0;
     }
     if (!polygon_latlon.empty()) {
         const double c_lat = (center_lat_deg != 0.0) ? center_lat_deg : polygon_latlon[0].lat_deg;
         const double c_lon = (center_lon_deg != 0.0) ? center_lon_deg : polygon_latlon[0].lon_deg;
-        const EnuCoord pt = latlon_to_enu_m(lat_deg, lon_deg, c_lat, c_lon);
+        const LatLonRef origin(LatLon{c_lat, c_lon});
+        const EnuCoord pt = latlon_to_enu_m(pos, origin);
         std::vector<EnuCoord> poly_en;
         poly_en.reserve(polygon_latlon.size());
         for (const auto& p : polygon_latlon) {
-            poly_en.push_back(latlon_to_enu_m(p.lat_deg, p.lon_deg, c_lat, c_lon));
+            poly_en.push_back(latlon_to_enu_m(p, origin));
         }
         double best = std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < poly_en.size(); ++i) {
             const auto& p1 = poly_en[i];
             const auto& p2 = poly_en[(i + 1) % poly_en.size()];
-            const double d = point_to_segment_distance_m(
-                pt.east_m, pt.north_m, p1.east_m, p1.north_m, p2.east_m, p2.north_m);
+            const double d = point_to_segment_distance_m(pt, EnuSegment{p1, p2});
             if (d < best) {
                 best = d;
             }
@@ -180,7 +170,7 @@ double AirspaceShelf::horizontal_distance_m(double lat_deg, double lon_deg) cons
         return best;
     }
 
-    const EnuCoord en = latlon_to_enu_m(lat_deg, lon_deg, center_lat_deg, center_lon_deg);
+    const EnuCoord en = latlon_to_enu_m(pos, LatLonRef(LatLon{center_lat_deg, center_lon_deg}));
     const double r_m = std::hypot(en.east_m, en.north_m);
     const double inner_m = inner_radius_nm * M_PER_NM;
     const double outer_m = outer_radius_nm * M_PER_NM;
@@ -203,7 +193,7 @@ double AirspaceShelf::horizontal_distance_m(double lat_deg, double lon_deg) cons
         const double ue = std::sin(rad);
         const double un = std::cos(rad);
         const double d = point_to_segment_distance_m(
-            en.east_m, en.north_m, inner_m * ue, inner_m * un, outer_m * ue, outer_m * un);
+            en, EnuSegment{{inner_m * ue, inner_m * un}, {outer_m * ue, outer_m * un}});
         if (d < best) {
             best = d;
         }
@@ -212,35 +202,31 @@ double AirspaceShelf::horizontal_distance_m(double lat_deg, double lon_deg) cons
 }
 
 bool AirspaceShelf::segment_penetrates_3d(
-    double lat1_deg,
-    double lon1_deg,
-    double alt1_msl_ft,
-    double lat2_deg,
-    double lon2_deg,
-    double alt2_msl_ft,
-    int samples,
-    double lateral_pad_m,
-    double vertical_pad_ft) const noexcept {
-    if (!std::isfinite(lat1_deg) || !std::isfinite(lon1_deg) || !std::isfinite(alt1_msl_ft) ||
-        !std::isfinite(lat2_deg) || !std::isfinite(lon2_deg) || !std::isfinite(alt2_msl_ft)) {
+    const GeoSegment3D& seg, const AirspaceSampleOptions& opts) const noexcept {
+    if (!std::isfinite(seg.from.lat_deg) || !std::isfinite(seg.from.lon_deg) ||
+        !std::isfinite(seg.from.alt_msl_ft) || !std::isfinite(seg.to.lat_deg) ||
+        !std::isfinite(seg.to.lon_deg) || !std::isfinite(seg.to.alt_msl_ft)) {
         return false;
     }
-    const double min_alt = std::min(alt1_msl_ft, alt2_msl_ft);
-    const double max_alt = std::max(alt1_msl_ft, alt2_msl_ft);
-    if (min_alt > ceiling_msl_ft + vertical_pad_ft) {
+    const double min_alt = std::min(seg.from.alt_msl_ft, seg.to.alt_msl_ft);
+    const double max_alt = std::max(seg.from.alt_msl_ft, seg.to.alt_msl_ft);
+    if (min_alt > ceiling_msl_ft + opts.padding.vertical_pad_ft) {
         return false;
     }
-    if (!floor_is_surface && max_alt < floor_msl_ft - vertical_pad_ft) {
+    if (!floor_is_surface && max_alt < floor_msl_ft - opts.padding.vertical_pad_ft) {
         return false;
     }
-    const double seg_len_m = distance_m(lat1_deg, lon1_deg, lat2_deg, lon2_deg);
-    const int n = std::max({2, samples, std::min(250, static_cast<int>(std::ceil(seg_len_m / 1200.0)))});
+    const double seg_len_m = distance_m(seg.horizontal());
+    const int n = std::max(
+        {2, opts.samples, std::min(250, static_cast<int>(std::ceil(seg_len_m / 1200.0)))});
     for (int k = 0; k <= n; ++k) {
         const double f = static_cast<double>(k) / static_cast<double>(n);
-        const double la = lat1_deg + f * (lat2_deg - lat1_deg);
-        const double lo = lon1_deg + f * (lon2_deg - lon1_deg);
-        const double al = alt1_msl_ft + f * (alt2_msl_ft - alt1_msl_ft);
-        if (contains_3d(la, lo, al, lateral_pad_m, vertical_pad_ft)) {
+        const GeoPosition sample_pos{
+            seg.from.lat_deg + f * (seg.to.lat_deg - seg.from.lat_deg),
+            seg.from.lon_deg + f * (seg.to.lon_deg - seg.from.lon_deg),
+            seg.from.alt_msl_ft + f * (seg.to.alt_msl_ft - seg.from.alt_msl_ft),
+        };
+        if (contains_3d(sample_pos, opts.padding)) {
             return true;
         }
     }
@@ -324,8 +310,9 @@ AirspaceCatalog::AirspaceCatalog(std::vector<AirspaceShelf> shelves)
             e.max_lat = -std::numeric_limits<double>::infinity();
             e.min_lon = std::numeric_limits<double>::infinity();
             e.max_lon = -std::numeric_limits<double>::infinity();
+            const LatLonRef origin(LatLon{e.c_lat, e.c_lon});
             for (const auto& p : shelf.polygon_latlon) {
-                e.poly_en.push_back(latlon_to_enu_m(p.lat_deg, p.lon_deg, e.c_lat, e.c_lon));
+                e.poly_en.push_back(latlon_to_enu_m(p, origin));
                 e.min_lat = std::min(e.min_lat, p.lat_deg);
                 e.max_lat = std::max(e.max_lat, p.lat_deg);
                 e.min_lon = std::min(e.min_lon, p.lon_deg);
@@ -360,37 +347,35 @@ const AirspaceShelf* AirspaceCatalog::get(const std::string& shelf_id) const {
 }
 
 std::vector<const AirspaceShelf*> AirspaceCatalog::shelves_at(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double lateral_pad_m,
-    double vertical_pad_ft) const {
+    const GeoPosition& pos, PaddingOptions padding) const {
     std::vector<const AirspaceShelf*> hits;
+    const double lateral_pad_m = padding.lateral_pad_m;
+    const double vertical_pad_ft = padding.vertical_pad_ft;
     double dlat_pad = 0.0;
     double dlon_pad = 0.0;
     if (lateral_pad_m > 0.0) {
         dlat_pad = (lateral_pad_m / 110500.0) + 1e-5;
-        const double cos_lat = std::max(0.2, std::cos(lat_deg * DEG_TO_RAD));
+        const double cos_lat = std::max(0.2, std::cos(pos.lat_deg * DEG_TO_RAD));
         dlon_pad = (lateral_pad_m / (111320.0 * cos_lat)) + 1e-5;
     }
 
     for (const auto& e : entries_) {
-        if (alt_msl_ft > e.ceil_ft + vertical_pad_ft) continue;
-        if (!e.floor_is_surface && alt_msl_ft < e.floor_ft - vertical_pad_ft) continue;
-        if (lat_deg < e.min_lat - dlat_pad || lat_deg > e.max_lat + dlat_pad ||
-            lon_deg < e.min_lon - dlon_pad || lon_deg > e.max_lon + dlon_pad) {
+        if (pos.alt_msl_ft > e.ceil_ft + vertical_pad_ft) continue;
+        if (!e.floor_is_surface && pos.alt_msl_ft < e.floor_ft - vertical_pad_ft) continue;
+        if (pos.lat_deg < e.min_lat - dlat_pad || pos.lat_deg > e.max_lat + dlat_pad ||
+            pos.lon_deg < e.min_lon - dlon_pad || pos.lon_deg > e.max_lon + dlon_pad) {
             continue;
         }
 
-        double dlon = lon_deg - e.c_lon;
+        double dlon = pos.lon_deg - e.c_lon;
         if (dlon >= 180.0 || dlon < -180.0) {
             dlon = wrap_180(dlon);
         }
         const double e_m = dlon * e.m_lon;
-        const double n_m = (lat_deg - e.c_lat) * e.m_lat;
+        const double n_m = (pos.lat_deg - e.c_lat) * e.m_lat;
 
         if (!e.poly_en.empty()) {
-            if (point_in_polygon_2d(e_m, n_m, e.poly_en, lateral_pad_m)) {
+            if (point_in_polygon_2d(EnuCoord{e_m, n_m}, e.poly_en, lateral_pad_m)) {
                 hits.push_back(&shelves_[e.idx]);
             }
             continue;
@@ -424,9 +409,8 @@ std::vector<const AirspaceShelf*> AirspaceCatalog::shelves_at(
     return hits;
 }
 
-const AirspaceShelf* AirspaceCatalog::highest_class_at(
-    double lat_deg, double lon_deg, double alt_msl_ft) const {
-    const auto hits = shelves_at(lat_deg, lon_deg, alt_msl_ft);
+const AirspaceShelf* AirspaceCatalog::highest_class_at(const GeoPosition& pos) const {
+    const auto hits = shelves_at(pos);
     if (hits.empty()) {
         return nullptr;
     }
@@ -440,50 +424,42 @@ const AirspaceShelf* AirspaceCatalog::highest_class_at(
 }
 
 bool AirspaceCatalog::is_shelf_forbidden(
-    const AirspaceShelf& shelf,
-    bool avoid_class_b,
-    bool avoid_class_c,
-    const std::unordered_set<std::string>& cleared_upper) {
+    const AirspaceShelf& shelf, const AirspaceAvoidanceFilter& filter) {
     if (shelf.airspace_class == AirspaceClass::RESTRICTED) {
         return true;
     }
-    if (shelf.airspace_class == AirspaceClass::B) {
-        if (!avoid_class_b) return false;
-        return cleared_upper.count(upper_copy(shelf.primary_icao.value_or(""))) == 0;
+    const bool check_b = (shelf.airspace_class == AirspaceClass::B && filter.avoid_class_b);
+    const bool check_c = (shelf.airspace_class == AirspaceClass::C && filter.avoid_class_c);
+    if (!check_b && !check_c) {
+        return false;
     }
-    if (shelf.airspace_class == AirspaceClass::C) {
-        if (!avoid_class_c) return false;
-        return cleared_upper.count(upper_copy(shelf.primary_icao.value_or(""))) == 0;
+    const std::string primary = upper_copy(shelf.primary_icao.value_or(""));
+    for (const auto& cleared : filter.cleared_icaos) {
+        if (upper_copy(cleared) == primary) {
+            return false;
+        }
     }
-    return false;
+    return true;
 }
 
 std::vector<const AirspaceShelf*> AirspaceCatalog::segment_penetrations(
-    double lat1_deg,
-    double lon1_deg,
-    double alt1_msl_ft,
-    double lat2_deg,
-    double lon2_deg,
-    double alt2_msl_ft,
-    bool avoid_class_b,
-    bool avoid_class_c,
-    const std::unordered_set<std::string>& cleared_icaos,
-    int samples,
-    double lateral_pad_m,
-    double vertical_pad_ft) const {
-    std::unordered_set<std::string> cleared_upper;
-    for (const auto& c : cleared_icaos) {
-        cleared_upper.insert(upper_copy(c));
+    const GeoSegment3D& seg,
+    const AirspaceAvoidanceFilter& filter,
+    const AirspaceSampleOptions& opts) const {
+    AirspaceAvoidanceFilter norm_filter{
+        filter.avoid_class_b,
+        filter.avoid_class_c,
+        {},
+    };
+    for (const auto& c : filter.cleared_icaos) {
+        norm_filter.cleared_icaos.insert(upper_copy(c));
     }
     std::vector<const AirspaceShelf*> hits;
     for (const auto& shelf : shelves_) {
-        if (!is_shelf_forbidden(shelf, avoid_class_b, avoid_class_c, cleared_upper)) {
+        if (!is_shelf_forbidden(shelf, norm_filter)) {
             continue;
         }
-        if (shelf.segment_penetrates_3d(
-                lat1_deg, lon1_deg, alt1_msl_ft,
-                lat2_deg, lon2_deg, alt2_msl_ft,
-                samples, lateral_pad_m, vertical_pad_ft)) {
+        if (shelf.segment_penetrates_3d(seg, opts)) {
             hits.push_back(&shelf);
         }
     }
@@ -491,10 +467,7 @@ std::vector<const AirspaceShelf*> AirspaceCatalog::segment_penetrations(
 }
 
 double AirspaceCatalog::min_distance_to_class_m(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    AirspaceClass airspace_class) const noexcept {
+    const GeoPosition& pos, AirspaceClass airspace_class) const noexcept {
     auto it = by_class_.find(airspace_class);
     if (it == by_class_.end() || it->second.empty()) {
         return std::numeric_limits<double>::infinity();
@@ -503,15 +476,15 @@ double AirspaceCatalog::min_distance_to_class_m(
     for (std::size_t idx : it->second) {
         const auto& e = entries_[idx];
         const auto& shelf = shelves_[idx];
-        if (alt_msl_ft > e.ceil_ft) continue;
-        if (!e.floor_is_surface && alt_msl_ft < e.floor_ft) continue;
+        if (pos.alt_msl_ft > e.ceil_ft) continue;
+        if (!e.floor_is_surface && pos.alt_msl_ft < e.floor_ft) continue;
         double d = 0.0;
         if (e.poly_en.empty() && (!e.az_start.has_value() || !e.az_end.has_value())) {
-            double dlon = lon_deg - e.c_lon;
+            double dlon = pos.lon_deg - e.c_lon;
             if (dlon >= 180.0 || dlon < -180.0) {
                 dlon = wrap_180(dlon);
             }
-            const double r_m = std::hypot(dlon * e.m_lon, (lat_deg - e.c_lat) * e.m_lat);
+            const double r_m = std::hypot(dlon * e.m_lon, (pos.lat_deg - e.c_lat) * e.m_lat);
             if (r_m < e.inner_m) {
                 d = e.inner_m - r_m;
             } else if (r_m > e.outer_m) {
@@ -520,7 +493,7 @@ double AirspaceCatalog::min_distance_to_class_m(
                 return 0.0;
             }
         } else {
-            d = shelf.horizontal_distance_m(lat_deg, lon_deg);
+            d = shelf.horizontal_distance_m(pos.latlon());
             if (d <= 0.0) {
                 return 0.0;
             }

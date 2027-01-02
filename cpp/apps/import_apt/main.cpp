@@ -102,14 +102,14 @@ bool is_runway_ident(const std::string& s) {
     return true;
 }
 
-std::string surface_from_code(int surf_code) {
+SurfaceType surface_from_code(int surf_code) noexcept {
     switch (surf_code) {
-        case 1: return "ASPHALT";
-        case 2: return "CONCRETE";
-        case 3: return "TURF";
-        case 4: return "DIRT";
-        case 5: return "GRAVEL";
-        default: return "ASPHALT";
+        case 1: return SurfaceType::ASPHALT;
+        case 2: return SurfaceType::CONCRETE;
+        case 3: return SurfaceType::TURF;
+        case 4: return SurfaceType::DIRT;
+        case 5: return SurfaceType::GRAVEL;
+        default: return SurfaceType::ASPHALT;
     }
 }
 
@@ -141,16 +141,13 @@ IlsApproach make_ils_for_threshold(
     const double re = un;
     const double rn = -ue;
 
+    const LatLonRef thr_origin{LatLon{thr.lat_deg, thr.lon_deg}};
     const LatLon loc = enu_to_latlon(
-        (rwy_len_m + 250.0) * ue,
-        (rwy_len_m + 250.0) * un,
-        thr.lat_deg,
-        thr.lon_deg);
+        EnuCoord{(rwy_len_m + 250.0) * ue, (rwy_len_m + 250.0) * un},
+        thr_origin);
     const LatLon gs = enu_to_latlon(
-        gs_along_m * ue - 90.0 * re,
-        gs_along_m * un - 90.0 * rn,
-        thr.lat_deg,
-        thr.lon_deg);
+        EnuCoord{gs_along_m * ue - 90.0 * re, gs_along_m * un - 90.0 * rn},
+        thr_origin);
 
     IlsApproach ils;
     ils.ident = ident;
@@ -252,7 +249,7 @@ std::map<std::pair<std::string, std::string>, ParsedNavIls> parse_earth_nav_dat(
 std::pair<std::map<std::string, AirportNode>, std::vector<TaxiwayEdge>>
 synthesize_parallel_taxi_graph(
     const Runway& primary_rwy,
-    double ramp_side = -1.0,
+    LateralDirection ramp_side = LateralDirection::LEFT,
     std::optional<double> ramp_offset_m = std::nullopt) {
     const RunwayThreshold& thr_a = primary_rwy.end_a;
     const RunwayThreshold& thr_b = primary_rwy.end_b;
@@ -266,7 +263,7 @@ synthesize_parallel_taxi_graph(
     const double un = u.north_m;
     const double re = un;
     const double rn = -ue;
-    const double s = (ramp_side < 0.0) ? -1.0 : 1.0;
+    const double s = (ramp_side == LateralDirection::LEFT) ? -1.0 : 1.0;
 
     const double twy_cross = s * (ramp_offset_m ? *ramp_offset_m : std::max(95.0, rwy_half_w + 85.0));
     const double delta_cross = s * (std::abs(twy_cross) + 40.0);
@@ -302,7 +299,7 @@ synthesize_parallel_taxi_graph(
                   std::optional<std::string> runway_id = std::nullopt) -> AirportNode {
         const double e = along_m * ue + cross_m * re;
         const double n = along_m * un + cross_m * rn;
-        const LatLon ll = enu_to_latlon(e, n, thr_a.lat_deg, thr_a.lon_deg);
+        const LatLon ll = enu_to_latlon(EnuCoord{e, n}, LatLonRef{LatLon{thr_a.lat_deg, thr_a.lon_deg}});
         AirportNode node;
         node.id = nid;
         node.node_type = ntype;
@@ -501,7 +498,7 @@ Airport parse_apt_dat(
     const std::string& icao_filter,
     double mag_variation_deg,
     const std::string& nav_dat_text,
-    double ramp_side) {
+    LateralDirection ramp_side) {
     const std::string target_icao = to_upper(icao_filter);
     bool in_target = false;
     std::string found_icao;
@@ -575,7 +572,7 @@ Airport parse_apt_dat(
         if (code == "100" && parts.size() >= 26) {
             const double width_m = std::stod(parts[1]);
             const int surf_code = static_cast<int>(std::stod(parts[2]));
-            const std::string surface = surface_from_code(surf_code);
+            const SurfaceType surface = surface_from_code(surf_code);
             const std::string end1_id = to_upper(parts[8]);
             const double lat1 = std::stod(parts[9]);
             const double lon1 = std::stod(parts[10]);
@@ -585,8 +582,9 @@ Airport parse_apt_dat(
             const double lon2 = std::stod(parts[19]);
             const double disp2 = std::stod(parts[20]);
 
-            const double len_m = distance_m(lat1, lon1, lat2, lon2);
-            const double hdg1_true = bearing_deg(lat1, lon1, lat2, lon2);
+            const GeoSegment2D rwy_seg{LatLon{lat1, lon1}, LatLon{lat2, lon2}};
+            const double len_m = distance_m(rwy_seg);
+            const double hdg1_true = bearing_deg(rwy_seg);
             const double hdg2_true = wrap_360(hdg1_true + 180.0);
             const std::string rwy_id = end1_id + "/" + end2_id;
 
@@ -617,7 +615,7 @@ Airport parse_apt_dat(
             PapiLights p;
             p.lat_deg = std::stod(parts[1]);
             p.lon_deg = std::stod(parts[2]);
-            p.side = (parts[3] == "3") ? "RIGHT" : "LEFT";
+            p.side = (parts[3] == "3") ? LateralDirection::RIGHT : LateralDirection::LEFT;
             p.glidepath_deg = std::stod(parts[5]);
             p.along_m = 100.0;
             papi_map[to_upper(parts[6])] = std::move(p);
@@ -767,7 +765,7 @@ Airport parse_apt_dat(
                 std::string nearest_id;
                 double best_d = 1e18;
                 for (const auto& [nid, n] : nodes) {
-                    const double d = distance_m(rp.lat, rp.lon, n.lat_deg, n.lon_deg);
+                    const double d = distance_m(LatLon{rp.lat, rp.lon}, LatLon{n.lat_deg, n.lon_deg});
                     if (d < best_d) {
                         best_d = d;
                         nearest_id = nid;
@@ -810,7 +808,7 @@ Airport parse_apt_dat(
     const bool towered = tower_mhz.has_value();
     AirportFrequencies freqs;
     freqs.towered = towered;
-    freqs.airspace_class = towered ? "D" : "G";
+    freqs.airspace_class = towered ? AirspaceClass::D : AirspaceClass::G;
     freqs.atis_mhz = atis_mhz;
     freqs.ground_mhz = ground_mhz;
     freqs.tower_mhz = tower_mhz;
@@ -877,13 +875,13 @@ std::vector<std::string> validate_airport_graph(const Airport& airport) {
         const std::string& h0 = hold_nodes[0]->id;
         const std::string& t0 = thr_nodes[0]->id;
         try {
-            if (airport.route_a_star(p0, r0, false).empty()) {
+            if (airport.route_a_star(RouteAStarOptions{p0, r0, RunwayAccess::EXCLUDE}).empty()) {
                 errors.push_back(airport.icao + ": departure A* routing empty (" + p0 + " -> " + r0 + ")");
             }
-            if (airport.route_a_star(r0, h0, false).empty()) {
+            if (airport.route_a_star(RouteAStarOptions{r0, h0, RunwayAccess::EXCLUDE}).empty()) {
                 errors.push_back(airport.icao + ": departure A* routing empty (" + r0 + " -> " + h0 + ")");
             }
-            if (airport.route_a_star(h0, t0, true).empty()) {
+            if (airport.route_a_star(RouteAStarOptions{h0, t0, RunwayAccess::INCLUDE}).empty()) {
                 errors.push_back(airport.icao + ": departure A* routing empty (" + h0 + " -> " + t0 + ")");
             }
         } catch (const std::exception& exc) {
@@ -895,7 +893,7 @@ std::vector<std::string> validate_airport_graph(const Airport& airport) {
         const std::string& p0 = park_nodes[0]->id;
         for (const auto* ex : exit_nodes) {
             try {
-                if (airport.route_a_star(ex->id, p0, false).empty()) {
+                if (airport.route_a_star(RouteAStarOptions{ex->id, p0, RunwayAccess::EXCLUDE}).empty()) {
                     errors.push_back(airport.icao + ": exit routing empty (" + ex->id + " -> " + p0 + ")");
                 }
             } catch (const std::exception& exc) {
@@ -913,12 +911,15 @@ std::vector<std::string> validate_airport_graph(const Airport& airport) {
             const IlsApproach& ils = *thr->ils;
             const EnuCoord u = heading_to_unit_en(ils.course_true_deg);
             constexpr double kDistM = 5556.0;
-            const LatLon fpos = enu_to_latlon(-kDistM * u.east_m, -kDistM * u.north_m, thr->lat_deg, thr->lon_deg);
-            const EnuCoord e_gs = latlon_to_enu_m(fpos.lat_deg, fpos.lon_deg, ils.gs_lat_deg, ils.gs_lon_deg);
+            const LatLon fpos = enu_to_latlon(
+                EnuCoord{-kDistM * u.east_m, -kDistM * u.north_m},
+                LatLonRef{LatLon{thr->lat_deg, thr->lon_deg}});
+            const EnuCoord e_gs = latlon_to_enu_m(
+                fpos, LatLonRef{LatLon{ils.gs_lat_deg, ils.gs_lon_deg}});
             const double gs_dist_m = -(e_gs.east_m * u.east_m + e_gs.north_m * u.north_m);
             const double alt_f = ils.gs_elev_ft +
                 gs_dist_m * std::tan(ils.glideslope_deg * DEG_TO_RAD) * FT_PER_M;
-            const IlsReading rd = compute_ils_reading(ils, fpos.lat_deg, fpos.lon_deg, alt_f);
+            const IlsReading rd = compute_ils_reading(ils, GeoPosition{fpos.lat_deg, fpos.lon_deg, alt_f});
             if (!rd.valid || !rd.gs_valid) {
                 errors.push_back(airport.icao + " RWY " + thr->id + " ILS " + ils.ident + ": invalid on 3 nm final");
             } else if (std::abs(rd.loc_dots) > 0.25 || std::abs(rd.gs_dots) > 0.35) {
@@ -966,7 +967,7 @@ int main(int argc, char** argv) {
         std::string icao;
         std::string out_path;
         double mag_var = 13.0;
-        double ramp_side = -1.0;
+        LateralDirection ramp_side = LateralDirection::LEFT;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -989,7 +990,9 @@ int main(int argc, char** argv) {
                 mag_var = std::stod(need_val("--mag-var"));
             } else if (arg == "--ramp-side") {
                 const std::string rs = to_lower(need_val("--ramp-side"));
-                ramp_side = (rs == "r" || rs == "right" || rs == "+1" || rs == "1") ? 1.0 : -1.0;
+                ramp_side = (rs == "r" || rs == "right" || rs == "+1" || rs == "1")
+                    ? LateralDirection::RIGHT
+                    : LateralDirection::LEFT;
             } else if (arg == "--out" || arg == "--output" || arg == "-o") {
                 out_path = need_val(arg.c_str());
             } else if (arg == "--validate") {

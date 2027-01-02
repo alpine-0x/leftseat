@@ -1,4 +1,4 @@
-import type { CheckrideSnapshot } from "../types/telemetry";
+import { getTouchdownKind, type CheckrideSnapshot } from "../types/telemetry";
 
 interface CheckrideCardProps {
   checkride: CheckrideSnapshot;
@@ -55,22 +55,30 @@ export function CheckrideCard({ checkride }: CheckrideCardProps) {
 
       {checkride.touchdowns.length > 0 && (
         <div className="touchdown-box">
-          {checkride.touchdowns.slice(0, 2).map((td, idx) => (
-            <div key={idx} className="td-line">
-              {td.runway_end_id === "OFF_FIELD" ? (
-                <>
-                  TD OFF-FIELD: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> · Crab{" "}
-                  {td.crab_deg.toFixed(1)}° (Emergency Forced Landing)
-                </>
-              ) : (
-                <>
-                  TD RWY {td.runway_end_id}: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> ·{" "}
-                  CL {td.cross_m >= 0 ? "+" : ""}
-                  {td.cross_m.toFixed(1)}m · Crab {td.crab_deg.toFixed(1)}°
-                </>
-              )}
-            </div>
-          ))}
+          {checkride.touchdowns.slice(0, 2).map((td, idx) => {
+            const tdKind = getTouchdownKind(td.runway_end_id);
+            return (
+              <div key={idx} className="td-line">
+                {tdKind === "OFF_FIELD" ? (
+                  <>
+                    TD OFF-FIELD: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> · Crab{" "}
+                    {td.crab_deg.toFixed(1)}° (Emergency Forced Landing)
+                  </>
+                ) : tdKind === "WATER_DITCHING" ? (
+                  <>
+                    TD WATER DITCHING: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> · Crab{" "}
+                    {td.crab_deg.toFixed(1)}° (Emergency Water Ditching)
+                  </>
+                ) : (
+                  <>
+                    TD RWY {td.runway_end_id}: <strong>{td.sink_rate_fpm.toFixed(0)} fpm</strong> ·{" "}
+                    CL {td.cross_m >= 0 ? "+" : ""}
+                    {td.cross_m.toFixed(1)}m · Crab {td.crab_deg.toFixed(1)}°
+                  </>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

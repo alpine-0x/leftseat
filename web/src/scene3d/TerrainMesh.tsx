@@ -96,7 +96,7 @@ function buildGeoreferencedPatchGeometry(
       const dzDe = ((zE - zW) * M_PER_FT) / (2.0 * dxM);
       const slopeRad = Math.atan(Math.hypot(dzDn, dzDe));
 
-      const [r, g, b] = terrainVertexColor(elevFt, water, slopeRad);
+      const [r, g, b] = terrainVertexColor(elevFt, water ? "WATER" : "LAND", slopeRad);
       colors[idx * 3] = r;
       colors[idx * 3 + 1] = g;
       colors[idx * 3 + 2] = b;
@@ -116,7 +116,13 @@ function buildGeoreferencedPatchGeometry(
       if (!isLocal && localPatches.length > 0) {
         const qLon0 = patch.lon_min_deg + col * dLon;
         const qLon1 = patch.lon_min_deg + (col + 1) * dLon;
-        if (isRegionalQuadCoveredByLocalPatches(qLat0, qLat1, qLon0, qLon1, localPatches, 2)) {
+        if (
+          isRegionalQuadCoveredByLocalPatches(
+            { latMinDeg: qLat0, latMaxDeg: qLat1, lonMinDeg: qLon0, lonMaxDeg: qLon1 },
+            localPatches,
+            2
+          )
+        ) {
           continue;
         }
       }

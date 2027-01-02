@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leftseat/chart/geo.hpp"
+#include "leftseat/chart/radio.hpp"
 #include "leftseat/chart/terrain.hpp"
 
 #include <cstddef>
@@ -16,7 +17,7 @@ struct TraconSector {
     std::string id;
     std::string name;
     std::string facility_callsign;
-    std::string facility_type;  // "APPROACH" or "CENTER"
+    RadioFacility facility_type = RadioFacility::APPROACH;
     double freq_mhz = 0.0;
     std::vector<double> alt_freqs_mhz;
     std::vector<std::string> airports;
@@ -30,9 +31,9 @@ struct TraconSector {
     double min_lon = -123.3;
     double max_lon = -119.5;
 
-    [[nodiscard]] bool contains(double lat_deg, double lon_deg) const noexcept;
+    [[nodiscard]] bool contains(LatLon pos) const noexcept;
     [[nodiscard]] bool matches_frequency(double freq_mhz_q, double tol_mhz = 0.025) const noexcept;
-    [[nodiscard]] double distance_to_boundary_nm(double lat_deg, double lon_deg) const noexcept;
+    [[nodiscard]] double distance_to_boundary_nm(LatLon pos) const noexcept;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static TraconSector from_json(const nlohmann::json& j);
@@ -47,25 +48,22 @@ public:
     [[nodiscard]] const TraconSector* get(const std::string& sector_id) const;
     [[nodiscard]] std::uint8_t sector_enum(const std::string& sector_id) const noexcept;
 
-    [[nodiscard]] const TraconSector& sector_at(double lat_deg, double lon_deg) const;
+    [[nodiscard]] const TraconSector& sector_at(LatLon pos) const;
     [[nodiscard]] const TraconSector& sector_at_with_hysteresis(
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         const std::string& current_sector_id,
         double hysteresis_nm = 1.5) const;
 
     [[nodiscard]] const TraconSector* sector_for_frequency(
         double freq_mhz,
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         double tol_mhz = 0.025) const;
 
     [[nodiscard]] const TraconSector& sector_for_airport(const std::string& icao) const;
 
     [[nodiscard]] double minimum_vectoring_altitude_ft(
         const TraconSector& sector,
-        double lat_deg,
-        double lon_deg,
+        LatLon pos,
         const TerrainGrid* terrain) const noexcept;
 
     [[nodiscard]] nlohmann::json to_json() const;

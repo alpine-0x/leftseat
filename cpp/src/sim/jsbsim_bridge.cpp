@@ -183,7 +183,7 @@ void JSBSimBridge::apply_weight_balance(
 }
 
 void JSBSimBridge::apply_surface_friction(
-    const std::string& surface_type,
+    chart::SurfaceType surface_type,
     chart::SurfaceContamination contam,
     double groundspeed_kt) {
     const bool dynamic_hydro =
@@ -251,17 +251,7 @@ void JSBSimBridge::apply_environment(const EnvironmentState& env) {
     n_wd_->setDoubleValue(env.wind_down_fps);
 }
 
-SimTruthState JSBSimBridge::reset_parked(
-    double lat_deg,
-    double lon_deg,
-    double field_elevation_ft,
-    double heading_true_deg,
-    const EnvironmentState* env,
-    double fuel_left_gal,
-    double fuel_right_gal,
-    double settle_seconds,
-    const chart::WeightAndBalanceConfig* weight_balance,
-    double airframe_ice_fraction) {
+SimTruthState JSBSimBridge::reset_parked(const ParkedInitSpec& spec) {
     sim_time_s_ = 0.0;
     jsb_engine_running_ = false;
     has_env_sig_ = false;
@@ -269,11 +259,11 @@ SimTruthState JSBSimBridge::reset_parked(
 
     fdm_->ResetToInitialConditions(0);
     fdm_->Setdt(dt_);
-    fdm_->SetPropertyValue("ic/lat-geod-deg", lat_deg);
-    fdm_->SetPropertyValue("ic/long-gc-deg", lon_deg);
-    fdm_->SetPropertyValue("ic/terrain-elevation-ft", field_elevation_ft);
+    fdm_->SetPropertyValue("ic/lat-geod-deg", spec.pos.lat_deg);
+    fdm_->SetPropertyValue("ic/long-gc-deg", spec.pos.lon_deg);
+    fdm_->SetPropertyValue("ic/terrain-elevation-ft", spec.field_elevation_ft);
     fdm_->SetPropertyValue("ic/h-agl-ft", 4.36);
-    fdm_->SetPropertyValue("ic/psi-true-deg", heading_true_deg);
+    fdm_->SetPropertyValue("ic/psi-true-deg", spec.heading_true_deg);
     fdm_->SetPropertyValue("ic/theta-deg", 2.6);
     fdm_->SetPropertyValue("ic/phi-deg", 0.0);
     fdm_->SetPropertyValue("ic/vc-kts", 0.0);
@@ -283,19 +273,20 @@ SimTruthState JSBSimBridge::reset_parked(
     fdm_->RunIC();
 
     fdm_->SetPropertyValue("propulsion/fuel_freeze", 1.0);
-    n_tank0_->setDoubleValue(fuel_left_gal * LBS_PER_GAL_AVGAS);
-    n_tank1_->setDoubleValue(fuel_right_gal * LBS_PER_GAL_AVGAS);
-    apply_weight_balance(weight_balance, airframe_ice_fraction);
+    n_tank0_->setDoubleValue(spec.fuel.left_gal * LBS_PER_GAL_AVGAS);
+    n_tank1_->setDoubleValue(spec.fuel.right_gal * LBS_PER_GAL_AVGAS);
+    apply_weight_balance(spec.weight_balance, spec.airframe_ice_fraction);
 
-    const double ice_f = std::clamp(airframe_ice_fraction, 0.0, 1.0);
-    const double r_rain = env ? liquid_rain_aero_rate(*env) : 0.0;
+    const double ice_f = std::clamp(spec.airframe_ice_fraction, 0.0, 1.0);
+    const double r_rain = spec.env ? liquid_rain_aero_rate(*spec.env) : 0.0;
     n_ice_cl_->setDoubleValue(std::max(0.50, 1.0 - 0.28 * ice_f - 0.016 * r_rain));
     n_ice_cd_->setDoubleValue(0.023 * ice_f + 0.0020 * r_rain);
     n_extra_drag_->setDoubleValue(0.0);
-    if (env) {
-        apply_surface_friction(env->surface_type, env->surface_contamination, 0.0);
+    if (spec.env) {
+        apply_surface_friction(spec.env->surface_type, spec.env->surface_contamination, 0.0);
     } else {
-        apply_surface_friction("ASPHALT", chart::SurfaceContamination::DRY, 0.0);
+        apply_surface_friction(
+            chart::SurfaceType::ASPHALT, chart::SurfaceContamination::DRY, 0.0);
     }
 
     n_mag_->setDoubleValue(0.0);
@@ -306,15 +297,15 @@ SimTruthState JSBSimBridge::reset_parked(
     n_rbrk_->setDoubleValue(1.0);
     n_flap_->setDoubleValue(0.0);
 
-    if (env) {
+    if (spec.env) {
         EnvironmentState calm_settle{};
-        calm_settle.oat_c = env->oat_c;
-        calm_settle.dewpoint_c = env->dewpoint_c;
-        calm_settle.relative_humidity = env->relative_humidity;
-        calm_settle.static_pressure_inhg = env->static_pressure_inhg;
-        calm_settle.field_elevation_ft = env->field_elevation_ft;
-        calm_settle.mag_variation_deg = env->mag_variation_deg;
-        calm_settle.visible_moisture = env->visible_moisture;
+        calm_settle.oat_c = spec.env->oat_c;
+        calm_settle.dewpoint_c = spec.env->dewpoint_c;
+        calm_settle.relative_humidity = spec.env->relative_humidity;
+        calm_settle.static_pressure_inhg = spec.env->static_pressure_inhg;
+        calm_settle.field_elevation_ft = spec.env->field_elevation_ft;
+        calm_settle.mag_variation_deg = spec.env->mag_variation_deg;
+        calm_settle.visible_moisture = spec.env->visible_moisture;
         apply_environment(calm_settle);
     }
 
@@ -323,36 +314,21 @@ SimTruthState JSBSimBridge::reset_parked(
         fdm_->Run();
     }
 
-    if (env) {
-        apply_environment(*env);
+    if (spec.env) {
+        apply_environment(*spec.env);
     }
 
-    const int steps = std::max(1, static_cast<int>(std::llround(settle_seconds / dt_)));
+    const int steps = std::max(1, static_cast<int>(std::llround(spec.settle_seconds / dt_)));
     for (int i = 0; i < steps; ++i) {
         fdm_->Run();
     }
 
     EnvironmentState fallback_env{};
-    fallback_env.field_elevation_ft = field_elevation_ft;
-    return read_truth(env ? *env : fallback_env);
+    fallback_env.field_elevation_ft = spec.field_elevation_ft;
+    return read_truth(spec.env ? *spec.env : fallback_env);
 }
 
-SimTruthState JSBSimBridge::reset_airborne(
-    double lat_deg,
-    double lon_deg,
-    double alt_msl_ft,
-    double ias_kt,
-    double heading_true_deg,
-    double pitch_deg,
-    double roll_deg,
-    double flaps_deg,
-    double throttle,
-    double field_elevation_ft,
-    const EnvironmentState* env,
-    double fuel_left_gal,
-    double fuel_right_gal,
-    const chart::WeightAndBalanceConfig* weight_balance,
-    double airframe_ice_fraction) {
+SimTruthState JSBSimBridge::reset_airborne(const AirborneInitSpec& spec) {
     sim_time_s_ = 0.0;
     jsb_engine_running_ = false;
     has_env_sig_ = false;
@@ -360,48 +336,49 @@ SimTruthState JSBSimBridge::reset_airborne(
 
     fdm_->ResetToInitialConditions(0);
     fdm_->Setdt(dt_);
-    fdm_->SetPropertyValue("ic/lat-geod-deg", lat_deg);
-    fdm_->SetPropertyValue("ic/long-gc-deg", lon_deg);
-    fdm_->SetPropertyValue("ic/terrain-elevation-ft", field_elevation_ft);
-    fdm_->SetPropertyValue("ic/h-sl-ft", alt_msl_ft);
-    fdm_->SetPropertyValue("ic/psi-true-deg", heading_true_deg);
-    fdm_->SetPropertyValue("ic/theta-deg", pitch_deg);
-    fdm_->SetPropertyValue("ic/phi-deg", roll_deg);
-    fdm_->SetPropertyValue("ic/vc-kts", ias_kt);
+    fdm_->SetPropertyValue("ic/lat-geod-deg", spec.pos.lat_deg);
+    fdm_->SetPropertyValue("ic/long-gc-deg", spec.pos.lon_deg);
+    fdm_->SetPropertyValue("ic/terrain-elevation-ft", spec.field_elevation_ft);
+    fdm_->SetPropertyValue("ic/h-sl-ft", spec.pos.alt_msl_ft);
+    fdm_->SetPropertyValue("ic/psi-true-deg", spec.heading_true_deg);
+    fdm_->SetPropertyValue("ic/theta-deg", spec.pitch_deg);
+    fdm_->SetPropertyValue("ic/phi-deg", spec.roll_deg);
+    fdm_->SetPropertyValue("ic/vc-kts", spec.ias_kt);
     fdm_->RunIC();
 
     fdm_->SetPropertyValue("propulsion/fuel_freeze", 1.0);
-    n_tank0_->setDoubleValue(fuel_left_gal * LBS_PER_GAL_AVGAS);
-    n_tank1_->setDoubleValue(fuel_right_gal * LBS_PER_GAL_AVGAS);
-    apply_weight_balance(weight_balance, airframe_ice_fraction);
+    n_tank0_->setDoubleValue(spec.fuel.left_gal * LBS_PER_GAL_AVGAS);
+    n_tank1_->setDoubleValue(spec.fuel.right_gal * LBS_PER_GAL_AVGAS);
+    apply_weight_balance(spec.weight_balance, spec.airframe_ice_fraction);
 
-    const double ice_f = std::clamp(airframe_ice_fraction, 0.0, 1.0);
-    const double r_rain = env ? liquid_rain_aero_rate(*env) : 0.0;
+    const double ice_f = std::clamp(spec.airframe_ice_fraction, 0.0, 1.0);
+    const double r_rain = spec.env ? liquid_rain_aero_rate(*spec.env) : 0.0;
     n_ice_cl_->setDoubleValue(std::max(0.50, 1.0 - 0.28 * ice_f - 0.016 * r_rain));
     n_ice_cd_->setDoubleValue(0.023 * ice_f + 0.0020 * r_rain);
     n_extra_drag_->setDoubleValue(0.0);
-    if (env) {
-        apply_surface_friction(env->surface_type, env->surface_contamination, ias_kt);
+    if (spec.env) {
+        apply_surface_friction(spec.env->surface_type, spec.env->surface_contamination, spec.ias_kt);
     } else {
-        apply_surface_friction("ASPHALT", chart::SurfaceContamination::DRY, ias_kt);
+        apply_surface_friction(
+            chart::SurfaceType::ASPHALT, chart::SurfaceContamination::DRY, spec.ias_kt);
     }
 
     n_lbrk_->setDoubleValue(0.0);
     n_rbrk_->setDoubleValue(0.0);
-    n_flap_->setDoubleValue(std::clamp(flaps_deg / 30.0, 0.0, 1.0));
+    n_flap_->setDoubleValue(std::clamp(spec.flaps_deg / 30.0, 0.0, 1.0));
     n_mag_->setDoubleValue(3.0);
     n_mix_->setDoubleValue(0.90);
-    n_thr_->setDoubleValue(std::clamp(throttle, 0.0, 1.0));
+    n_thr_->setDoubleValue(std::clamp(spec.throttle, 0.0, 1.0));
     n_set_run_all_->setDoubleValue(-1.0);
     jsb_engine_running_ = true;
 
-    if (env) {
-        apply_environment(*env);
+    if (spec.env) {
+        apply_environment(*spec.env);
     }
 
     EnvironmentState fallback_env{};
-    fallback_env.field_elevation_ft = field_elevation_ft;
-    return read_truth(env ? *env : fallback_env);
+    fallback_env.field_elevation_ft = spec.field_elevation_ft;
+    return read_truth(spec.env ? *spec.env : fallback_env);
 }
 
 std::optional<SimTruthState> JSBSimBridge::step(
@@ -409,7 +386,7 @@ std::optional<SimTruthState> JSBSimBridge::step(
     const ElectricalOutput& elec,
     const EngineOutput& engine,
     const EnvironmentState& env,
-    bool read_full_truth_flag,
+    TruthReadPolicy truth_policy,
     std::optional<double> trim_override,
     double airframe_ice_fraction) {
     apply_environment(env);
@@ -481,7 +458,7 @@ std::optional<SimTruthState> JSBSimBridge::step(
 
     fdm_->Run();
     sim_time_s_ += dt_;
-    if (!read_full_truth_flag) {
+    if (truth_policy == TruthReadPolicy::SKIP) {
         return std::nullopt;
     }
     return read_truth(env);

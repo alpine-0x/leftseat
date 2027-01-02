@@ -3,12 +3,13 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, Sky } from "@react-three/drei";
 import * as THREE from "three";
 import { S, sharedTelemetryStore } from "../store/telemetryStore";
-import type {
-  AirportData,
-  CameraMode,
-  FlightTelemetryFrame,
-  VerticalObstacleData,
-  WorldData,
+import {
+  isTaxiFlightPhase,
+  type AirportData,
+  type CameraMode,
+  type FlightTelemetryFrame,
+  type VerticalObstacleData,
+  type WorldData,
 } from "../types/telemetry";
 import { AirportsLayer } from "./AirportsLayer";
 import { AirspaceLayer } from "./AirspaceLayer";
@@ -215,11 +216,7 @@ export function WorldScene({ frame, world, cameraMode }: WorldSceneProps) {
             cameraMode={cameraMode}
             activeTaxiRoute={frame?.pilot.active_taxi_route ?? []}
             isTaxiPhase={Boolean(
-              frame?.weight_on_wheels &&
-                frame?.pilot.phase &&
-                ["TaxiToRunup", "HoldShort", "RolloutAndExit", "TaxiToParking"].includes(
-                  frame.pilot.phase
-                )
+              frame?.weight_on_wheels && frame?.pilot.phase && isTaxiFlightPhase(frame.pilot.phase)
             )}
             surfaceContamination={frame?.surface_contamination ?? "DRY"}
           />

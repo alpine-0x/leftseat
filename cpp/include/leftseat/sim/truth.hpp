@@ -2,6 +2,8 @@
 
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/chart/airport.hpp"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/radio.hpp"
 
 #include <cstdint>
@@ -53,7 +55,7 @@ struct EnvironmentState {
     double visibility_sm = 10.0;
     double ceiling_agl_ft = 12000.0;
     double orographic_vertical_fpm = 0.0;
-    std::string surface_type = "ASPHALT";
+    chart::SurfaceType surface_type = chart::SurfaceType::ASPHALT;
     chart::SurfaceContamination surface_contamination = chart::SurfaceContamination::DRY;
     std::uint8_t runway_rcc = 6;
     double contaminant_depth_mm = 0.0;
@@ -93,7 +95,7 @@ struct FaultConfig {
     // Phase 10 & 13: Structural icing, asymmetric fuel leak & runway contamination faults
     double initial_airframe_ice = 0.0;
     double force_airframe_icing_rate = 0.0;
-    std::optional<std::string> fuel_leak_side;  // "LEFT" or "RIGHT"
+    std::optional<chart::LateralDirection> fuel_leak_side;
     double fuel_leak_rate_gph = 0.0;
     std::optional<chart::SurfaceContamination> force_surface_contamination;
 
@@ -186,6 +188,11 @@ struct SimTruthState {
     double gear_static_friction = 0.80;
 
     EnvironmentState env;
+
+    [[nodiscard]] chart::LatLon latlon() const noexcept { return {lat_deg, lon_deg}; }
+    [[nodiscard]] chart::GeoPosition geo_pos() const noexcept {
+        return {lat_deg, lon_deg, alt_msl_ft};
+    }
 };
 
 }  // namespace leftseat::sim

@@ -100,15 +100,20 @@ bool adsb_runway_or_short_final_occupied(
     const auto& rwy = rwy_ref.runway;
     const auto& thr = rwy_ref.thr;
     for (const auto& tgt : adsb_targets) {
-        if (chart::distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) > 10000.0) {
+        if (chart::distance_m(
+                chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+                chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}) > 10000.0) {
             continue;
         }
         const double agl_ft = static_cast<double>(tgt.alt_msl_ft) - thr.elevation_ft;
         if (agl_ft > 600.0) {
             continue;
         }
-        auto [along_m, cross_m] = rwy.local_frame(
-            runway_end_id, tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg);
+        const auto [along_m, cross_m] = rwy.local_frame(chart::LocalFrameQuery{
+            runway_end_id,
+            chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+            chart::LatLonRef{chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}},
+        });
         if (along_m >= -120.0 && along_m <= (rwy.length_m() + 60.0) && std::abs(cross_m) <= 32.0 &&
             agl_ft <= 200.0) {
             return true;
@@ -128,15 +133,20 @@ bool adsb_traffic_ahead_for_spacing(
     const auto& rwy = rwy_ref.runway;
     const auto& thr = rwy_ref.thr;
     for (const auto& tgt : adsb_targets) {
-        if (chart::distance_m(tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg) > 10000.0) {
+        if (chart::distance_m(
+                chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+                chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}) > 10000.0) {
             continue;
         }
         const double agl_ft = static_cast<double>(tgt.alt_msl_ft) - thr.elevation_ft;
         if (agl_ft > 1200.0) {
             continue;
         }
-        auto [along_m, cross_m] = rwy.local_frame(
-            runway_end_id, tgt.lat_deg, tgt.lon_deg, airport.ref_lat_deg, airport.ref_lon_deg);
+        const auto [along_m, cross_m] = rwy.local_frame(chart::LocalFrameQuery{
+            runway_end_id,
+            chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+            chart::LatLonRef{chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}},
+        });
         if (along_m >= -120.0 && along_m <= (rwy.length_m() + 60.0) && std::abs(cross_m) <= 32.0 &&
             agl_ft <= 200.0) {
             return true;
@@ -264,18 +274,34 @@ Status AtcTaxiClearanceNode::tick(PilotBlackboard& bb) {
         t0_ = now;
         if (airport_.frequencies.towered) {
             radio_->transmit(
-                bb.actuators, now, airport_, "GROUND", chart::RadioIntent::REQ_TAXI, runway_end_id_);
+                bb.actuators,
+                RadioTransmitRequest{
+                    now,
+                    &airport_,
+                    chart::RadioFacility::GROUND,
+                    chart::RadioIntent::REQ_TAXI,
+                    runway_end_id_,
+                    {},
+                    8.0,
+                    {},
+                    {},
+                });
             bb.log_event("ATC_REQ_TAXI_" + airport_.icao);
         } else {
             radio_->transmit(
                 bb.actuators,
-                now,
-                airport_,
-                "CTAF",
-                chart::RadioIntent::CTAF_ADVISORY,
-                runway_end_id_,
-                airport_.icao + " traffic, " + radio_->callsign() + " taxiing from ramp to Runway " +
-                    runway_end_id_ + ".");
+                RadioTransmitRequest{
+                    now,
+                    &airport_,
+                    chart::RadioFacility::CTAF,
+                    chart::RadioIntent::CTAF_ADVISORY,
+                    runway_end_id_,
+                    airport_.icao + " traffic, " + radio_->callsign() + " taxiing from ramp to Runway " +
+                        runway_end_id_ + ".",
+                    8.0,
+                    {},
+                    {},
+                });
             bb.log_event("CTAF_TAXI_" + airport_.icao);
             reset();
             last_status = Status::SUCCESS;
@@ -309,14 +335,18 @@ Status AtcTaxiClearanceNode::tick(PilotBlackboard& bb) {
         }
         radio_->transmit(
             bb.actuators,
-            now,
-            airport_,
-            "GROUND",
-            chart::RadioIntent::READBACK,
-            runway_end_id_,
-            "Runway " + runway_end_id_ + ", taxi via " + route_lbl + ", hold short " + hold_short + ", " +
-                radio_->callsign() + ".",
-            0.0);
+            RadioTransmitRequest{
+                now,
+                &airport_,
+                chart::RadioFacility::GROUND,
+                chart::RadioIntent::READBACK,
+                runway_end_id_,
+                "Runway " + runway_end_id_ + ", taxi via " + route_lbl + ", hold short " + hold_short + ", " +
+                    radio_->callsign() + ".",
+                0.0,
+                {},
+                {},
+            });
         bb.log_event("ATC_TAXI_CLEARED_" + airport_.icao);
         reset();
         last_status = Status::SUCCESS;
@@ -351,37 +381,37 @@ Status HighAltitudeTakeoffLeanNode::tick(PilotBlackboard& bb) {
     const double da_ft = control::estimate_density_altitude_ft(
         bb.sensors.altimeter_ft, bb.actuators.bus.kollsman_inhg, bb.sensors.oat_c);
 
-    if (stage_ == "INIT") {
+    if (stage_ == HighDaLeanStage::INIT) {
         if (da_ft <= control::MixtureLeaningController::DA_THRESHOLD_FT) {
             bb.takeoff_mixture = 1.0;
             bb.takeoff_mixture_leaned = false;
             last_status = Status::SUCCESS;
             return Status::SUCCESS;
         }
-        stage_ = "SPOOL_UP";
+        stage_ = HighDaLeanStage::SPOOL_UP;
         t0_ = bb.sensors.sim_time_s;
         ctrl_.reset(1.0);
-        bb.phase = "RunupDiagnostics";
-        bb.active_checklist = "HighAltitudeTakeoffLean";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::RunupDiagnostics);
+        bb.active_checklist = {chart::ChecklistId::HIGH_ALTITUDE_TAKEOFF_LEAN, {}};
         bb.actuators.bus.parking_brake = 1;
         bb.actuators.bus.carb_heat = 0;
         bb.actuators.bus.mixture = 1.0f;
         bb.log_event("HIGH_DA_LEAN_START_" + fmt_double("%.0f", da_ft) + "FT");
     }
 
-    if (stage_ == "SPOOL_UP") {
+    if (stage_ == HighDaLeanStage::SPOOL_UP) {
         bb.actuators.bus.parking_brake = 1;
         bb.actuators.bus.throttle = static_cast<float>(
             std::min(0.76, static_cast<double>(bb.actuators.bus.throttle) + 0.35 * bb.dt));
         bb.actuators.bus.mixture = 1.0f;
         if (bb.sensors.tach_rpm >= 2000.0 || (t0_.has_value() && bb.sensors.sim_time_s - *t0_ >= 3.5)) {
-            stage_ = "LEANING";
+            stage_ = HighDaLeanStage::LEANING;
         }
         last_status = Status::RUNNING;
         return Status::RUNNING;
     }
 
-    if (stage_ == "LEANING") {
+    if (stage_ == HighDaLeanStage::LEANING) {
         bb.actuators.bus.parking_brake = 1;
         bb.actuators.bus.throttle = 0.76f;
         auto [st, done] = ctrl_.step_takeoff_lean(bb.sensors, bb.actuators, bb.dt);
@@ -394,7 +424,7 @@ Status HighAltitudeTakeoffLeanNode::tick(PilotBlackboard& bb) {
             bb.takeoff_mixture = cmd_mix;
             bb.takeoff_mixture_leaned = st.leaned;
             bb.log_event("HIGH_DA_TAKEOFF_MIXTURE_LEANED_" + fmt_double("%.2f", cmd_mix));
-            stage_ = "IDLE_RETURN";
+            stage_ = HighDaLeanStage::IDLE_RETURN;
             t0_ = bb.sensors.sim_time_s;
         }
         last_status = Status::RUNNING;
@@ -418,7 +448,7 @@ Status HighAltitudeTakeoffLeanNode::tick(PilotBlackboard& bb) {
 void HighAltitudeTakeoffLeanNode::reset() {
     BTNode::reset();
     ctrl_.reset();
-    stage_ = "INIT";
+    stage_ = HighDaLeanStage::INIT;
     t0_.reset();
 }
 
@@ -463,18 +493,34 @@ Status HoldShortClearanceNode::tick(PilotBlackboard& bb) {
         tx_sent_ = true;
         if (airport_.frequencies.towered) {
             radio_->transmit(
-                bb.actuators, now, airport_, "TOWER", chart::RadioIntent::REQ_TAKEOFF, runway_end_id_);
+                bb.actuators,
+                RadioTransmitRequest{
+                    now,
+                    &airport_,
+                    chart::RadioFacility::TOWER,
+                    chart::RadioIntent::REQ_TAKEOFF,
+                    runway_end_id_,
+                    {},
+                    8.0,
+                    {},
+                    {},
+                });
             bb.log_event("ATC_REQ_TAKEOFF_RWY_" + runway_end_id_);
         } else {
             radio_->transmit(
                 bb.actuators,
-                now,
-                airport_,
-                "CTAF",
-                chart::RadioIntent::CTAF_ADVISORY,
-                runway_end_id_,
-                airport_.icao + " traffic, " + radio_->callsign() + " holding short Runway " +
-                    runway_end_id_ + ", departing when clear.");
+                RadioTransmitRequest{
+                    now,
+                    &airport_,
+                    chart::RadioFacility::CTAF,
+                    chart::RadioIntent::CTAF_ADVISORY,
+                    runway_end_id_,
+                    airport_.icao + " traffic, " + radio_->callsign() + " holding short Runway " +
+                        runway_end_id_ + ", departing when clear.",
+                    8.0,
+                    {},
+                    {},
+                });
         }
     }
 
@@ -485,13 +531,17 @@ Status HoldShortClearanceNode::tick(PilotBlackboard& bb) {
         if (!atc_cleared && !radio_->state().hold_short_active && elapsed > 8.0 && elapsed < 10.0) {
             radio_->transmit(
                 bb.actuators,
-                now,
-                airport_,
-                "TOWER",
-                chart::RadioIntent::REQ_TAKEOFF,
-                runway_end_id_,
-                "",
-                5.0);
+                RadioTransmitRequest{
+                    now,
+                    &airport_,
+                    chart::RadioFacility::TOWER,
+                    chart::RadioIntent::REQ_TAKEOFF,
+                    runway_end_id_,
+                    "",
+                    5.0,
+                    {},
+                    {},
+                });
         }
     }
 
@@ -515,13 +565,17 @@ Status HoldShortClearanceNode::tick(PilotBlackboard& bb) {
     if (use_atc_ && radio_ != nullptr && !airport_.frequencies.towered) {
         radio_->transmit(
             bb.actuators,
-            now,
-            airport_,
-            "CTAF",
-            chart::RadioIntent::CTAF_ADVISORY,
-            runway_end_id_,
-            airport_.icao + " traffic, " + radio_->callsign() + " departing Runway " + runway_end_id_ + ".",
-            0.5);
+            RadioTransmitRequest{
+                now,
+                &airport_,
+                chart::RadioFacility::CTAF,
+                chart::RadioIntent::CTAF_ADVISORY,
+                runway_end_id_,
+                airport_.icao + " traffic, " + radio_->callsign() + " departing Runway " + runway_end_id_ + ".",
+                0.5,
+                {},
+                {},
+            });
     }
 
     reset();
@@ -544,53 +598,63 @@ TaxiRouteNode::TaxiRouteNode(
     std::string name_in,
     const chart::Airport& airport,
     StateEstimator& estimator,
-    std::string start_node_id,
-    std::string goal_node_id,
-    std::string phase_name,
+    TaxiRouteEndpoints endpoints,
+    chart::FlightPhase phase,
+    chart::ChecklistRef checklist,
     std::optional<double> stop_before_m,
-    bool stop_at_end,
+    control::TaxiStopPolicy stop_policy,
     double straight_speed_kt,
     double turn_speed_kt,
-    bool allow_runway,
-    std::string lights_mode,
+    chart::RunwayAccess allow_runway,
+    TaxiLightsMode lights_mode,
     RadioClient* radio,
-    bool use_atc,
-    bool honor_assigned_route)
+    AtcUsagePolicy atc_policy,
+    AssignedRoutePolicy assigned_route_policy)
     : BTNode(std::move(name_in)),
       airport_(airport),
       estimator_(estimator),
-      start_node_id_(std::move(start_node_id)),
-      goal_node_id_(std::move(goal_node_id)),
-      phase_name_(std::move(phase_name)),
+      start_node_id_(std::move(endpoints.start_node_id)),
+      goal_node_id_(std::move(endpoints.goal_node_id)),
+      phase_(phase),
+      checklist_(std::move(checklist)),
       stop_before_m_(stop_before_m),
-      stop_at_end_(stop_at_end),
+      stop_policy_(stop_policy),
       straight_speed_kt_(straight_speed_kt),
       turn_speed_kt_(turn_speed_kt),
       allow_runway_(allow_runway),
-      lights_mode_(std::move(lights_mode)),
+      lights_mode_(lights_mode),
       radio_(radio),
-      use_atc_(use_atc),
-      honor_assigned_route_(honor_assigned_route) {}
+      use_atc_(atc_policy == AtcUsagePolicy::USE_ATC),
+      honor_assigned_route_(assigned_route_policy == AssignedRoutePolicy::HONOR_ASSIGNED) {}
 
 std::unique_ptr<control::StanleyTaxiController> TaxiRouteNode::build_controller(
     const std::string& start_id,
     PilotBlackboard& bb,
     const std::vector<std::string>& pref_twys) const {
-    auto route = airport_.route_a_star(
-        start_id, goal_node_id_, allow_runway_, 12.0, pref_twys, blocked_taxiways_);
+    auto route = airport_.route_a_star(chart::RouteAStarOptions{
+        start_id,
+        goal_node_id_,
+        allow_runway_,
+        12.0,
+        pref_twys,
+        blocked_taxiways_,
+    });
     bb.active_taxi_route.clear();
     bb.active_taxi_route.reserve(route.size());
     for (const auto& n : route) {
         bb.active_taxi_route.push_back(n.id);
     }
+    const auto surface_cls = (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                 ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                 : control::TaxiSurfaceClass::PAVED;
     return std::make_unique<control::StanleyTaxiController>(
         airport_,
         std::move(route),
         stop_before_m_,
         straight_speed_kt_,
         turn_speed_kt_,
-        stop_at_end_,
-        bb.field_ops_mode == "SOFT_FIELD",
+        stop_policy_,
+        surface_cls,
         bb.surface_contamination);
 }
 
@@ -599,7 +663,8 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
     const std::string icao = upper_copy(airport_.icao);
     if (!ctrl_) {
         std::vector<std::string> pref_twys;
-        if (honor_assigned_route_ && radio_ != nullptr && !allow_runway_) {
+        if (honor_assigned_route_ && radio_ != nullptr &&
+            allow_runway_ == chart::RunwayAccess::EXCLUDE) {
             if (const auto it = radio_->state().assigned_taxi_routes.find(icao);
                 it != radio_->state().assigned_taxi_routes.end()) {
                 pref_twys = it->second;
@@ -609,17 +674,17 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
             }
         }
         ctrl_ = build_controller(start_node_id_, bb, pref_twys);
-        bb.phase = phase_name_;
-        bb.active_checklist = phase_name_;
+        (void)chart::transition_phase(bb.phase, phase_);
+        bb.active_checklist = checklist_;
         bb.actuators.bus.mixture =
             static_cast<float>(bb.takeoff_mixture_leaned ? bb.takeoff_mixture : 1.0);
         bb.actuators.bus.carb_heat = 0;
         bb.actuators.bus.flaps_detent_deg = 0;
-        if (lights_mode_ == "TAXI") {
+        if (lights_mode_ == TaxiLightsMode::TAXI) {
             bb.actuators.bus.taxi_light = 1;
             bb.actuators.bus.landing_light = 0;
             bb.actuators.bus.strobe_lights = 0;
-        } else if (lights_mode_ == "LINEUP") {
+        } else if (lights_mode_ == TaxiLightsMode::LINEUP) {
             bb.actuators.bus.taxi_light = 0;
             bb.actuators.bus.landing_light = 1;
             bb.actuators.bus.strobe_lights = 1;
@@ -628,7 +693,7 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
     }
 
     std::optional<double> speed_cap_kt;
-    if (!bb.sensors.adsb_targets.empty() && !allow_runway_) {
+    if (!bb.sensors.adsb_targets.empty() && allow_runway_ == chart::RunwayAccess::EXCLUDE) {
         const auto advice = yield_advisor_.step(
             airport_, est, ctrl_->route(), ctrl_->active_segment_idx(), bb.sensors.adsb_targets);
         bb.ground_traffic_yield_active = advice.yield_active;
@@ -636,14 +701,19 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
             speed_cap_kt = advice.speed_cap_kt;
             if (!advice.threat_callsign.empty()) {
                 bb.traffic_alert_level =
-                    (speed_cap_kt.has_value() && *speed_cap_kt <= 0.05) ? "RA" : "TA";
+                    (speed_cap_kt.has_value() && *speed_cap_kt <= 0.05)
+                        ? chart::TrafficAlertLevel::RA
+                        : chart::TrafficAlertLevel::TA;
                 bb.traffic_threat_callsign = advice.threat_callsign;
             }
             if (!yield_logged_) {
                 yield_logged_ = true;
-                bb.log_event("GROUND_TRAFFIC_YIELD_" + advice.reason + "_" + advice.threat_callsign);
+                bb.log_event(
+                    "GROUND_TRAFFIC_YIELD_" + std::string(control::to_string(advice.reason)) + "_" +
+                    advice.threat_callsign);
             }
-            if (advice.reason == "HEAD_ON_BLOCKER" && !advice.head_on_blocked_edge.empty() &&
+            if (advice.reason == control::GroundYieldReason::HEAD_ON_BLOCKER &&
+                !advice.head_on_blocked_edge.empty() &&
                 blocked_taxiways_.count(advice.head_on_blocked_edge) == 0) {
                 blocked_taxiways_.insert(advice.head_on_blocked_edge);
                 const LsfbAdsbEntry_t* threat_tgt = nullptr;
@@ -653,7 +723,8 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
                         break;
                     }
                 }
-                const std::string cur_node = airport_.nearest_node_id(est.lat_deg, est.lon_deg, true);
+                const std::string cur_node = airport_.nearest_node_id(
+                    chart::LatLon{est.lat_deg, est.lon_deg}, chart::RunwayAccess::INCLUDE);
                 std::vector<std::string> cand_starts{cur_node};
                 const auto& cur_route = ctrl_->route();
                 const std::size_t seg = static_cast<std::size_t>(std::max(0, ctrl_->active_segment_idx()));
@@ -669,8 +740,14 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
                 bool rerouted = false;
                 for (const auto& s_id : cand_starts) {
                     try {
-                        auto new_route =
-                            airport_.route_a_star(s_id, goal_node_id_, false, 12.0, {}, blocked_taxiways_);
+                        auto new_route = airport_.route_a_star(chart::RouteAStarOptions{
+                            s_id,
+                            goal_node_id_,
+                            chart::RunwayAccess::EXCLUDE,
+                            12.0,
+                            {},
+                            blocked_taxiways_,
+                        });
                         auto new_seq = airport_.extract_taxiway_sequence(new_route);
                         const bool has_blocked = std::find(
                                                      new_seq.begin(),
@@ -681,7 +758,8 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
                             if (threat_tgt != nullptr) {
                                 for (const auto& n : new_route) {
                                     if (chart::distance_m(
-                                            n.lat_deg, n.lon_deg, threat_tgt->lat_deg, threat_tgt->lon_deg) <
+                                            chart::LatLon{n.lat_deg, n.lon_deg},
+                                            chart::LatLon{threat_tgt->lat_deg, threat_tgt->lon_deg}) <
                                         22.0) {
                                         too_close = true;
                                         break;
@@ -712,21 +790,21 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
                             const auto& target_check =
                                 (candidate_path.size() > 1 &&
                                  chart::distance_m(
-                                     est.lat_deg,
-                                     est.lon_deg,
-                                     candidate_path[0].lat_deg,
-                                     candidate_path[0].lon_deg) < 12.0)
+                                     chart::LatLon{est.lat_deg, est.lon_deg},
+                                     chart::LatLon{candidate_path[0].lat_deg, candidate_path[0].lon_deg}) <
+                                     12.0)
                                     ? candidate_path[1]
                                     : candidate_path[0];
-                            const double brg_next = chart::bearing_deg(
-                                est.lat_deg, est.lon_deg, target_check.lat_deg, target_check.lon_deg);
+                            const double brg_next = chart::bearing_deg(chart::GeoSegment2D{
+                                {est.lat_deg, est.lon_deg},
+                                {target_check.lat_deg, target_check.lon_deg},
+                            });
                             if (std::abs(chart::heading_diff_deg(brg_next, est.heading_true_deg)) <= 115.0) {
                                 std::vector<chart::AirportNode> full_route;
                                 if (chart::distance_m(
-                                        est.lat_deg,
-                                        est.lon_deg,
-                                        candidate_path[0].lat_deg,
-                                        candidate_path[0].lon_deg) > 4.0) {
+                                        chart::LatLon{est.lat_deg, est.lon_deg},
+                                        chart::LatLon{candidate_path[0].lat_deg, candidate_path[0].lon_deg}) >
+                                    4.0) {
                                     chart::AirportNode anchor;
                                     anchor.id = "_REROUTE_POS";
                                     anchor.node_type = chart::NodeType::TAXIWAY;
@@ -736,14 +814,18 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
                                 }
                                 full_route.insert(
                                     full_route.end(), candidate_path.begin(), candidate_path.end());
+                                const auto surface_cls =
+                                    (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                        ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                        : control::TaxiSurfaceClass::PAVED;
                                 ctrl_ = std::make_unique<control::StanleyTaxiController>(
                                     airport_,
                                     std::move(full_route),
                                     stop_before_m_,
                                     straight_speed_kt_,
                                     turn_speed_kt_,
-                                    stop_at_end_,
-                                    bb.field_ops_mode == "SOFT_FIELD",
+                                    stop_policy_,
+                                    surface_cls,
                                     bb.surface_contamination);
                                 bb.active_taxi_route.clear();
                                 for (const auto& n : candidate_path) {
@@ -770,15 +852,16 @@ Status TaxiRouteNode::tick(PilotBlackboard& bb) {
         bb.ground_traffic_yield_active = false;
     }
 
-    if (use_atc_ && radio_ != nullptr && !allow_runway_) {
+    if (use_atc_ && radio_ != nullptr && allow_runway_ == chart::RunwayAccess::EXCLUDE) {
         if (const auto it = radio_->state().assigned_hold_short.find(icao);
             it != radio_->state().assigned_hold_short.end()) {
             const std::string& hs_id = it->second;
             if (!hs_id.empty() && airport_.nodes.find(hs_id) != airport_.nodes.end() &&
                 !radio_->state().continue_taxi_received) {
                 const auto& hs_node = airport_.nodes.at(hs_id);
-                const double d_hs =
-                    chart::distance_m(est.lat_deg, est.lon_deg, hs_node.lat_deg, hs_node.lon_deg);
+                const double d_hs = chart::distance_m(
+                    chart::LatLon{est.lat_deg, est.lon_deg},
+                    chart::LatLon{hs_node.lat_deg, hs_node.lon_deg});
                 if (d_hs <= 22.0) {
                     speed_cap_kt = 0.0;
                     bb.ground_traffic_yield_active = true;
@@ -843,38 +926,41 @@ Status TakeoffAndClimbNode::tick(PilotBlackboard& bb) {
             bb.field_ops_mode,
             estimator_.state().weight_scale_factor,
             bb.surface_contamination);
-        bb.phase = "TakeoffRoll";
-        bb.active_checklist = "TakeoffAndClimb";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::TakeoffRoll);
+        bb.active_checklist = {chart::ChecklistId::TAKEOFF_AND_CLIMB, {}};
         bb.log_event("TAKEOFF_ROLL_RWY_" + runway_end_id_);
         last_sub_ = ctrl_->subphase();
     }
 
     const auto st = ctrl_->step(estimator_.state(), bb.actuators, bb.dt);
-    if (st.subphase != last_sub_) {
+    if (!last_sub_.has_value() || st.subphase != *last_sub_) {
         last_sub_ = st.subphase;
-        if (st.subphase == "ROTATE") {
+        if (st.subphase == control::TakeoffSubphase::ROTATE) {
             bb.log_event("TAKEOFF_ROTATE_55_KIAS");
-        } else if (st.subphase == "GROUND_EFFECT_ACCEL") {
+        } else if (st.subphase == control::TakeoffSubphase::GROUND_EFFECT_ACCEL) {
             bb.log_event("SOFT_FIELD_GROUND_EFFECT_ACCEL");
-        } else if (st.subphase == "CLIMB_VX") {
-            bb.phase = "Climb";
+        } else if (st.subphase == control::TakeoffSubphase::CLIMB_VX) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::Climb);
             bb.log_event("LIFTOFF_CLIMB_VX");
-        } else if (st.subphase == "CLIMB_VY") {
-            bb.phase = "Climb";
+        } else if (st.subphase == control::TakeoffSubphase::CLIMB_VY) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::Climb);
             bb.log_event("OBSTACLE_CLEAR_CLIMB_VY");
-        } else if (st.subphase == "ABORT_ROLL") {
-            bb.phase = "AbortedTakeoff";
-            bb.active_checklist = "AbortedTakeoff";
-            bb.abort_reason = st.abort_reason.value_or("TAKEOFF_ROLL_ANOMALY");
-            bb.outcome = "ABORTED_TAKEOFF";
-            bb.log_event("ABORTED_TAKEOFF_" + *bb.abort_reason);
+        } else if (st.subphase == control::TakeoffSubphase::ABORT_ROLL) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::AbortedTakeoff);
+            bb.active_checklist = {chart::ChecklistId::ABORTED_TAKEOFF, {}};
+            bb.abort_reason = chart::AbortReason::TAKEOFF_ROLL_ANOMALY;
+            (void)chart::transition_outcome(bb.outcome, chart::MissionOutcome::ABORTED_TAKEOFF);
+            bb.log_event(
+                "ABORTED_TAKEOFF_" +
+                std::string(control::to_string(
+                    st.abort_reason.value_or(control::TakeoffAbortReason::INSUFFICIENT_ACCEL))));
         }
     }
 
     if (st.aborted) {
-        bb.phase = "AbortedTakeoff";
-        bb.abort_reason = st.abort_reason.value_or("TAKEOFF_ROLL_ANOMALY");
-        bb.outcome = "ABORTED_TAKEOFF";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::AbortedTakeoff);
+        bb.abort_reason = chart::AbortReason::TAKEOFF_ROLL_ANOMALY;
+        (void)chart::transition_outcome(bb.outcome, chart::MissionOutcome::ABORTED_TAKEOFF);
         bb.log_event("ABORTED_TAKEOFF_STOPPED");
         reset();
         last_status = Status::FAILURE;
@@ -895,7 +981,7 @@ Status TakeoffAndClimbNode::tick(PilotBlackboard& bb) {
 void TakeoffAndClimbNode::reset() {
     BTNode::reset();
     ctrl_.reset();
-    last_sub_.clear();
+    last_sub_.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -932,7 +1018,7 @@ CrossCountryEnrouteNode::CrossCountryEnrouteNode(
 
 std::pair<double, double> CrossCountryEnrouteNode::current_latlon() const noexcept {
     const auto& est = estimator_.state();
-    const auto ll = estimator_.airport().enu_to_latlon(est.east_m, est.north_m);
+    const auto ll = estimator_.airport().enu_to_latlon(chart::EnuCoord{est.east_m, est.north_m});
     return {ll.lat_deg, ll.lon_deg};
 }
 
@@ -942,13 +1028,14 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
     const auto& dest = plan_.destination;
     const double dest_pat_alt = dest.elevation_ft + dest.pattern_altitude_agl_ft;
 
-    if (stage_ == "INIT") {
-        stage_ = "CLIMB";
+    if (stage_ == XcStage::INIT) {
+        stage_ = XcStage::CLIMB;
         wp_idx_ = 0;
         waypoints_ = plan_.waypoints;
         if (waypoints_.size() >= 2) {
             const double d_dep = chart::distance_m(
-                ac_lat, ac_lon, plan_.departure.ref_lat_deg, plan_.departure.ref_lon_deg);
+                chart::LatLon{ac_lat, ac_lon},
+                chart::LatLon{plan_.departure.ref_lat_deg, plan_.departure.ref_lon_deg});
             if (d_dep > 3500.0) {
                 wp_idx_ = 1;
             }
@@ -956,8 +1043,8 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         leg_start_lat_ = ac_lat;
         leg_start_lon_ = ac_lon;
         mixture_ctrl_.reset(bb.takeoff_mixture);
-        bb.phase = "Climb";
-        bb.active_checklist = "CrossCountryClimb";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::Climb);
+        bb.active_checklist = {chart::ChecklistId::CROSS_COUNTRY_CLIMB, {}};
         bb.log_event("XC_DEPARTING_" + plan_.departure.icao + "_TO_" + dest.icao);
     }
 
@@ -982,21 +1069,15 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                     term_wps.push_back(waypoints_.back());
                 }
                 const auto& goal_wp = term_wps.front();
-                auto new_astar = plan_xc_route_3d(
-                    ac_lat,
-                    ac_lon,
-                    est.alt_msl_ft,
-                    goal_wp.lat_deg,
-                    goal_wp.lon_deg,
-                    dest_pat_alt,
-                    plan_.cruise_alt_msl_ft,
-                    terrain_,
-                    nullptr,
-                    airspace_,
-                    true,
-                    false,
-                    radio_->state().charlie_comms_icaos,
-                    900.0);
+                RoutePlanRequest req;
+                req.start = {ac_lat, ac_lon, est.alt_msl_ft};
+                req.goal = {goal_wp.lat_deg, goal_wp.lon_deg, dest_pat_alt};
+                req.preferred_cruise_alt_ft = plan_.cruise_alt_msl_ft;
+                req.terrain = terrain_;
+                req.airspace = airspace_;
+                req.airspace_filter = {true, false, radio_->state().charlie_comms_icaos};
+                req.min_terrain_clearance_ft = 900.0;
+                auto new_astar = plan_xc_route_3d(req);
                 waypoints_ = std::move(new_astar);
                 waypoints_.insert(waypoints_.end(), term_wps.begin(), term_wps.end());
                 wp_idx_ = 0;
@@ -1013,7 +1094,8 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                 (est.groundspeed_kt > 15.0) ? est.track_true_deg : est.heading_true_deg;
             auto [ue_l, un_l] = chart::heading_to_unit_en(look_hdg);
             auto [look_lat, look_lon] = chart::enu_to_latlon(
-                4.8 * chart::M_PER_NM * ue_l, 4.8 * chart::M_PER_NM * un_l, ac_lat, ac_lon);
+                chart::EnuCoord{4.8 * chart::M_PER_NM * ue_l, 4.8 * chart::M_PER_NM * un_l},
+                chart::LatLonRef{chart::LatLon{ac_lat, ac_lon}});
             const double probe_alt =
                 !avoid_class_b_ ? std::max(est.alt_msl_ft, plan_.cruise_alt_msl_ft) : est.alt_msl_ft;
             std::unordered_set<std::string> cleared_all = radio_->state().bravo_cleared_icaos;
@@ -1021,18 +1103,9 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                 radio_->state().charlie_comms_icaos.begin(),
                 radio_->state().charlie_comms_icaos.end());
             const auto ahead_hits = airspace_->segment_penetrations(
-                ac_lat,
-                ac_lon,
-                est.alt_msl_ft,
-                look_lat,
-                look_lon,
-                probe_alt,
-                !avoid_class_b_,
-                true,
-                cleared_all,
-                10,
-                200.0,
-                150.0);
+                chart::GeoSegment3D{{ac_lat, ac_lon, est.alt_msl_ft}, {look_lat, look_lon, probe_alt}},
+                chart::AirspaceAvoidanceFilter{!avoid_class_b_, true, cleared_all},
+                chart::AirspaceSampleOptions{10, chart::PaddingOptions{200.0, 150.0}});
             for (const auto* shelf : ahead_hits) {
                 const std::string prim = upper_copy(shelf->primary_icao.value_or(""));
                 if (prim.empty() || requested_airspace_icaos_.count(prim) > 0 ||
@@ -1053,29 +1126,28 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                         requested_airspace_icaos_.insert(prim);
                         if (radio_->state().radar_contact_active &&
                             radio_->state().active_sector_freq_mhz > 0.0) {
-                            radio_->transmit_on_freq(
-                                bb.actuators,
-                                now_t,
-                                radio_->state().active_sector_freq_mhz,
-                                "NORCAL APPROACH",
-                                chart::RadioIntent::REQ_AIRSPACE_TRANSITION,
-                                prim,
-                                "",
-                                "",
-                                std::nullopt,
-                                "",
-                                std::nullopt,
-                                4.0);
+                            RadioFreqTransmitRequest freq_req;
+                            freq_req.sim_time_s = now_t;
+                            freq_req.freq_mhz = radio_->state().active_sector_freq_mhz;
+                            freq_req.recipient = "NORCAL APPROACH";
+                            freq_req.intent = chart::RadioIntent::REQ_AIRSPACE_TRANSITION;
+                            freq_req.airport_icao = prim;
+                            freq_req.min_repeat_s = 4.0;
+                            radio_->transmit_on_freq(bb.actuators, freq_req);
                         } else {
                             radio_->transmit(
                                 bb.actuators,
-                                now_t,
-                                it->second,
-                                "APPROACH",
-                                chart::RadioIntent::REQ_AIRSPACE_TRANSITION,
-                                "",
-                                "",
-                                4.0);
+                                RadioTransmitRequest{
+                                    now_t,
+                                    &it->second,
+                                    chart::RadioFacility::APPROACH,
+                                    chart::RadioIntent::REQ_AIRSPACE_TRANSITION,
+                                    "",
+                                    "",
+                                    4.0,
+                                    {},
+                                    {},
+                                });
                         }
                         bb.log_event("ATC_REQ_AIRSPACE_TRANSITION_" + prim);
                         break;
@@ -1116,28 +1188,21 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                     radio_->state().charlie_comms_icaos.end());
             }
             const auto& goal_wp = term_wps.front();
-            auto wx_astar = plan_xc_route_3d(
-                ac_lat,
-                ac_lon,
-                est.alt_msl_ft,
-                goal_wp.lat_deg,
-                goal_wp.lon_deg,
-                dest_pat_alt,
-                plan_.cruise_alt_msl_ft,
-                terrain_,
-                nullptr,
-                airspace_,
-                avoid_class_b_,
-                false,
-                cleared_all,
-                900.0,
-                11500.0,
-                2500.0,
-                650.0,
-                est.wind_east_mps,
-                est.wind_north_mps,
-                bb.sensors.fisb_nexrad_cells,
-                gs_est);
+            RoutePlanRequest wx_req;
+            wx_req.start = {ac_lat, ac_lon, est.alt_msl_ft};
+            wx_req.goal = {goal_wp.lat_deg, goal_wp.lon_deg, dest_pat_alt};
+            wx_req.preferred_cruise_alt_ft = plan_.cruise_alt_msl_ft;
+            wx_req.terrain = terrain_;
+            wx_req.airspace = airspace_;
+            wx_req.airspace_filter = {avoid_class_b_, false, cleared_all};
+            wx_req.min_terrain_clearance_ft = 900.0;
+            wx_req.max_ceiling_ft = 11500.0;
+            wx_req.cell_size_m = 2500.0;
+            wx_req.lateral_pad_m = 650.0;
+            wx_req.wind = {est.wind_east_mps, est.wind_north_mps};
+            wx_req.nexrad_cells = bb.sensors.fisb_nexrad_cells;
+            wx_req.groundspeed_est_kt = gs_est;
+            auto wx_astar = plan_xc_route_3d(wx_req);
             if (!wx_astar.empty()) {
                 waypoints_ = std::move(wx_astar);
                 waypoints_.insert(waypoints_.end(), term_wps.begin(), term_wps.end());
@@ -1153,16 +1218,18 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
 
     const RouteWaypoint* wp = &waypoints_[std::min(wp_idx_, waypoints_.size() - 1)];
     bb.active_waypoint = wp->name;
-    const double dist_to_wp_m = chart::distance_m(ac_lat, ac_lon, wp->lat_deg, wp->lon_deg);
+    const double dist_to_wp_m = chart::distance_m(
+        chart::LatLon{ac_lat, ac_lon}, chart::LatLon{wp->lat_deg, wp->lon_deg});
     const double dist_to_entry_m = chart::distance_m(
-        ac_lat, ac_lon, plan_.pattern_entry_lat_deg, plan_.pattern_entry_lon_deg);
-    const double dist_to_dest_m =
-        chart::distance_m(ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg);
+        chart::LatLon{ac_lat, ac_lon},
+        chart::LatLon{plan_.pattern_entry_lat_deg, plan_.pattern_entry_lon_deg});
+    const double dist_to_dest_m = chart::distance_m(
+        chart::LatLon{ac_lat, ac_lon}, chart::LatLon{dest.ref_lat_deg, dest.ref_lon_deg});
 
-    const auto c1_chk = estimator_.airport().latlon_to_enu(leg_start_lat_, leg_start_lon_);
-    const auto c2_chk = estimator_.airport().latlon_to_enu(wp->lat_deg, wp->lon_deg);
+    const auto c1_chk = estimator_.airport().latlon_to_enu(chart::LatLon{leg_start_lat_, leg_start_lon_});
+    const auto c2_chk = estimator_.airport().latlon_to_enu(chart::LatLon{wp->lat_deg, wp->lon_deg});
     auto proj = chart::project_onto_segment_m(
-        est.east_m, est.north_m, c1_chk.east_m, c1_chk.north_m, c2_chk.east_m, c2_chk.north_m);
+        chart::EnuCoord{est.east_m, est.north_m}, chart::EnuSegment{c1_chk, c2_chk});
     bool passed_wp = (proj.seg_len_m > 100.0) &&
                      (proj.along_m >=
                       proj.seg_len_m - std::max(250.0, wp->capture_radius_m * 0.6));
@@ -1211,25 +1278,36 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             if (dest.frequencies.towered) {
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    dest,
-                    "TOWER",
-                    chart::RadioIntent::REPORT_INBOUND,
-                    plan_.destination_runway_id);
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &dest,
+                        chart::RadioFacility::TOWER,
+                        chart::RadioIntent::REPORT_INBOUND,
+                        plan_.destination_runway_id,
+                        {},
+                        8.0,
+                        {},
+                        {},
+                    });
                 bb.log_event("ATC_INBOUND_" + dest.icao);
             } else {
                 const auto rwy_ref = dest.get_runway_by_end(plan_.destination_runway_id);
                 const std::string pat_lbl =
-                    (rwy_ref.thr.traffic_pattern == "RIGHT") ? "right" : "left";
+                    (rwy_ref.thr.traffic_pattern == chart::LateralDirection::RIGHT) ? "right" : "left";
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    dest,
-                    "CTAF",
-                    chart::RadioIntent::CTAF_ADVISORY,
-                    plan_.destination_runway_id,
-                    dest.icao + " traffic, " + radio_->callsign() + " 10 miles inbound, entering " +
-                        pat_lbl + " downwind Runway " + plan_.destination_runway_id + ".");
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &dest,
+                        chart::RadioFacility::CTAF,
+                        chart::RadioIntent::CTAF_ADVISORY,
+                        plan_.destination_runway_id,
+                        dest.icao + " traffic, " + radio_->callsign() + " 10 miles inbound, entering " +
+                            pat_lbl + " downwind Runway " + plan_.destination_runway_id + ".",
+                        8.0,
+                        {},
+                        {},
+                    });
                 bb.log_event("CTAF_INBOUND_" + dest.icao);
             }
         }
@@ -1263,8 +1341,9 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                 double p_lat = ac_lat;
                 double p_lon = ac_lon;
                 if (d_probe_m > 0.0) {
-                    auto [plat, plon] =
-                        chart::enu_to_latlon(d_probe_m * ue_c, d_probe_m * un_c, ac_lat, ac_lon);
+                    auto [plat, plon] = chart::enu_to_latlon(
+                        chart::EnuCoord{d_probe_m * ue_c, d_probe_m * un_c},
+                        chart::LatLonRef{chart::LatLon{ac_lat, ac_lon}});
                     p_lat = plat;
                     p_lon = plon;
                 }
@@ -1280,7 +1359,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                     if (shelf.floor_is_surface || shelf.floor_msl_ft <= 500.0) {
                         continue;
                     }
-                    if (shelf.contains_2d(p_lat, p_lon, 500.0)) {
+                    if (shelf.contains_2d(chart::LatLon{p_lat, p_lon}, chart::PaddingOptions{500.0, 0.0})) {
                         if (est.alt_msl_ft < shelf.floor_msl_ft + 150.0) {
                             cap_ft = std::min(cap_ft, shelf.floor_msl_ft - 250.0);
                         }
@@ -1300,32 +1379,32 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         (starts_with(wp->name, "OVERHEAD_") || starts_with(wp->name, "TEARDROP_") ||
          starts_with(wp->name, "DOWNWIND_")) &&
         dist_to_dest_m <= 6500.0;
-    if (stage_ == "CLIMB") {
+    if (stage_ == XcStage::CLIMB) {
         if (dist_to_entry_m <= plan_.top_of_descent_dist_m || near_terminal_entry) {
-            stage_ = "DESCENT";
-            bb.phase = "ApproachAndLanding";
-            bb.active_checklist = "CrossCountryDescent";
+            stage_ = XcStage::DESCENT;
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::ApproachAndLanding);
+            bb.active_checklist = {chart::ChecklistId::CROSS_COUNTRY_DESCENT, {}};
             bb.log_event("XC_TOP_OF_DESCENT_" + dest.icao);
         } else if (est.alt_msl_ft >= cruise_alt - 65.0) {
-            stage_ = "CRUISE";
+            stage_ = XcStage::CRUISE;
             cruise_stable_s_ = 0.0;
-            bb.active_checklist = "CruiseNavigation";
+            bb.active_checklist = {chart::ChecklistId::CRUISE_NAVIGATION, {}};
             bb.log_event("XC_LEVEL_CRUISE_" + fmt_double("%.0f", cruise_alt) + "FT");
         }
-    } else if (stage_ == "CRUISE") {
+    } else if (stage_ == XcStage::CRUISE) {
         if (!is_enroute_shelf_step && std::abs(est.alt_msl_ft - plan_.cruise_alt_msl_ft) < 60.0 &&
             std::abs(est.ias_kt - plan_.cruise_ias_kt) < 7.0) {
             cruise_stable_s_ += bb.dt;
-            if (cruise_stable_s_ >= 1.5 && bb.phase != "CruiseNavigation") {
-                bb.phase = "CruiseNavigation";
+            if (cruise_stable_s_ >= 1.5 && bb.phase != chart::FlightPhase::CruiseNavigation) {
+                (void)chart::transition_phase(bb.phase, chart::FlightPhase::CruiseNavigation);
             }
-        } else if (is_enroute_shelf_step && bb.phase == "CruiseNavigation") {
-            bb.phase = "Climb";
+        } else if (is_enroute_shelf_step && bb.phase == chart::FlightPhase::CruiseNavigation) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::Climb);
         }
         if (dist_to_entry_m <= plan_.top_of_descent_dist_m || near_terminal_entry) {
-            stage_ = "DESCENT";
-            bb.phase = "ApproachAndLanding";
-            bb.active_checklist = "CrossCountryDescent";
+            stage_ = XcStage::DESCENT;
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::ApproachAndLanding);
+            bb.active_checklist = {chart::ChecklistId::CROSS_COUNTRY_DESCENT, {}};
             bb.log_event("XC_TOP_OF_DESCENT_" + dest.icao);
         }
     }
@@ -1337,7 +1416,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
 
     const double leg_bearing_true =
         (dist_to_wp_m > 50.0)
-            ? chart::bearing_deg(ac_lat, ac_lon, wp->lat_deg, wp->lon_deg)
+            ? chart::bearing_deg(chart::GeoSegment2D{{ac_lat, ac_lon}, {wp->lat_deg, wp->lon_deg}})
             : est.heading_true_deg;
     const std::optional<double> vec_hdg_mag =
         (use_atc_ && radio_ != nullptr && radio_->state().radar_vector_active)
@@ -1362,21 +1441,36 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
     bb.traffic_avoidance_active = avoid_cmd.active;
 
     if (avoid_cmd.active && avoid_cmd.avoid_heading_true_deg.has_value()) {
-        bb.phase = "TrafficAvoidance";
-        bb.active_checklist = "FAR91113_" + avoid_cmd.geometry;
+        const std::string geom_str(control::to_string(avoid_cmd.geometry));
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::TrafficAvoidance);
+        bb.active_checklist = {chart::ChecklistId::FAR91113, geom_str};
         if (!avoid_was_active_ || avoid_cmd.threat_callsign != avoid_logged_callsign_) {
             avoid_was_active_ = true;
             avoid_logged_callsign_ = avoid_cmd.threat_callsign;
-            bb.log_event("FAR91113_AVOID_" + avoid_cmd.geometry + "_" + avoid_cmd.threat_callsign);
+            bb.log_event("FAR91113_AVOID_" + geom_str + "_" + avoid_cmd.threat_callsign);
         }
         double avoid_alt = std::min(cruise_alt + avoid_cmd.avoid_alt_offset_ft, airspace_alt_cap_ft);
         if (terrain_ != nullptr) {
-            avoid_alt = std::max(avoid_alt, terrain_->elevation_ft(ac_lat, ac_lon) + 700.0);
+            avoid_alt = std::max(
+                avoid_alt, terrain_->elevation_ft(chart::LatLon{ac_lat, ac_lon}) + 700.0);
         }
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, plan_.cruise_ias_kt, avoid_alt, std::nullopt, -500.0, 650.0, -5.0, 10.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                plan_.cruise_ias_kt,
+                avoid_alt,
+                std::nullopt,
+                control::TecsLimits{-500.0, 650.0, -5.0, 10.0, 0.0, 1.0},
+            });
         (void)lateral_.track_heading(
-            est, bb.actuators, bb.dt, *avoid_cmd.avoid_heading_true_deg, true, 25.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            *avoid_cmd.avoid_heading_true_deg,
+            control::HeadingReference::GROUND_TRACK,
+            25.0);
         last_status = Status::RUNNING;
         return Status::RUNNING;
     } else if (avoid_was_active_) {
@@ -1386,15 +1480,18 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         leg_start_lon_ = ac_lon;
         cruise_stable_s_ = 0.0;
         bb.log_event("FAR91113_TRAFFIC_CLEAR_RESUMING_COURSE");
-        if (stage_ == "CRUISE") {
-            bb.phase =
-                (std::abs(est.alt_msl_ft - plan_.cruise_alt_msl_ft) < 55.0) ? "CruiseNavigation" : "Climb";
+        if (stage_ == XcStage::CRUISE) {
+            (void)chart::transition_phase(
+                bb.phase,
+                (std::abs(est.alt_msl_ft - plan_.cruise_alt_msl_ft) < 55.0)
+                    ? chart::FlightPhase::CruiseNavigation
+                    : chart::FlightPhase::Climb);
         }
     }
 
     if (vec_active && vec_hdg_true.has_value() && radio_ != nullptr) {
-        bb.phase = "RadarVectors";
-        bb.active_checklist = "TerminalRadarVectors";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::RadarVectors);
+        bb.active_checklist = {chart::ChecklistId::TERMINAL_RADAR_VECTORS, {}};
         if (!vector_logged_) {
             vector_logged_ = true;
             const int hdg_i = static_cast<int>(
@@ -1406,10 +1503,11 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             if ((bb.sensors.sim_time_s - last_vec_taws_t_) >= 0.5) {
                 last_vec_taws_t_ = bb.sensors.sim_time_s;
                 auto [ue_v, un_v] = chart::heading_to_unit_en(*vec_hdg_true);
-                auto [look_v_lat, look_v_lon] = chart::enu_to_latlon(
-                    3.0 * chart::M_PER_NM * ue_v, 3.0 * chart::M_PER_NM * un_v, ac_lat, ac_lon);
+                const auto look_v = chart::enu_to_latlon(
+                    chart::EnuCoord{3.0 * chart::M_PER_NM * ue_v, 3.0 * chart::M_PER_NM * un_v},
+                    chart::LatLonRef{chart::LatLon{ac_lat, ac_lon}});
                 cached_vec_terr_ft_ = terrain_->max_elevation_along_segment_ft(
-                    ac_lat, ac_lon, look_v_lat, look_v_lon, 10, 0.012);
+                    chart::GeoSegment2D{{ac_lat, ac_lon}, look_v}, 10, 0.012);
             }
             const double taws_floor = cached_vec_terr_ft_ + 650.0;
             if (vec_alt < taws_floor) {
@@ -1422,12 +1520,25 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             std::min(dest_mix, static_cast<double>(bb.actuators.bus.mixture) + 0.08 * bb.dt));
         bb.actuators.bus.carb_heat = (vec_alt < est.alt_msl_ft - 150.0) ? 1 : 0;
         const double vec_ias = (dist_to_dest_m <= 24000.0) ? 82.0 : plan_.cruise_ias_kt;
-        (void)tecs_.step(est, bb.actuators, bb.dt, vec_ias, vec_alt, std::nullopt, -700.0, 650.0, -6.5, 9.5);
-        (void)lateral_.track_heading(est, bb.actuators, bb.dt, *vec_hdg_true, true, 22.0);
+        (void)tecs_.step(
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                vec_ias,
+                vec_alt,
+                std::nullopt,
+                control::TecsLimits{-700.0, 650.0, -6.5, 9.5, 0.0, 1.0},
+            });
+        (void)lateral_.track_heading(
+            est, bb.actuators, bb.dt, *vec_hdg_true, control::HeadingReference::GROUND_TRACK, 22.0);
         if (radio_->state().vector_cleared_approach) {
             const auto rwy_ref = dest.get_runway_by_end(plan_.destination_runway_id);
-            auto [al_v, cr_v] = rwy_ref.runway.local_frame(
-                plan_.destination_runway_id, ac_lat, ac_lon, dest.ref_lat_deg, dest.ref_lon_deg);
+            const auto [al_v, cr_v] = rwy_ref.runway.local_frame(chart::LocalFrameQuery{
+                plan_.destination_runway_id,
+                chart::LatLon{ac_lat, ac_lon},
+                chart::LatLonRef{chart::LatLon{dest.ref_lat_deg, dest.ref_lon_deg}},
+            });
             const bool loc_close = (est.ils_valid && std::abs(est.ils_loc_dots) <= 2.1) ||
                                    (std::abs(cr_v) <= 2200.0 && al_v <= -4000.0);
             if (rwy_ref.thr.ils.has_value()) {
@@ -1464,7 +1575,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             ? std::min(95.0, 86.5 * std::max(1.0, est.weight_scale_factor))
             : 140.0;
 
-    if (stage_ == "CLIMB") {
+    if (stage_ == XcStage::CLIMB) {
         bb.actuators.bus.carb_heat = 0;
         if (bb.thermal_climb_active) {
             bb.actuators.bus.mixture = std::max(0.96f, static_cast<float>(bb.takeoff_mixture));
@@ -1472,12 +1583,32 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                 std::min(va_ias_cap, std::max(88.0, 86.0 * std::max(1.0, est.weight_scale_factor)));
             const double max_thr = (est.wheel_agl_ft >= 400.0) ? 0.90 : 1.0;
             (void)tecs_.step(
-                est, bb.actuators, bb.dt, cool_ias, cruise_alt, std::nullopt, 80.0, 380.0, -1.0, 9.0, 0.72, max_thr, false, true);
+                est,
+                bb.actuators,
+                bb.dt,
+                control::TecsTargets{
+                    cool_ias,
+                    cruise_alt,
+                    std::nullopt,
+                    control::TecsLimits{80.0, 380.0, -1.0, 9.0, 0.72, max_thr},
+                    control::EngineCondition::OPERATING,
+                    control::TecsPriority::SPEED_PRIORITY,
+                });
         } else {
             bb.actuators.bus.mixture = static_cast<float>(bb.takeoff_mixture);
             const double climb_ias = std::min(va_ias_cap, (est.flaps_deg > 12.0) ? 75.0 : 76.0);
             (void)tecs_.step(
-                est, bb.actuators, bb.dt, climb_ias, cruise_alt, std::nullopt, 150.0, 750.0, 0.0, 11.5, 0.95, 1.0, false, true);
+                est,
+                bb.actuators,
+                bb.dt,
+                control::TecsTargets{
+                    climb_ias,
+                    cruise_alt,
+                    std::nullopt,
+                    control::TecsLimits{150.0, 750.0, 0.0, 11.5, 0.95, 1.0},
+                    control::EngineCondition::OPERATING,
+                    control::TecsPriority::SPEED_PRIORITY,
+                });
         }
         const bool climb_steady = std::abs(est.roll_deg) < 2.2 && std::abs(est.yaw_rate_dps) < 1.0 &&
                                   std::abs(est.ias_dot_mps2) < 0.22 && est.wheel_agl_ft > 500.0;
@@ -1498,7 +1629,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
         } else {
             bb.actuators.dg_sync_heading_deg.reset();
         }
-    } else if (stage_ == "CRUISE") {
+    } else if (stage_ == XcStage::CRUISE) {
         if (carb_heat_timer_s_ > 0.0 && !bb.thermal_climb_active) {
             carb_heat_timer_s_ = std::max(0.0, carb_heat_timer_s_ - bb.dt);
             bb.actuators.bus.carb_heat = 1;
@@ -1543,7 +1674,15 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             cruise_ias = std::min(cruise_ias, 98.0);
         }
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, cruise_ias, cruise_alt, std::nullopt, -500.0, 500.0, -5.0, 9.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                cruise_ias,
+                cruise_alt,
+                std::nullopt,
+                control::TecsLimits{-500.0, 500.0, -5.0, 9.0, 0.0, 1.0},
+            });
 
         const bool level_steady = std::abs(est.roll_deg) < 2.5 && std::abs(est.yaw_rate_dps) < 1.2 &&
                                   std::abs(est.ias_dot_mps2) < 0.25 && std::abs(est.vsi_fpm) < 150.0;
@@ -1610,7 +1749,7 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
                     look_lon = ac_lon + f_look * (wp->lon_deg - ac_lon);
                 }
                 cached_terr_ahead_ft_ = terrain_->max_elevation_along_segment_ft(
-                    ac_lat, ac_lon, look_lat, look_lon, 12, 0.012);
+                    chart::GeoSegment2D{{ac_lat, ac_lon}, {look_lat, look_lon}}, 12, 0.012);
             }
             const double clr_pad_ft = (dist_to_dest_m > 4000.0) ? 650.0 : 350.0;
             const double cold_baro_pad_ft =
@@ -1624,19 +1763,29 @@ Status CrossCountryEnrouteNode::tick(PilotBlackboard& bb) {
             est,
             bb.actuators,
             bb.dt,
-            desc_ias,
-            target_alt,
-            std::nullopt,
-            (target_alt < est.alt_msl_ft - 350.0) ? -700.0 : -550.0,
-            450.0,
-            -6.5,
-            9.0);
+            control::TecsTargets{
+                desc_ias,
+                target_alt,
+                std::nullopt,
+                control::TecsLimits{
+                    (target_alt < est.alt_msl_ft - 350.0) ? -700.0 : -550.0,
+                    450.0,
+                    -6.5,
+                    9.0,
+                    0.0,
+                    1.0,
+                },
+            });
     }
 
-    const auto c1 = estimator_.airport().latlon_to_enu(leg_start_lat_, leg_start_lon_);
-    const auto c2 = estimator_.airport().latlon_to_enu(wp->lat_deg, wp->lon_deg);
+    const auto c1 = estimator_.airport().latlon_to_enu(chart::LatLon{leg_start_lat_, leg_start_lon_});
+    const auto c2 = estimator_.airport().latlon_to_enu(chart::LatLon{wp->lat_deg, wp->lon_deg});
     (void)lateral_.track_line(
-        est, bb.actuators, bb.dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 22.0, 0.90, 180.0, 22.0);
+        est,
+        bb.actuators,
+        bb.dt,
+        chart::EnuSegment{c1, c2},
+        control::L1TrackParams{22.0, 0.90, 180.0, 22.0});
 
     if (wp_idx_ == waypoints_.size() - 1 && (dist_to_entry_m <= 850.0 || passed_wp)) {
         if (!switched_ref_) {
@@ -1659,7 +1808,7 @@ void CrossCountryEnrouteNode::reset() {
     BTNode::reset();
     mixture_ctrl_.reset();
     waypoints_ = plan_.waypoints;
-    stage_ = "INIT";
+    stage_ = XcStage::INIT;
     wp_idx_ = 0;
     switched_ref_ = false;
     inbound_called_ = false;
@@ -1715,20 +1864,26 @@ PatternAndLandingNode::PatternAndLandingNode(
       runway_(airport.get_runway_by_end(runway_end_id_).runway),
       thr_(airport.get_runway_by_end(runway_end_id_).thr),
       opp_(airport.get_runway_by_end(runway_end_id_).opp),
-      pat_side_((thr_.traffic_pattern == "RIGHT") ? 1.0 : -1.0),
+      pat_side_((thr_.traffic_pattern == chart::LateralDirection::RIGHT) ? 1.0 : -1.0),
       downwind_cross_m_(pat_side_ * std::abs(DOWNWIND_CROSS_M)),
-      pat_label_((pat_side_ > 0.0) ? "RIGHT" : "LEFT") {}
+      pat_dir_(thr_.traffic_pattern) {}
 
 std::pair<double, double> PatternAndLandingNode::rwy_local() const noexcept {
     const auto& est = estimator_.state();
-    const auto ll = airport_.enu_to_latlon(est.east_m, est.north_m);
-    return runway_.local_frame(
-        runway_end_id_, ll.lat_deg, ll.lon_deg, airport_.ref_lat_deg, airport_.ref_lon_deg);
+    const auto ll = airport_.enu_to_latlon(chart::EnuCoord{est.east_m, est.north_m});
+    const auto loc = runway_.local_frame(chart::LocalFrameQuery{
+        runway_end_id_,
+        ll,
+        chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}},
+    });
+    return {loc.along_m, loc.cross_m};
 }
 
 chart::EnuCoord PatternAndLandingNode::enu(double along_m, double cross_m) const noexcept {
     return runway_.enu_from_local(
-        runway_end_id_, along_m, cross_m, airport_.ref_lat_deg, airport_.ref_lon_deg);
+        runway_end_id_,
+        chart::RunwayLocalCoord{along_m, cross_m},
+        chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}});
 }
 
 double PatternAndLandingNode::pattern_mixture(const PilotBlackboard& bb) const noexcept {
@@ -1753,7 +1908,8 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
     const double downwind_hdg = chart::wrap_360(rwy_hdg + 180.0);
     const double pat_mix = pattern_mixture(bb);
 
-    if (stage_ == "INIT") {
+    const std::string pat_label(chart::to_string(pat_dir_));
+    if (stage_ == PatternStage::INIT) {
         base_along_m_ = BASE_ALONG_M;
         downwind_reported_ = false;
         final_reported_ = false;
@@ -1762,19 +1918,19 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
         level_unaccel_s_ = 0.0;
         if (start_on_downwind_) {
             xwind_along_m_ = std::max(1250.0, along_m + 100.0);
-            stage_ = "DOWNWIND_CRUISE";
-            bb.active_checklist = "TrafficPattern";
-            bb.log_event("PATTERN_" + pat_label_ + "_DOWNWIND_" + airport_.icao);
+            stage_ = PatternStage::DOWNWIND_CRUISE;
+            bb.active_checklist = {chart::ChecklistId::TRAFFIC_PATTERN, {}};
+            bb.log_event("PATTERN_" + pat_label + "_DOWNWIND_" + airport_.icao);
         } else {
             xwind_along_m_ = std::max(1150.0, along_m + 180.0);
-            stage_ = "CROSSWIND";
-            bb.phase = "Climb";
-            bb.active_checklist = "TrafficPattern";
-            bb.log_event("PATTERN_" + pat_label_ + "_CROSSWIND");
+            stage_ = PatternStage::CROSSWIND;
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::Climb);
+            bb.active_checklist = {chart::ChecklistId::TRAFFIC_PATTERN, {}};
+            bb.log_event("PATTERN_" + pat_label + "_CROSSWIND");
         }
     }
 
-    if (stage_ == "CROSSWIND") {
+    if (stage_ == PatternStage::CROSSWIND) {
         const auto c1 = enu(xwind_along_m_, 0.0);
         const auto c2 = enu(xwind_along_m_, downwind_cross_m_);
         if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
@@ -1790,24 +1946,36 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
             xwind_ias = std::min(xwind_ias, 98.0);
         }
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, xwind_ias, pat_alt_msl, std::nullopt, -450.0, 750.0, -5.0, 11.5);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                xwind_ias,
+                pat_alt_msl,
+                std::nullopt,
+                control::TecsLimits{-450.0, 750.0, -5.0, 11.5, 0.0, 1.0},
+            });
         (void)lateral_.track_line(
-            est, bb.actuators, bb.dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 19.0, 0.88, 130.0, 22.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            chart::EnuSegment{c1, c2},
+            control::L1TrackParams{19.0, 0.88, 130.0, 22.0});
         const double vg = std::max(25.0, est.groundspeed_mps);
         const double turn_lead = std::max(
             260.0,
             std::min(420.0, 1.05 * (vg * vg) / (chart::G_MPS2 * std::tan(20.0 * chart::DEG_TO_RAD))));
         if ((cross_m * pat_side_) >= (std::abs(downwind_cross_m_) - turn_lead)) {
-            stage_ = "DOWNWIND_CRUISE";
+            stage_ = PatternStage::DOWNWIND_CRUISE;
             cruise_stable_s_ = 0.0;
             level_unaccel_s_ = 0.0;
-            bb.log_event("PATTERN_" + pat_label_ + "_DOWNWIND");
+            bb.log_event("PATTERN_" + pat_label + "_DOWNWIND");
         }
         last_status = Status::RUNNING;
         return Status::RUNNING;
     }
 
-    if (stage_ == "DOWNWIND_CRUISE") {
+    if (stage_ == PatternStage::DOWNWIND_CRUISE) {
         const auto c1 = enu(xwind_along_m_, downwind_cross_m_);
         const auto c2 = enu(MAX_EXTEND_ALONG_M, downwind_cross_m_);
         if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
@@ -1822,31 +1990,54 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
             dw_ias = std::min(dw_ias, 98.0);
         }
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, dw_ias, pat_alt_msl, std::nullopt, -500.0, 600.0, -6.0, 10.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                dw_ias,
+                pat_alt_msl,
+                std::nullopt,
+                control::TecsLimits{-500.0, 600.0, -6.0, 10.0, 0.0, 1.0},
+            });
         (void)lateral_.track_line(
-            est, bb.actuators, bb.dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 20.0, 0.90, 140.0, 22.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            chart::EnuSegment{c1, c2},
+            control::L1TrackParams{20.0, 0.90, 140.0, 22.0});
 
         if (!downwind_reported_ && use_atc_ && radio_ != nullptr && along_m <= 650.0) {
             downwind_reported_ = true;
             if (airport_.frequencies.towered) {
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    airport_,
-                    "TOWER",
-                    chart::RadioIntent::REPORT_DOWNWIND,
-                    runway_end_id_);
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &airport_,
+                        chart::RadioFacility::TOWER,
+                        chart::RadioIntent::REPORT_DOWNWIND,
+                        runway_end_id_,
+                        {},
+                        8.0,
+                        {},
+                        {},
+                    });
                 bb.log_event("ATC_REPORT_DOWNWIND_RWY_" + runway_end_id_);
             } else {
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    airport_,
-                    "CTAF",
-                    chart::RadioIntent::CTAF_ADVISORY,
-                    runway_end_id_,
-                    airport_.icao + " traffic, " + radio_->callsign() + " midfield " +
-                        lower_copy(pat_label_) + " downwind Runway " + runway_end_id_ + ".");
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &airport_,
+                        chart::RadioFacility::CTAF,
+                        chart::RadioIntent::CTAF_ADVISORY,
+                        runway_end_id_,
+                        airport_.icao + " traffic, " + radio_->callsign() + " midfield " +
+                            lower_copy(pat_label) + " downwind Runway " + runway_end_id_ + ".",
+                        8.0,
+                        {},
+                        {},
+                    });
             }
         }
 
@@ -1856,8 +2047,8 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
         const bool lat_ok = std::abs(cross_m - downwind_cross_m_) < 40.0;
         if ((!bb.is_cross_country) && alt_ok && ias_ok && trk_ok && lat_ok) {
             cruise_stable_s_ += bb.dt;
-            if (cruise_stable_s_ >= 1.5 && bb.phase != "CruiseNavigation") {
-                bb.phase = "CruiseNavigation";
+            if (cruise_stable_s_ >= 1.5 && bb.phase != chart::FlightPhase::CruiseNavigation) {
+                (void)chart::transition_phase(bb.phase, chart::FlightPhase::CruiseNavigation);
                 bb.log_event("CRUISE_DOWNWIND_ESTABLISHED");
             }
         }
@@ -1888,16 +2079,16 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
 
         if (along_m <= 50.0) {
             bb.actuators.dg_sync_heading_deg.reset();
-            stage_ = "DOWNWIND_DESCENT";
-            bb.phase = "ApproachAndLanding";
-            bb.active_checklist = "BeforeLanding";
+            stage_ = PatternStage::DOWNWIND_DESCENT;
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::ApproachAndLanding);
+            bb.active_checklist = {chart::ChecklistId::BEFORE_LANDING, {}};
             bb.log_event("ABEAM_THRESHOLD_CARB_HEAT_ON_FLAPS_10");
         }
         last_status = Status::RUNNING;
         return Status::RUNNING;
     }
 
-    if (stage_ == "DOWNWIND_DESCENT") {
+    if (stage_ == PatternStage::DOWNWIND_DESCENT) {
         const auto c1 = enu(200.0, downwind_cross_m_);
         const auto c2 = enu(MAX_EXTEND_ALONG_M - 500.0, downwind_cross_m_);
         bb.actuators.bus.carb_heat = 1;
@@ -1912,9 +2103,21 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
         const double target_alt = pat_alt_msl - frac * (pat_alt_msl - (thr_.elevation_ft + 680.0));
         const double dw_desc_ias = (est.flaps_deg > 12.0) ? 75.0 : 78.0;
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, dw_desc_ias, target_alt, std::nullopt, -550.0, 250.0, -6.0, 8.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                dw_desc_ias,
+                target_alt,
+                std::nullopt,
+                control::TecsLimits{-550.0, 250.0, -6.0, 8.0, 0.0, 1.0},
+            });
         (void)lateral_.track_line(
-            est, bb.actuators, bb.dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 19.0, 0.90, 130.0, 22.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            chart::EnuSegment{c1, c2},
+            control::L1TrackParams{19.0, 0.90, 130.0, 22.0});
 
         const double vg = std::max(25.0, est.groundspeed_mps);
         const double turn_lead = std::max(
@@ -1938,15 +2141,15 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
                 if (spacing_extended_) {
                     bb.log_event("PATTERN_SPACING_CLEAR_TURNING_BASE");
                 }
-                stage_ = "BASE";
-                bb.log_event("PATTERN_" + pat_label_ + "_BASE_FLAPS_20");
+                stage_ = PatternStage::BASE;
+                bb.log_event("PATTERN_" + pat_label + "_BASE_FLAPS_20");
             }
         }
         last_status = Status::RUNNING;
         return Status::RUNNING;
     }
 
-    if (stage_ == "BASE") {
+    if (stage_ == PatternStage::BASE) {
         const auto c1 = enu(base_along_m_, downwind_cross_m_);
         const auto c2 = enu(base_along_m_, 0.0);
         bb.actuators.bus.carb_heat = 1;
@@ -1983,16 +2186,28 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
             (est.flaps_inoperable || est.bus_voltage_v < 16.0) && est.flaps_deg < 5.0;
         const double base_ias = (no_flap_base || est.flaps_deg > 12.0) ? 75.0 : 70.0;
         (void)tecs_.step(
-            est, bb.actuators, bb.dt, base_ias, base_alt_msl, std::nullopt, -600.0, 250.0, -6.0, 8.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            control::TecsTargets{
+                base_ias,
+                base_alt_msl,
+                std::nullopt,
+                control::TecsLimits{-600.0, 250.0, -6.0, 8.0, 0.0, 1.0},
+            });
         (void)lateral_.track_line(
-            est, bb.actuators, bb.dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 18.0, 0.90, 120.0, 22.0);
+            est,
+            bb.actuators,
+            bb.dt,
+            chart::EnuSegment{c1, c2},
+            control::L1TrackParams{18.0, 0.90, 120.0, 22.0});
 
         const double vg = std::max(24.0, est.groundspeed_mps);
         const double turn_lead = std::max(
             260.0,
             std::min(460.0, 1.15 * (vg * vg) / (chart::G_MPS2 * std::tan(18.0 * chart::DEG_TO_RAD))));
         if ((cross_m * pat_side_) <= turn_lead) {
-            stage_ = "FINAL_AND_ROLLOUT";
+            stage_ = PatternStage::FINAL_AND_ROLLOUT;
             approach_ = std::make_unique<control::ApproachAndLandingController>(
                 airport_,
                 runway_end_id_,
@@ -2007,21 +2222,32 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
                 if (airport_.frequencies.towered) {
                     radio_->transmit(
                         bb.actuators,
-                        bb.sensors.sim_time_s,
-                        airport_,
-                        "TOWER",
-                        chart::RadioIntent::REPORT_FINAL,
-                        runway_end_id_);
+                        RadioTransmitRequest{
+                            bb.sensors.sim_time_s,
+                            &airport_,
+                            chart::RadioFacility::TOWER,
+                            chart::RadioIntent::REPORT_FINAL,
+                            runway_end_id_,
+                            {},
+                            8.0,
+                            {},
+                            {},
+                        });
                 } else {
                     radio_->transmit(
                         bb.actuators,
-                        bb.sensors.sim_time_s,
-                        airport_,
-                        "CTAF",
-                        chart::RadioIntent::CTAF_ADVISORY,
-                        runway_end_id_,
-                        airport_.icao + " traffic, " + radio_->callsign() + " turning final Runway " +
-                            runway_end_id_ + ", full stop.");
+                        RadioTransmitRequest{
+                            bb.sensors.sim_time_s,
+                            &airport_,
+                            chart::RadioFacility::CTAF,
+                            chart::RadioIntent::CTAF_ADVISORY,
+                            runway_end_id_,
+                            airport_.icao + " traffic, " + radio_->callsign() + " turning final Runway " +
+                                runway_end_id_ + ", full stop.",
+                            8.0,
+                            {},
+                            {},
+                        });
                 }
             }
         }
@@ -2030,49 +2256,69 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
     }
 
     approach_->surface_contamination = bb.surface_contamination;
-    const std::string prev_sub = approach_->subphase();
-    const bool atc_go_around =
-        use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive();
-    const auto app_st =
-        approach_->step(est, bb.actuators, bb.dt, bb.sensors.adsb_targets, true, atc_go_around);
+    const control::ApproachSubphase prev_sub = approach_->subphase();
+    const control::AtcGoAroundDirective atc_go_around =
+        (use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive())
+            ? control::AtcGoAroundDirective::GO_AROUND
+            : control::AtcGoAroundDirective::NONE;
+    const auto app_st = approach_->step(
+        est,
+        bb.actuators,
+        bb.dt,
+        bb.sensors.adsb_targets,
+        control::ApproachAtcDirectives{
+            control::GoAroundPolicy::ALLOWED,
+            atc_go_around,
+            control::AtcHoldDirective::NONE});
     bb.antiskid_active = app_st.antiskid_active;
 
     if (app_st.subphase != prev_sub) {
-        if (app_st.subphase == "FLARE") {
+        if (app_st.subphase == control::ApproachSubphase::FLARE) {
             bb.log_event("RADAR_ALT_FLARE_INITIATED");
-        } else if (app_st.subphase == "ROLLOUT") {
-            bb.phase = "RolloutAndExit";
-            bb.active_checklist = "AfterLanding";
+        } else if (app_st.subphase == control::ApproachSubphase::ROLLOUT) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
+            bb.active_checklist = {chart::ChecklistId::AFTER_LANDING, {}};
             bb.log_event("TOUCHDOWN_ROLLOUT");
-        } else if (app_st.subphase == "GO_AROUND") {
-            bb.phase = "GoAround";
+        } else if (app_st.subphase == control::ApproachSubphase::GO_AROUND) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::GoAround);
             bb.go_around_count += 1;
             bb.last_go_around_reason = app_st.go_around_reason;
-            if (app_st.go_around_reason == "WIND_SHEAR_ESCAPE") {
+            if (app_st.go_around_reason == control::GoAroundReason::WIND_SHEAR_ESCAPE) {
                 bb.wind_shear_escape_triggered = true;
             }
-            bb.log_event("GO_AROUND_" + app_st.go_around_reason.value_or("UNKNOWN"));
+            const std::string reason_str =
+                app_st.go_around_reason.has_value()
+                    ? std::string(control::to_string(*app_st.go_around_reason))
+                    : "UNKNOWN";
+            bb.log_event("GO_AROUND_" + reason_str);
             if (use_atc_ && radio_ != nullptr) {
-                const std::string fac = airport_.frequencies.towered ? "TOWER" : "CTAF";
+                const chart::RadioFacility fac = airport_.frequencies.towered
+                                                     ? chart::RadioFacility::TOWER
+                                                     : chart::RadioFacility::CTAF;
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    airport_,
-                    fac,
-                    chart::RadioIntent::REPORT_GO_AROUND,
-                    runway_end_id_,
-                    "",
-                    2.0);
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &airport_,
+                        fac,
+                        chart::RadioIntent::REPORT_GO_AROUND,
+                        runway_end_id_,
+                        "",
+                        2.0,
+                        {},
+                        {},
+                    });
             }
         }
     }
 
     if (app_st.go_around_complete) {
         if (bb.go_around_count >= bb.max_go_arounds) {
-            bb.phase = "MissedApproachDiversion";
-            bb.active_checklist = "MissedApproachDiversion";
-            bb.abort_reason = "MAX_GO_AROUNDS_EXCEEDED";
-            bb.outcome = "DIVERTED_MAX_GO_AROUNDS";
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::MissedApproachDiversion);
+            bb.active_checklist = {chart::ChecklistId::MISSED_APPROACH_DIVERSION, {}};
+            bb.abort_reason = chart::AbortReason::MAX_GO_AROUNDS_EXCEEDED;
+            (void)chart::transition_outcome(
+                bb.outcome, chart::MissionOutcome::DIVERTED_MAX_GO_AROUNDS);
             bb.log_event("MAX_GO_AROUNDS_EXCEEDED_DIVERTING");
             reset();
             last_status = Status::FAILURE;
@@ -2080,7 +2326,7 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
         }
         approach_.reset();
         start_on_downwind_ = false;
-        stage_ = "INIT";
+        stage_ = PatternStage::INIT;
         downwind_dg_synced_ = false;
         level_unaccel_s_ = 0.0;
         bb.log_event("GO_AROUND_RESEQUENCING_PATTERN");
@@ -2089,7 +2335,7 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
     }
 
     if (app_st.exit_ready) {
-        bb.phase = "RolloutAndExit";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
         bb.log_event("ROLLOUT_DECELERATED_FOR_EXIT");
         reset();
         last_status = Status::SUCCESS;
@@ -2102,7 +2348,7 @@ Status PatternAndLandingNode::tick(PilotBlackboard& bb) {
 
 void PatternAndLandingNode::reset() {
     BTNode::reset();
-    stage_ = "INIT";
+    stage_ = PatternStage::INIT;
     approach_.reset();
     cruise_stable_s_ = 0.0;
     level_unaccel_s_ = 0.0;
@@ -2144,12 +2390,15 @@ std::string RunwayExitAndTaxiToParkingNode::select_runway_exit(double along_m) c
             node.node_type != chart::NodeType::RUNWAY_THRESHOLD) {
             continue;
         }
-        const auto exit_edges = airport_.neighbors(nid, false);
+        const auto exit_edges = airport_.neighbors(nid, chart::RunwayAccess::EXCLUDE);
         if (exit_edges.empty()) {
             continue;
         }
-        auto [n_along, n_cross] = runway_.local_frame(
-            runway_end_id_, node.lat_deg, node.lon_deg, airport_.ref_lat_deg, airport_.ref_lon_deg);
+        const auto [n_along, n_cross] = runway_.local_frame(chart::LocalFrameQuery{
+            runway_end_id_,
+            chart::LatLon{node.lat_deg, node.lon_deg},
+            chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}},
+        });
         if (std::abs(n_cross) > runway_.width_m() * 0.5 + 3.0) {
             continue;
         }
@@ -2196,38 +2445,45 @@ std::string RunwayExitAndTaxiToParkingNode::select_runway_exit(double along_m) c
 }
 
 void RunwayExitAndTaxiToParkingNode::start_taxi_to_parking(PilotBlackboard& bb) {
-    auto route = airport_.route_a_star(exit_node_id_, parking_node_id_, false);
+    auto route = airport_.route_a_star(chart::RouteAStarOptions{
+        exit_node_id_, parking_node_id_, chart::RunwayAccess::EXCLUDE});
     bb.active_taxi_route.clear();
     bb.active_taxi_route.reserve(route.size());
     for (const auto& n : route) {
         bb.active_taxi_route.push_back(n.id);
     }
+    const auto surface_cls = (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                 ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                 : control::TaxiSurfaceClass::PAVED;
     taxi_ctrl_ = std::make_unique<control::StanleyTaxiController>(
         airport_,
         std::move(route),
         0.0,
         7.2,
         2.8,
-        true,
-        bb.field_ops_mode == "SOFT_FIELD",
+        control::TaxiStopPolicy::STOP_AT_END,
+        surface_cls,
         bb.surface_contamination);
-    bb.phase = "TaxiToParking";
-    bb.active_checklist = "TaxiToParking";
+    (void)chart::transition_phase(bb.phase, chart::FlightPhase::TaxiToParking);
+    bb.active_checklist = {chart::ChecklistId::TAXI_TO_PARKING, {}};
     bb.log_event("EXITING_RUNWAY_VIA_" + exit_node_id_);
 }
 
 Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
     const auto& est = estimator_.state();
-    const auto ll = airport_.enu_to_latlon(est.east_m, est.north_m);
+    const auto ll = airport_.enu_to_latlon(chart::EnuCoord{est.east_m, est.north_m});
     const double lat = ll.lat_deg;
     const double lon = ll.lon_deg;
-    auto [along_m, cross_m] = runway_.local_frame(
-        runway_end_id_, lat, lon, airport_.ref_lat_deg, airport_.ref_lon_deg);
+    const auto [along_m, cross_m] = runway_.local_frame(chart::LocalFrameQuery{
+        runway_end_id_,
+        ll,
+        chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}},
+    });
 
-    if (stage_ == "INIT") {
+    if (stage_ == RunwayExitStage::INIT) {
         if (bb.electrical_blackout_detected || (!est.valid_position) || (!est.gps_valid)) {
-            stage_ = "BLACKOUT_STOP";
-            bb.phase = "RolloutAndExit";
+            stage_ = RunwayExitStage::BLACKOUT_STOP;
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
             bb.actuators.bus.throttle = 0.0f;
             bb.log_event(
                 bb.electrical_blackout_detected
@@ -2236,7 +2492,7 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
         }
     }
 
-    if (stage_ == "BLACKOUT_STOP") {
+    if (stage_ == RunwayExitStage::BLACKOUT_STOP) {
         bb.actuators.guidance.direct_surface_override = 1;
         bb.actuators.bus.throttle = 0.0f;
         bb.actuators.bus.aileron = 0.0f;
@@ -2266,11 +2522,11 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
         return Status::RUNNING;
     }
 
-    if (stage_ == "INIT") {
+    if (stage_ == RunwayExitStage::INIT) {
         exit_node_id_ = select_runway_exit(along_m);
         clear_reported_ = false;
         bb.selected_exit_node = exit_node_id_;
-        bb.phase = "RolloutAndExit";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
         bb.actuators.bus.flaps_detent_deg = 0;
         bb.actuators.bus.carb_heat = 0;
         bb.actuators.bus.mixture = static_cast<float>(
@@ -2288,24 +2544,27 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
             start_node.lat_deg = lat;
             start_node.lon_deg = lon;
             const double roll_spd = (dist_to_exit > 250.0) ? 10.5 : 7.8;
+            const auto surface_cls = (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                         ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                         : control::TaxiSurfaceClass::PAVED;
             runway_ctrl_ = std::make_unique<control::StanleyTaxiController>(
                 airport_,
                 std::vector<chart::AirportNode>{start_node, exit_node},
                 0.0,
                 roll_spd,
                 2.8,
-                false,
-                bb.field_ops_mode == "SOFT_FIELD",
+                control::TaxiStopPolicy::PASS_THROUGH,
+                surface_cls,
                 bb.surface_contamination);
-            stage_ = "ROLL_TO_EXIT";
+            stage_ = RunwayExitStage::ROLL_TO_EXIT;
             bb.log_event("ROLLING_TO_RUNWAY_EXIT_" + exit_node_id_);
         } else {
             start_taxi_to_parking(bb);
-            stage_ = "TAXI_TO_PARKING";
+            stage_ = RunwayExitStage::TAXI_TO_PARKING;
         }
     }
 
-    if (stage_ == "ROLL_TO_EXIT") {
+    if (stage_ == RunwayExitStage::ROLL_TO_EXIT) {
         const auto st = runway_ctrl_->step(est, bb.actuators, bb.dt);
         if (st.remaining_dist_m < 50.0 && est.groundspeed_kt > 3.0) {
             bb.actuators.bus.throttle = 0.0f;
@@ -2316,7 +2575,7 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
         }
         if (st.arrived || st.remaining_dist_m <= 2.2) {
             start_taxi_to_parking(bb);
-            stage_ = "TAXI_TO_PARKING";
+            stage_ = RunwayExitStage::TAXI_TO_PARKING;
         }
         last_status = Status::RUNNING;
         return Status::RUNNING;
@@ -2332,15 +2591,22 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
             bb.assigned_taxi_route = assigned_arr;
             const auto cur_seq = airport_.extract_taxiway_sequence(taxi_ctrl_->route());
             if (cur_seq != assigned_arr) {
-                const std::string cur_node = airport_.nearest_node_id(est.lat_deg, est.lon_deg, true);
+                const std::string cur_node = airport_.nearest_node_id(
+                    chart::LatLon{est.lat_deg, est.lon_deg}, chart::RunwayAccess::INCLUDE);
                 try {
-                    auto new_route = airport_.route_a_star(
-                        cur_node, parking_node_id_, false, 12.0, assigned_arr, blocked_taxiways_);
+                    auto new_route = airport_.route_a_star(chart::RouteAStarOptions{
+                        cur_node,
+                        parking_node_id_,
+                        chart::RunwayAccess::EXCLUDE,
+                        12.0,
+                        assigned_arr,
+                        blocked_taxiways_,
+                    });
                     if (new_route.size() >= 2) {
                         std::vector<chart::AirportNode> full_route;
                         if (chart::distance_m(
-                                est.lat_deg, est.lon_deg, new_route[0].lat_deg, new_route[0].lon_deg) >
-                            4.0) {
+                                chart::LatLon{est.lat_deg, est.lon_deg},
+                                chart::LatLon{new_route[0].lat_deg, new_route[0].lon_deg}) > 4.0) {
                             chart::AirportNode anchor;
                             anchor.id = "_REROUTE_POS";
                             anchor.node_type = chart::NodeType::TAXIWAY;
@@ -2349,14 +2615,18 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
                             full_route.push_back(std::move(anchor));
                         }
                         full_route.insert(full_route.end(), new_route.begin(), new_route.end());
+                        const auto surface_cls =
+                            (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                : control::TaxiSurfaceClass::PAVED;
                         taxi_ctrl_ = std::make_unique<control::StanleyTaxiController>(
                             airport_,
                             std::move(full_route),
                             0.0,
                             7.2,
                             2.8,
-                            true,
-                            bb.field_ops_mode == "SOFT_FIELD",
+                            control::TaxiStopPolicy::STOP_AT_END,
+                            surface_cls,
                             bb.surface_contamination);
                         bb.active_taxi_route.clear();
                         for (const auto& n : new_route) {
@@ -2382,18 +2652,26 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
         bb.ground_traffic_yield_active = advice.yield_active;
         if (advice.yield_active) {
             speed_cap_kt = advice.speed_cap_kt;
-            if (advice.reason == "HEAD_ON_BLOCKER" && !advice.head_on_blocked_edge.empty() &&
+            if (advice.reason == control::GroundYieldReason::HEAD_ON_BLOCKER &&
+                !advice.head_on_blocked_edge.empty() &&
                 blocked_taxiways_.count(advice.head_on_blocked_edge) == 0) {
                 blocked_taxiways_.insert(advice.head_on_blocked_edge);
-                const std::string cur_node = airport_.nearest_node_id(est.lat_deg, est.lon_deg, true);
+                const std::string cur_node = airport_.nearest_node_id(
+                    chart::LatLon{est.lat_deg, est.lon_deg}, chart::RunwayAccess::INCLUDE);
                 try {
-                    auto new_route = airport_.route_a_star(
-                        cur_node, parking_node_id_, false, 12.0, {}, blocked_taxiways_);
+                    auto new_route = airport_.route_a_star(chart::RouteAStarOptions{
+                        cur_node,
+                        parking_node_id_,
+                        chart::RunwayAccess::EXCLUDE,
+                        12.0,
+                        {},
+                        blocked_taxiways_,
+                    });
                     if (new_route.size() >= 2) {
                         std::vector<chart::AirportNode> full_route;
                         if (chart::distance_m(
-                                est.lat_deg, est.lon_deg, new_route[0].lat_deg, new_route[0].lon_deg) >
-                            4.0) {
+                                chart::LatLon{est.lat_deg, est.lon_deg},
+                                chart::LatLon{new_route[0].lat_deg, new_route[0].lon_deg}) > 4.0) {
                             chart::AirportNode anchor;
                             anchor.id = "_REROUTE_POS";
                             anchor.node_type = chart::NodeType::TAXIWAY;
@@ -2402,14 +2680,18 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
                             full_route.push_back(std::move(anchor));
                         }
                         full_route.insert(full_route.end(), new_route.begin(), new_route.end());
+                        const auto surface_cls =
+                            (bb.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                                ? control::TaxiSurfaceClass::SOFT_UNPAVED
+                                : control::TaxiSurfaceClass::PAVED;
                         taxi_ctrl_ = std::make_unique<control::StanleyTaxiController>(
                             airport_,
                             std::move(full_route),
                             0.0,
                             7.2,
                             2.8,
-                            true,
-                            bb.field_ops_mode == "SOFT_FIELD",
+                            control::TaxiStopPolicy::STOP_AT_END,
+                            surface_cls,
                             bb.surface_contamination);
                         bb.active_taxi_route.clear();
                         for (const auto& n : new_route) {
@@ -2439,21 +2721,32 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
             if (airport_.frequencies.towered) {
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    airport_,
-                    "GROUND",
-                    chart::RadioIntent::REPORT_CLEAR_RUNWAY,
-                    runway_end_id_);
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &airport_,
+                        chart::RadioFacility::GROUND,
+                        chart::RadioIntent::REPORT_CLEAR_RUNWAY,
+                        runway_end_id_,
+                        {},
+                        8.0,
+                        {},
+                        {},
+                    });
             } else {
                 radio_->transmit(
                     bb.actuators,
-                    bb.sensors.sim_time_s,
-                    airport_,
-                    "CTAF",
-                    chart::RadioIntent::CTAF_ADVISORY,
-                    runway_end_id_,
-                    airport_.icao + " traffic, " + radio_->callsign() + " clear of Runway " +
-                        runway_end_id_ + ", taxiing to ramp.");
+                    RadioTransmitRequest{
+                        bb.sensors.sim_time_s,
+                        &airport_,
+                        chart::RadioFacility::CTAF,
+                        chart::RadioIntent::CTAF_ADVISORY,
+                        runway_end_id_,
+                        airport_.icao + " traffic, " + radio_->callsign() + " clear of Runway " +
+                            runway_end_id_ + ", taxiing to ramp.",
+                        8.0,
+                        {},
+                        {},
+                    });
             }
         }
     }
@@ -2473,7 +2766,7 @@ Status RunwayExitAndTaxiToParkingNode::tick(PilotBlackboard& bb) {
 
 void RunwayExitAndTaxiToParkingNode::reset() {
     BTNode::reset();
-    stage_ = "INIT";
+    stage_ = RunwayExitStage::INIT;
     runway_ctrl_.reset();
     taxi_ctrl_.reset();
     clear_reported_ = false;
@@ -2516,8 +2809,10 @@ Status VectoredIlsApproachNode::tick(PilotBlackboard& bb) {
             act.bus.obs_deg = static_cast<float>(rwy_ref.thr.ils->course_mag_deg);
         }
         const auto iaf_enu = rwy_ref.runway.enu_from_local(
-            runway_end_id_, -11000.0, 0.0, airport_.ref_lat_deg, airport_.ref_lon_deg);
-        const auto iaf_ll = airport_.enu_to_latlon(iaf_enu.east_m, iaf_enu.north_m);
+            runway_end_id_,
+            chart::RunwayLocalCoord{-11000.0, 0.0},
+            chart::LatLonRef{chart::LatLon{airport_.ref_lat_deg, airport_.ref_lon_deg}});
+        const auto iaf_ll = airport_.enu_to_latlon(iaf_enu);
         const double iaf_alt = bb.vector_alt_msl_ft.value_or(
             std::max(rwy_ref.thr.elevation_ft + 2000.0, est.alt_msl_ft));
         const double app_mix =
@@ -2530,21 +2825,30 @@ Status VectoredIlsApproachNode::tick(PilotBlackboard& bb) {
             rwy_ref.thr.ils,
             tecs_,
             lateral_,
-            iaf_ll.lat_deg,
-            iaf_ll.lon_deg,
-            iaf_alt,
+            chart::GeoPosition{iaf_ll.lat_deg, iaf_ll.lon_deg, iaf_alt},
             app_mix,
             bb.surface_contamination);
-        ctrl_->set_subphase("LOC_CAPTURE");
-        bb.phase = "InstrumentApproach";
-        bb.active_checklist = "ILS_" + airport_.icao + "_" + runway_end_id_;
+        ctrl_->set_subphase(control::IlsSubphase::LOC_CAPTURE);
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::InstrumentApproach);
+        bb.active_checklist = {chart::ChecklistId::ILS, airport_.icao + "_" + runway_end_id_};
         bb.log_event("VECTORED_ILS_APPROACH_" + airport_.icao + "_" + runway_end_id_);
     }
 
     ctrl_->surface_contamination = bb.surface_contamination;
-    const std::string prev_sub = ctrl_->subphase();
-    const bool atc_ga = use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive();
-    const auto st = ctrl_->step(est, act, bb.dt, bb.sensors.adsb_targets, false, atc_ga);
+    const control::IlsSubphase prev_sub = ctrl_->subphase();
+    const control::AtcGoAroundDirective atc_ga =
+        (use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive())
+            ? control::AtcGoAroundDirective::GO_AROUND
+            : control::AtcGoAroundDirective::NONE;
+    const auto st = ctrl_->step(
+        est,
+        act,
+        bb.dt,
+        bb.sensors.adsb_targets,
+        control::ApproachAtcDirectives{
+            control::GoAroundPolicy::DISALLOWED,
+            atc_ga,
+            control::AtcHoldDirective::NONE});
     bb.cold_alt_correction_active = st.cold_alt_correction_active;
     if (st.approach_status.has_value()) {
         bb.antiskid_active = st.approach_status->antiskid_active;
@@ -2552,12 +2856,24 @@ Status VectoredIlsApproachNode::tick(PilotBlackboard& bb) {
     bb.ils_loc_captured = bb.ils_loc_captured || st.loc_captured;
     bb.ils_gs_captured = bb.ils_gs_captured || st.gs_captured;
     if (st.subphase != prev_sub) {
-        bb.log_event("VECTORED_ILS_STAGE_" + st.subphase);
-        if (st.subphase == "ILS_TRACK" && !final_called_ && use_atc_ && radio_ != nullptr) {
+        bb.log_event("VECTORED_ILS_STAGE_" + std::string(control::to_string(st.subphase)));
+        if (st.subphase == control::IlsSubphase::ILS_TRACK && !final_called_ && use_atc_ &&
+            radio_ != nullptr) {
             final_called_ = true;
             if (airport_.frequencies.towered) {
                 radio_->transmit(
-                    act, est.sim_time_s, airport_, "TOWER", chart::RadioIntent::REPORT_FINAL, runway_end_id_);
+                    act,
+                    RadioTransmitRequest{
+                        est.sim_time_s,
+                        &airport_,
+                        chart::RadioFacility::TOWER,
+                        chart::RadioIntent::REPORT_FINAL,
+                        runway_end_id_,
+                        {},
+                        8.0,
+                        {},
+                        {},
+                    });
             }
         }
     }
@@ -2621,9 +2937,9 @@ Status InstrumentApproachAndHoldNode::tick(PilotBlackboard& bb) {
             hold_at_iaf_circuits_,
             missed_hold_circuits_,
             bb.surface_contamination);
-        bb.phase = "InstrumentApproach";
-        bb.active_checklist =
-            std::string("IFR_") + chart::approach_type_to_string(procedure_.approach_type);
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::InstrumentApproach);
+        bb.active_checklist = {
+            chart::ChecklistId::IFR, chart::approach_type_to_string(procedure_.approach_type)};
         bb.active_procedure_id = procedure_.id;
         bb.log_event("IFR_PROCEDURE_ACTIVE_" + procedure_.id);
     }
@@ -2646,25 +2962,38 @@ Status InstrumentApproachAndHoldNode::tick(PilotBlackboard& bb) {
         if (airport_.frequencies.approach_mhz.has_value()) {
             radio_->transmit(
                 bb.actuators,
-                now_t,
-                airport_,
-                "APPROACH",
-                chart::RadioIntent::REQ_APPROACH,
-                procedure_.runway_end_id,
-                "",
-                8.0,
-                "",
-                procedure_.id);
+                RadioTransmitRequest{
+                    now_t,
+                    &airport_,
+                    chart::RadioFacility::APPROACH,
+                    chart::RadioIntent::REQ_APPROACH,
+                    procedure_.runway_end_id,
+                    "",
+                    8.0,
+                    "",
+                    procedure_.id,
+                });
             bb.log_event("ATC_REQ_APPROACH_" + procedure_.id);
         }
     }
 
-    const bool atc_hold = use_atc_ && radio_ != nullptr && radio_->state().hold_active;
-    const bool atc_ga = use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive();
+    const control::AtcHoldDirective atc_hold =
+        (use_atc_ && radio_ != nullptr && radio_->state().hold_active)
+            ? control::AtcHoldDirective::HOLD_ACTIVE
+            : control::AtcHoldDirective::NONE;
+    const control::AtcGoAroundDirective atc_ga =
+        (use_atc_ && radio_ != nullptr && radio_->consume_go_around_directive())
+            ? control::AtcGoAroundDirective::GO_AROUND
+            : control::AtcGoAroundDirective::NONE;
 
     ctrl_->surface_contamination = bb.surface_contamination;
-    const auto st =
-        ctrl_->step(est, bb.actuators, bb.dt, bb.sensors.adsb_targets, atc_hold, atc_ga);
+    const auto st = ctrl_->step(
+        est,
+        bb.actuators,
+        bb.dt,
+        bb.sensors.adsb_targets,
+        control::ApproachAtcDirectives{
+            control::GoAroundPolicy::ALLOWED, atc_ga, atc_hold});
     bb.cold_alt_correction_active = st.cold_alt_correction_active;
     if (st.cold_alt_correction_active && !cold_corr_logged_) {
         cold_corr_logged_ = true;
@@ -2694,69 +3023,82 @@ Status InstrumentApproachAndHoldNode::tick(PilotBlackboard& bb) {
         bb.log_event("RNAV_GPS_LOST_MISSED_APPROACH");
     }
 
-    if (st.subphase == "COURSE_REVERSAL_HOLD" && st.holding_status.has_value()) {
-        bb.phase = "HoldingPattern";
-        bb.active_checklist = "HoldingPattern";
+    if (st.subphase == control::IfrProcedureSubphase::COURSE_REVERSAL_HOLD &&
+        st.holding_status.has_value()) {
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::HoldingPattern);
+        bb.active_checklist = {chart::ChecklistId::HOLDING_PATTERN, {}};
         const int in_circuit_idx = st.holding_status->circuits_completed + 1;
-        if (st.holding_status->subphase == "INBOUND" && in_circuit_idx > hold_reported_circuits_ &&
-            use_atc_ && radio_ != nullptr && airport_.frequencies.approach_mhz.has_value()) {
+        if (st.holding_status->subphase == control::HoldingSubphase::INBOUND &&
+            in_circuit_idx > hold_reported_circuits_ && use_atc_ && radio_ != nullptr &&
+            airport_.frequencies.approach_mhz.has_value()) {
             hold_reported_circuits_ = in_circuit_idx;
             radio_->transmit(
                 bb.actuators,
-                now_t,
-                airport_,
-                "APPROACH",
-                chart::RadioIntent::REPORT_ESTABLISHED_HOLD,
-                procedure_.runway_end_id,
-                "",
-                4.0,
-                st.holding_fix,
-                procedure_.id);
+                RadioTransmitRequest{
+                    now_t,
+                    &airport_,
+                    chart::RadioFacility::APPROACH,
+                    chart::RadioIntent::REPORT_ESTABLISHED_HOLD,
+                    procedure_.runway_end_id,
+                    "",
+                    4.0,
+                    st.holding_fix,
+                    procedure_.id,
+                });
         }
-    } else if (st.subphase == "MISSED_APPROACH") {
-        bb.phase = "MissedApproach";
-        bb.active_checklist = "MissedApproach";
+    } else if (st.subphase == control::IfrProcedureSubphase::MISSED_APPROACH) {
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::MissedApproach);
+        bb.active_checklist = {chart::ChecklistId::MISSED_APPROACH, {}};
         if (!missed_reported_) {
             missed_reported_ = true;
             bb.log_event("MISSED_APPROACH_" + procedure_.id);
             if (use_atc_ && radio_ != nullptr) {
-                const std::string fac =
-                    airport_.frequencies.approach_mhz.has_value() ? "APPROACH" : "CTAF";
+                const chart::RadioFacility fac = airport_.frequencies.approach_mhz.has_value()
+                                                     ? chart::RadioFacility::APPROACH
+                                                     : chart::RadioFacility::CTAF;
                 radio_->transmit(
                     bb.actuators,
-                    now_t,
-                    airport_,
-                    fac,
-                    chart::RadioIntent::REPORT_MISSED_APPROACH,
-                    procedure_.runway_end_id,
-                    "",
-                    3.0,
-                    procedure_.missed_hold.fix_name,
-                    procedure_.id);
+                    RadioTransmitRequest{
+                        now_t,
+                        &airport_,
+                        fac,
+                        chart::RadioIntent::REPORT_MISSED_APPROACH,
+                        procedure_.runway_end_id,
+                        "",
+                        3.0,
+                        procedure_.missed_hold.fix_name,
+                        procedure_.id,
+                    });
             }
         }
-    } else if (st.subphase == "MISSED_HOLD") {
-        bb.phase = "HoldingPattern";
-        bb.active_checklist = "MissedApproachHold";
+    } else if (st.subphase == control::IfrProcedureSubphase::MISSED_HOLD) {
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::HoldingPattern);
+        bb.active_checklist = {chart::ChecklistId::MISSED_APPROACH_HOLD, {}};
         bb.missed_approach_hold_active = true;
         if (st.holding_status.has_value() && st.holding_status->established) {
             bb.log_event("MISSED_APPROACH_HOLD_ESTABLISHED_" + st.holding_fix);
         }
-    } else if (st.subphase == "FINAL_LANDING") {
-        if (st.approach_status.has_value() && st.approach_status->subphase == "ROLLOUT") {
-            bb.phase = "RolloutAndExit";
-            bb.active_checklist = "AfterLanding";
+    } else if (st.subphase == control::IfrProcedureSubphase::FINAL_LANDING) {
+        if (st.approach_status.has_value() &&
+            st.approach_status->subphase == control::ApproachSubphase::ROLLOUT) {
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
+            bb.active_checklist = {chart::ChecklistId::AFTER_LANDING, {}};
         } else {
-            bb.phase = "ApproachAndLanding";
-            bb.active_checklist = "IFR_" + st.active_mode + "_Final";
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::ApproachAndLanding);
+            bb.active_checklist = {
+                chart::ChecklistId::IFR,
+                std::string(control::to_string(st.active_mode)) + "_Final",
+            };
         }
     } else {
-        bb.phase = "InstrumentApproach";
-        bb.active_checklist = "IFR_" + st.active_mode;
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::InstrumentApproach);
+        bb.active_checklist = {
+            chart::ChecklistId::IFR, std::string(control::to_string(st.active_mode))};
     }
 
     if (st.missed_hold_complete) {
-        bb.outcome = "MISSED_APPROACH_HOLD_ESTABLISHED";
+        (void)chart::transition_outcome(
+            bb.outcome, chart::MissionOutcome::MISSED_APPROACH_HOLD_ESTABLISHED);
         bb.log_event("MISSED_HOLD_CIRCUIT_COMPLETE_" + st.holding_fix);
         reset();
         last_status = Status::SUCCESS;
@@ -2764,7 +3106,7 @@ Status InstrumentApproachAndHoldNode::tick(PilotBlackboard& bb) {
     }
 
     if (st.exit_ready) {
-        bb.phase = "RolloutAndExit";
+        (void)chart::transition_phase(bb.phase, chart::FlightPhase::RolloutAndExit);
         bb.holding_active = false;
         bb.log_event("IFR_LANDING_COMPLETE_" + procedure_.id);
         reset();
@@ -2797,11 +3139,7 @@ BTNodePtr build_phase2_flight_mission_tree(
     StateEstimator& estimator,
     control::TECSController& tecs,
     control::L1LateralController& lateral,
-    const std::string& parking_node_id,
-    const std::string& runup_node_id,
-    const std::string& hold_short_node_id,
-    const std::string& lineup_node_id,
-    const std::string& runway_end_id,
+    const GateToGateEndpoints& endpoints,
     double mission_timeout_s,
     const FlightPlan* flight_plan,
     RadioClient* radio,
@@ -2816,17 +3154,17 @@ BTNodePtr build_phase2_flight_mission_tree(
     const chart::Airport& dest_airport =
         (flight_plan != nullptr) ? flight_plan->destination : airport;
     const std::string dest_runway_id =
-        (flight_plan != nullptr) ? flight_plan->destination_runway_id : runway_end_id;
+        (flight_plan != nullptr) ? flight_plan->destination_runway_id : endpoints.runway_end_id;
     const std::string dest_parking_id =
-        (flight_plan != nullptr) ? flight_plan->destination_parking_id : parking_node_id;
+        (flight_plan != nullptr) ? flight_plan->destination_parking_id : endpoints.parking_node_id;
     const bool is_xc = (flight_plan != nullptr && flight_plan->is_cross_country);
 
     auto before_takeoff_check = std::make_shared<Action>(
         "BeforeTakeoffChecklist",
         [](PilotBlackboard& bb) {
             bb.actuators.guidance.direct_surface_override = 1;
-            bb.phase = "HoldShort";
-            bb.active_checklist = "BeforeTakeoff";
+            (void)chart::transition_phase(bb.phase, chart::FlightPhase::HoldShort);
+            bb.active_checklist = {chart::ChecklistId::BEFORE_TAKEOFF, {}};
             bb.actuators.bus.parking_brake = 1;
             bb.actuators.bus.flaps_detent_deg = 0;
             bb.actuators.bus.mixture = static_cast<float>(bb.takeoff_mixture);
@@ -2858,8 +3196,8 @@ BTNodePtr build_phase2_flight_mission_tree(
     auto mark_mission_complete = std::make_shared<Action>(
         "MarkGateToGateComplete",
         [](PilotBlackboard& bb) {
-            if (!bb.abort_reason.has_value()) {
-                bb.outcome = "FLIGHT_COMPLETE";
+            if (bb.abort_reason == chart::AbortReason::NONE) {
+                (void)chart::transition_outcome(bb.outcome, chart::MissionOutcome::FLIGHT_COMPLETE);
                 bb.log_event("GATE_TO_GATE_FLIGHT_COMPLETE");
             }
             return Status::SUCCESS;
@@ -2872,7 +3210,7 @@ BTNodePtr build_phase2_flight_mission_tree(
             estimator,
             tecs,
             lateral,
-            runway_end_id,
+            endpoints.runway_end_id,
             450.0,
             obstacle_clearance_agl_ft),
     };
@@ -2907,7 +3245,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                 std::make_shared<Condition>(
                     "MissedHoldEstablished",
                     [](const PilotBlackboard& bb) {
-                        return bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED";
+                        return bb.outcome == chart::MissionOutcome::MISSED_APPROACH_HOLD_ESTABLISHED;
                     }),
                 std::make_shared<Sequence>(
                     "IfrExitAndShutdown",
@@ -2923,9 +3261,9 @@ BTNodePtr build_phase2_flight_mission_tree(
                         build_shutdown_tree("PostFlightShutdownAndSecure"),
                         mark_mission_complete,
                     },
-                    true),
+                    BtMemoryPolicy::WITH_MEMORY),
             },
-            true));
+            BtMemoryPolicy::WITH_MEMORY));
     } else {
         airborne_steps.push_back(std::make_shared<Selector>(
             "VectoredIlsOrPattern",
@@ -2946,7 +3284,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                             radio,
                             use_atc),
                     },
-                    true),
+                    BtMemoryPolicy::WITH_MEMORY),
                 std::make_shared<PatternAndLandingNode>(
                     "TrafficPatternAndLanding",
                     dest_airport,
@@ -2958,7 +3296,7 @@ BTNodePtr build_phase2_flight_mission_tree(
                     radio,
                     use_atc),
             },
-            true));
+            BtMemoryPolicy::WITH_MEMORY));
         airborne_steps.push_back(std::make_shared<RunwayExitAndTaxiToParkingNode>(
             "ExitRunwayAndTaxiToParking",
             dest_airport,
@@ -2980,62 +3318,69 @@ BTNodePtr build_phase2_flight_mission_tree(
                 std::vector<BTNodePtr>{
                     std::make_shared<Condition>(
                         "AbortedInStart",
-                        [](PilotBlackboard& bb) { return bb.abort_reason.has_value(); }),
+                        [](const PilotBlackboard& bb) {
+                            return bb.abort_reason != chart::AbortReason::NONE;
+                        }),
                     build_post_start_tree(),
                 },
-                true),
+                BtMemoryPolicy::WITH_MEMORY),
             std::make_shared<Selector>(
                 "TaxiRunupOrSkip",
                 std::vector<BTNodePtr>{
                     std::make_shared<Condition>(
                         "AbortedBeforeTaxi",
-                        [](PilotBlackboard& bb) { return bb.abort_reason.has_value(); }),
+                        [](const PilotBlackboard& bb) {
+                            return bb.abort_reason != chart::AbortReason::NONE;
+                        }),
                     std::make_shared<Sequence>(
                         "TaxiAndRunup",
                         std::vector<BTNodePtr>{
                             std::make_shared<SyncAvionicsAndInstrumentsNode>(
                                 "SyncAvionicsPostStart", &estimator),
                             std::make_shared<AtcTaxiClearanceNode>(
-                                "AtcTaxiClearance", airport, runway_end_id, radio, use_atc),
+                                "AtcTaxiClearance", airport, endpoints.runway_end_id, radio, use_atc),
                             std::make_shared<TaxiRouteNode>(
                                 "TaxiToRunupPad",
                                 airport,
                                 estimator,
-                                parking_node_id,
-                                runup_node_id,
-                                "TaxiToRunup",
+                                TaxiRouteEndpoints{
+                                    endpoints.parking_node_id, endpoints.runup_node_id},
+                                chart::FlightPhase::TaxiToRunup,
+                                chart::ChecklistRef{chart::ChecklistId::TAXI_TO_RUNUP, {}},
                                 0.0,
-                                true,
+                                control::TaxiStopPolicy::STOP_AT_END,
                                 7.2,
                                 2.8,
-                                false,
-                                "TAXI",
+                                chart::RunwayAccess::EXCLUDE,
+                                TaxiLightsMode::TAXI,
                                 radio,
-                                use_atc,
-                                true),
+                                use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+                                AssignedRoutePolicy::HONOR_ASSIGNED),
                             build_runup_tree(),
                             std::make_shared<Selector>(
                                 "HighDaLeanOrSkip",
                                 std::vector<BTNodePtr>{
                                     std::make_shared<Condition>(
                                         "AbortedInRunupForLean",
-                                        [](PilotBlackboard& bb) {
-                                            return bb.abort_reason.has_value();
+                                        [](const PilotBlackboard& bb) {
+                                            return bb.abort_reason != chart::AbortReason::NONE;
                                         }),
                                     std::make_shared<HighAltitudeTakeoffLeanNode>(
                                         "HighAltitudeTakeoffLean"),
                                 },
-                                true),
+                                BtMemoryPolicy::WITH_MEMORY),
                         },
-                        true),
+                        BtMemoryPolicy::WITH_MEMORY),
                 },
-                true),
+                BtMemoryPolicy::WITH_MEMORY),
             std::make_shared<Selector>(
                 "FlightOpsOrSkip",
                 std::vector<BTNodePtr>{
                     std::make_shared<Condition>(
                         "AbortedInRunup",
-                        [](PilotBlackboard& bb) { return bb.abort_reason.has_value(); }),
+                        [](const PilotBlackboard& bb) {
+                            return bb.abort_reason != chart::AbortReason::NONE;
+                        }),
                     std::make_shared<Sequence>(
                         "DeparturePatternLandingAndReturn",
                         std::vector<BTNodePtr>{
@@ -3043,23 +3388,24 @@ BTNodePtr build_phase2_flight_mission_tree(
                                 "TaxiToHoldShort",
                                 airport,
                                 estimator,
-                                runup_node_id,
-                                hold_short_node_id,
-                                "HoldShort",
+                                TaxiRouteEndpoints{
+                                    endpoints.runup_node_id, endpoints.hold_short_node_id},
+                                chart::FlightPhase::HoldShort,
+                                chart::ChecklistRef{chart::ChecklistId::HOLD_SHORT, {}},
                                 5.0,
-                                true,
+                                control::TaxiStopPolicy::STOP_AT_END,
                                 5.5,
                                 2.8,
-                                false,
-                                "TAXI",
+                                chart::RunwayAccess::EXCLUDE,
+                                TaxiLightsMode::TAXI,
                                 radio,
-                                use_atc,
-                                false),
+                                use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+                                AssignedRoutePolicy::IGNORE_ASSIGNED),
                             before_takeoff_check,
                             std::make_shared<HoldShortClearanceNode>(
                                 "HoldShortClearance",
                                 airport,
-                                runway_end_id,
+                                endpoints.runway_end_id,
                                 radio,
                                 use_atc,
                                 2.0),
@@ -3070,46 +3416,49 @@ BTNodePtr build_phase2_flight_mission_tree(
                                 "TaxiLineupRunway",
                                 airport,
                                 estimator,
-                                hold_short_node_id,
-                                lineup_node_id,
-                                "HoldShort",
+                                TaxiRouteEndpoints{
+                                    endpoints.hold_short_node_id, endpoints.lineup_node_id},
+                                chart::FlightPhase::Lineup,
+                                chart::ChecklistRef{chart::ChecklistId::LINEUP, {}},
                                 0.0,
-                                true,
+                                control::TaxiStopPolicy::STOP_AT_END,
                                 5.0,
                                 2.8,
-                                true,
-                                "LINEUP"),
+                                chart::RunwayAccess::INCLUDE,
+                                TaxiLightsMode::LINEUP),
                             std::make_shared<Selector>(
                                 "TakeoffAndFlightOrAbort",
                                 std::vector<BTNodePtr>{
                                     std::make_shared<Sequence>(
                                         "TakeoffPatternLandingAndReturn",
                                         std::move(airborne_steps),
-                                        true),
+                                        BtMemoryPolicy::WITH_MEMORY),
                                     std::make_shared<Sequence>(
                                         "AbortedTakeoffShutdownSeq",
                                         std::vector<BTNodePtr>{
                                             std::make_shared<Condition>(
                                                 "IsAbortedTakeoff",
                                                 [](const PilotBlackboard& bb) {
-                                                    return bb.outcome == "ABORTED_TAKEOFF";
+                                                    return bb.outcome ==
+                                                           chart::MissionOutcome::ABORTED_TAKEOFF;
                                                 }),
                                             build_shutdown_tree("AbortedTakeoffShutdown"),
                                         },
-                                        true),
+                                        BtMemoryPolicy::WITH_MEMORY),
                                     std::make_shared<Condition>(
                                         "DivertedMaxGoArounds",
                                         [](const PilotBlackboard& bb) {
-                                            return bb.outcome == "DIVERTED_MAX_GO_AROUNDS";
+                                            return bb.outcome ==
+                                                   chart::MissionOutcome::DIVERTED_MAX_GO_AROUNDS;
                                         }),
                                 },
-                                true),
+                                BtMemoryPolicy::WITH_MEMORY),
                         },
-                        true),
+                        BtMemoryPolicy::WITH_MEMORY),
                 },
-                true),
+                BtMemoryPolicy::WITH_MEMORY),
         },
-        true);
+        BtMemoryPolicy::WITH_MEMORY);
 
     return std::make_shared<Timeout>(
         "GateToGateMissionTimeout", std::move(flight_sequence), mission_timeout_s);
@@ -3140,7 +3489,7 @@ std::map<std::string, chart::Airport> build_initial_catalog(
     return cat;
 }
 
-std::string resolve_field_ops_mode(
+chart::FieldOpsMode resolve_field_ops_mode(
     const chart::Airport& dep_ap,
     const chart::Airport& dst_ap,
     const PilotConfig& cfg,
@@ -3150,26 +3499,52 @@ std::string resolve_field_ops_mode(
     double dep_obs_agl_ft) {
     const auto dep_ref = dep_ap.get_runway_by_end(dep_rwy_id);
     const auto dst_ref = dst_ap.get_runway_by_end(dst_rwy_id);
-    std::string mode = upper_copy(cfg.field_ops_mode.empty() ? "AUTO" : cfg.field_ops_mode);
-    if (mode == "AUTO") {
-        const std::string ds = upper_copy(dep_ref.runway.surface);
-        const std::string as = upper_copy(dst_ref.runway.surface);
-        auto is_soft = [](const std::string& s) {
-            return s == "TURF" || s == "GRASS" || s == "GRAVEL" || s == "DIRT";
+    if (cfg.field_ops_mode == chart::FieldOpsMode::AUTO) {
+        auto is_soft = [](chart::SurfaceType s) {
+            return s == chart::SurfaceType::TURF || s == chart::SurfaceType::GRASS ||
+                   s == chart::SurfaceType::GRAVEL || s == chart::SurfaceType::DIRT;
         };
-        if (is_soft(ds) || is_soft(as)) {
-            return "SOFT_FIELD";
+        if (is_soft(dep_ref.runway.surface) || is_soft(dst_ref.runway.surface)) {
+            return chart::FieldOpsMode::SOFT_FIELD;
         }
         if (dep_ref.runway.length_ft <= 2800.0 &&
             (wb_report.gross_weight_lbs >= 2200.0 || dep_obs_agl_ft >= 40.0)) {
-            return "SHORT_FIELD";
+            return chart::FieldOpsMode::SHORT_FIELD;
         }
-        return "NORMAL";
+        return chart::FieldOpsMode::NORMAL;
     }
-    if (mode == "NORMAL" || mode == "SHORT_FIELD" || mode == "SOFT_FIELD") {
-        return mode;
+    return cfg.field_ops_mode;
+}
+
+std::string build_bt_signature(const PilotBlackboard& bb, const std::vector<std::string>& path = {}) {
+    std::string sig = std::string(chart::to_string(bb.phase)) + "|" +
+                      std::string(chart::to_string(bb.active_checklist.id)) + "|" +
+                      bb.active_checklist.detail + "|" +
+                      std::string(chart::to_string(bb.outcome)) + "|" +
+                      std::string(chart::to_string(bb.abort_reason)) + "|" +
+                      bb.active_waypoint + "|" +
+                      bb.emergency_landing_site_id.value_or("") + "|" +
+                      bb.active_procedure_id.value_or("") + "|" + bb.holding_fix + "|" +
+                      std::string(chart::to_string(bb.holding_entry_type)) + "|" +
+                      bb.traffic_threat_callsign;
+    for (const auto& p : path) {
+        sig.push_back('|');
+        sig += p;
     }
-    return "NORMAL";
+    return sig;
+}
+
+chart::DiversionReason map_go_around_to_diversion(control::GoAroundReason r) noexcept {
+    switch (r) {
+    case control::GoAroundReason::EXCESSIVE_CROSSWIND_LIMIT:
+        return chart::DiversionReason::EXCESSIVE_CROSSWIND_LIMIT;
+    case control::GoAroundReason::BALKED_LANDING_GUST:
+        return chart::DiversionReason::BALKED_LANDING_GUST;
+    case control::GoAroundReason::WIND_SHEAR_ESCAPE:
+        return chart::DiversionReason::WIND_SHEAR_ESCAPE;
+    default:
+        return chart::DiversionReason::EXCESSIVE_CROSSWIND;
+    }
 }
 
 }  // namespace
@@ -3238,26 +3613,24 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
     dst_rwy_id_ = dst_rwy_id;
 
     const chart::AirspaceCatalog* airspace_ptr = airspace.has_value() ? &(*airspace) : nullptr;
-    flight_plan_ = build_flight_plan(
-        airport,
-        &destination_airport,
-        dep_rwy_id,
-        dst_rwy_id,
-        config.parking_node_id,
-        config.destination_parking_id,
-        config.cruise_alt_msl_ft,
-        config.cruise_ias_kt,
-        terrain,
-        obstacles,
-        310.0,
-        1200.0,
-        airspace_ptr,
-        avoid_class_b,
-        false,
-        {},
-        pattern_entry_mode,
-        config.wind_east_mps,
-        config.wind_north_mps);
+    FlightPlanRequest fp_req;
+    fp_req.departure = &airport;
+    fp_req.destination = &destination_airport;
+    fp_req.departure_runway_id = dep_rwy_id;
+    fp_req.destination_runway_id = dst_rwy_id;
+    fp_req.departure_parking_id = config.parking_node_id;
+    fp_req.destination_parking_id = config.destination_parking_id;
+    fp_req.cruise_alt_msl_ft = config.cruise_alt_msl_ft;
+    fp_req.cruise_ias_kt = config.cruise_ias_kt;
+    fp_req.terrain = terrain;
+    fp_req.obstacles = obstacles;
+    fp_req.wind_from_true_deg = 310.0;
+    fp_req.min_terrain_clearance_ft = 1200.0;
+    fp_req.airspace = airspace_ptr;
+    fp_req.airspace_filter = {avoid_class_b, false, {}};
+    fp_req.pattern_entry_mode = pattern_entry_mode;
+    fp_req.wind = {config.wind_east_mps, config.wind_north_mps};
+    flight_plan_ = build_flight_plan(fp_req);
 
     const double dep_obs_agl_ft =
         (obstacles != nullptr) ? obstacles->max_departure_obstacle_agl_ft(airport, dep_rwy_id, 1500.0) : 0.0;
@@ -3278,10 +3651,8 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
     }
 
     const double route_dist_m = chart::distance_m(
-        airport.ref_lat_deg,
-        airport.ref_lon_deg,
-        destination_airport.ref_lat_deg,
-        destination_airport.ref_lon_deg);
+        chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg},
+        chart::LatLon{destination_airport.ref_lat_deg, destination_airport.ref_lon_deg});
     const double xc_min_timeout_s = std::max(2600.0, route_dist_m / 24.0 + 1800.0);
     effective_timeout_s_ = flight_plan_.is_cross_country
                                ? std::max(config.mission_timeout_s, xc_min_timeout_s)
@@ -3323,36 +3694,36 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
         bb_.actuators.bus.nav_lights = 1;
         bb_.actuators.bus.strobe_lights = 1;
 
-        bb_.phase = "CruiseNavigation";
-        bb_.active_checklist = "AirborneMission";
+        bb_.phase = chart::FlightPhase::CruiseNavigation;
+        bb_.active_checklist = {chart::ChecklistId::AIRBORNE_MISSION, {}};
         if (approach_procedure.has_value()) {
-            bb_.phase = "InstrumentApproach";
-            bb_.active_checklist =
-                std::string("IFR_") + chart::approach_type_to_string(approach_procedure->approach_type);
+            bb_.phase = chart::FlightPhase::InstrumentApproach;
+            bb_.active_checklist = {
+                chart::ChecklistId::IFR,
+                chart::approach_type_to_string(approach_procedure->approach_type),
+            };
             bb_.active_procedure_id = approach_procedure->id;
             tree_ = build_airborne_mission_tree();
         } else if (config.force_ils_approach && dst_rwy_ref.thr.ils.has_value()) {
             std::map<std::string, chart::Airport> single_ap{
                 {destination_airport.icao, destination_airport}};
-            auto div = select_weather_diversion_alternate(
-                destination_airport.ref_lat_deg,
-                destination_airport.ref_lon_deg,
-                single_ap,
-                {},
-                310.0,
-                terrain,
-                "IMC_ILS_APPROACH",
-                true);
+            WeatherDiversionRequest wx_req;
+            wx_req.pos = {destination_airport.ref_lat_deg, destination_airport.ref_lon_deg};
+            wx_req.airports = &single_ap;
+            wx_req.wind_from_true_deg = 310.0;
+            wx_req.terrain = terrain;
+            wx_req.reason = chart::DiversionReason::IMC_ILS_APPROACH;
+            wx_req.require_ils = true;
+            auto div = select_weather_diversion_alternate(wx_req);
             if (div.runway_end_id != dst_rwy_id && dst_rwy_ref.thr.ils.has_value()) {
                 const auto iaf_enu = dst_rwy_ref.runway.enu_from_local(
                     dst_rwy_id,
-                    -10500.0,
-                    0.0,
-                    destination_airport.ref_lat_deg,
-                    destination_airport.ref_lon_deg);
-                const auto iaf_ll = destination_airport.enu_to_latlon(iaf_enu.east_m, iaf_enu.north_m);
+                    chart::RunwayLocalCoord{-10500.0, 0.0},
+                    chart::LatLonRef{chart::LatLon{
+                        destination_airport.ref_lat_deg, destination_airport.ref_lon_deg}});
+                const auto iaf_ll = destination_airport.enu_to_latlon(iaf_enu);
                 div = DiversionPlan{
-                    "IMC_ILS_APPROACH",
+                    chart::DiversionReason::IMC_ILS_APPROACH,
                     destination_airport,
                     dst_rwy_id,
                     dst_rwy_ref.thr.ils,
@@ -3373,8 +3744,9 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
                     lateral_,
                     terrain,
                     &radio_,
-                    use_atc,
-                    stop_after_diversion_landing),
+                    use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+                    stop_after_diversion_landing ? PostLandingPolicy::STOP_ON_RUNWAY
+                                                 : PostLandingPolicy::CONTINUE_TAXI),
                 effective_timeout_s_);
         } else {
             tree_ = build_airborne_mission_tree();
@@ -3386,11 +3758,13 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
             estimator_,
             tecs_,
             lateral_,
-            config.parking_node_id,
-            resolved_runup,
-            resolved_hold,
-            resolved_lineup,
-            dep_rwy_id,
+            GateToGateEndpoints{
+                config.parking_node_id,
+                resolved_runup,
+                resolved_hold,
+                resolved_lineup,
+                dep_rwy_id,
+            },
             effective_timeout_s_,
             &flight_plan_,
             &radio_,
@@ -3404,7 +3778,7 @@ GateToGatePilot::GateToGatePilot(PilotConfig config)
             hold_at_iaf_circuits);
     }
 
-    prev_bt_signature_ = bb_.phase + "|" + bb_.active_checklist + "|" + bb_.outcome;
+    prev_bt_signature_ = build_bt_signature(bb_);
 }
 
 void GateToGatePilot::reset_fcc_faults() noexcept {
@@ -3414,7 +3788,7 @@ void GateToGatePilot::reset_fcc_faults() noexcept {
 
 void GateToGatePilot::trigger_weather_diversion(
     const EstimatedState& est,
-    const std::string& reason,
+    chart::DiversionReason reason,
     bool exclude_dest,
     const std::unordered_set<std::string>& extra_exclude) {
     if (exclude_dest) {
@@ -3423,16 +3797,16 @@ void GateToGatePilot::trigger_weather_diversion(
     for (const auto& c : extra_exclude) {
         excluded_diversion_icaos_.insert(upper_copy(c));
     }
-    const auto div = select_weather_diversion_alternate(
-        est.lat_deg,
-        est.lon_deg,
-        airports_catalog,
-        excluded_diversion_icaos_,
-        (est.wind_speed_kt > 2.0) ? est.wind_from_true_deg : 310.0,
-        terrain,
-        reason,
-        true,
-        observed_metars_.empty() ? nullptr : &observed_metars_);
+    WeatherDiversionRequest req;
+    req.pos = {est.lat_deg, est.lon_deg};
+    req.airports = &airports_catalog;
+    req.exclude_icaos = excluded_diversion_icaos_;
+    req.wind_from_true_deg = (est.wind_speed_kt > 2.0) ? est.wind_from_true_deg : 310.0;
+    req.terrain = terrain;
+    req.reason = reason;
+    req.require_ils = true;
+    req.station_metars = observed_metars_.empty() ? nullptr : &observed_metars_;
+    const auto div = select_weather_diversion_alternate(req);
     bb_.log_event("VFR_INTO_IMC_ABORTING_" + destination_airport.icao);
     active_emergency_node_ = std::make_shared<WeatherDiversionAndIlsNode>(
         "WeatherDiversionAndIls",
@@ -3442,19 +3816,21 @@ void GateToGatePilot::trigger_weather_diversion(
         lateral_,
         terrain,
         &radio_,
-        use_atc,
-        stop_after_diversion_landing);
+        use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+        stop_after_diversion_landing ? PostLandingPolicy::STOP_ON_RUNWAY
+                                     : PostLandingPolicy::CONTINUE_TAXI);
 }
 
 void GateToGatePilot::trigger_nearest_runway_diversion(
-    const EstimatedState& est, const std::string& reason) {
+    const EstimatedState& est, chart::DiversionReason reason) {
     const double wind_dir = (est.wind_speed_kt > 2.0) ? est.wind_from_true_deg : 310.0;
     double best_score = -1e12;
     const chart::Airport* best_ap = nullptr;
     std::string best_rwy_id;
     for (const auto& [icao, ap] : airports_catalog) {
         (void)icao;
-        const double d_m = chart::distance_m(est.lat_deg, est.lon_deg, ap.ref_lat_deg, ap.ref_lon_deg);
+        const double d_m = chart::distance_m(
+            chart::LatLon{est.lat_deg, est.lon_deg}, chart::LatLon{ap.ref_lat_deg, ap.ref_lon_deg});
         for (const auto& [rid, rwy] : ap.runways) {
             (void)rid;
             for (const auto* thr_ptr : {&rwy.end_a, &rwy.end_b}) {
@@ -3475,8 +3851,10 @@ void GateToGatePilot::trigger_nearest_runway_diversion(
     const auto rwy_ref = best_ap->get_runway_by_end(best_rwy_id);
     const double iaf_dist_m = 3600.0;
     const auto iaf_enu = rwy_ref.runway.enu_from_local(
-        best_rwy_id, -iaf_dist_m, 0.0, best_ap->ref_lat_deg, best_ap->ref_lon_deg);
-    const auto iaf_ll = best_ap->enu_to_latlon(iaf_enu.east_m, iaf_enu.north_m);
+        best_rwy_id,
+        chart::RunwayLocalCoord{-iaf_dist_m, 0.0},
+        chart::LatLonRef{chart::LatLon{best_ap->ref_lat_deg, best_ap->ref_lon_deg}});
+    const auto iaf_ll = best_ap->enu_to_latlon(iaf_enu);
     const double gs_deg = rwy_ref.thr.ils.has_value() ? rwy_ref.thr.ils->glideslope_deg : 3.0;
     double iaf_alt =
         rwy_ref.thr.elevation_ft +
@@ -3484,7 +3862,7 @@ void GateToGatePilot::trigger_nearest_runway_diversion(
     iaf_alt = std::max(
         rwy_ref.thr.elevation_ft + 700.0, std::min(rwy_ref.thr.elevation_ft + 1200.0, iaf_alt));
     if (terrain != nullptr) {
-        iaf_alt = std::max(iaf_alt, terrain->elevation_ft(iaf_ll.lat_deg, iaf_ll.lon_deg) + 600.0);
+        iaf_alt = std::max(iaf_alt, terrain->elevation_ft(iaf_ll) + 600.0);
     }
     DiversionPlan div{
         reason,
@@ -3495,7 +3873,9 @@ void GateToGatePilot::trigger_nearest_runway_diversion(
         iaf_ll.lon_deg,
         iaf_alt,
         rwy_ref.thr.heading_true_deg,
-        chart::distance_m(est.lat_deg, est.lon_deg, best_ap->ref_lat_deg, best_ap->ref_lon_deg),
+        chart::distance_m(
+            chart::LatLon{est.lat_deg, est.lon_deg},
+            chart::LatLon{best_ap->ref_lat_deg, best_ap->ref_lon_deg}),
     };
     active_emergency_node_ = std::make_shared<WeatherDiversionAndIlsNode>(
         "LowOilPrecautionaryDiversion",
@@ -3505,8 +3885,9 @@ void GateToGatePilot::trigger_nearest_runway_diversion(
         lateral_,
         terrain,
         &radio_,
-        use_atc,
-        stop_after_diversion_landing);
+        use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+        stop_after_diversion_landing ? PostLandingPolicy::STOP_ON_RUNWAY
+                                     : PostLandingPolicy::CONTINUE_TAXI);
 }
 
 void GateToGatePilot::trigger_warm_valley_diversion(
@@ -3516,8 +3897,9 @@ void GateToGatePilot::trigger_warm_valley_diversion(
     std::string best_rwy_id = first_runway_end_id(warm_ap);
     for (const auto& [rid, rwy] : warm_ap.runways) {
         (void)rid;
-        const std::string surf = upper_copy(rwy.surface);
-        const double paved_bonus = (surf == "ASPHALT" || surf == "CONCRETE") ? 150.0 : 0.0;
+        const bool is_paved = (rwy.surface == chart::SurfaceType::ASPHALT ||
+                               rwy.surface == chart::SurfaceType::CONCRETE);
+        const double paved_bonus = is_paved ? 150.0 : 0.0;
         for (const auto* thr_ptr : {&rwy.end_a, &rwy.end_b}) {
             const double hw =
                 std::cos(chart::heading_diff_deg(wind_dir, thr_ptr->heading_true_deg) * chart::DEG_TO_RAD);
@@ -3533,8 +3915,10 @@ void GateToGatePilot::trigger_warm_valley_diversion(
     const auto rwy_ref = warm_ap.get_runway_by_end(best_rwy_id);
     const double iaf_dist_m = 4500.0;
     const auto iaf_enu = rwy_ref.runway.enu_from_local(
-        best_rwy_id, -iaf_dist_m, 0.0, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg);
-    const auto iaf_ll = warm_ap.enu_to_latlon(iaf_enu.east_m, iaf_enu.north_m);
+        best_rwy_id,
+        chart::RunwayLocalCoord{-iaf_dist_m, 0.0},
+        chart::LatLonRef{chart::LatLon{warm_ap.ref_lat_deg, warm_ap.ref_lon_deg}});
+    const auto iaf_ll = warm_ap.enu_to_latlon(iaf_enu);
     const double gs_deg = rwy_ref.thr.ils.has_value() ? rwy_ref.thr.ils->glideslope_deg : 3.0;
     double iaf_alt =
         rwy_ref.thr.elevation_ft +
@@ -3542,10 +3926,10 @@ void GateToGatePilot::trigger_warm_valley_diversion(
     iaf_alt = std::max(
         rwy_ref.thr.elevation_ft + 800.0, std::min(rwy_ref.thr.elevation_ft + 1500.0, iaf_alt));
     if (terrain != nullptr) {
-        iaf_alt = std::max(iaf_alt, terrain->elevation_ft(iaf_ll.lat_deg, iaf_ll.lon_deg) + 600.0);
+        iaf_alt = std::max(iaf_alt, terrain->elevation_ft(iaf_ll) + 600.0);
     }
     DiversionPlan div{
-        "AIRFRAME_ICING_WARM_VALLEY_DIVERSION",
+        chart::DiversionReason::AIRFRAME_ICING_WARM_VALLEY_DIVERSION,
         warm_ap,
         best_rwy_id,
         rwy_ref.thr.ils,
@@ -3553,7 +3937,9 @@ void GateToGatePilot::trigger_warm_valley_diversion(
         iaf_ll.lon_deg,
         iaf_alt,
         rwy_ref.thr.heading_true_deg,
-        chart::distance_m(est.lat_deg, est.lon_deg, warm_ap.ref_lat_deg, warm_ap.ref_lon_deg),
+        chart::distance_m(
+            chart::LatLon{est.lat_deg, est.lon_deg},
+            chart::LatLon{warm_ap.ref_lat_deg, warm_ap.ref_lon_deg}),
     };
     destination_airport = warm_ap;
     bb_.destination_icao = warm_ap.icao;
@@ -3567,12 +3953,13 @@ void GateToGatePilot::trigger_warm_valley_diversion(
         lateral_,
         terrain,
         &radio_,
-        use_atc,
-        stop_after_diversion_landing);
+        use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+        stop_after_diversion_landing ? PostLandingPolicy::STOP_ON_RUNWAY
+                                     : PostLandingPolicy::CONTINUE_TAXI);
 }
 
 void GateToGatePilot::trigger_wind_diversion(
-    const EstimatedState& est, const AvionicsSensorInput& sensors, const std::string& reason) {
+    const EstimatedState& est, const AvionicsSensorInput& sensors, chart::DiversionReason reason) {
     const double w_dir =
         (est.wind_speed_kt > 2.0)
             ? est.wind_from_true_deg
@@ -3580,10 +3967,17 @@ void GateToGatePilot::trigger_wind_diversion(
     const double w_spd = std::max(
         est.wind_speed_kt, sensors.fisb_metar.has_value() ? sensors.fisb_metar->wind_speed_kt : 0.0);
     std::unordered_set<std::string> exclude{upper_copy(destination_airport.icao)};
-    const auto div = select_wind_diversion_alternate(
-        est.lat_deg, est.lon_deg, airports_catalog, w_dir, w_spd, exclude, terrain, reason);
-    bb_.abort_reason.reset();
-    bb_.outcome = "IN_PROGRESS";
+    WindDiversionRequest req;
+    req.pos = {est.lat_deg, est.lon_deg};
+    req.airports = &airports_catalog;
+    req.wind_from_true_deg = w_dir;
+    req.wind_speed_kt = w_spd;
+    req.exclude_icaos = std::move(exclude);
+    req.terrain = terrain;
+    req.reason = reason;
+    const auto div = select_wind_diversion_alternate(req);
+    bb_.abort_reason = chart::AbortReason::NONE;
+    (void)chart::transition_outcome(bb_.outcome, chart::MissionOutcome::IN_PROGRESS);
     last_status_ = Status::RUNNING;
     bb_.log_event("WIND_DIVERSION_TO_" + div.alternate_airport.icao + "_RWY_" + div.runway_end_id);
     active_emergency_node_ = std::make_shared<WeatherDiversionAndIlsNode>(
@@ -3594,8 +3988,8 @@ void GateToGatePilot::trigger_wind_diversion(
         lateral_,
         terrain,
         &radio_,
-        use_atc,
-        true);
+        use_atc ? AtcUsagePolicy::USE_ATC : AtcUsagePolicy::NONE,
+        PostLandingPolicy::STOP_ON_RUNWAY);
 }
 
 void GateToGatePilot::update_emergency_monitors(
@@ -3721,7 +4115,7 @@ void GateToGatePilot::update_emergency_monitors(
                 bb_.log_event("INFLIGHT_LOW_OIL_PRESSURE_PRECAUTIONARY_DIVERSION");
             }
             if (!active_emergency_node_ && est.valid_position) {
-                trigger_nearest_runway_diversion(est, "LOW_OIL_PRESSURE");
+                trigger_nearest_runway_diversion(est, chart::DiversionReason::LOW_OIL_PRESSURE);
             }
         }
     } else {
@@ -3729,16 +4123,19 @@ void GateToGatePilot::update_emergency_monitors(
     }
 
     const bool ua_excluded_phase =
-        (bb_.phase == "TakeoffRoll" || bb_.phase == "AbortedTakeoff" ||
-         bb_.phase == "RolloutAndExit" || bb_.phase == "TaxiToParking" ||
-         bb_.phase == "ShutdownAndSecure" || bb_.phase == "UnusualAttitudeRecovery");
+        (bb_.phase == chart::FlightPhase::TakeoffRoll ||
+         bb_.phase == chart::FlightPhase::AbortedTakeoff ||
+         bb_.phase == chart::FlightPhase::RolloutAndExit ||
+         bb_.phase == chart::FlightPhase::TaxiToParking ||
+         bb_.phase == chart::FlightPhase::ShutdownAndSecure ||
+         bb_.phase == chart::FlightPhase::UnusualAttitudeRecovery);
     if (has_been_airborne_ && (!est.weight_on_wheels) && est.wheel_agl_ft >= 80.0 &&
         (!ua_recovery_active_) && (!is_engine_out_node) && (!bb_.flight_completed) &&
         (!ua_excluded_phase)) {
         const bool severe_upset =
             std::abs(est.roll_deg) > 42.0 || est.pitch_deg > 22.0 || est.pitch_deg < -18.0;
         const bool deep_stall =
-            (bb_.phase != "ApproachAndLanding") && est.stall_warning &&
+            (bb_.phase != chart::FlightPhase::ApproachAndLanding) && est.stall_warning &&
             (est.ias_kt < 52.0 || std::abs(est.roll_deg) > 22.0 || est.pitch_deg > 16.0);
         if (severe_upset || deep_stall) {
             auto_stall_s_ += dt;
@@ -3753,8 +4150,8 @@ void GateToGatePilot::update_emergency_monitors(
                     std::max(0.20, std::min(1.0, static_cast<double>(bb_.actuators.bus.throttle))),
                     std::max(-10.0, std::min(12.0, est.pitch_deg)),
                     std::max(-0.55, std::min(0.55, static_cast<double>(bb_.actuators.bus.elevator_trim))));
-                bb_.phase = "UnusualAttitudeRecovery";
-                bb_.active_checklist = "UnusualAttitudeRecovery";
+                (void)chart::transition_phase(bb_.phase, chart::FlightPhase::UnusualAttitudeRecovery);
+                bb_.active_checklist = {chart::ChecklistId::UNUSUAL_ATTITUDE_RECOVERY, {}};
                 bb_.log_event("AUTO_STALL_UPSET_RECOVERY_ENGAGED");
             }
         } else {
@@ -3765,20 +4162,23 @@ void GateToGatePilot::update_emergency_monitors(
     }
 
     if (has_been_airborne_ && (!est.weight_on_wheels) && est.valid_position && (!is_engine_out_node)) {
-        const auto& sol = glide_solver_.maybe_update(
-            est.sim_time_s,
-            est.lat_deg,
-            est.lon_deg,
-            est.alt_msl_ft,
-            est.heading_true_deg,
-            est.wind_east_mps,
-            est.wind_north_mps,
-            est.oat_c,
-            est.flaps_deg,
-            false,
-            est.prop_windmilling,
-            est.weight_scale_factor,
-            est.airframe_icing_suspected);
+        chart::GlideQuery q;
+        q.airports = &airports_catalog;
+        q.terrain = terrain;
+        q.obstacles = obstacles;
+        q.sim_time_s = est.sim_time_s;
+        q.pos = {est.lat_deg, est.lon_deg, est.alt_msl_ft};
+        q.heading_true_deg = est.heading_true_deg;
+        q.wind = {est.wind_east_mps, est.wind_north_mps};
+        q.oat_c = est.oat_c;
+        q.flaps_deg = est.flaps_deg;
+        q.prop_state =
+            est.prop_windmilling ? chart::PropState::WINDMILLING : chart::PropState::SEIZED;
+        q.weight_scale_factor = est.weight_scale_factor;
+        q.icing_state =
+            est.airframe_icing_suspected ? chart::IcingState::AIRFRAME_ICING_SUSPECTED
+                                         : chart::IcingState::CLEAN;
+        const auto& sol = glide_solver_.maybe_update(q, chart::SolvePolicy::CACHED);
         bb_.glide_footprint_ring.assign(
             sol.footprint_ring_latlon.begin(), sol.footprint_ring_latlon.end());
     }
@@ -3802,7 +4202,8 @@ void GateToGatePilot::update_emergency_monitors(
                     glide_solver_,
                     airports_catalog,
                     &radio_,
-                    use_atc);
+                    use_atc,
+                    terrain);
                 return;
             }
         } else {
@@ -3831,7 +4232,8 @@ void GateToGatePilot::update_emergency_monitors(
                 if (alt_below_min_s_ >= 0.8) {
                     alt_below_min_s_ = 0.0;
                     bb_.log_event("DIVERSION_ALTERNATE_BELOW_ILS_MINIMUMS_" + cur_div);
-                    trigger_weather_diversion(est, "ALTERNATE_BELOW_ILS_MINIMUMS", true, {cur_div});
+                    trigger_weather_diversion(
+                        est, chart::DiversionReason::ALTERNATE_BELOW_ILS_MINIMUMS, true, {cur_div});
                     return;
                 }
             }
@@ -3850,9 +4252,9 @@ void GateToGatePilot::update_emergency_monitors(
             imc_detect_s_ = 0.0;
             const auto dst_ref = destination_airport.get_runway_by_end(bb_.destination_runway_id);
             if (!dst_ref.thr.ils.has_value()) {
-                trigger_weather_diversion(est, "VFR_INTO_IMC", true);
+                trigger_weather_diversion(est, chart::DiversionReason::VFR_INTO_IMC, true);
             } else if (est.wheel_agl_ft >= 600.0) {
-                trigger_weather_diversion(est, "IMC_DESTINATION_ILS", false);
+                trigger_weather_diversion(est, chart::DiversionReason::IMC_DESTINATION_ILS, false);
             }
         }
     } else {
@@ -3864,8 +4266,8 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
     auto mark_airborne_complete = std::make_shared<Action>(
         "MarkAirborneComplete",
         [](PilotBlackboard& bb) {
-            if (!bb.abort_reason.has_value()) {
-                bb.outcome = "FLIGHT_COMPLETE";
+            if (bb.abort_reason == chart::AbortReason::NONE) {
+                (void)chart::transition_outcome(bb.outcome, chart::MissionOutcome::FLIGHT_COMPLETE);
                 bb.log_event("AIRBORNE_FLIGHT_COMPLETE");
             }
             return Status::SUCCESS;
@@ -3905,7 +4307,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
                 std::make_shared<Condition>(
                     "AirborneMissedHoldEstablished",
                     [](const PilotBlackboard& bb) {
-                        return bb.outcome == "MISSED_APPROACH_HOLD_ESTABLISHED";
+                        return bb.outcome == chart::MissionOutcome::MISSED_APPROACH_HOLD_ESTABLISHED;
                     }),
                 std::make_shared<Sequence>(
                     "AirborneIfrExitAndComplete",
@@ -3921,9 +4323,9 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
                         build_shutdown_tree("PostFlightShutdownAndSecure"),
                         mark_airborne_complete,
                     },
-                    true),
+                    BtMemoryPolicy::WITH_MEMORY),
             },
-            true));
+            BtMemoryPolicy::WITH_MEMORY));
     } else {
         steps.push_back(std::make_shared<Selector>(
             "AirborneVectoredIlsOrPattern",
@@ -3944,7 +4346,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
                             &radio_,
                             use_atc),
                     },
-                    true),
+                    BtMemoryPolicy::WITH_MEMORY),
                 std::make_shared<PatternAndLandingNode>(
                     "TrafficPatternAndLanding",
                     destination_airport,
@@ -3956,7 +4358,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
                     &radio_,
                     use_atc),
             },
-            true));
+            BtMemoryPolicy::WITH_MEMORY));
         steps.push_back(std::make_shared<RunwayExitAndTaxiToParkingNode>(
             "ExitRunwayAndTaxiToParking",
             destination_airport,
@@ -3971,7 +4373,7 @@ BTNodePtr GateToGatePilot::build_airborne_mission_tree() {
 
     return std::make_shared<Timeout>(
         "AirborneMissionTimeout",
-        std::make_shared<Sequence>("AirborneFlightSeq", std::move(steps), true),
+        std::make_shared<Sequence>("AirborneFlightSeq", std::move(steps), BtMemoryPolicy::WITH_MEMORY),
         effective_timeout_s_);
 }
 
@@ -3990,7 +4392,7 @@ EstimatedState GateToGatePilot::step_manual_shadow(
     const CockpitActuatorBus_t& manual_actuators,
     double dt,
     const FccFaultInjectionBus_t* fcc_faults,
-    bool esp_enabled) {
+    chart::EspPolicy esp_policy) {
     AvionicsSensorInput eff_sensors = sensors;
     if (!eff_sensors.has_adahrs) {
         const auto wb = weight_balance.evaluate(eff_sensors.fuel_left_gal, eff_sensors.fuel_right_gal);
@@ -4018,7 +4420,7 @@ EstimatedState GateToGatePilot::step_manual_shadow(
             : std::nullopt;
     bb_.actuators.radio_tx.reset();
     bb_.actuators.guidance.ap_engaged = 0u;
-    bb_.actuators.guidance.esp_enabled = esp_enabled ? 1u : 0u;
+    bb_.actuators.guidance.esp_enabled = (esp_policy == chart::EspPolicy::ENABLED) ? 1u : 0u;
     bb_.actuators.guidance.control_mode_manual = 1u;
     bb_.actuators.guidance.direct_surface_override = 1u;
     bb_.actuators.guidance.icing_suspected = est.airframe_icing_suspected ? 1u : 0u;
@@ -4045,28 +4447,36 @@ EstimatedState GateToGatePilot::step_manual_shadow(
     bb_.vacuum_fault_detected = bb_.vacuum_fault_detected || est.vacuum_gyro_failed;
     bb_.partial_panel_active = est.partial_panel_active;
     if (has_been_airborne_ && (!est.weight_on_wheels) && est.valid_position) {
-        const auto& sol = glide_solver_.maybe_update(
-            est.sim_time_s,
-            est.lat_deg,
-            est.lon_deg,
-            est.alt_msl_ft,
-            est.heading_true_deg,
-            est.wind_east_mps,
-            est.wind_north_mps,
-            est.oat_c,
-            est.flaps_deg,
-            false,
-            est.prop_windmilling,
-            est.weight_scale_factor,
-            est.airframe_icing_suspected);
+        chart::GlideQuery q;
+        q.airports = &airports_catalog;
+        q.terrain = terrain;
+        q.obstacles = obstacles;
+        q.sim_time_s = est.sim_time_s;
+        q.pos = {est.lat_deg, est.lon_deg, est.alt_msl_ft};
+        q.heading_true_deg = est.heading_true_deg;
+        q.wind = {est.wind_east_mps, est.wind_north_mps};
+        q.oat_c = est.oat_c;
+        q.flaps_deg = est.flaps_deg;
+        q.prop_state =
+            est.prop_windmilling ? chart::PropState::WINDMILLING : chart::PropState::SEIZED;
+        q.weight_scale_factor = est.weight_scale_factor;
+        q.icing_state =
+            est.airframe_icing_suspected ? chart::IcingState::AIRFRAME_ICING_SUSPECTED
+                                         : chart::IcingState::CLEAN;
+        const auto& sol = glide_solver_.maybe_update(q, chart::SolvePolicy::CACHED);
         bb_.glide_footprint_ring.assign(
             sol.footprint_ring_latlon.begin(), sol.footprint_ring_latlon.end());
     }
     return est;
 }
 
-bool GateToGatePilot::engage_from_manual(
+EngageOutcome GateToGatePilot::engage_from_manual(
     const AvionicsSensorInput& sensors, const CockpitActuatorBus_t& current_actuators) {
+    if (bb_.flight_completed) {
+        bb_.actuators.guidance.ap_engaged = 0u;
+        bb_.log_event("ENGAGE_LEFTSEAT_NOT_ENGAGED");
+        return EngageOutcome::NOT_ENGAGED;
+    }
     const auto& est = estimator_.state();
     bb_.sensors = sensors;
     bb_.actuators.bus = current_actuators;
@@ -4086,17 +4496,13 @@ bool GateToGatePilot::engage_from_manual(
             last_status_ = Status::RUNNING;
         }
 
-        static const std::unordered_set<std::string> ground_phases{
-            "", "ColdAndDark", "EngineStart", "PostStartCheck", "TaxiToRunup",
-            "RunupDiagnostics", "PlugBurnoff", "HoldShort", "TakeoffRoll",
-            "RolloutAndExit", "TaxiToParking", "ShutdownAndSecure",
-        };
         static const std::unordered_set<std::string> ground_nodes{
-            "ColdAndDarkStartup", "TaxiRunupOrSkip", "TaxiAndRunup",
-            "TaxiToRunupPad", "RunupDiagnostics", "TaxiToHoldShort",
-            "TakeoffRoll", "ExitRunwayAndTaxiToParking", "PostFlightShutdownAndSecure",
+            "ColdAndDarkStartup", "PostStartColdOilWarmup", "TaxiRunupOrSkip", "TaxiAndRunup",
+            "TaxiToRunupPad", "RunupColdOilWarmup", "ColdOilWarmup", "RunupDiagnostics",
+            "TaxiToHoldShort", "TaxiLineupRunway", "TakeoffRoll",
+            "ExitRunwayAndTaxiToParking", "PostFlightShutdownAndSecure",
         };
-        bool in_ground = ground_phases.count(bb_.phase) > 0;
+        bool in_ground = chart::is_ground_phase(bb_.phase);
         if (!in_ground && tree_) {
             for (const auto& node_name : tree_->active_path()) {
                 if (ground_nodes.count(node_name) > 0) {
@@ -4107,8 +4513,9 @@ bool GateToGatePilot::engage_from_manual(
         }
         if (in_ground) {
             tree_ = build_airborne_mission_tree();
-            bb_.phase = "CruiseNavigation";
-            bb_.active_checklist = "AirborneMission";
+            (void)chart::transition_phase(bb_.phase, chart::FlightPhase::ManualTakeover);
+            (void)chart::transition_phase(bb_.phase, chart::FlightPhase::CruiseNavigation);
+            bb_.active_checklist = {chart::ChecklistId::AIRBORNE_MISSION, {}};
             bb_.actuators.bus.parking_brake = 0;
             bb_.actuators.bus.left_brake = 0.0f;
             bb_.actuators.bus.right_brake = 0.0f;
@@ -4124,16 +4531,16 @@ bool GateToGatePilot::engage_from_manual(
             ua_stable_s_ = 0.0;
             ua_elapsed_s_ = 0.0;
             ua_pre_phase_ = bb_.phase;
-            bb_.phase = "UnusualAttitudeRecovery";
-            bb_.active_checklist = "UnusualAttitudeRecovery";
+            (void)chart::transition_phase(bb_.phase, chart::FlightPhase::UnusualAttitudeRecovery);
+            bb_.active_checklist = {chart::ChecklistId::UNUSUAL_ATTITUDE_RECOVERY, {}};
             bb_.log_event("ENGAGE_LEFTSEAT_UA_RECOVERY");
-            return true;
+            return EngageOutcome::UPSET_RECOVERY_ARMED;
         }
     }
 
     ua_recovery_active_ = false;
     bb_.log_event("ENGAGE_LEFTSEAT_NOMINAL");
-    return false;
+    return EngageOutcome::NOMINAL;
 }
 
 bool GateToGatePilot::step_unusual_attitude_recovery(
@@ -4144,8 +4551,8 @@ bool GateToGatePilot::step_unusual_attitude_recovery(
         return false;
     }
 
-    bb_.phase = "UnusualAttitudeRecovery";
-    bb_.active_checklist = "UnusualAttitudeRecovery";
+    (void)chart::transition_phase(bb_.phase, chart::FlightPhase::UnusualAttitudeRecovery);
+    bb_.active_checklist = {chart::ChecklistId::UNUSUAL_ATTITUDE_RECOVERY, {}};
 
     if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
         if (act.bus.flaps_detent_deg > 10 && est.ias_kt > 82.0) {
@@ -4247,7 +4654,16 @@ bool GateToGatePilot::step_unusual_attitude_recovery(
     } else {
         const double target_alt = std::max(est.alt_msl_ft, bb_.pattern_alt_msl_ft);
         const double ua_ias = flaps_extended ? 75.0 : 85.0;
-        (void)tecs_.step(est, act, dt, ua_ias, target_alt, std::nullopt, -500.0, 650.0, -5.0, 9.0);
+        (void)tecs_.step(
+            est,
+            act,
+            dt,
+            control::TecsTargets{
+                ua_ias,
+                target_alt,
+                std::nullopt,
+                control::TecsLimits{-500.0, 650.0, -5.0, 9.0, 0.0, 1.0},
+            });
     }
 
     act.bus.elevator_trim = static_cast<float>(
@@ -4271,14 +4687,13 @@ bool GateToGatePilot::step_unusual_attitude_recovery(
             std::max(0.35, std::min(0.90, static_cast<double>(act.bus.throttle))),
             std::max(-4.0, std::min(8.0, est.pitch_deg)),
             static_cast<double>(act.bus.elevator_trim));
-        if (!ua_pre_phase_.empty() && ua_pre_phase_ != "ColdAndDark" &&
-            ua_pre_phase_ != "EngineStart" && ua_pre_phase_ != "PostStartCheck" &&
-            ua_pre_phase_ != "TaxiToRunup" && ua_pre_phase_ != "RunupDiagnostics" &&
-            ua_pre_phase_ != "HoldShort" && ua_pre_phase_ != "UnusualAttitudeRecovery") {
-            bb_.phase = ua_pre_phase_;
+        if (ua_pre_phase_.has_value() && !chart::is_ground_phase(*ua_pre_phase_) &&
+            *ua_pre_phase_ != chart::FlightPhase::UnusualAttitudeRecovery) {
+            (void)chart::transition_phase(bb_.phase, *ua_pre_phase_);
         } else {
-            bb_.phase = "CruiseNavigation";
+            (void)chart::transition_phase(bb_.phase, chart::FlightPhase::CruiseNavigation);
         }
+        ua_pre_phase_.reset();
         bb_.log_event("UNUSUAL_ATTITUDE_RECOVERED");
         return false;
     }
@@ -4305,21 +4720,19 @@ void GateToGatePilot::step_tracon_comms(
         (!ff_requested_) && (!active_emergency_node_) && (!bb_.flight_completed) &&
         est.valid_position) {
         ff_requested_ = true;
-        const auto& sec = tracon.sector_at(est.lat_deg, est.lon_deg);
-        radio_.transmit_on_freq(
-            act,
-            now,
-            sec.freq_mhz,
-            sec.facility_callsign,
-            chart::RadioIntent::REQ_FLIGHT_FOLLOWING,
-            destination_airport.icao,
-            dst_rwy_id_,
-            "",
-            flight_plan_.cruise_alt_msl_ft,
-            sec.id,
-            std::nullopt,
-            0.0,
-            true);
+        const auto& sec = tracon.sector_at(chart::LatLon{est.lat_deg, est.lon_deg});
+        RadioFreqTransmitRequest ff_req;
+        ff_req.sim_time_s = now;
+        ff_req.freq_mhz = sec.freq_mhz;
+        ff_req.recipient = sec.facility_callsign;
+        ff_req.intent = chart::RadioIntent::REQ_FLIGHT_FOLLOWING;
+        ff_req.airport_icao = destination_airport.icao;
+        ff_req.runway_id = dst_rwy_id_;
+        ff_req.altitude_ft = flight_plan_.cruise_alt_msl_ft;
+        ff_req.sector_id = sec.id;
+        ff_req.min_repeat_s = 0.0;
+        ff_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+        radio_.transmit_on_freq(act, ff_req);
         bb_.log_event("ATC_REQ_FLIGHT_FOLLOWING_" + sec.id);
     }
 
@@ -4328,20 +4741,16 @@ void GateToGatePilot::step_tracon_comms(
         const double rb_freq =
             (st.active_sector_freq_mhz > 0.0) ? st.active_sector_freq_mhz : act.bus.com_freq_mhz;
         const std::string sq_str = fmt_int("%04d", static_cast<int>(st.assigned_squawk));
-        radio_.transmit_on_freq(
-            act,
-            now,
-            rb_freq,
-            "APPROACH",
-            chart::RadioIntent::READBACK,
-            "",
-            "",
-            "Squawk " + sq_str + ", " + radio_.callsign() + ".",
-            std::nullopt,
-            "",
-            st.assigned_squawk,
-            0.0,
-            true);
+        RadioFreqTransmitRequest sq_req;
+        sq_req.sim_time_s = now;
+        sq_req.freq_mhz = rb_freq;
+        sq_req.recipient = "APPROACH";
+        sq_req.intent = chart::RadioIntent::READBACK;
+        sq_req.phraseology = "Squawk " + sq_str + ", " + radio_.callsign() + ".";
+        sq_req.squawk_code = st.assigned_squawk;
+        sq_req.min_repeat_s = 0.0;
+        sq_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+        radio_.transmit_on_freq(act, sq_req);
         bb_.log_event("ATC_SQUAWK_" + sq_str);
     }
 
@@ -4355,42 +4764,36 @@ void GateToGatePilot::step_tracon_comms(
             bool unsafe_alt = false;
             if (terrain != nullptr && est.valid_position && st.vector_alt_msl_ft.has_value()) {
                 const double d_dest = chart::distance_m(
-                    est.lat_deg,
-                    est.lon_deg,
-                    destination_airport.ref_lat_deg,
-                    destination_airport.ref_lon_deg);
+                    chart::LatLon{est.lat_deg, est.lon_deg},
+                    chart::LatLon{destination_airport.ref_lat_deg, destination_airport.ref_lon_deg});
                 const double vec_hdg_t =
                     chart::wrap_360(*st.vector_heading_mag_deg + estimator_.airport().mag_variation_deg);
                 auto [ue_t, un_t] = chart::heading_to_unit_en(vec_hdg_t);
                 const double look_nm = (d_dest > 4.0 * chart::M_PER_NM) ? 3.0 : 0.5;
-                auto [look_lat, look_lon] = chart::enu_to_latlon(
-                    look_nm * chart::M_PER_NM * ue_t,
-                    look_nm * chart::M_PER_NM * un_t,
-                    est.lat_deg,
-                    est.lon_deg);
+                const auto look_pt = chart::enu_to_latlon(
+                    chart::EnuCoord{look_nm * chart::M_PER_NM * ue_t, look_nm * chart::M_PER_NM * un_t},
+                    chart::LatLonRef{chart::LatLon{est.lat_deg, est.lon_deg}});
                 const double max_terr = terrain->max_elevation_along_segment_ft(
-                    est.lat_deg, est.lon_deg, look_lat, look_lon, 10, 0.012);
+                    chart::GeoSegment2D{{est.lat_deg, est.lon_deg}, look_pt}, 10, 0.012);
                 const double taws_floor = max_terr + 600.0;
                 if (*st.vector_alt_msl_ft < taws_floor) {
                     unsafe_alt = true;
                 }
             }
             if (unsafe_alt) {
-                radio_.transmit_on_freq(
-                    act,
-                    now,
-                    rb_freq,
-                    "APPROACH",
-                    chart::RadioIntent::UNABLE_VECTOR,
-                    "",
-                    "",
+                RadioFreqTransmitRequest un_req;
+                un_req.sim_time_s = now;
+                un_req.freq_mhz = rb_freq;
+                un_req.recipient = "APPROACH";
+                un_req.intent = chart::RadioIntent::UNABLE_VECTOR;
+                un_req.phraseology =
                     "Unable " + fmt_double("%.0f", *st.vector_alt_msl_ft) + " due to terrain, " +
-                        radio_.callsign() + ".",
-                    st.vector_alt_msl_ft,
-                    st.active_sector_id,
-                    std::nullopt,
-                    0.0,
-                    true);
+                    radio_.callsign() + ".";
+                un_req.altitude_ft = st.vector_alt_msl_ft;
+                un_req.sector_id = st.active_sector_id;
+                un_req.min_repeat_s = 0.0;
+                un_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+                radio_.transmit_on_freq(act, un_req);
                 bb_.log_event("ATC_VECTOR_UNABLE_TERRAIN_FLOOR");
             } else {
                 int hdg_i = static_cast<int>(std::lround(*st.vector_heading_mag_deg));
@@ -4399,20 +4802,17 @@ void GateToGatePilot::step_tracon_comms(
                     st.vector_alt_msl_ft.has_value()
                         ? (", maintain " + fmt_double("%.0f", *st.vector_alt_msl_ft))
                         : "";
-                radio_.transmit_on_freq(
-                    act,
-                    now,
-                    rb_freq,
-                    "APPROACH",
-                    chart::RadioIntent::READBACK,
-                    "",
-                    "",
-                    "Fly heading " + fmt_int("%03d", hdg_i) + alt_txt + ", " + radio_.callsign() + ".",
-                    std::nullopt,
-                    st.active_sector_id,
-                    std::nullopt,
-                    0.0,
-                    true);
+                RadioFreqTransmitRequest rb_req;
+                rb_req.sim_time_s = now;
+                rb_req.freq_mhz = rb_freq;
+                rb_req.recipient = "APPROACH";
+                rb_req.intent = chart::RadioIntent::READBACK;
+                rb_req.phraseology =
+                    "Fly heading " + fmt_int("%03d", hdg_i) + alt_txt + ", " + radio_.callsign() + ".";
+                rb_req.sector_id = st.active_sector_id;
+                rb_req.min_repeat_s = 0.0;
+                rb_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+                radio_.transmit_on_freq(act, rb_req);
             }
         }
     } else {
@@ -4431,71 +4831,59 @@ void GateToGatePilot::step_tracon_comms(
 
         const double out_freq =
             (st.active_sector_freq_mhz > 0.0) ? st.active_sector_freq_mhz : act.bus.com_freq_mhz;
-        radio_.transmit_on_freq(
-            act,
-            now,
-            out_freq,
-            "APPROACH",
-            chart::RadioIntent::READBACK,
-            "",
-            "",
+        RadioFreqTransmitRequest ho_rb;
+        ho_rb.sim_time_s = now;
+        ho_rb.freq_mhz = out_freq;
+        ho_rb.recipient = "APPROACH";
+        ho_rb.intent = chart::RadioIntent::READBACK;
+        ho_rb.phraseology =
             is_ctaf_release
                 ? ("Squawk VFR, frequency change to " + fmt_double("%.2f", target_freq) +
                    " approved, " + radio_.callsign() + ".")
                 : (title_copy(target_fac) + " on " + fmt_double("%.2f", target_freq) + ", " +
-                   radio_.callsign() + "."),
-            std::nullopt,
-            "",
-            std::nullopt,
-            0.0,
-            true);
+                   radio_.callsign() + ".");
+        ho_rb.min_repeat_s = 0.0;
+        ho_rb.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+        radio_.transmit_on_freq(act, ho_rb);
         if (is_ctaf_release) {
-            radio_.transmit_on_freq(
-                act,
-                now,
-                target_freq,
-                target_icao + " TRAFFIC",
-                chart::RadioIntent::CTAF_ADVISORY,
-                target_icao,
-                dst_rwy_id_,
+            RadioFreqTransmitRequest ctaf_req;
+            ctaf_req.sim_time_s = now;
+            ctaf_req.freq_mhz = target_freq;
+            ctaf_req.recipient = target_icao + " TRAFFIC";
+            ctaf_req.intent = chart::RadioIntent::CTAF_ADVISORY;
+            ctaf_req.airport_icao = target_icao;
+            ctaf_req.runway_id = dst_rwy_id_;
+            ctaf_req.phraseology =
                 target_icao + " traffic, " + radio_.callsign() + " 10 miles inbound for Runway " +
-                    dst_rwy_id_ + ".",
-                std::nullopt,
-                "",
-                std::nullopt,
-                0.0,
-                true);
+                dst_rwy_id_ + ".";
+            ctaf_req.min_repeat_s = 0.0;
+            ctaf_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+            radio_.transmit_on_freq(act, ctaf_req);
         } else if (upper_copy(target_fac).find("TOWER") != std::string::npos) {
-            radio_.transmit_on_freq(
-                act,
-                now,
-                target_freq,
-                target_fac,
-                chart::RadioIntent::REPORT_INBOUND,
-                target_icao,
-                dst_rwy_id_,
-                "",
-                std::nullopt,
-                "",
-                std::nullopt,
-                0.0,
-                true);
+            RadioFreqTransmitRequest twr_req;
+            twr_req.sim_time_s = now;
+            twr_req.freq_mhz = target_freq;
+            twr_req.recipient = target_fac;
+            twr_req.intent = chart::RadioIntent::REPORT_INBOUND;
+            twr_req.airport_icao = target_icao;
+            twr_req.runway_id = dst_rwy_id_;
+            twr_req.min_repeat_s = 0.0;
+            twr_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+            radio_.transmit_on_freq(act, twr_req);
         } else {
             const double rounded_alt = std::round(est.alt_msl_ft / 100.0) * 100.0;
-            radio_.transmit_on_freq(
-                act,
-                now,
-                target_freq,
-                target_fac,
-                chart::RadioIntent::SECTOR_CHECK_IN,
-                destination_airport.icao,
-                dst_rwy_id_,
-                "",
-                rounded_alt,
-                target_sec,
-                std::nullopt,
-                0.0,
-                true);
+            RadioFreqTransmitRequest sec_req;
+            sec_req.sim_time_s = now;
+            sec_req.freq_mhz = target_freq;
+            sec_req.recipient = target_fac;
+            sec_req.intent = chart::RadioIntent::SECTOR_CHECK_IN;
+            sec_req.airport_icao = destination_airport.icao;
+            sec_req.runway_id = dst_rwy_id_;
+            sec_req.altitude_ft = rounded_alt;
+            sec_req.sector_id = target_sec;
+            sec_req.min_repeat_s = 0.0;
+            sec_req.queue_policy = TxQueuePolicy::ENQUEUE_IF_BUSY;
+            radio_.transmit_on_freq(act, sec_req);
         }
         bb_.log_event("ATC_HANDOFF_" + replace_spaces(target_fac, '_') + "_" + fmt_double("%.2f", target_freq));
     }
@@ -4506,15 +4894,7 @@ void GateToGatePilot::step_tracon_comms(
 }
 
 void GateToGatePilot::update_sequence_counters(const std::vector<std::string>& path) {
-    std::string sig = bb_.phase + "|" + bb_.active_checklist + "|" + bb_.outcome + "|" +
-                      bb_.abort_reason.value_or("") + "|" + bb_.active_waypoint + "|" +
-                      bb_.emergency_landing_site_id.value_or("") + "|" +
-                      bb_.active_procedure_id.value_or("") + "|" + bb_.holding_fix + "|" +
-                      bb_.holding_entry_type + "|" + bb_.traffic_threat_callsign;
-    for (const auto& p : path) {
-        sig.push_back('|');
-        sig += p;
-    }
+    std::string sig = build_bt_signature(bb_, path);
     if (sig != prev_bt_signature_) {
         prev_bt_signature_ = std::move(sig);
         ++bt_seq_;
@@ -4526,7 +4906,8 @@ void GateToGatePilot::update_sequence_counters(const std::vector<std::string>& p
     }
 }
 
-FccTelemetryState_t GateToGatePilot::fcc_telemetry(bool control_mode_manual) const noexcept {
+FccTelemetryState_t GateToGatePilot::fcc_telemetry(chart::ControlMode control_mode) const noexcept {
+    const bool control_mode_manual = (control_mode == chart::ControlMode::MANUAL);
     FccTelemetryState_t out{};
     out.fcc_redundancy_mode = fcc_.mvs.redundancy_mode;
     out.active_lane = fcc_.mvs.active_lane;
@@ -4554,14 +4935,15 @@ FccTelemetryState_t GateToGatePilot::fcc_telemetry(bool control_mode_manual) con
     return out;
 }
 
-PilotMindTelemetry GateToGatePilot::mind_telemetry(bool control_mode_manual) const {
+PilotMindTelemetry GateToGatePilot::mind_telemetry(chart::ControlMode control_mode) const {
+    const bool control_mode_manual = (control_mode == chart::ControlMode::MANUAL);
     PilotMindTelemetry t{};
     const auto path = active_bt_path();
     const auto& est = estimator_.state();
 
     t.phase = bb_.phase;
     t.active_checklist = bb_.active_checklist;
-    t.active_node = path.empty() ? bb_.phase : path.back();
+    t.active_node = path.empty() ? std::string(chart::to_string(bb_.phase)) : path.back();
     t.outcome = bb_.outcome;
     t.abort_reason = bb_.abort_reason;
     t.bt_active_path = path;
@@ -4574,7 +4956,7 @@ PilotMindTelemetry GateToGatePilot::mind_telemetry(bool control_mode_manual) con
     t.diversion_runway_id = bb_.diversion_runway_id.value_or("");
     t.tracon_sector_enum = tracon.sector_enum(bb_.active_tracon_sector);
     t.estimated_state = est;
-    t.fcc_telemetry = fcc_telemetry(control_mode_manual);
+    t.fcc_telemetry = fcc_telemetry(control_mode);
 
     std::uint32_t lo = 0u;
     if (control_mode_manual) lo |= LSFB_PILOT_LO_CONTROL_MANUAL;
@@ -4622,8 +5004,8 @@ PilotMindTelemetry GateToGatePilot::mind_telemetry(bool control_mode_manual) con
     if (est.static_port_blocked) hi |= LSFB_PILOT_HI_VOTER_STATIC_BLK;
 
     std::uint32_t field_ops_code = 0u;
-    if (bb_.field_ops_mode == "SHORT_FIELD") field_ops_code = 1u;
-    else if (bb_.field_ops_mode == "SOFT_FIELD") field_ops_code = 2u;
+    if (bb_.field_ops_mode == chart::FieldOpsMode::SHORT_FIELD) field_ops_code = 1u;
+    else if (bb_.field_ops_mode == chart::FieldOpsMode::SOFT_FIELD) field_ops_code = 2u;
     hi |= ((field_ops_code & 0x3u) << LSFB_PILOT_HI_FIELD_OPS_SHIFT);
 
     std::uint32_t nav_pos_code = 0u;  // 0=GPS, 1=VOR_DME, 2=DR
@@ -4633,16 +5015,40 @@ PilotMindTelemetry GateToGatePilot::mind_telemetry(bool control_mode_manual) con
     hi |= ((nav_pos_code & 0x3u) << LSFB_PILOT_HI_NAV_POS_SHIFT);
 
     std::uint32_t nav_cdi_code = 0u;  // 0=GPS, 1=ILS, 2=VOR, 3=LPV, 4=LNAV
-    if (bb_.nav_cdi_source == "ILS") nav_cdi_code = 1u;
-    else if (bb_.nav_cdi_source == "VOR") nav_cdi_code = 2u;
-    else if (bb_.nav_cdi_source == "LPV") nav_cdi_code = 3u;
-    else if (bb_.nav_cdi_source == "LNAV") nav_cdi_code = 4u;
+    switch (bb_.nav_cdi_source) {
+    case chart::NavCdiSource::ILS:
+        nav_cdi_code = 1u;
+        break;
+    case chart::NavCdiSource::VOR:
+        nav_cdi_code = 2u;
+        break;
+    case chart::NavCdiSource::LPV:
+        nav_cdi_code = 3u;
+        break;
+    case chart::NavCdiSource::LNAV:
+        nav_cdi_code = 4u;
+        break;
+    case chart::NavCdiSource::GPS:
+        nav_cdi_code = 0u;
+        break;
+    }
     hi |= ((nav_cdi_code & 0x7u) << LSFB_PILOT_HI_NAV_CDI_SHIFT);
 
     std::uint32_t alert_code = 0u;  // 0=NONE, 1=PROX, 2=TA, 3=RA
-    if (bb_.traffic_alert_level == "PROXIMITY") alert_code = 1u;
-    else if (bb_.traffic_alert_level == "TA") alert_code = 2u;
-    else if (bb_.traffic_alert_level == "RA") alert_code = 3u;
+    switch (bb_.traffic_alert_level) {
+    case chart::TrafficAlertLevel::PROXIMITY:
+        alert_code = 1u;
+        break;
+    case chart::TrafficAlertLevel::TA:
+        alert_code = 2u;
+        break;
+    case chart::TrafficAlertLevel::RA:
+        alert_code = 3u;
+        break;
+    case chart::TrafficAlertLevel::NONE:
+        alert_code = 0u;
+        break;
+    }
     hi |= ((alert_code & 0x3u) << LSFB_PILOT_HI_TRAFFIC_ALERT_SHIFT);
 
     if (bb_.actuators.bus.esp_currently_intervening != 0) {
@@ -4661,7 +5067,7 @@ PilotMindTelemetry GateToGatePilot::mind_telemetry(bool control_mode_manual) con
     t.paths_and_strings.active_checklist = bb_.active_checklist;
     t.paths_and_strings.active_node = t.active_node;
     t.paths_and_strings.outcome = bb_.outcome;
-    t.paths_and_strings.abort_reason = bb_.abort_reason.value_or("");
+    t.paths_and_strings.abort_reason = bb_.abort_reason;
     t.paths_and_strings.active_procedure_id = bb_.active_procedure_id.value_or("");
     t.paths_and_strings.holding_fix = bb_.holding_fix;
     t.paths_and_strings.holding_entry_type = bb_.holding_entry_type;
@@ -4678,8 +5084,10 @@ PilotStepOutput GateToGatePilot::step(
     const AvionicsSensorInput& sensors,
     double dt,
     const FccFaultInjectionBus_t* fcc_faults,
-    bool control_mode_manual,
-    bool esp_enabled) {
+    chart::ControlMode control_mode,
+    chart::EspPolicy esp_policy) {
+    const bool control_mode_manual = (control_mode == chart::ControlMode::MANUAL);
+    const bool esp_enabled = (esp_policy == chart::EspPolicy::ENABLED);
     AvionicsSensorInput eff_sensors = sensors;
     if (!eff_sensors.has_adahrs) {
         const auto wb = weight_balance.evaluate(eff_sensors.fuel_left_gal, eff_sensors.fuel_right_gal);
@@ -4721,7 +5129,7 @@ PilotStepOutput GateToGatePilot::step(
             bb_.runway_rcc = it_act->second.runway_rcc;
         }
     }
-    if (est.weight_on_wheels && bb_.phase == "TaxiToParking") {
+    if (est.weight_on_wheels && bb_.phase == chart::FlightPhase::TaxiToParking) {
         bb_.antiskid_active = false;
     }
     bb_.sensors = eff_sensors;
@@ -4761,8 +5169,8 @@ PilotStepOutput GateToGatePilot::step(
         if (bb_.actuators.radio_tx.has_value()) {
             out.outgoing_radio_messages.push_back(*bb_.actuators.radio_tx);
         }
-        out.fcc_state = fcc_telemetry(control_mode_manual);
-        out.telemetry = mind_telemetry(control_mode_manual);
+        out.fcc_state = fcc_telemetry(control_mode);
+        out.telemetry = mind_telemetry(control_mode);
         return out;
     };
 
@@ -4770,11 +5178,13 @@ PilotStepOutput GateToGatePilot::step(
         wb_preflight_checked_ = true;
         if (enforce_wb_gate_ && (!start_airborne) && (!wb_report_.within_normal_envelope)) {
             bb_.wb_within_envelope = false;
-            bb_.phase = "PreflightRejected";
-            bb_.active_checklist = "PreflightWeightAndBalance";
-            bb_.outcome = "PREFLIGHT_WB_REJECTED";
-            bb_.abort_reason =
-                "PREFLIGHT_WB_REJECTED: " + wb_report_.violation_reason.value_or("OUT_OF_ENVELOPE");
+            (void)chart::transition_phase(bb_.phase, chart::FlightPhase::PreflightRejected);
+            bb_.active_checklist = {
+                chart::ChecklistId::PREFLIGHT_WEIGHT_AND_BALANCE,
+                wb_report_.violation_reason.value_or("OUT_OF_ENVELOPE"),
+            };
+            (void)chart::transition_outcome(bb_.outcome, chart::MissionOutcome::PREFLIGHT_WB_REJECTED);
+            bb_.abort_reason = chart::AbortReason::PREFLIGHT_WB_REJECTED;
             bb_.flight_completed = true;
             bb_.log_event("PREFLIGHT_WB_REJECTED");
             bb_.actuators = PilotControlState::cold_and_dark();
@@ -4794,7 +5204,7 @@ PilotStepOutput GateToGatePilot::step(
     }
 
     if (last_status_ != Status::RUNNING) {
-        if (bb_.outcome == "DIVERTED_MAX_GO_AROUNDS") {
+        if (bb_.outcome == chart::MissionOutcome::DIVERTED_MAX_GO_AROUNDS) {
             auto& act = bb_.actuators;
             if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
                 act.bus.flaps_detent_deg = 0;
@@ -4809,8 +5219,17 @@ PilotStepOutput GateToGatePilot::step(
                 target_ias = std::min(target_ias, 75.0);
             }
             (void)tecs_.step(
-                est, act, dt, target_ias, bb_.pattern_alt_msl_ft, std::nullopt, -400.0, 750.0, -5.0, 11.0);
-            (void)lateral_.track_heading(est, act, dt, diversion_heading_true_deg_, true, 18.0);
+                est,
+                act,
+                dt,
+                control::TecsTargets{
+                    target_ias,
+                    bb_.pattern_alt_msl_ft,
+                    std::nullopt,
+                    control::TecsLimits{-400.0, 750.0, -5.0, 11.0, 0.0, 1.0},
+                });
+            (void)lateral_.track_heading(
+                est, act, dt, diversion_heading_true_deg_, control::HeadingReference::GROUND_TRACK, 18.0);
         }
         return run_fcc_and_build_output(true);
     }
@@ -4850,7 +5269,7 @@ PilotStepOutput GateToGatePilot::step(
                     if (const auto* wx_div =
                             dynamic_cast<const WeatherDiversionAndIlsNode*>(active_emergency_node_.get())) {
                         estimator_.set_reference_airport(wx_div->diversion.alternate_airport);
-                        bb_.phase = "WeatherDiversion";
+                        (void)chart::transition_phase(bb_.phase, chart::FlightPhase::WeatherDiversion);
                     }
                     bb_.log_event("RESUMING_DIVERSION_AFTER_ENGINE_RESTART");
                 } else {
@@ -4858,7 +5277,7 @@ PilotStepOutput GateToGatePilot::step(
                     if (pre_engine_out_airport_.has_value()) {
                         estimator_.set_reference_airport(*pre_engine_out_airport_);
                     }
-                    bb_.phase = "Climb";
+                    (void)chart::transition_phase(bb_.phase, chart::FlightPhase::Climb);
                     bb_.log_event("RESUMING_POWERED_FLIGHT_AFTER_RESTART");
                 }
                 pre_engine_out_airport_.reset();
@@ -4886,31 +5305,34 @@ PilotStepOutput GateToGatePilot::step(
             has_been_airborne_ && convective_supervisor_.update(est, bb_, destination_airport);
         if (convective_supervisor_.consume_destination_storm_diversion() &&
             est.valid_position && (!active_emergency_node_) && airports_catalog.size() > 1) {
-            trigger_weather_diversion(est, "DESTINATION_CONVECTIVE_STORM", true);
+            trigger_weather_diversion(est, chart::DiversionReason::DESTINATION_CONVECTIVE_STORM, true);
             conv_escape_active = true;
         }
         if (!ice_escape_active && !mtn_escape_active && !conv_escape_active) {
             last_status_ = tree_->tick(bb_);
         }
-        if (enable_emergencies && (!active_emergency_node_) && airports_catalog.size() > 1) {
-            const std::string& ga_reason = bb_.last_go_around_reason.value_or("");
+        if (enable_emergencies && (!active_emergency_node_) && airports_catalog.size() > 1 &&
+            bb_.last_go_around_reason.has_value()) {
+            const auto ga_reason = *bb_.last_go_around_reason;
             const bool wind_reason =
-                (ga_reason == "EXCESSIVE_CROSSWIND_LIMIT" ||
-                 ga_reason == "BALKED_LANDING_GUST" || ga_reason == "WIND_SHEAR_ESCAPE");
+                (ga_reason == control::GoAroundReason::EXCESSIVE_CROSSWIND_LIMIT ||
+                 ga_reason == control::GoAroundReason::BALKED_LANDING_GUST ||
+                 ga_reason == control::GoAroundReason::WIND_SHEAR_ESCAPE);
             const bool should_wind_divert =
-                (bb_.outcome == "DIVERTED_MAX_GO_AROUNDS" && wind_reason) ||
-                (ga_reason == "EXCESSIVE_CROSSWIND_LIMIT" && bb_.go_around_count >= 1 &&
-                 est.wheel_agl_ft >= 450.0 && est.vsi_fpm > 100.0 &&
+                (bb_.outcome == chart::MissionOutcome::DIVERTED_MAX_GO_AROUNDS && wind_reason) ||
+                (ga_reason == control::GoAroundReason::EXCESSIVE_CROSSWIND_LIMIT &&
+                 bb_.go_around_count >= 1 && est.wheel_agl_ft >= 450.0 && est.vsi_fpm > 100.0 &&
                  (est.flaps_deg < 2.0 || est.flaps_inoperable));
-            if (should_wind_divert && bb_.last_go_around_reason.has_value()) {
-                trigger_wind_diversion(est, eff_sensors, *bb_.last_go_around_reason);
+            if (should_wind_divert) {
+                trigger_wind_diversion(est, eff_sensors, map_go_around_to_diversion(ga_reason));
             }
         }
     }
 
     const bool hot_convective_enroute =
         est.valid_position && (est.oat_c >= 32.0) && (est.wheel_agl_ft > 650.0) &&
-        (bb_.phase == "Climb" || bb_.phase == "CruiseNavigation");
+        (bb_.phase == chart::FlightPhase::Climb ||
+         bb_.phase == chart::FlightPhase::CruiseNavigation);
     const double roll_lim = est.valid_position ? (hot_convective_enroute ? 3.2 : 2.6) : 0.8;
     const double roll_rate_lim = hot_convective_enroute ? 2.8 : 1.5;
     const double yaw_lim = est.valid_position ? (hot_convective_enroute ? 1.4 : 1.0) : 0.4;
@@ -4940,7 +5362,7 @@ PilotStepOutput GateToGatePilot::step(
             bb_.actuators.bus.pitot_heat = 1;
         }
         if (has_been_airborne_ && (!est.weight_on_wheels)) {
-            if (bb_.phase != "CruiseNavigation" || est.engine_roughness_g >= 0.075 ||
+            if (bb_.phase != chart::FlightPhase::CruiseNavigation || est.engine_roughness_g >= 0.075 ||
                 carb_ice_supervisor_.active()) {
                 carb_ice_supervisor_.update(est, bb_);
             }
@@ -4951,15 +5373,15 @@ PilotStepOutput GateToGatePilot::step(
 
     if (!approach_procedure.has_value()) {
         if (est.ils_valid) {
-            bb_.nav_cdi_source = "ILS";
+            bb_.nav_cdi_source = chart::NavCdiSource::ILS;
             bb_.nav_cdi_dots = est.ils_loc_dots;
             bb_.nav_gp_dots = est.ils_gs_valid ? est.ils_gs_dots : 0.0;
         } else if (est.vor_valid) {
-            bb_.nav_cdi_source = "VOR";
+            bb_.nav_cdi_source = chart::NavCdiSource::VOR;
             bb_.nav_cdi_dots = est.vor_cdi_dots;
             bb_.nav_gp_dots = 0.0;
         } else {
-            bb_.nav_cdi_source = "GPS";
+            bb_.nav_cdi_source = chart::NavCdiSource::GPS;
             bb_.nav_cdi_dots = 0.0;
             bb_.nav_gp_dots = 0.0;
         }

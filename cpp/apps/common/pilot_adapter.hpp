@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/pilot/executive/flight_mission.hpp"
 #include "leftseat/pilot/sensor_input.hpp"
@@ -10,50 +11,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 
 namespace leftseat::apps {
-
-inline std::uint8_t phase_string_to_enum(const std::string& phase) {
-    static const std::unordered_map<std::string, std::uint8_t> kMap = {
-        {"ColdAndDark", 0},
-        {"EngineStart", 1},
-        {"FloodedStartRecovery", 2},
-        {"PostStartCheck", 3},
-        {"TaxiToRunup", 4},
-        {"RunupDiagnostics", 5},
-        {"PlugBurnoff", 6},
-        {"HoldShort", 7},
-        {"Lineup", 8},
-        {"TakeoffRoll", 9},
-        {"Climb", 10},
-        {"CruiseNavigation", 11},
-        {"ApproachAndLanding", 12},
-        {"InstrumentApproach", 13},
-        {"HoldingPattern", 14},
-        {"MissedApproach", 15},
-        {"GoAround", 16},
-        {"RolloutAndExit", 17},
-        {"TaxiToParking", 18},
-        {"ShutdownAndSecure", 19},
-        {"AbortedTakeoff", 20},
-        {"EFATOForcedLanding", 21},
-        {"EngineOutGlide", 22},
-        {"WaterDitching", 23},
-        {"WeatherDiversion", 24},
-        {"AirframeIcingEscape", 25},
-        {"TrafficAvoidance", 26},
-        {"RadarVectors", 27},
-        {"UnusualAttitudeRecovery", 28},
-        {"MissedApproachDiversion", 29},
-        {"TaxiAbortToRamp", 30},
-        {"EmergencyShutdown", 31},
-        {"ConvectiveStormEscape", 32},
-        {"ColdOilWarmup", 33},
-    };
-    const auto it = kMap.find(phase);
-    return (it != kMap.end()) ? it->second : 0u;
-}
 
 inline pilot::AvionicsSensorInput to_avionics_sensor_input(const sim::InstrumentOutput& s) {
     pilot::AvionicsSensorInput in{};
@@ -175,12 +134,11 @@ inline sim::PilotSessionTelemetry build_session_telemetry(
 
     sim::PilotSessionTelemetry t;
     t.phase = mind.phase;
-    t.phase_enum = phase_string_to_enum(mind.phase);
     t.active_checklist = mind.active_checklist;
     t.active_node = mind.active_node;
     t.bt_active_path = mind.bt_active_path;
     t.outcome = mind.outcome;
-    t.abort_reason = mind.abort_reason.value_or("");
+    t.abort_reason = mind.abort_reason;
     t.active_waypoint = mind.paths_and_strings.active_waypoint;
     t.departure_icao = mind.departure_icao;
     t.destination_icao = mind.destination_icao;
@@ -291,23 +249,20 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
         if (spec.weight_balance.has_value()) {
             cfg.weight_balance = *spec.weight_balance;
         }
-        if (spec.initial_fuel_left_gal.has_value()) {
-            cfg.initial_fuel_left_gal = *spec.initial_fuel_left_gal;
+        if (spec.initial_fuel.has_value()) {
+            cfg.initial_fuel_left_gal = spec.initial_fuel->left_gal;
+            cfg.initial_fuel_right_gal = spec.initial_fuel->right_gal;
         } else if (spec.start_airborne) {
             cfg.initial_fuel_left_gal = 18.0;
-        }
-        if (spec.initial_fuel_right_gal.has_value()) {
-            cfg.initial_fuel_right_gal = *spec.initial_fuel_right_gal;
-        } else if (spec.start_airborne) {
             cfg.initial_fuel_right_gal = 18.0;
         }
         cfg.field_ops_mode = spec.field_ops_mode;
         cfg.surface_contamination = spec.surface_contamination;
         if (spec.wind_from_true_deg.has_value() && spec.wind_speed_kt > 0.1) {
-            const auto [vn_fps, ve_fps] =
+            const auto wind_ne =
                 chart::wind_from_to_ne_fps(*spec.wind_from_true_deg, spec.wind_speed_kt);
-            cfg.wind_east_mps = ve_fps * chart::M_PER_FT;
-            cfg.wind_north_mps = vn_fps * chart::M_PER_FT;
+            cfg.wind_east_mps = wind_ne.east_fps * chart::M_PER_FT;
+            cfg.wind_north_mps = wind_ne.north_fps * chart::M_PER_FT;
         }
         cfg.scenario_id = spec.id;
 
@@ -324,7 +279,8 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
             return out;
         }
         const auto av = to_avionics_sensor_input(sensors);
-        auto step_res = pilot->step(av, dt, &fcc_faults, false, true);
+        auto step_res = pilot->step(
+            av, dt, &fcc_faults, chart::ControlMode::AUTONOMOUS, chart::EspPolicy::ENABLED);
         out.actuators = step_res.actuators;
         out.radio_tx = step_res.radio_tx;
         out.telemetry = build_session_telemetry(*pilot, step_res.telemetry, step_res.complete);
@@ -335,7 +291,7 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
                               const sim::InstrumentOutput& sensors,
                               const CockpitActuatorBus_t& manual_input,
                               const FccFaultInjectionBus_t& fcc_faults,
-                              bool esp_enabled,
+                              chart::EspPolicy esp_policy,
                               double dt) -> sim::PilotStepOutput {
         sim::PilotStepOutput out;
         auto pilot = *holder;
@@ -344,11 +300,11 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
             return out;
         }
         const auto av = to_avionics_sensor_input(sensors);
-        (void)pilot->step_manual_shadow(av, manual_input, dt, &fcc_faults, esp_enabled);
+        (void)pilot->step_manual_shadow(av, manual_input, dt, &fcc_faults, esp_policy);
         out.actuators = pilot->blackboard().actuators.bus;
-        auto mind = pilot->mind_telemetry(true);
+        auto mind = pilot->mind_telemetry(chart::ControlMode::MANUAL);
         out.telemetry = build_session_telemetry(*pilot, mind, false);
-        out.telemetry.phase = "ManualTakeover";
+        out.telemetry.phase = chart::FlightPhase::ManualTakeover;
         return out;
     };
 
@@ -360,7 +316,8 @@ inline sim::PilotSessionAdapter make_pilot_session_adapter() {
             return false;
         }
         const auto av = to_avionics_sensor_input(sensors);
-        return pilot->engage_from_manual(av, last_manual);
+        return pilot->engage_from_manual(av, last_manual) ==
+               pilot::executive::EngageOutcome::UPSET_RECOVERY_ARMED;
     };
 
     adapter.reset_fcc_latches = [holder]() {

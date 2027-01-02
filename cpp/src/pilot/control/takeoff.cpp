@@ -4,23 +4,16 @@
 #include "leftseat/pilot/control/taxi.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 
 namespace leftseat::pilot::control {
 namespace {
 
-std::string normalize_field_mode(const std::string& m) {
-    std::string s;
-    for (char ch : m) {
-        if (!std::isspace(static_cast<unsigned char>(ch))) {
-            s.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
-        }
+chart::FieldOpsMode normalize_field_mode(chart::FieldOpsMode m) noexcept {
+    if (m == chart::FieldOpsMode::AUTO) {
+        return chart::FieldOpsMode::NORMAL;
     }
-    if (s != "NORMAL" && s != "SHORT_FIELD" && s != "SOFT_FIELD") {
-        return "NORMAL";
-    }
-    return s;
+    return m;
 }
 
 }  // namespace
@@ -33,7 +26,7 @@ TakeoffController::TakeoffController(
     double handoff_agl_ft,
     double takeoff_mixture,
     double obstacle_clearance_agl_ft,
-    const std::string& field_ops_mode,
+    chart::FieldOpsMode field_ops_mode,
     double weight_scale_factor,
     chart::SurfaceContamination surface_contamination)
     : airport_(airport),
@@ -51,17 +44,21 @@ TakeoffController::TakeoffController(
     runway_ = ref.runway;
     thr_ = ref.thr;
     opp_ = ref.opp;
-    const auto en1 = airport_.latlon_to_enu(thr_.lat_deg, thr_.lon_deg);
-    const auto en2 = airport_.latlon_to_enu(opp_.lat_deg, opp_.lon_deg);
+    const auto en1 = airport_.latlon_to_enu(chart::LatLon{thr_.lat_deg, thr_.lon_deg});
+    const auto en2 = airport_.latlon_to_enu(chart::LatLon{opp_.lat_deg, opp_.lon_deg});
     e1_ = en1.east_m;
     n1_ = en1.north_m;
     e2_ = en2.east_m;
     n2_ = en2.north_m;
-    subphase_ = (field_ops_mode_ == "SHORT_FIELD") ? "STATIC_POWER" : "ROLL";
+    subphase_ = (field_ops_mode_ == chart::FieldOpsMode::SHORT_FIELD)
+                    ? TakeoffSubphase::STATIC_POWER
+                    : TakeoffSubphase::ROLL;
 }
 
 void TakeoffController::reset() {
-    subphase_ = (field_ops_mode_ == "SHORT_FIELD") ? "STATIC_POWER" : "ROLL";
+    subphase_ = (field_ops_mode_ == chart::FieldOpsMode::SHORT_FIELD)
+                    ? TakeoffSubphase::STATIC_POWER
+                    : TakeoffSubphase::ROLL;
     t_start_.reset();
     roll_start_t_.reset();
     airborne_since_.reset();
@@ -73,31 +70,31 @@ void TakeoffController::reset() {
     static_power_hold_used_ = false;
 }
 
-std::optional<std::string> TakeoffController::detect_roll_anomaly(
+std::optional<TakeoffAbortReason> TakeoffController::detect_roll_anomaly(
     const EstimatedState& est, double elapsed, double along_m) const {
     if (elapsed < 2.2) {
         return std::nullopt;
     }
     if (!est.engine_audible_firing || est.rpm < 1750.0) {
-        return "TAKEOFF_ROLL_ENGINE_POWER_LOSS";
+        return TakeoffAbortReason::ENGINE_POWER_LOSS;
     }
     if (est.oil_pressure_psi < 20.0) {
-        return "TAKEOFF_ROLL_LOW_OIL_PRESSURE";
+        return TakeoffAbortReason::LOW_OIL_PRESSURE;
     }
     if (est.engine_roughness_g > 0.35) {
-        return "TAKEOFF_ROLL_ENGINE_ROUGHNESS";
+        return TakeoffAbortReason::ENGINE_ROUGHNESS;
     }
     const bool high_drag_contam =
         (surface_contamination_ == chart::SurfaceContamination::SLUSH ||
          surface_contamination_ == chart::SurfaceContamination::STANDING_WATER);
     if (high_drag_contam && along_m > runway_.length_m() * 0.52 &&
         (runway_.length_m() - along_m) >= 280.0 && est.ias_kt < 33.0) {
-        return "TAKEOFF_ROLL_CONTAMINATED_DRAG";
+        return TakeoffAbortReason::CONTAMINATED_DRAG;
     }
-    const double max_accel_frac = (field_ops_mode_ == "SOFT_FIELD") ? 0.80 : 0.68;
-    const double min_accel_ias = (field_ops_mode_ == "SOFT_FIELD") ? 40.0 : 45.0;
+    const double max_accel_frac = (field_ops_mode_ == chart::FieldOpsMode::SOFT_FIELD) ? 0.80 : 0.68;
+    const double min_accel_ias = (field_ops_mode_ == chart::FieldOpsMode::SOFT_FIELD) ? 40.0 : 45.0;
     if (along_m > runway_.length_m() * max_accel_frac && est.ias_kt < min_accel_ias) {
-        return "TAKEOFF_ROLL_INSUFFICIENT_ACCEL";
+        return TakeoffAbortReason::INSUFFICIENT_ACCEL;
     }
     return std::nullopt;
 }
@@ -108,8 +105,12 @@ TakeoffStatus TakeoffController::step(
     const double now = est.sim_time_s;
     if (!t_start_.has_value()) {
         t_start_ = now;
-        subphase_ = (field_ops_mode_ == "SHORT_FIELD") ? "STATIC_POWER" : "ROLL";
-        roll_start_t_ = (subphase_ == "STATIC_POWER") ? std::nullopt : std::optional<double>(now);
+        subphase_ = (field_ops_mode_ == chart::FieldOpsMode::SHORT_FIELD)
+                        ? TakeoffSubphase::STATIC_POWER
+                        : TakeoffSubphase::ROLL;
+        roll_start_t_ = (subphase_ == TakeoffSubphase::STATIC_POWER)
+                            ? std::nullopt
+                            : std::optional<double>(now);
         airborne_since_.reset();
         rud_int_ = 0.0;
         anomaly_s_ = 0.0;
@@ -117,15 +118,17 @@ TakeoffStatus TakeoffController::step(
         abort_stopped_s_ = 0.0;
     }
 
-    const auto proj = chart::project_onto_segment_m(est.east_m, est.north_m, e1_, n1_, e2_, n2_);
+    const auto proj = chart::project_onto_segment_m(
+        chart::EnuCoord{est.east_m, est.north_m},
+        chart::EnuSegment{{e1_, n1_}, {e2_, n2_}});
     const double along_m = proj.along_m;
     const double cross_m = proj.cross_m;
     const double rwy_hdg = proj.seg_heading_deg;
     const double hdg_err_deg = chart::heading_diff_deg(rwy_hdg, est.heading_true_deg);
 
     const double s_w = std::max(weight_scale_factor_, est.weight_scale_factor);
-    const bool is_short = (field_ops_mode_ == "SHORT_FIELD");
-    const bool is_soft = (field_ops_mode_ == "SOFT_FIELD");
+    const bool is_short = (field_ops_mode_ == chart::FieldOpsMode::SHORT_FIELD);
+    const bool is_soft = (field_ops_mode_ == chart::FieldOpsMode::SOFT_FIELD);
 
     const double vr_kias = (is_short ? 51.0 : (is_soft ? 45.0 : VR_KIAS)) * s_w;
     const double vx_kias = (is_short ? 56.0 : (is_soft ? 58.0 : VX_KIAS)) * s_w;
@@ -133,8 +136,11 @@ TakeoffStatus TakeoffController::step(
 
     if (is_short || is_soft) {
         const bool in_flap_phase =
-            (subphase_ == "STATIC_POWER" || subphase_ == "ROLL" || subphase_ == "ROTATE" ||
-             subphase_ == "GROUND_EFFECT_ACCEL" || subphase_ == "CLIMB_VX");
+            (subphase_ == TakeoffSubphase::STATIC_POWER ||
+             subphase_ == TakeoffSubphase::ROLL ||
+             subphase_ == TakeoffSubphase::ROTATE ||
+             subphase_ == TakeoffSubphase::GROUND_EFFECT_ACCEL ||
+             subphase_ == TakeoffSubphase::CLIMB_VX);
         if (!in_flap_phase && est.ias_kt >= 62.0 * s_w &&
             est.wheel_agl_ft >= std::max(80.0, obstacle_clearance_agl_ft_)) {
             actuators.bus.flaps_detent_deg = 0u;
@@ -153,34 +159,34 @@ TakeoffStatus TakeoffController::step(
     const double elapsed = now - *t_start_;
     const double roll_elapsed = roll_start_t_.has_value() ? (now - *roll_start_t_) : 0.0;
 
-    if (subphase_ == "STATIC_POWER") {
+    if (subphase_ == TakeoffSubphase::STATIC_POWER) {
         static_power_hold_used_ = true;
         if (est.rpm >= 2180.0 || elapsed >= 2.8) {
-            subphase_ = "ROLL";
+            subphase_ = TakeoffSubphase::ROLL;
             roll_start_t_ = now;
         }
-    } else if (subphase_ == "ROLL") {
+    } else if (subphase_ == TakeoffSubphase::ROLL) {
         const auto anomaly = detect_roll_anomaly(est, roll_elapsed, along_m);
         if (anomaly.has_value()) {
             anomaly_s_ += dt;
             if (anomaly_s_ >= 0.35) {
-                subphase_ = "ABORT_ROLL";
+                subphase_ = TakeoffSubphase::ABORT_ROLL;
                 abort_reason_ = anomaly;
                 abort_stopped_s_ = 0.0;
             }
         } else {
             anomaly_s_ = 0.0;
             if (est.ias_kt >= vr_kias || (is_soft && !est.weight_on_wheels && est.wheel_agl_ft >= 2.5)) {
-                subphase_ = "ROTATE";
+                subphase_ = TakeoffSubphase::ROTATE;
             }
         }
-    } else if (subphase_ == "ROTATE") {
+    } else if (subphase_ == TakeoffSubphase::ROTATE) {
         if (is_soft && (!est.weight_on_wheels) && est.wheel_agl_ft >= 2.2) {
             if (!airborne_since_.has_value()) {
                 airborne_since_ = now;
             }
             if ((now - *airborne_since_) >= 0.25) {
-                subphase_ = "GROUND_EFFECT_ACCEL";
+                subphase_ = TakeoffSubphase::GROUND_EFFECT_ACCEL;
                 ground_effect_accel_used_ = true;
                 tecs_->reset(1.0, std::clamp(est.pitch_deg, 3.0, 6.5), actuators.bus.elevator_trim);
                 lateral_->reset();
@@ -190,28 +196,28 @@ TakeoffStatus TakeoffController::step(
                 airborne_since_ = now;
             }
             if ((now - *airborne_since_) >= 0.35) {
-                subphase_ = "CLIMB_VX";
+                subphase_ = TakeoffSubphase::CLIMB_VX;
                 tecs_->reset(1.0, std::max(6.0, est.pitch_deg), actuators.bus.elevator_trim);
                 lateral_->reset();
             }
         }
-    } else if (subphase_ == "GROUND_EFFECT_ACCEL") {
+    } else if (subphase_ == TakeoffSubphase::GROUND_EFFECT_ACCEL) {
         if (est.ias_kt >= vx_kias || est.wheel_agl_ft >= 35.0) {
-            subphase_ = "CLIMB_VX";
+            subphase_ = TakeoffSubphase::CLIMB_VX;
         }
-    } else if (subphase_ == "CLIMB_VX") {
+    } else if (subphase_ == TakeoffSubphase::CLIMB_VX) {
         if (est.wheel_agl_ft >= obstacle_clearance_agl_ft_) {
-            subphase_ = "CLIMB_VY";
+            subphase_ = TakeoffSubphase::CLIMB_VY;
         }
-    } else if (subphase_ == "CLIMB_VY") {
+    } else if (subphase_ == TakeoffSubphase::CLIMB_VY) {
         if (est.wheel_agl_ft >= handoff_agl_ft_ &&
             est.ias_kt >= 68.0 * s_w &&
             actuators.bus.flaps_detent_deg == 0u) {
-            subphase_ = "COMPLETE";
+            subphase_ = TakeoffSubphase::COMPLETE;
         }
     }
 
-    if (subphase_ == "ABORT_ROLL" || subphase_ == "ABORTED") {
+    if (subphase_ == TakeoffSubphase::ABORT_ROLL || subphase_ == TakeoffSubphase::ABORTED) {
         actuators.guidance.direct_surface_override = 1u;
         actuators.guidance.ap_engaged = 0u;
         actuators.bus.throttle = 0.0f;
@@ -232,7 +238,7 @@ TakeoffStatus TakeoffController::step(
                 actuators.bus.parking_brake = 1u;
                 actuators.bus.left_brake = 0.0f;
                 actuators.bus.right_brake = 0.0f;
-                subphase_ = "ABORTED";
+                subphase_ = TakeoffSubphase::ABORTED;
             }
         } else {
             abort_stopped_s_ = 0.0;
@@ -247,10 +253,17 @@ TakeoffStatus TakeoffController::step(
             actuators.bus.right_brake = abort_brk;
         }
         return TakeoffStatus{
-            subphase_, cross_m, along_m, est.wheel_agl_ft, est.ias_kt, false, (subphase_ == "ABORTED"), abort_reason_};
+            subphase_,
+            cross_m,
+            along_m,
+            est.wheel_agl_ft,
+            est.ias_kt,
+            false,
+            (subphase_ == TakeoffSubphase::ABORTED),
+            abort_reason_};
     }
 
-    if (subphase_ == "STATIC_POWER") {
+    if (subphase_ == TakeoffSubphase::STATIC_POWER) {
         actuators.guidance.direct_surface_override = 1u;
         actuators.guidance.ap_engaged = 0u;
         actuators.bus.parking_brake = 0u;
@@ -268,7 +281,7 @@ TakeoffStatus TakeoffController::step(
     actuators.bus.left_brake = 0.0f;
     actuators.bus.right_brake = 0.0f;
 
-    if (subphase_ == "ROLL" || subphase_ == "ROTATE") {
+    if (subphase_ == TakeoffSubphase::ROLL || subphase_ == TakeoffSubphase::ROTATE) {
         actuators.guidance.direct_surface_override = 1u;
         actuators.guidance.ap_engaged = 0u;
         actuators.guidance.lat_mode = static_cast<uint8_t>(GFC_LAT_TOGA);
@@ -290,7 +303,7 @@ TakeoffStatus TakeoffController::step(
         const auto [ail_xw, ele_xw_unused] = compute_poh_crosswind_taxi_controls(
             est.heading_true_deg, est.wind_from_true_deg, est.wind_speed_kt);
         (void)ele_xw_unused;
-        if (subphase_ == "ROLL") {
+        if (subphase_ == TakeoffSubphase::ROLL) {
             const double xw_weight = std::max(0.25, 1.0 - std::max(0.0, est.ias_kt - 20.0) / 55.0);
             const double ail_cmd = 0.65 * xw_weight * ail_xw - 0.03 * est.roll_deg - 0.008 * est.roll_rate_dps;
             actuators.bus.aileron = static_cast<float>(std::clamp(ail_cmd, -0.65, 0.65));
@@ -319,7 +332,7 @@ TakeoffStatus TakeoffController::step(
             const double ail_cmd = -0.042 * est.roll_deg - 0.012 * est.roll_rate_dps;
             actuators.bus.aileron = static_cast<float>(std::clamp(ail_cmd, -0.60, 0.60));
         }
-    } else if (subphase_ == "GROUND_EFFECT_ACCEL") {
+    } else if (subphase_ == TakeoffSubphase::GROUND_EFFECT_ACCEL) {
         actuators.guidance.direct_surface_override = 1u;
         actuators.guidance.ap_engaged = 1u;
         actuators.guidance.lat_mode = static_cast<uint8_t>(GFC_LAT_TOGA);
@@ -334,31 +347,44 @@ TakeoffStatus TakeoffController::step(
         const double ele_cmd = 0.055 * (target_pitch - est.pitch_deg) - 0.018 * est.pitch_rate_dps;
         actuators.bus.elevator = static_cast<float>(std::clamp(ele_cmd, -0.35, 0.45));
         actuators.bus.elevator_trim = 0.04f;
-        lateral_->track_line(est, actuators, dt, e1_, n1_, e2_, n2_, 12.0, 0.88, 75.0, 10.0, GFC_LAT_TOGA);
+        lateral_->track_line(
+            est,
+            actuators,
+            dt,
+            chart::EnuSegment{{e1_, n1_}, {e2_, n2_}},
+            L1TrackParams{12.0, 0.88, 75.0, 10.0, GFC_LAT_TOGA});
         actuators.guidance.direct_surface_override = 1u;
     } else {
-        const double target_ias = (subphase_ == "CLIMB_VX") ? vx_kias : vy_kias;
+        const double target_ias = (subphase_ == TakeoffSubphase::CLIMB_VX) ? vx_kias : vy_kias;
         tecs_->step(
             est,
             actuators,
             dt,
-            target_ias,
-            airport_.elevation_ft + airport_.pattern_altitude_agl_ft,
-            std::nullopt,
-            150.0,
-            850.0,
-            1.0,
-            12.5,
-            0.95,
-            1.0,
-            false,
-            true,
-            GFC_VERT_TOGA);
-        lateral_->track_line(est, actuators, dt, e1_, n1_, e2_, n2_, 12.0, 0.88, 75.0, 15.0, GFC_LAT_TOGA);
+            TecsTargets{
+                target_ias,
+                airport_.elevation_ft + airport_.pattern_altitude_agl_ft,
+                std::nullopt,
+                TecsLimits{150.0, 850.0, 1.0, 12.5, 0.95, 1.0},
+                EngineCondition::OPERATING,
+                TecsPriority::SPEED_PRIORITY,
+                GFC_VERT_TOGA});
+        lateral_->track_line(
+            est,
+            actuators,
+            dt,
+            chart::EnuSegment{{e1_, n1_}, {e2_, n2_}},
+            L1TrackParams{12.0, 0.88, 75.0, 15.0, GFC_LAT_TOGA});
     }
 
     return TakeoffStatus{
-        subphase_, cross_m, along_m, est.wheel_agl_ft, est.ias_kt, (subphase_ == "COMPLETE"), false, std::nullopt};
+        subphase_,
+        cross_m,
+        along_m,
+        est.wheel_agl_ft,
+        est.ias_kt,
+        (subphase_ == TakeoffSubphase::COMPLETE),
+        false,
+        std::nullopt};
 }
 
 }  // namespace leftseat::pilot::control

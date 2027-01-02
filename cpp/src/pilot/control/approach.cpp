@@ -3,43 +3,17 @@
 #include "leftseat/chart/geo.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 
 namespace leftseat::pilot::control {
 
 namespace {
 
-std::string normalize_field_ops(std::string mode) {
-    for (auto& ch : mode) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    while (!mode.empty() && std::isspace(static_cast<unsigned char>(mode.front()))) {
-        mode.erase(mode.begin());
-    }
-    while (!mode.empty() && std::isspace(static_cast<unsigned char>(mode.back()))) {
-        mode.pop_back();
-    }
-    if (mode != "NORMAL" && mode != "SHORT_FIELD" && mode != "SOFT_FIELD") {
-        return "NORMAL";
+chart::FieldOpsMode normalize_field_ops(chart::FieldOpsMode mode) noexcept {
+    if (mode == chart::FieldOpsMode::AUTO) {
+        return chart::FieldOpsMode::NORMAL;
     }
     return mode;
-}
-
-std::string fmt_signed_double(const char* fmt, double v) {
-    char buf[64];
-    if (std::strcmp(fmt, "%+.1f") == 0) {
-        (void)std::snprintf(buf, sizeof(buf), "%+.1f", v);
-    } else if (std::strcmp(fmt, "%+.0f") == 0) {
-        (void)std::snprintf(buf, sizeof(buf), "%+.0f", v);
-    } else if (std::strcmp(fmt, "%.1f") == 0) {
-        (void)std::snprintf(buf, sizeof(buf), "%.1f", v);
-    } else {
-        (void)std::snprintf(buf, sizeof(buf), "%.0f", v);
-    }
-    return std::string(buf);
 }
 
 }  // namespace
@@ -50,7 +24,7 @@ ApproachAndLandingController::ApproachAndLandingController(
     TECSController& tecs,
     L1LateralController& lateral,
     double approach_mixture_in,
-    const std::string& field_ops_mode_in,
+    chart::FieldOpsMode field_ops_mode_in,
     chart::SurfaceContamination surface_contamination_in)
     : airport(airport_in),
       runway_end_id(runway_end_id_in),
@@ -62,8 +36,8 @@ ApproachAndLandingController::ApproachAndLandingController(
       surface_contamination(surface_contamination_in),
       tecs_(tecs),
       lateral_(lateral) {
-    const auto c1 = airport.latlon_to_enu(thr.lat_deg, thr.lon_deg);
-    const auto c2 = airport.latlon_to_enu(opp.lat_deg, opp.lon_deg);
+    const auto c1 = airport.latlon_to_enu(chart::LatLon{thr.lat_deg, thr.lon_deg});
+    const auto c2 = airport.latlon_to_enu(chart::LatLon{opp.lat_deg, opp.lon_deg});
     e1_ = c1.east_m;
     n1_ = c1.north_m;
     e2_ = c2.east_m;
@@ -76,7 +50,7 @@ ApproachAndLandingController::ApproachAndLandingController(
 }
 
 void ApproachAndLandingController::reset() noexcept {
-    subphase_ = "FINAL";
+    subphase_ = ApproachSubphase::FINAL;
     pp_cross_int_ = 0.0;
     gate_checked_ = false;
     gate_passed_.reset();
@@ -104,12 +78,10 @@ bool ApproachAndLandingController::runway_occupied(
         if (static_cast<double>(tgt.alt_msl_ft) > thr.elevation_ft + 200.0) {
             continue;
         }
-        auto [along_m, cross_m] = runway.local_frame(
+        auto [along_m, cross_m] = runway.local_frame(chart::LocalFrameQuery{
             runway_end_id,
-            tgt.lat_deg,
-            tgt.lon_deg,
-            airport.ref_lat_deg,
-            airport.ref_lon_deg);
+            chart::LatLon{tgt.lat_deg, tgt.lon_deg},
+            chart::LatLonRef{chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}}});
         if (along_m >= -120.0 && along_m <= (runway.length_m() + 60.0) && std::abs(cross_m) <= 30.0) {
             return true;
         }
@@ -117,24 +89,24 @@ bool ApproachAndLandingController::runway_occupied(
     return false;
 }
 
-std::pair<bool, std::optional<std::string>> ApproachAndLandingController::check_stabilized_gate(
+std::pair<bool, std::optional<GoAroundReason>> ApproachAndLandingController::check_stabilized_gate(
     const EstimatedState& est,
     double cross_m,
     double gs_err_ft,
     const std::vector<LsfbAdsbEntry_t>& adsb_targets) const {
     if (runway_occupied(adsb_targets)) {
-        return {false, "RUNWAY_OCCUPIED_ADSB"};
+        return {false, GoAroundReason::RUNWAY_OCCUPIED_ADSB};
     }
     const double w_cross_kt =
         std::abs(est.wind_east_mps * re_ + est.wind_north_mps * rn_) * chart::MPS_TO_KT;
     if (w_cross_kt > 17.5) {
-        return {false, "EXCESSIVE_CROSSWIND_LIMIT"};
+        return {false, GoAroundReason::EXCESSIVE_CROSSWIND_LIMIT};
     }
     if (std::abs(cross_m) > 22.0) {
-        return {false, "OFF_CENTERLINE_" + fmt_signed_double("%+.1f", cross_m) + "M"};
+        return {false, GoAroundReason::OFF_CENTERLINE};
     }
     if (std::abs(gs_err_ft) > 65.0) {
-        return {false, "OFF_GLIDESLOPE_" + fmt_signed_double("%+.0f", gs_err_ft) + "FT"};
+        return {false, GoAroundReason::OFF_GLIDESLOPE};
     }
     const bool no_flap_mode =
         (est.flaps_inoperable || (est.bus_voltage_v < 16.0 && !est.avionics_powered)) &&
@@ -143,19 +115,19 @@ std::pair<bool, std::optional<std::string>> ApproachAndLandingController::check_
     const double ice_pad = est.airframe_icing_suspected ? 10.0 : 0.0;
     const double max_gate_ias = (no_flap_mode ? 86.0 : 82.0) * s_w + ice_pad;
     if (est.ias_kt < 54.0 * s_w || est.ias_kt > max_gate_ias) {
-        return {false, "UNSTABLE_AIRSPEED_" + fmt_signed_double("%.0f", est.ias_kt) + "KT"};
+        return {false, GoAroundReason::UNSTABLE_AIRSPEED};
     }
     if (est.vsi_fpm < -950.0) {
-        return {false, "EXCESSIVE_SINK_" + fmt_signed_double("%.0f", est.vsi_fpm) + "FPM"};
+        return {false, GoAroundReason::EXCESSIVE_SINK};
     }
     if (std::abs(est.roll_deg) > 18.0) {
-        return {false, "EXCESSIVE_BANK_" + fmt_signed_double("%.1f", est.roll_deg) + "DEG"};
+        return {false, GoAroundReason::EXCESSIVE_BANK};
     }
     return {true, std::nullopt};
 }
 
-void ApproachAndLandingController::trigger_go_around(const std::string& reason) {
-    subphase_ = "GO_AROUND";
+void ApproachAndLandingController::trigger_go_around(GoAroundReason reason) {
+    subphase_ = ApproachSubphase::GO_AROUND;
     go_around_reason_ = reason;
     go_around_init_ = false;
 }
@@ -165,10 +137,13 @@ ApproachStatus ApproachAndLandingController::step(
     PilotControlState& ctrl,
     double dt,
     const std::vector<LsfbAdsbEntry_t>& adsb_targets,
-    bool allow_go_around,
-    bool atc_go_around) {
+    ApproachAtcDirectives atc) {
+    const bool allow_go_around = (atc.allow_go_around == GoAroundPolicy::ALLOWED);
+    const bool atc_go_around = (atc.atc_go_around == AtcGoAroundDirective::GO_AROUND);
     dt = std::max(1e-4, dt);
-    const auto proj = chart::project_onto_segment_m(est.east_m, est.north_m, e1_, n1_, e2_, n2_);
+    const auto proj = chart::project_onto_segment_m(
+        chart::EnuCoord{est.east_m, est.north_m},
+        chart::EnuSegment{{e1_, n1_}, {e2_, n2_}});
     const double along_m = proj.along_m;
     const double cross_m = proj.cross_m;
     const double rwy_hdg = proj.seg_heading_deg;
@@ -191,18 +166,18 @@ ApproachStatus ApproachAndLandingController::step(
     ctrl.bus.landing_light = 1;
     ctrl.bus.strobe_lights = 1;
 
-    if (subphase_ == "GO_AROUND") {
+    if (subphase_ == ApproachSubphase::GO_AROUND) {
         return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
     }
 
-    if (subphase_ == "ROLLOUT" || subphase_ == "EXIT_READY") {
+    if (subphase_ == ApproachSubphase::ROLLOUT || subphase_ == ApproachSubphase::EXIT_READY) {
         return step_rollout(est, ctrl, dt, along_m, cross_m, rwy_hdg, gs_err_ft, crab_deg);
     }
 
     if (est.weight_on_wheels && est.wheel_agl_ft < 6.0 && along_m > -30.0) {
         wow_confirmed_s_ += dt;
         if (wow_confirmed_s_ >= 0.05) {
-            subphase_ = "ROLLOUT";
+            subphase_ = ApproachSubphase::ROLLOUT;
             rollout_rud_int_ = 0.0;
             return step_rollout(est, ctrl, dt, along_m, cross_m, rwy_hdg, gs_err_ft, crab_deg);
         }
@@ -210,13 +185,16 @@ ApproachStatus ApproachAndLandingController::step(
         wow_confirmed_s_ = 0.0;
     }
 
-    if ((subphase_ == "FINAL" || subphase_ == "FLARE") && !est.weight_on_wheels &&
+    if ((subphase_ == ApproachSubphase::FINAL || subphase_ == ApproachSubphase::FLARE) &&
+        !est.weight_on_wheels &&
         (atc_go_around || (est.wheel_agl_ft <= STABILIZED_GATE_AGL_FT && runway_occupied(adsb_targets)))) {
-        std::string reason;
+        GoAroundReason reason = GoAroundReason::NONE;
         if (atc_go_around) {
-            reason = "ATC_DIRECTED_GO_AROUND";
+            reason = GoAroundReason::ATC_DIRECTED_GO_AROUND;
         } else {
-            reason = (!gate_checked_) ? "RUNWAY_OCCUPIED_ADSB" : "RUNWAY_INCURSION_ADSB";
+            reason = (!gate_checked_)
+                         ? GoAroundReason::RUNWAY_OCCUPIED_ADSB
+                         : GoAroundReason::RUNWAY_INCURSION_ADSB;
         }
         gate_checked_ = true;
         gate_passed_ = false;
@@ -224,14 +202,15 @@ ApproachStatus ApproachAndLandingController::step(
         return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
     }
 
-    if ((subphase_ == "FINAL" || subphase_ == "FLARE") && !est.weight_on_wheels &&
+    if ((subphase_ == ApproachSubphase::FINAL || subphase_ == ApproachSubphase::FLARE) &&
+        !est.weight_on_wheels &&
         est.wheel_agl_ft > 25.0 && est.engine_audible_firing && est.rpm > 900.0) {
         if (est.stall_warning || est.ias_kt < 53.0 || est.vsi_fpm < -1150.0) {
             windshear_s_ += dt;
             if (windshear_s_ >= 0.55) {
                 gate_checked_ = true;
                 gate_passed_ = false;
-                trigger_go_around("WIND_SHEAR_ESCAPE");
+                trigger_go_around(GoAroundReason::WIND_SHEAR_ESCAPE);
                 return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
             }
         } else {
@@ -244,11 +223,13 @@ ApproachStatus ApproachAndLandingController::step(
     const double hat_ft = est.alt_msl_ft - thr.elevation_ft;
     const double w_cross_kt =
         std::abs(est.wind_east_mps * re_ + est.wind_north_mps * rn_) * chart::MPS_TO_KT;
-    if (allow_go_around && (subphase_ == "FINAL" || subphase_ == "FLARE") && !est.weight_on_wheels) {
+    if (allow_go_around &&
+        (subphase_ == ApproachSubphase::FINAL || subphase_ == ApproachSubphase::FLARE) &&
+        !est.weight_on_wheels) {
         if (est.wheel_agl_ft < 35.0 && along_m > 0.36 * runway.length_m()) {
             gate_checked_ = true;
             gate_passed_ = false;
-            trigger_go_around("LONG_FLOAT_BALKED_LANDING");
+            trigger_go_around(GoAroundReason::LONG_FLOAT_BALKED_LANDING);
             return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
         }
 
@@ -258,7 +239,7 @@ ApproachStatus ApproachAndLandingController::step(
                 if (xwind_limit_s_ >= 0.40) {
                     gate_checked_ = true;
                     gate_passed_ = false;
-                    trigger_go_around("EXCESSIVE_CROSSWIND_LIMIT");
+                    trigger_go_around(GoAroundReason::EXCESSIVE_CROSSWIND_LIMIT);
                     return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
                 }
             } else {
@@ -268,16 +249,16 @@ ApproachStatus ApproachAndLandingController::step(
             if ((est.wheel_agl_ft < 150.0 && std::abs(cross_m) > 18.0) || std::abs(est.roll_deg) > 18.0) {
                 gate_checked_ = true;
                 gate_passed_ = false;
-                trigger_go_around("BALKED_LANDING_GUST");
+                trigger_go_around(GoAroundReason::BALKED_LANDING_GUST);
                 return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
             }
 
-            if (subphase_ == "FLARE" && est.wheel_agl_ft < 40.0 && est.vsi_fpm > 320.0) {
+            if (subphase_ == ApproachSubphase::FLARE && est.wheel_agl_ft < 40.0 && est.vsi_fpm > 320.0) {
                 flare_balloon_s_ += dt;
                 if (flare_balloon_s_ >= 0.35) {
                     gate_checked_ = true;
                     gate_passed_ = false;
-                    trigger_go_around("BALKED_LANDING_GUST");
+                    trigger_go_around(GoAroundReason::BALKED_LANDING_GUST);
                     return step_go_around(est, ctrl, dt, along_m, cross_m, gs_err_ft, crab_deg);
                 }
             } else {
@@ -286,15 +267,15 @@ ApproachStatus ApproachAndLandingController::step(
         }
     }
 
-    if (allow_go_around && subphase_ == "FINAL") {
+    if (allow_go_around && subphase_ == ApproachSubphase::FINAL) {
         if ((!gate_checked_) && est.wheel_agl_ft <= STABILIZED_GATE_AGL_FT && hat_ft <= 260.0) {
             gate_checked_ = true;
             auto [ok, reason] = check_stabilized_gate(est, cross_m, gs_err_ft, adsb_targets);
-            if (!ok && reason.has_value() && reason->rfind("OFF_GLIDESLOPE_", 0) == 0 &&
+            if (!ok && reason == GoAroundReason::OFF_GLIDESLOPE &&
                 gs_err_ft < -40.0 &&
                 (std::min(est.vsi_fpm, est.flare_vs_fpm) < -780.0 || est.ias_kt < 58.0 ||
                  est.stall_warning || windshear_s_ >= 0.15)) {
-                reason = "WIND_SHEAR_ESCAPE";
+                reason = GoAroundReason::WIND_SHEAR_ESCAPE;
             }
             gate_passed_ = ok;
             if (!ok && reason.has_value()) {
@@ -321,14 +302,14 @@ ApproachStatus ApproachAndLandingController::step(
                    : (est.airframe_icing_suspected
                           ? 25.5
                           : (wet_or_precip_flare ? 27.5 : FLARE_START_AGL_FT)));
-    if (subphase_ == "FINAL" && est.wheel_agl_ft <= eff_flare_start_agl_ft && along_m > -180.0) {
-        subphase_ = "FLARE";
+    if (subphase_ == ApproachSubphase::FINAL && est.wheel_agl_ft <= eff_flare_start_agl_ft && along_m > -180.0) {
+        subphase_ = ApproachSubphase::FLARE;
         flare_pitch_cmd_ = std::max(-1.0, std::min(2.5, est.pitch_deg));
         flare_vs_int_ = 0.0;
         flare_ele_int_ = std::max(-0.48, std::min(0.58, static_cast<double>(ctrl.bus.elevator)));
         flare_thr_start_ = static_cast<double>(ctrl.bus.throttle);
     }
-    if (subphase_ == "FINAL" && can_command_flaps) {
+    if (subphase_ == ApproachSubphase::FINAL && can_command_flaps) {
         int max_landing_flaps = 30;
         if (est.airframe_icing_suspected || w_cross_kt > 10.0) {
             max_landing_flaps = 10;
@@ -368,26 +349,29 @@ ApproachStatus ApproachAndLandingController::step(
         const double delta_trk =
             std::max(-18.0, std::min(18.0, -0.17 * cross_m - 0.80 * cross_vel_mps + pp_cross_int_));
         const double target_trk = chart::wrap_360(rwy_hdg + delta_trk);
-        (void)lateral_.track_heading(est, ctrl, dt, target_trk, true, 13.5);
+        (void)lateral_.track_heading(
+            est, ctrl, dt, target_trk, HeadingReference::GROUND_TRACK, 13.5);
     } else {
         (void)lateral_.track_line(
             est,
             ctrl,
             dt,
-            e1_,
-            n1_,
-            e2_,
-            n2_,
-            est.partial_panel_active ? 24.0 : 17.0,
-            est.partial_panel_active ? 1.10 : 0.90,
-            est.partial_panel_active ? 170.0 : 115.0,
-            est.partial_panel_active ? 10.0 : 18.0);
+            chart::EnuSegment{{e1_, n1_}, {e2_, n2_}},
+            L1TrackParams{
+                est.partial_panel_active ? 24.0 : 17.0,
+                est.partial_panel_active ? 1.10 : 0.90,
+                est.partial_panel_active ? 170.0 : 115.0,
+                est.partial_panel_active ? 10.0 : 18.0,
+                GFC_LAT_NAV});
     }
 
-    if (subphase_ == "FINAL") {
+    if (subphase_ == ApproachSubphase::FINAL) {
         const double s_w = std::max(1.0, est.weight_scale_factor);
         const double base_app_ias =
-            ((field_ops_mode == "SHORT_FIELD" || field_ops_mode == "SOFT_FIELD") ? 61.0 : APPROACH_IAS_KT) *
+            ((field_ops_mode == chart::FieldOpsMode::SHORT_FIELD ||
+              field_ops_mode == chart::FieldOpsMode::SOFT_FIELD)
+                 ? 61.0
+                 : APPROACH_IAS_KT) *
             s_w;
         double target_ias = base_app_ias + (est.airframe_icing_suspected ? 8.0 : 0.0) +
                             (no_flap_mode ? 7.0 : 0.0) + std::min(13.5, 0.92 * std::max(0.0, w_cross_kt - 4.0));
@@ -403,15 +387,14 @@ ApproachStatus ApproachAndLandingController::step(
             est,
             ctrl,
             dt,
-            target_ias,
-            std::nullopt,
-            vs_cmd,
-            -760.0,
-            200.0,
-            -7.2,
-            8.0,
-            0.0,
-            0.95);
+            TecsTargets{
+                target_ias,
+                std::nullopt,
+                vs_cmd,
+                TecsLimits{-760.0, 200.0, -7.2, 8.0, 0.0, 0.95},
+                EngineCondition::OPERATING,
+                TecsPriority::BALANCED,
+                GFC_VERT_NONE});
         if (decrab_active) {
             ctrl.guidance.direct_surface_override = 1;
         }
@@ -430,6 +413,7 @@ ApproachStatus ApproachAndLandingController::step(
         crab_deg,
         gate_passed_,
         go_around_reason_,
+        false,
         false,
         false,
     };
@@ -485,8 +469,12 @@ void ApproachAndLandingController::step_decrab_lateral(
     double target_bank = bank_cmd_deg;
     double target_rud = rud_decrab;
     if (blend < 0.99) {
-        const auto l1_out =
-            lateral_.track_line(est, ctrl, dt, e1_, n1_, e2_, n2_, 17.0, 0.90, 115.0, 14.0);
+        const auto l1_out = lateral_.track_line(
+            est,
+            ctrl,
+            dt,
+            chart::EnuSegment{{e1_, n1_}, {e2_, n2_}},
+            L1TrackParams{17.0, 0.90, 115.0, 14.0, GFC_LAT_NAV});
         target_bank = (1.0 - blend) * l1_out.bank_cmd_deg + blend * bank_cmd_deg;
         target_rud = (1.0 - blend) * l1_out.rudder + blend * rud_decrab;
     }
@@ -548,8 +536,8 @@ void ApproachAndLandingController::step_radar_alt_flare(
         }
         ctrl.bus.throttle = static_cast<float>(
             std::max(min_propwash_thr, std::min(flare_thr_start_, std::max(0.26, min_propwash_thr)) * thr_frac));
-    } else if (field_ops_mode == "SOFT_FIELD" ||
-               (wet_or_precip_flare && field_ops_mode == "SHORT_FIELD") ||
+    } else if (field_ops_mode == chart::FieldOpsMode::SOFT_FIELD ||
+               (wet_or_precip_flare && field_ops_mode == chart::FieldOpsMode::SHORT_FIELD) ||
                (est.partial_panel_active && (est.airframe_icing_suspected || wet_or_precip_flare))) {
         const double thr_frac = std::max(0.0, std::min(1.0, (h_ft - 1.5) / 14.0));
         ctrl.bus.throttle = static_cast<float>(
@@ -582,7 +570,7 @@ void ApproachAndLandingController::step_radar_alt_flare(
         } else {
             td_vs_fpm = 139.0 + std::min(15.0, 2.0 * xw_excess_kt);
         }
-    } else if (field_ops_mode == "SOFT_FIELD") {
+    } else if (field_ops_mode == chart::FieldOpsMode::SOFT_FIELD) {
         td_vs_fpm = 85.0;
     }
     if (wet_or_precip_flare) {
@@ -699,7 +687,7 @@ ApproachStatus ApproachAndLandingController::step_go_around(
         if (ctrl.bus.flaps_detent_deg >= 30) {
             ctrl.bus.flaps_detent_deg = 20;
         } else if (ctrl.bus.flaps_detent_deg >= 20 && est.ias_kt >= 58.0 &&
-                   (go_around_reason_ == "WIND_SHEAR_ESCAPE" || est.vsi_fpm > 50.0)) {
+                   (go_around_reason_ == GoAroundReason::WIND_SHEAR_ESCAPE || est.vsi_fpm > 50.0)) {
             ctrl.bus.flaps_detent_deg = 10;
         } else if (ctrl.bus.flaps_detent_deg >= 10 && est.ias_kt >= 66.0 && est.wheel_agl_ft >= 120.0) {
             ctrl.bus.flaps_detent_deg = 0;
@@ -710,31 +698,33 @@ ApproachStatus ApproachAndLandingController::step_go_around(
     if (est.flaps_deg > 12.0) {
         target_ias = std::min(target_ias, 74.0);
     }
-    const bool ws_low = (go_around_reason_ == "WIND_SHEAR_ESCAPE") && (est.stall_warning || est.ias_kt < 58.0);
+    const bool is_ws = (go_around_reason_ == GoAroundReason::WIND_SHEAR_ESCAPE);
+    const bool ws_low = is_ws && (est.stall_warning || est.ias_kt < 58.0);
     (void)tecs_.step(
         est,
         ctrl,
         dt,
-        target_ias,
-        airport.elevation_ft + airport.pattern_altitude_agl_ft,
-        std::nullopt,
-        ws_low ? 100.0 : 200.0,
-        850.0,
-        ws_low ? 0.0 : 2.0,
-        (go_around_reason_ == "WIND_SHEAR_ESCAPE") ? 11.0 : 12.0,
-        1.0,
-        1.0,
-        false,
-        true);
+        TecsTargets{
+            target_ias,
+            airport.elevation_ft + airport.pattern_altitude_agl_ft,
+            std::nullopt,
+            TecsLimits{ws_low ? 100.0 : 200.0, 850.0, ws_low ? 0.0 : 2.0, is_ws ? 11.0 : 12.0, 1.0, 1.0},
+            EngineCondition::OPERATING,
+            TecsPriority::SPEED_PRIORITY,
+            GFC_VERT_NONE});
 
-    const double ga_max_bank =
-        (go_around_reason_ == "WIND_SHEAR_ESCAPE" && est.wheel_agl_ft < 250.0) ? 8.0 : 15.0;
-    (void)lateral_.track_line(est, ctrl, dt, e1_, n1_, e2_, n2_, 12.0, 0.90, 75.0, ga_max_bank);
+    const double ga_max_bank = (is_ws && est.wheel_agl_ft < 250.0) ? 8.0 : 15.0;
+    (void)lateral_.track_line(
+        est,
+        ctrl,
+        dt,
+        chart::EnuSegment{{e1_, n1_}, {e2_, n2_}},
+        L1TrackParams{12.0, 0.90, 75.0, ga_max_bank, GFC_LAT_NAV});
 
     const bool done = est.wheel_agl_ft >= 450.0 && est.vsi_fpm > 100.0 &&
                       ((ctrl.bus.flaps_detent_deg == 0 && est.flaps_deg < 2.0) || est.flaps_inoperable);
     return ApproachStatus{
-        "GO_AROUND",
+        ApproachSubphase::GO_AROUND,
         along_m,
         cross_m,
         gs_err_ft,
@@ -745,6 +735,7 @@ ApproachStatus ApproachAndLandingController::step_go_around(
         go_around_reason_,
         false,
         done,
+        false,
     };
 }
 
@@ -769,7 +760,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         (surface_contamination != chart::SurfaceContamination::DRY &&
          surface_contamination != chart::SurfaceContamination::WET);
 
-    if (field_ops_mode == "SOFT_FIELD") {
+    if (field_ops_mode == chart::FieldOpsMode::SOFT_FIELD) {
         if (est.groundspeed_kt > 42.0) {
             ctrl.bus.elevator = 0.16f;
         } else if (est.groundspeed_kt > 8.0) {
@@ -785,7 +776,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         } else {
             ctrl.bus.elevator = 0.08f;
         }
-    } else if (field_ops_mode == "SHORT_FIELD") {
+    } else if (field_ops_mode == chart::FieldOpsMode::SHORT_FIELD) {
         if (est.groundspeed_kt > 42.0) {
             ctrl.bus.elevator = 0.08f;
         } else if (est.groundspeed_kt > 12.0) {
@@ -844,11 +835,11 @@ ApproachStatus ApproachAndLandingController::step_rollout(
             const double raw_brk =
                 (0.18 + 0.011 * std::max(0.0, est.groundspeed_kt - eff_exit_speed_kt));
             brk = std::clamp(std::min(brk_cap, raw_brk) * skid_relief, 0.06, brk_cap);
-        } else if (field_ops_mode == "SOFT_FIELD") {
+        } else if (field_ops_mode == chart::FieldOpsMode::SOFT_FIELD) {
             brk = std::min(0.22, std::max(0.05, 0.008 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT)));
         } else if (is_wet) {
             brk = std::min(0.58, 0.30 + 0.014 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT));
-        } else if (field_ops_mode == "SHORT_FIELD") {
+        } else if (field_ops_mode == chart::FieldOpsMode::SHORT_FIELD) {
             brk = std::min(0.90, 0.62 + 0.018 * (est.groundspeed_kt - ROLLOUT_EXIT_SPEED_KT));
         } else if (no_flap_landing_) {
             brk = std::min(
@@ -859,7 +850,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         }
     } else {
         brk = 0.0;
-        subphase_ = "EXIT_READY";
+        subphase_ = ApproachSubphase::EXIT_READY;
     }
 
     ctrl.bus.left_brake = static_cast<float>(brk);
@@ -876,7 +867,7 @@ ApproachStatus ApproachAndLandingController::step_rollout(
         crab_deg,
         gate_passed_,
         go_around_reason_,
-        subphase_ == "EXIT_READY",
+        subphase_ == ApproachSubphase::EXIT_READY,
         false,
         antiskid_active_,
     };

@@ -2,6 +2,7 @@
 
 #include "leftseat/bus/lsrb_protocol.h"
 #include "leftseat/chart/chart_world.hpp"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/radio.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace leftseat::chart {
@@ -28,9 +30,9 @@ public:
     void write_f32(float v);
     void write_f64(double v);
     void write_bytes(const void* data, std::size_t len);
-    void write_fixed_ascii(const std::string& s, std::size_t width);
-    void write_str16(const std::string& s);
-    void write_str8(const std::string& s);
+    void write_fixed_ascii(std::string_view s, std::size_t width);
+    void write_str16(std::string_view s);
+    void write_str8(std::string_view s);
 
     void patch_u32(std::size_t offset, std::uint32_t v);
 
@@ -74,21 +76,21 @@ struct LsfbViolationEntry {
     double sim_time_s = 0.0;
     float measured = 0.0f;
     float limit = 0.0f;
-    std::uint8_t severity = 0;  // 0=WARNING, 1=CRITICAL
-    std::string code;
+    ViolationSeverity severity = ViolationSeverity::WARNING;
+    ViolationCode code = ViolationCode::VNE_EXCEEDED;
     std::string message;
 };
 
 struct LsfbPathsAndStrings {
     std::string scenario_id;
     std::string active_waypoint;
-    std::string active_checklist;
+    ChecklistRef active_checklist{};
     std::string active_node;
-    std::string outcome;
-    std::string abort_reason;
+    MissionOutcome outcome = MissionOutcome::IN_PROGRESS;
+    AbortReason abort_reason = AbortReason::NONE;
     std::string active_procedure_id;
     std::string holding_fix;
-    std::string holding_entry_type;
+    HoldingEntryType holding_entry_type = HoldingEntryType::NONE;
     std::string emergency_site_id;
     std::string traffic_threat_callsign;
     std::vector<std::string> bt_active_path;
@@ -134,13 +136,9 @@ void append_tlv_record(
 
 struct LswbTerrainPatch {
     std::string id;
-    std::string lod;  // "regional" or "local"
-    double lat_min_deg = 0.0;
-    double lat_max_deg = 0.0;
-    double lon_min_deg = 0.0;
-    double lon_max_deg = 0.0;
-    std::uint16_t n_lat = 0;
-    std::uint16_t n_lon = 0;
+    TerrainLod lod = TerrainLod::REGIONAL;
+    LatLonBox bounds{};
+    GridDimensions dims{};
     std::vector<std::int16_t> elev_ft;
     std::vector<std::uint8_t> water_mask_bits;  // MSB-first packed bits
 };
@@ -171,21 +169,21 @@ struct LswbScenarioSummary {
     std::string description;
 };
 
+struct RouteEndpoints {
+    std::string dep_icao;
+    std::string dst_icao;
+};
+
 [[nodiscard]] LswbTerrainPatch sample_terrain_patch(
     const TerrainGrid& terrain,
     const std::string& patch_id,
-    const std::string& lod,
-    double lat_min,
-    double lat_max,
-    double lon_min,
-    double lon_max,
-    std::uint16_t n_lat,
-    std::uint16_t n_lon);
+    TerrainLod lod,
+    const LatLonBox& bounds,
+    GridDimensions dims);
 
 [[nodiscard]] std::vector<LswbTerrainPatch> build_dual_lod_terrain_patches(
     const ChartWorld& world,
-    const std::string& dep_icao,
-    const std::string& dst_icao);
+    const RouteEndpoints& endpoints);
 
 [[nodiscard]] std::vector<std::uint8_t> serialize_lswb(
     const ChartWorld& world,
@@ -209,12 +207,12 @@ struct LsrbMeta {
     std::string destination_icao;
     std::string departure_runway;
     std::string destination_runway;
-    std::string outcome;
+    MissionOutcome outcome = MissionOutcome::IN_PROGRESS;
 };
 
 struct LsrbHighlight {
     double sim_time_s = 0.0;
-    std::uint8_t kind = 0;  // 0=milestone, 1=warning, 2=emergency, 3=recovery, 4=success
+    HighlightKind kind = HighlightKind::MILESTONE;
     std::string label;
 };
 
@@ -230,23 +228,26 @@ struct LsmnEntry {
     std::uint32_t frame_count = 0;
     std::string departure_icao;
     std::string destination_icao;
-    std::string outcome;
+    MissionOutcome outcome = MissionOutcome::IN_PROGRESS;
     std::uint8_t checkride_passed = 1;
     float checkride_score = 100.0f;
 };
 
-[[nodiscard]] std::vector<std::uint8_t> pack_lsrb_archive(
-    const LsrbMeta& meta,
-    const std::vector<LsrbHighlight>& highlights,
-    const std::vector<std::uint8_t>& lswb_bytes,
-    const std::vector<std::uint8_t>& lsfb_frames_bytes,
-    double duration_s,
-    float sample_hz,
-    std::uint32_t frame_count,
-    std::uint32_t seed,
-    float checkride_score,
-    bool checkride_passed,
-    std::uint16_t flags = 0u);
+struct LsrbArchiveInput {
+    LsrbMeta meta;
+    std::vector<LsrbHighlight> highlights;
+    std::vector<std::uint8_t> lswb_bytes;
+    std::vector<std::uint8_t> lsfb_frames_bytes;
+    double duration_s = 0.0;
+    float sample_hz = 2.0f;
+    std::uint32_t frame_count = 0u;
+    std::uint32_t seed = 0u;
+    float checkride_score = 100.0f;
+    bool checkride_passed = true;
+    std::uint16_t flags = 0u;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> pack_lsrb_archive(const LsrbArchiveInput& input);
 
 [[nodiscard]] std::vector<std::uint8_t> pack_lsmn_manifest(
     const std::vector<LsmnEntry>& entries,

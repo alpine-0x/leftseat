@@ -1,43 +1,23 @@
-import type {
-  ActiveFaultsSnapshot,
-  ActuatorsSnapshot,
-  AdsbTargetSnapshot,
-  CheckrideSnapshot,
-  CheckrideViolationSnapshot,
-  FccStatusSnapshot,
-  FlightTelemetryFrame,
-  InstrumentsSnapshot,
-  PilotMindSnapshot,
-  PrecipType,
-  RadioLogSnapshot,
-  SensorVoterSnapshot,
-  SurfaceContamination,
-  TouchdownSnapshot,
-  WeatherCloudSnapshot,
-  WorldData,
+import {
+  PRECIP_TYPE_NAMES,
+  SURFACE_CONTAM_NAMES,
+  type ActiveFaultsSnapshot,
+  type ActuatorsSnapshot,
+  type AdsbTargetSnapshot,
+  type CheckrideSnapshot,
+  type CheckrideViolationSnapshot,
+  type FccStatusSnapshot,
+  type FlightTelemetryFrame,
+  type InstrumentsSnapshot,
+  type PilotMindSnapshot,
+  type RadioLogSnapshot,
+  type SensorVoterSnapshot,
+  type TouchdownSnapshot,
+  type WeatherCloudSnapshot,
+  type WorldData,
 } from "../types/telemetry";
 
-export const PRECIP_TYPE_NAMES: readonly PrecipType[] = [
-  "NONE",
-  "DRIZZLE",
-  "RAIN",
-  "HEAVY_RAIN",
-  "SNOW",
-  "SLEET",
-  "FREEZING_RAIN",
-  "THUNDERSTORM_HAIL",
-];
-
-export const SURFACE_CONTAM_NAMES: readonly SurfaceContamination[] = [
-  "DRY",
-  "WET",
-  "STANDING_WATER",
-  "SLUSH",
-  "COMPACTED_SNOW",
-  "DRY_SNOW",
-  "ICE",
-  "WET_ICE",
-];
+export { PRECIP_TYPE_NAMES, SURFACE_CONTAM_NAMES };
 
 export const MAX_TRAIL_POINTS = 1200;
 export const MAX_ADSB_TARGETS = 64;
@@ -717,7 +697,7 @@ export class TelemetryStore {
     this.liveFrame.checkride.violations.length = 0;
     this.hasFrame = false;
     this.panelVersion++;
-    this.emitPanel(true);
+    this.emitPanel("immediate");
   }
 
   clearTrail(): void {
@@ -940,7 +920,7 @@ export class TelemetryStore {
 
     this.hasFrame = true;
     this.frameSeq++;
-    this.emitPanel(false, nowMs);
+    this.emitPanel("throttled", nowMs);
   }
 
   /**
@@ -994,11 +974,14 @@ export class TelemetryStore {
 
     this.hasFrame = true;
     this.frameSeq++;
-    this.emitPanel(forceNotify, nowMs);
+    this.emitPanel(forceNotify ? "immediate" : "throttled", nowMs);
   }
 
-  emitPanel(force = false, nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): void {
-    if (!force && nowMs - this.lastNotifyMs < PANEL_NOTIFY_INTERVAL_MS) {
+  emitPanel(
+    notifyMode: "throttled" | "immediate" = "throttled",
+    nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()
+  ): void {
+    if (notifyMode === "throttled" && nowMs - this.lastNotifyMs < PANEL_NOTIFY_INTERVAL_MS) {
       return;
     }
     this.lastNotifyMs = nowMs;

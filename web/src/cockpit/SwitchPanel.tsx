@@ -1,16 +1,33 @@
-import type { ActuatorsSnapshot } from "../types/telemetry";
+import {
+  FUEL_SELECTORS,
+  MAGNETO_POSITIONS,
+  type ActuatorsSnapshot,
+  type FlapDetentDeg,
+  type ManualInputPayload,
+} from "../types/telemetry";
 
 interface SwitchPanelProps {
   actuators: ActuatorsSnapshot;
   isManual: boolean;
   readOnly?: boolean;
-  onSendManual: (payload: Record<string, unknown>) => void;
+  onSendManual: (payload: ManualInputPayload) => void;
   onToggleEsp?: (enabled: boolean) => void;
 }
 
-const MAG_POSITIONS = ["OFF", "RIGHT", "LEFT", "BOTH", "START"] as const;
-const FUEL_POSITIONS = ["OFF", "LEFT", "BOTH", "RIGHT"] as const;
-const FLAP_DETENTS = [0, 10, 20, 30] as const;
+type BooleanSwitchKey =
+  | "parking_brake"
+  | "master_bat"
+  | "master_alt"
+  | "avionics_master"
+  | "pitot_heat"
+  | "carb_heat"
+  | "beacon_light"
+  | "nav_lights"
+  | "strobe_lights"
+  | "taxi_light"
+  | "landing_light";
+
+const FLAP_DETENTS: readonly FlapDetentDeg[] = [0, 10, 20, 30];
 
 export function SwitchPanel({
   actuators,
@@ -19,7 +36,7 @@ export function SwitchPanel({
   onSendManual,
   onToggleEsp,
 }: SwitchPanelProps) {
-  const send = (payload: Record<string, unknown>) => {
+  const send = (payload: ManualInputPayload) => {
     if (readOnly) return;
     onSendManual({ takeover: !isManual, ...payload });
   };
@@ -27,7 +44,7 @@ export function SwitchPanel({
   const espEnabled = actuators.esp_enabled ?? true;
   const starterLockout = actuators.starter_crank_lockout ?? false;
 
-  const toggleBtn = (label: string, key: keyof ActuatorsSnapshot, active: boolean, accent = "on") => (
+  const toggleBtn = (label: string, key: BooleanSwitchKey, active: boolean, accent = "on") => (
     <button
       type="button"
       key={label}
@@ -149,7 +166,7 @@ export function SwitchPanel({
         <div className="selector-group">
           <span className="selector-label">MAGNETOS</span>
           <div className="segmented-btn">
-            {MAG_POSITIONS.map((pos) => (
+            {MAGNETO_POSITIONS.map((pos) => (
               <button
                 type="button"
                 key={pos}
@@ -165,7 +182,7 @@ export function SwitchPanel({
         <div className="selector-group">
           <span className="selector-label">FUEL VALVE</span>
           <div className="segmented-btn">
-            {FUEL_POSITIONS.map((pos) => (
+            {FUEL_SELECTORS.map((pos) => (
               <button
                 type="button"
                 key={pos}

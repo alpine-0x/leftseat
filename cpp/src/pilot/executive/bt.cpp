@@ -89,8 +89,10 @@ void WaitDuration::reset() {
     start_t_.reset();
 }
 
-Sequence::Sequence(std::string name_in, std::vector<BTNodePtr> children_in, bool memory_in)
-    : BTNode(std::move(name_in)), children(std::move(children_in)), memory(memory_in) {}
+Sequence::Sequence(std::string name_in, std::vector<BTNodePtr> children_in, BtMemoryPolicy memory_policy)
+    : BTNode(std::move(name_in)),
+      children(std::move(children_in)),
+      memory(memory_policy == BtMemoryPolicy::WITH_MEMORY) {}
 
 Status Sequence::tick(PilotBlackboard& bb) {
     const std::size_t start_idx = memory ? idx_ : 0U;
@@ -140,8 +142,10 @@ std::vector<std::string> Sequence::active_path() const {
     return {name};
 }
 
-Selector::Selector(std::string name_in, std::vector<BTNodePtr> children_in, bool memory_in)
-    : BTNode(std::move(name_in)), children(std::move(children_in)), memory(memory_in) {}
+Selector::Selector(std::string name_in, std::vector<BTNodePtr> children_in, BtMemoryPolicy memory_policy)
+    : BTNode(std::move(name_in)),
+      children(std::move(children_in)),
+      memory(memory_policy == BtMemoryPolicy::WITH_MEMORY) {}
 
 Status Selector::tick(PilotBlackboard& bb) {
     const std::size_t start_idx = memory ? idx_ : 0U;

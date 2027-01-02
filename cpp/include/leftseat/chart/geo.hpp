@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <utility>
 
 namespace leftseat::chart {
@@ -28,9 +29,65 @@ struct LatLon {
     double lon_deg = 0.0;
 };
 
+struct GeoPosition {
+    double lat_deg = 0.0;
+    double lon_deg = 0.0;
+    double alt_msl_ft = 0.0;
+
+    [[nodiscard]] constexpr LatLon latlon() const noexcept { return {lat_deg, lon_deg}; }
+};
+
+struct LatLonRef {
+    LatLon value{};
+
+    constexpr LatLonRef() noexcept = default;
+    explicit constexpr LatLonRef(LatLon v) noexcept : value(v) {}
+};
+
+struct LatLonBox {
+    double lat_min_deg = 0.0;
+    double lat_max_deg = 0.0;
+    double lon_min_deg = 0.0;
+    double lon_max_deg = 0.0;
+};
+
+struct GridDimensions {
+    std::uint16_t n_lat = 0;
+    std::uint16_t n_lon = 0;
+};
+
 struct EnuCoord {
     double east_m = 0.0;
     double north_m = 0.0;
+};
+
+struct WindVectorNE {
+    double north_fps = 0.0;
+    double east_fps = 0.0;
+};
+
+struct WindVectorMps {
+    double east_mps = 0.0;
+    double north_mps = 0.0;
+};
+
+struct EnuSegment {
+    EnuCoord start{};
+    EnuCoord end{};
+};
+
+struct GeoSegment2D {
+    LatLon from{};
+    LatLon to{};
+};
+
+struct GeoSegment3D {
+    GeoPosition from{};
+    GeoPosition to{};
+
+    [[nodiscard]] constexpr GeoSegment2D horizontal() const noexcept {
+        return {from.latlon(), to.latlon()};
+    }
 };
 
 struct SegmentProjection {
@@ -47,36 +104,28 @@ struct SegmentProjection {
 [[nodiscard]] std::pair<double, double> wgs84_radii(double lat_deg) noexcept;
 [[nodiscard]] std::pair<double, double> wgs84_deg_to_m_scales(double lat_deg) noexcept;
 
-[[nodiscard]] EnuCoord latlon_to_enu_m(
-    double lat_deg, double lon_deg, double ref_lat_deg, double ref_lon_deg) noexcept;
+[[nodiscard]] EnuCoord latlon_to_enu_m(LatLon pos, LatLonRef origin) noexcept;
+[[nodiscard]] LatLon enu_to_latlon(EnuCoord enu, LatLonRef origin) noexcept;
 
-[[nodiscard]] LatLon enu_to_latlon(
-    double east_m, double north_m, double ref_lat_deg, double ref_lon_deg) noexcept;
+[[nodiscard]] double distance_m(const GeoSegment2D& seg) noexcept;
+[[nodiscard]] double distance_m(LatLon from, LatLon to) noexcept;
 
-[[nodiscard]] double distance_m(
-    double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) noexcept;
+[[nodiscard]] double haversine_distance_m(const GeoSegment2D& seg) noexcept;
+[[nodiscard]] double haversine_distance_m(LatLon from, LatLon to) noexcept;
 
-[[nodiscard]] double haversine_distance_m(
-    double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) noexcept;
-
-[[nodiscard]] double bearing_deg(
-    double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg) noexcept;
+[[nodiscard]] double bearing_deg(const GeoSegment2D& seg) noexcept;
 
 [[nodiscard]] LatLon destination_point(
-    double lat_deg, double lon_deg, double bearing_true_deg, double dist_m) noexcept;
+    LatLon start, double bearing_true_deg, double dist_m) noexcept;
 
 [[nodiscard]] EnuCoord heading_to_unit_en(double heading_true_deg) noexcept;
 
-[[nodiscard]] SegmentProjection project_onto_segment_m(
-    double east_m, double north_m, double e1, double n1, double e2, double n2) noexcept;
+[[nodiscard]] SegmentProjection project_onto_segment_m(EnuCoord pt, const EnuSegment& seg) noexcept;
+[[nodiscard]] double point_to_segment_distance_m(EnuCoord pt, const EnuSegment& seg) noexcept;
 
-[[nodiscard]] double point_to_segment_distance_m(
-    double east_m, double north_m, double e1, double n1, double e2, double n2) noexcept;
-
-[[nodiscard]] std::pair<double, double> wind_from_to_ne_fps(
+[[nodiscard]] WindVectorNE wind_from_to_ne_fps(
     double wind_from_true_deg, double speed_kt) noexcept;
 
-[[nodiscard]] std::pair<double, double> wind_ne_fps_to_from_kt(
-    double vn_fps, double ve_fps) noexcept;
+[[nodiscard]] std::pair<double, double> wind_ne_fps_to_from_kt(WindVectorNE wind) noexcept;
 
 }  // namespace leftseat::chart

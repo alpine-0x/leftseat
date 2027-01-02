@@ -4,6 +4,7 @@
 #include "leftseat/bus/actuator_bus.h"
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/lsrb_codec.hpp"
 #include "leftseat/sim/scenarios.hpp"
 
@@ -130,9 +131,10 @@ LS_TEST(lsfb_header_544b_and_lscb_64b_pack_unpack_fidelity) {
         leftseat::test::data_dir(),
         leftseat::test::aircraft_dir());
     LS_CHECK(session.apply_lscb(raw64));
-    LS_CHECK_EQ(session.control_mode(), "MANUAL");
-    session.step_once(true);
-    const auto frame_bytes = session.build_lsfb_frame(true, false);
+    LS_CHECK(session.control_mode() == chart::ControlMode::MANUAL);
+    session.step_once(sim::StepPolicy::FORCE);
+    const auto frame_bytes = session.build_lsfb_frame(
+        sim::FrameDetail::FULL_TLV, sim::StreamMode::LIVE);
     LsfbHeader_t fh{};
     LS_CHECK_EQ(lsfb_header_unpack(frame_bytes.data(), &fh), 0);
     LS_CHECK_NEAR(fh.act_kollsman_inhg, 30.12f, 0.02f);
@@ -158,7 +160,7 @@ LS_TEST(lsfb_header_544b_and_lscb_64b_pack_unpack_fidelity) {
     fcmd.cmd_opcode = LSCB_OP_SET_ESP;
     fcmd.esp_enabled = 0u;
     LS_CHECK(session.apply_lscb(fcmd));
-    LS_CHECK(!session.esp_enabled());
+    LS_CHECK(session.esp_policy() == chart::EspPolicy::DISABLED);
 
     lscb_command_init(&fcmd);
     fcmd.cmd_opcode = LSCB_OP_SET_TIME;
@@ -212,7 +214,7 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
     chart::append_tlv_record(tail, LSFB_TAG_EVENTS, 2u, chart::pack_events_tlv(events));
 
     std::vector<chart::RadioLogEntry> radio_log = {
-        {12.5, 0u, 118.6, "N172LS", "Palo Alto Tower", chart::RadioIntent::REQ_TAKEOFF, "Ready for departure RWY 31"}
+        {12.5, chart::RadioDirection::TX, 118.6, "N172LS", "Palo Alto Tower", chart::RadioIntent::REQ_TAKEOFF, "Ready for departure RWY 31"}
     };
     hdr.radio_cnt = 1u;
     chart::append_tlv_record(tail, LSFB_TAG_RADIO, 1u, chart::pack_radio_tlv(radio_log));
@@ -220,9 +222,9 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
     chart::LsfbPathsAndStrings paths;
     paths.scenario_id = "kpao_to_khaf_xc";
     paths.active_waypoint = "KHAF";
-    paths.active_checklist = "Cruise";
+    paths.active_checklist = chart::ChecklistRef{chart::ChecklistId::CRUISE_NAVIGATION, {}};
     paths.active_node = "CrossCountryEnroute";
-    paths.outcome = "IN_PROGRESS";
+    paths.outcome = chart::MissionOutcome::IN_PROGRESS;
     paths.bt_active_path = {"Mission", "Enroute"};
     chart::append_tlv_record(
         tail, LSFB_TAG_PATHS_AND_STRINGS, 1u, chart::pack_paths_and_strings_tlv(paths));
@@ -234,7 +236,11 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
     td.sink_rate_fpm = 180.0f;
     td.ias_kt = 54.0f;
     std::memcpy(td.runway_end_id, "31  ", 4);
-    chart::LsfbViolationEntry vio{10.0, 91.0f, 90.0f, 0u, "WARN_TEST", "Sample warning"};
+    chart::LsfbViolationEntry vio{
+        10.0, 91.0f, 90.0f,
+        chart::ViolationSeverity::WARNING,
+        chart::ViolationCode::FUEL_IMBALANCE_EXCESSIVE,
+        "Sample warning"};
     hdr.touchdown_cnt = 1u;
     hdr.violation_cnt = 1u;
     chart::append_tlv_record(
@@ -276,8 +282,8 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
         leftseat::test::make_pilot_session_adapter(handle),
         leftseat::test::data_dir(),
         leftseat::test::aircraft_dir());
-    session.step_once(true);
-    const auto lswb = session.build_lswb_world(true);
+    session.step_once(sim::StepPolicy::FORCE);
+    const auto lswb = session.build_lswb_world(sim::WorldCatalogMode::INCLUDE_SCENARIOS);
     LS_CHECK(lswb.size() >= 32u + 9u * 8u);
     LswbHeader_t wh{};
     LS_CHECK_EQ(lswb_header_unpack(lswb.data(), &wh), 0);
@@ -301,10 +307,24 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
 
     // 3. LSRB v5 & LSMN round-trip verification
     chart::LsrbMeta meta{"nominal_kpao_khaf_xc", "Title", "Sub", "Desc", "Nominal",
-                         "KPAO", "KHAF", "31", "30", "FLIGHT_COMPLETE"};
-    std::vector<chart::LsrbHighlight> hls = {{10.5, 0u, "Engine Start"}, {120.0, 4u, "Shutdown"}};
-    const auto lsrb = chart::pack_lsrb_archive(
-        meta, hls, lswb, lsfb_frame, 120.5, 2.0f, 1u, 301u, 99.5f, true, 0u);
+                         "KPAO", "KHAF", "31", "30", chart::MissionOutcome::FLIGHT_COMPLETE};
+    std::vector<chart::LsrbHighlight> hls = {
+        {10.5, chart::HighlightKind::MILESTONE, "Engine Start"},
+        {120.0, chart::HighlightKind::SUCCESS, "Shutdown"},
+    };
+    chart::LsrbArchiveInput lsrb_in;
+    lsrb_in.meta = meta;
+    lsrb_in.highlights = hls;
+    lsrb_in.lswb_bytes = lswb;
+    lsrb_in.lsfb_frames_bytes = lsfb_frame;
+    lsrb_in.duration_s = 120.5;
+    lsrb_in.sample_hz = 2.0f;
+    lsrb_in.frame_count = 1u;
+    lsrb_in.seed = 301u;
+    lsrb_in.checkride_score = 99.5f;
+    lsrb_in.checkride_passed = true;
+    lsrb_in.flags = 0u;
+    const auto lsrb = chart::pack_lsrb_archive(lsrb_in);
     LsrbHeader_t rh{};
     LS_CHECK_EQ(lsrb_header_unpack(lsrb.data(), &rh), 0);
     LS_CHECK_EQ(rh.version, LSRB_PROTOCOL_VERSION);
@@ -332,7 +352,7 @@ LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
     const auto lsmn = chart::pack_lsmn_manifest(
         {chart::LsmnEntry{"nominal_kpao_khaf_xc", "Title", "Sub", "Desc", "Nominal",
                           "nominal.flightreplay.bin.gz", static_cast<uint32_t>(lsrb.size()),
-                          120.5f, 1u, "KPAO", "KHAF", "FLIGHT_COMPLETE", 1u, 99.5f}},
+                          120.5f, 1u, "KPAO", "KHAF", chart::MissionOutcome::FLIGHT_COMPLETE, 1u, 99.5f}},
         1735689600ULL);
     LsmnHeader_t mh{};
     LS_CHECK_EQ(lsmn_header_unpack(lsmn.data(), &mh), 0);
@@ -376,8 +396,9 @@ LS_TEST(sim_session_all_48_live_scenarios_and_29_chaos_triggers_plus_clear) {
         LS_CHECK_MSG(session.load_scenario_by_index(sc.index), sc.id.c_str());
         LS_CHECK_EQ(session.scenario_id(), sc.id);
         LS_CHECK_EQ(session.scenario_index(), sc.index);
-        session.step_n(12, true);
-        const auto frame = session.build_lsfb_frame(true, false);
+        session.step_n(12, sim::StepPolicy::FORCE);
+        const auto frame = session.build_lsfb_frame(
+            sim::FrameDetail::FULL_TLV, sim::StreamMode::LIVE);
         LS_CHECK(frame.size() >= LSFB_HEADER_BYTES);
         LsfbHeader_t fh{};
         LS_CHECK_EQ(lsfb_header_unpack(frame.data(), &fh), 0);
@@ -389,9 +410,10 @@ LS_TEST(sim_session_all_48_live_scenarios_and_29_chaos_triggers_plus_clear) {
 
     // Verify all 29 chaos triggers (indices 0..28) set their respective bit & clear_faults resets all
     LS_CHECK(session.load_scenario("airborne_bay_cruise"));
-    session.step_n(10, true);
+    session.step_n(10, sim::StepPolicy::FORCE);
     for (std::size_t idx = 0; idx < chaos_names.size(); ++idx) {
-        LS_CHECK_MSG(session.inject_chaos(chaos_names[idx]), chaos_names[idx].c_str());
+        const auto chaos_id = sim::chaos_id_from_name(chaos_names[idx]);
+        LS_CHECK_MSG(chaos_id.has_value() && session.inject_chaos(*chaos_id), chaos_names[idx].c_str());
         const uint32_t bit = (1u << static_cast<uint32_t>(idx));
         LS_CHECK_MSG((session.active_faults_mask() & bit) != 0u, chaos_names[idx].c_str());
 
@@ -412,12 +434,12 @@ LS_TEST(sim_session_all_48_live_scenarios_and_29_chaos_triggers_plus_clear) {
     }
 
     // Verify FCC lane fault injection + clear_faults resets DAL-A FCC MVS latches back to TRIPLEX
-    LS_CHECK(session.inject_chaos("fault_fcc_lane_a"));
-    session.step_n(20, true);
+    LS_CHECK(session.inject_chaos(sim::ChaosFaultId::FAULT_FCC_LANE_A));
+    session.step_n(20, sim::StepPolicy::FORCE);
     LS_CHECK_EQ(session.last_pilot_telemetry().fcc_redundancy_mode,
                 static_cast<uint8_t>(FCC_REDUNDANCY_DEGRADED_DUPLEX));
     session.clear_faults();
-    session.step_n(2, true);
+    session.step_n(2, sim::StepPolicy::FORCE);
     LS_CHECK_EQ(session.active_faults_mask(), 0u);
     LS_CHECK_EQ(session.last_pilot_telemetry().fcc_redundancy_mode,
                 static_cast<uint8_t>(FCC_REDUNDANCY_TRIPLEX));

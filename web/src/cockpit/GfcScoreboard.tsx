@@ -1,4 +1,4 @@
-import type { FccStatusSnapshot } from "../types/telemetry";
+import type { FccActiveLane, FccStatusSnapshot } from "../types/telemetry";
 
 interface GfcScoreboardProps {
   fcc?: FccStatusSnapshot;
@@ -25,7 +25,7 @@ export function GfcScoreboard({ fcc, isManual }: GfcScoreboardProps) {
         ? "pill-amber"
         : "pill-red";
 
-  const lanes: { id: "A" | "B" | "C" | "MON"; bit: number }[] = [
+  const lanes: { id: FccActiveLane; bit: number }[] = [
     { id: "A", bit: 0 },
     { id: "B", bit: 1 },
     { id: "C", bit: 2 },

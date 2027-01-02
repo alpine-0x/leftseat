@@ -4,6 +4,8 @@
 #include "leftseat/bus/arinc429.h"
 #include "leftseat/bus/fcc_fault_bus.h"
 #include "leftseat/bus/lsrb_protocol.h"
+#include "leftseat/chart/domain_types.hpp"
+#include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/radio.hpp"
 #include "leftseat/chart/weight_balance.hpp"
 #include "leftseat/sim/atc_traffic.hpp"
@@ -36,9 +38,34 @@ struct SimulationRunResult {
 struct PilotStepResult {
     CockpitActuatorBus_t actuators{};
     std::optional<chart::RadioMessage> radio_tx;
-    std::string pilot_phase;
+    chart::FlightPhase pilot_phase = chart::FlightPhase::ColdAndDark;
     FccAuditSnapshot fcc_audit{};
     bool done = false;
+};
+
+struct SimulationConfig {
+    const EnvironmentState* env = nullptr;
+    const FaultConfig* faults = nullptr;
+    std::uint64_t seed = 42;
+    double noise_scale = 1.0;
+    bool warm_start = false;
+    FuelTankPair fuel{20.0, 20.0};
+    WorldModel* world = nullptr;
+    std::string parking_node_id{};
+    std::optional<chart::LatLon> pos = std::nullopt;
+    std::optional<double> heading_true_deg = std::nullopt;
+    AtcEngine* atc = nullptr;
+    TrafficManager* traffic = nullptr;
+    const chart::WeightAndBalanceConfig* weight_balance = nullptr;
+    std::filesystem::path aircraft_root_dir{};
+};
+
+struct PhysicsStepOptions {
+    bool update_world_wind = true;
+    bool update_instruments = true;
+    std::optional<double> instrument_dt = std::nullopt;
+    bool clamp_actuators = true;
+    bool read_full_truth = true;
 };
 
 class C172PSimulation {
@@ -52,65 +79,23 @@ public:
         const FccFaultInjectionBus_t& fcc_faults,
         double dt)>;
 
-    explicit C172PSimulation(
-        const EnvironmentState* env = nullptr,
-        const FaultConfig* faults = nullptr,
-        std::uint64_t seed = 42,
-        double noise_scale = 1.0,
-        bool warm_start = false,
-        double fuel_left_gal = 20.0,
-        double fuel_right_gal = 20.0,
-        WorldModel* world = nullptr,
-        const std::string& parking_node_id = "",
-        std::optional<double> lat_deg = std::nullopt,
-        std::optional<double> lon_deg = std::nullopt,
-        std::optional<double> heading_true_deg = std::nullopt,
-        AtcEngine* atc = nullptr,
-        TrafficManager* traffic = nullptr,
-        const chart::WeightAndBalanceConfig* weight_balance = nullptr,
-        const std::filesystem::path& aircraft_root_dir = {});
+    explicit C172PSimulation(const SimulationConfig& cfg = {});
 
-    InstrumentOutput reset(
-        const EnvironmentState* env = nullptr,
-        const FaultConfig* faults = nullptr,
-        std::optional<std::uint64_t> seed = std::nullopt,
-        bool warm_start = false,
-        double fuel_left_gal = 20.0,
-        double fuel_right_gal = 20.0,
-        double lat_deg = 37.4611,
-        double lon_deg = -122.1150,
-        double heading_true_deg = 310.0,
-        const chart::WeightAndBalanceConfig* weight_balance = nullptr);
+    InstrumentOutput reset(const ParkedInitSpec& spec = {});
+    InstrumentOutput reset_parked(const ParkedInitSpec& spec = {}) { return reset(spec); }
 
-    InstrumentOutput reset_airborne(
-        double lat_deg,
-        double lon_deg,
-        double alt_msl_ft,
-        double ias_kt,
-        double heading_true_deg,
-        double pitch_deg = 1.0,
-        double roll_deg = 0.0,
-        double flaps_deg = 0.0,
-        double throttle = 0.65,
-        std::optional<std::uint64_t> seed = std::nullopt,
-        double fuel_left_gal = 18.0,
-        double fuel_right_gal = 18.0,
-        const chart::WeightAndBalanceConfig* weight_balance = nullptr);
+    InstrumentOutput reset_airborne(const AirborneInitSpec& spec = {});
 
     InstrumentOutput step_physics(
         const CockpitActuatorBus_t* actuators = nullptr,
         const std::optional<chart::RadioMessage>& radio_tx = std::nullopt,
-        bool update_world_wind = true,
-        bool update_instruments = true,
-        std::optional<double> instrument_dt = std::nullopt,
-        bool clamp_actuators = true,
-        bool read_full_truth = true);
+        const PhysicsStepOptions& opts = {});
 
     InstrumentOutput step_pilot_tick(
         const CockpitActuatorBus_t& actuators,
         const std::optional<chart::RadioMessage>& radio_tx = std::nullopt,
         CheckrideExaminer* examiner = nullptr,
-        const std::string& pilot_phase = "",
+        std::optional<chart::FlightPhase> pilot_phase = std::nullopt,
         const FccAuditSnapshot* fcc_audit = nullptr);
 
     SimulationRunResult run_headless(

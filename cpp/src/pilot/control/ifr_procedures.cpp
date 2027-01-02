@@ -13,7 +13,7 @@ namespace {
 
 chart::ApproachFix resolve_fix(
     const chart::InstrumentApproachProcedure& proc,
-    const std::string& role,
+    chart::ApproachFixRole role,
     std::size_t fallback_idx) {
     if (const auto* f = proc.fix_by_role(role)) {
         return *f;
@@ -22,6 +22,32 @@ chart::ApproachFix resolve_fix(
         return proc.final_legs[std::min(fallback_idx, proc.final_legs.size() - 1)];
     }
     return chart::ApproachFix{};
+}
+
+IfrActiveMode mode_from_approach_type(chart::ApproachType t) noexcept {
+    switch (t) {
+    case chart::ApproachType::RNAV_LPV:
+        return IfrActiveMode::RNAV_LPV;
+    case chart::ApproachType::RNAV_LNAV:
+        return IfrActiveMode::RNAV_LNAV;
+    case chart::ApproachType::VOR_DME:
+        return IfrActiveMode::VOR_DME;
+    case chart::ApproachType::ILS:
+        return IfrActiveMode::RNAV_LPV;
+    }
+    return IfrActiveMode::RNAV_LPV;
+}
+
+chart::NavCdiSource cdi_source_from_rnav_mode(chart::RnavGuidanceMode m) noexcept {
+    switch (m) {
+    case chart::RnavGuidanceMode::LPV:
+        return chart::NavCdiSource::LPV;
+    case chart::RnavGuidanceMode::LNAV:
+        return chart::NavCdiSource::LNAV;
+    case chart::RnavGuidanceMode::TERM:
+        return chart::NavCdiSource::GPS;
+    }
+    return chart::NavCdiSource::GPS;
 }
 
 }  // namespace
@@ -45,18 +71,18 @@ InstrumentProcedureController::InstrumentProcedureController(
       hold_at_iaf_circuits(std::max(0, hold_at_iaf_circuits_in)),
       missed_hold_circuits(std::max(1, missed_hold_circuits_in)),
       surface_contamination(surface_contamination_in),
-      active_mode(chart::approach_type_to_string(procedure_in.approach_type)),
+      active_mode(mode_from_approach_type(procedure_in.approach_type)),
       tecs_(tecs),
       lateral_(lateral),
-      if_fix_(resolve_fix(procedure_in, "IF", 0)),
-      faf_fix_(resolve_fix(procedure_in, "FAF", 1)),
+      if_fix_(resolve_fix(procedure_in, chart::ApproachFixRole::IF, 0)),
+      faf_fix_(resolve_fix(procedure_in, chart::ApproachFixRole::FAF, 1)),
       stepdowns_(procedure_in.stepdown_fixes()),
-      map_fix_(resolve_fix(procedure_in, "MAP",
+      map_fix_(resolve_fix(procedure_in, chart::ApproachFixRole::MAP,
                            procedure_in.final_legs.empty() ? 0 : procedure_in.final_legs.size() - 1)) {}
 
 void InstrumentProcedureController::begin_missed_approach() noexcept {
     missed_approach_triggered = true;
-    subphase_ = "MISSED_APPROACH";
+    subphase_ = IfrProcedureSubphase::MISSED_APPROACH;
     missed_climb_s_ = 0.0;
     final_ctrl_.reset();
     hold_ctrl_.reset();
@@ -64,42 +90,49 @@ void InstrumentProcedureController::begin_missed_approach() noexcept {
 }
 
 void InstrumentProcedureController::enter_final_landing() {
-    subphase_ = "FINAL_LANDING";
+    subphase_ = IfrProcedureSubphase::FINAL_LANDING;
     final_ctrl_ = std::make_unique<ApproachAndLandingController>(
-        airport, runway_end_id, tecs_, lateral_, approach_mixture, "NORMAL", surface_contamination);
+        airport,
+        runway_end_id,
+        tecs_,
+        lateral_,
+        approach_mixture,
+        chart::FieldOpsMode::NORMAL,
+        surface_contamination);
 }
 
 std::tuple<bool, bool, bool> InstrumentProcedureController::compute_vor_stepdown_progress(
     const EstimatedState& est) const noexcept {
     const double dme = est.dme_nm;
-    const std::string& tf = est.vor_to_from;
-    if (procedure.vor_to_from_final == "FROM") {
+    const chart::VorToFrom tf = est.vor_to_from;
+    if (procedure.vor_to_from_final == chart::VorToFrom::FROM) {
         const double faf_dme = faf_fix_.dme_nm.value_or(0.0);
         bool faf_ok = false;
         if (faf_dme < 0.25) {
-            faf_ok = (tf == "FROM") || (prev_vor_tf_ == "TO" && tf == "FROM");
+            faf_ok = (tf == chart::VorToFrom::FROM) ||
+                     (prev_vor_tf_ == chart::VorToFrom::TO && tf == chart::VorToFrom::FROM);
         } else {
-            faf_ok = (tf == "FROM") && (dme >= faf_dme - 0.15);
+            faf_ok = (tf == chart::VorToFrom::FROM) && (dme >= faf_dme - 0.15);
         }
         bool step_ok = true;
         if (!stepdowns_.empty()) {
             const double sd_dme = stepdowns_[0].dme_nm.value_or(faf_dme + 1.2);
-            step_ok = (tf == "FROM") && (dme >= sd_dme - 0.10);
+            step_ok = (tf == chart::VorToFrom::FROM) && (dme >= sd_dme - 0.10);
         }
         const double map_dme = map_fix_.dme_nm.value_or(faf_dme + 2.5);
-        const bool at_map = (tf == "FROM") && (dme >= map_dme - 0.12);
+        const bool at_map = (tf == chart::VorToFrom::FROM) && (dme >= map_dme - 0.12);
         return {faf_ok, step_ok, at_map};
     }
 
     const double faf_dme = faf_fix_.dme_nm.value_or(5.0);
-    const bool faf_ok = (tf == "FROM") || (dme <= faf_dme + 0.15);
+    const bool faf_ok = (tf == chart::VorToFrom::FROM) || (dme <= faf_dme + 0.15);
     bool step_ok = true;
     if (!stepdowns_.empty()) {
         const double sd_dme = stepdowns_[0].dme_nm.value_or(2.5);
-        step_ok = (tf == "FROM") || (dme <= sd_dme + 0.10);
+        step_ok = (tf == chart::VorToFrom::FROM) || (dme <= sd_dme + 0.10);
     }
     const double map_dme = map_fix_.dme_nm.value_or(0.8);
-    const bool at_map = (tf == "FROM") || (dme <= map_dme + 0.15);
+    const bool at_map = (tf == chart::VorToFrom::FROM) || (dme <= map_dme + 0.15);
     return {faf_ok, step_ok, at_map};
 }
 
@@ -108,8 +141,9 @@ IfrProcedureStatus InstrumentProcedureController::step(
     PilotControlState& ctrl,
     double dt,
     const std::vector<LsfbAdsbEntry_t>& adsb_targets,
-    bool atc_hold_active,
-    bool atc_go_around) {
+    ApproachAtcDirectives atc) {
+    const bool atc_hold_active = (atc.atc_hold_active == AtcHoldDirective::HOLD_ACTIVE);
+    const bool atc_go_around = (atc.atc_go_around == AtcGoAroundDirective::GO_AROUND);
     dt = std::max(1e-4, dt);
     const auto& proc = procedure;
     const bool is_vor = (proc.approach_type == chart::ApproachType::VOR_DME);
@@ -122,23 +156,23 @@ IfrProcedureStatus InstrumentProcedureController::step(
     ctrl.bus.parking_brake = 0;
     ctrl.bus.mixture = static_cast<float>(approach_mixture);
 
-    const double ac_lat = est.lat_deg;
-    const double ac_lon = est.lon_deg;
-    auto [along_m, cross_m] = runway.local_frame(
-        runway_end_id, ac_lat, ac_lon, airport.ref_lat_deg, airport.ref_lon_deg);
+    const chart::LatLon ac_ll{est.lat_deg, est.lon_deg};
+    auto [along_m, cross_m] = runway.local_frame(chart::LocalFrameQuery{
+        runway_end_id,
+        ac_ll,
+        chart::LatLonRef{chart::LatLon{airport.ref_lat_deg, airport.ref_lon_deg}}});
 
-    const std::string lpv_str = chart::approach_type_to_string(chart::ApproachType::RNAV_LPV);
-    const std::string lnav_str = chart::approach_type_to_string(chart::ApproachType::RNAV_LNAV);
-
-    if (active_mode == lpv_str && (!est.gps_waas_lpv_valid)) {
-        active_mode = lnav_str;
+    if (active_mode == IfrActiveMode::RNAV_LPV && (!est.gps_waas_lpv_valid)) {
+        active_mode = IfrActiveMode::RNAV_LNAV;
         downgraded_to_lnav = true;
         lpv_gp_captured = false;
     }
 
     if ((!is_vor) && (!est.gps_valid) &&
-        (subphase_ == "TRANSITION_TO_IAF" || subphase_ == "COURSE_REVERSAL_HOLD" ||
-         subphase_ == "INTERMEDIATE_IF_FAF" || subphase_ == "FINAL_APPROACH")) {
+        (subphase_ == IfrProcedureSubphase::TRANSITION_TO_IAF ||
+         subphase_ == IfrProcedureSubphase::COURSE_REVERSAL_HOLD ||
+         subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF ||
+         subphase_ == IfrProcedureSubphase::FINAL_APPROACH)) {
         rnav_gps_lost_missed = true;
         begin_missed_approach();
     }
@@ -150,54 +184,65 @@ IfrProcedureStatus InstrumentProcedureController::step(
                 proc.iaf_hold->fix_name,
                 proc.iaf_hold->fix_lat_deg,
                 proc.iaf_hold->fix_lon_deg,
-                "IAF",
+                chart::ApproachFixRole::IAF,
                 proc.iaf_hold->min_alt_msl_ft,
                 std::nullopt,
             };
         } else {
-            selected_iaf_ = proc.select_best_iaf(ac_lat, ac_lon);
+            selected_iaf_ = proc.select_best_iaf(ac_ll);
         }
         const double hdg_diff =
             std::abs(chart::heading_diff_deg(proc.final_course_true_deg, est.track_true_deg));
-        const double d_faf_m = chart::distance_m(ac_lat, ac_lon, faf_fix_.lat_deg, faf_fix_.lon_deg);
-        const double d_if_m = chart::distance_m(ac_lat, ac_lon, if_fix_.lat_deg, if_fix_.lon_deg);
+        const double d_faf_m = chart::distance_m(
+            ac_ll, chart::LatLon{faf_fix_.lat_deg, faf_fix_.lon_deg});
+        const double d_if_m = chart::distance_m(
+            ac_ll, chart::LatLon{if_fix_.lat_deg, if_fix_.lon_deg});
         if (hold_at_iaf_circuits == 0 && !atc_hold_active) {
             if (is_vor) {
                 if (hdg_diff <= 50.0 && d_faf_m <= 16000.0) {
-                    subphase_ = "INTERMEDIATE_IF_FAF";
+                    subphase_ = IfrProcedureSubphase::INTERMEDIATE_IF_FAF;
                 }
             } else if (hdg_diff <= 45.0 && std::abs(cross_m) <= 2200.0 &&
                        along_m >= -20000.0 && along_m <= -3500.0) {
                 if (d_faf_m < d_if_m && along_m >= -10500.0) {
-                    subphase_ = "FINAL_APPROACH";
+                    subphase_ = IfrProcedureSubphase::FINAL_APPROACH;
                     faf_passed_ = true;
                 } else {
-                    subphase_ = "INTERMEDIATE_IF_FAF";
+                    subphase_ = IfrProcedureSubphase::INTERMEDIATE_IF_FAF;
                 }
             }
         }
     }
 
-    std::string nav_cdi_source = is_vor ? "VOR" : ((active_mode == lpv_str) ? "LPV" : "LNAV");
+    chart::NavCdiSource nav_cdi_source =
+        is_vor ? chart::NavCdiSource::VOR
+               : ((active_mode == IfrActiveMode::RNAV_LPV)
+                      ? chart::NavCdiSource::LPV
+                      : chart::NavCdiSource::LNAV);
     double cdi_dots = 0.0;
     double gp_dots = 0.0;
     bool gp_valid = false;
     if (is_vor) {
         cdi_dots = est.vor_valid ? est.vor_cdi_dots : 0.0;
     } else if (est.gps_valid) {
-        const std::string leg_role = (subphase_ == "FINAL_APPROACH") ? "FINAL" : "IF";
+        const chart::ApproachFixRole leg_role =
+            (subphase_ == IfrProcedureSubphase::FINAL_APPROACH)
+                ? chart::ApproachFixRole::FINAL
+                : chart::ApproachFixRole::IF;
         const double rnav_geom_alt_ft = est.gps_alt_valid ? est.gps_alt_msl_ft : est.alt_msl_ft;
+        const chart::LpvCapability lpv_cap =
+            (active_mode == IfrActiveMode::RNAV_LPV && est.gps_waas_lpv_valid)
+                ? chart::LpvCapability::LPV_ACTIVE
+                : chart::LpvCapability::LNAV_ONLY;
         const auto rnav = chart::compute_rnav_guidance(
             proc,
-            ac_lat,
-            ac_lon,
-            rnav_geom_alt_ft,
+            chart::GeoPosition{ac_ll.lat_deg, ac_ll.lon_deg, rnav_geom_alt_ft},
             leg_role,
-            active_mode == lpv_str && est.gps_waas_lpv_valid);
+            lpv_cap);
         cdi_dots = rnav.cdi_dots;
         gp_dots = rnav.gp_dots;
         gp_valid = rnav.gp_valid;
-        nav_cdi_source = rnav.mode;
+        nav_cdi_source = cdi_source_from_rnav_mode(rnav.mode);
     }
 
     const double raw_rate = (cdi_dots - prev_cdi_dots_) / dt;
@@ -221,13 +266,21 @@ IfrProcedureStatus InstrumentProcedureController::step(
         return pub_alt_msl_ft + corr_ft;
     };
 
-    if (subphase_ == "FINAL_LANDING" || subphase_ == "EXIT_READY") {
+    if (subphase_ == IfrProcedureSubphase::FINAL_LANDING ||
+        subphase_ == IfrProcedureSubphase::EXIT_READY) {
         final_ctrl_->surface_contamination = surface_contamination;
-        const auto app_st =
-            final_ctrl_->step(est, ctrl, dt, adsb_targets, true, atc_go_around);
+        const auto app_st = final_ctrl_->step(
+            est,
+            ctrl,
+            dt,
+            adsb_targets,
+            ApproachAtcDirectives{
+                GoAroundPolicy::ALLOWED,
+                atc.atc_go_around,
+                AtcHoldDirective::NONE});
         if (app_st.exit_ready) {
-            subphase_ = "EXIT_READY";
-        } else if (app_st.subphase == "GO_AROUND") {
+            subphase_ = IfrProcedureSubphase::EXIT_READY;
+        } else if (app_st.subphase == ApproachSubphase::GO_AROUND) {
             begin_missed_approach();
         }
         return IfrProcedureStatus{
@@ -243,7 +296,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             missed_hold_complete,
             false,
             "",
-            "",
+            chart::HoldingEntryType::NONE,
             app_st.exit_ready,
             false,
             cold_corr_active,
@@ -252,7 +305,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
         };
     }
 
-    if (subphase_ == "MISSED_APPROACH") {
+    if (subphase_ == IfrProcedureSubphase::MISSED_APPROACH) {
         missed_climb_s_ += dt;
         ctrl.bus.carb_heat = 0;
         ctrl.bus.landing_light = 1;
@@ -270,21 +323,19 @@ IfrProcedureStatus InstrumentProcedureController::step(
             est,
             ctrl,
             dt,
-            climb_ias,
-            mahp_alt,
-            std::nullopt,
-            150.0,
-            750.0,
-            0.0,
-            11.5,
-            0.95,
-            1.0,
-            false,
-            true);
+            TecsTargets{
+                climb_ias,
+                mahp_alt,
+                std::nullopt,
+                TecsLimits{150.0, 750.0, 0.0, 11.5, 0.95, 1.0},
+                EngineCondition::OPERATING,
+                TecsPriority::SPEED_PRIORITY,
+                GFC_VERT_NONE});
         if (est.alt_msl_ft < thr.elevation_ft + 500.0) {
-            (void)lateral_.track_heading(est, ctrl, dt, proc.final_course_true_deg, false, 15.0);
+            (void)lateral_.track_heading(
+                est, ctrl, dt, proc.final_course_true_deg, HeadingReference::HEADING, 15.0);
         } else {
-            subphase_ = "MISSED_HOLD";
+            subphase_ = IfrProcedureSubphase::MISSED_HOLD;
             hold_ctrl_ = std::make_unique<HoldingPatternController>(
                 mahp, airport, tecs_, lateral_, mahp_alt, 82.0, approach_mixture);
         }
@@ -301,7 +352,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             false,
             false,
             mahp.fix_name,
-            "",
+            chart::HoldingEntryType::NONE,
             false,
             rnav_gps_lost_missed,
             cold_corr_active,
@@ -310,8 +361,8 @@ IfrProcedureStatus InstrumentProcedureController::step(
         };
     }
 
-    if (subphase_ == "MISSED_HOLD") {
-        const auto h_st = hold_ctrl_->step(est, ctrl, dt, false);
+    if (subphase_ == IfrProcedureSubphase::MISSED_HOLD) {
+        const auto h_st = hold_ctrl_->step(est, ctrl, dt, HoldDirective::CONTINUE);
         if (h_st.established && h_st.circuits_completed >= missed_hold_circuits) {
             missed_hold_complete = true;
         }
@@ -319,7 +370,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             subphase_,
             active_mode,
             proc.missed_hold.fix_name,
-            is_vor ? "VOR" : "GPS",
+            is_vor ? chart::NavCdiSource::VOR : chart::NavCdiSource::GPS,
             cdi_dots,
             0.0,
             false,
@@ -337,14 +388,14 @@ IfrProcedureStatus InstrumentProcedureController::step(
         };
     }
 
-    if (subphase_ == "TRANSITION_TO_IAF") {
+    if (subphase_ == IfrProcedureSubphase::TRANSITION_TO_IAF) {
         chart::ApproachFix iaf = if_fix_;
         if ((hold_at_iaf_circuits > 0 || atc_hold_active) && proc.iaf_hold.has_value()) {
             iaf = chart::ApproachFix{
                 proc.iaf_hold->fix_name,
                 proc.iaf_hold->fix_lat_deg,
                 proc.iaf_hold->fix_lon_deg,
-                "IAF",
+                chart::ApproachFixRole::IAF,
                 proc.iaf_hold->min_alt_msl_ft,
                 std::nullopt,
             };
@@ -352,19 +403,37 @@ IfrProcedureStatus InstrumentProcedureController::step(
             iaf = *selected_iaf_;
         }
         const double iaf_target_alt = cold_compensated_alt(iaf.min_alt_msl_ft);
-        const double d_iaf_m = chart::distance_m(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg);
-        const double brg_iaf = chart::bearing_deg(ac_lat, ac_lon, iaf.lat_deg, iaf.lon_deg);
-        (void)lateral_.track_heading(est, ctrl, dt, brg_iaf, est.gps_valid, max_bank);
+        const chart::LatLon iaf_ll{iaf.lat_deg, iaf.lon_deg};
+        const double d_iaf_m = chart::distance_m(ac_ll, iaf_ll);
+        const double brg_iaf = chart::bearing_deg(chart::GeoSegment2D{ac_ll, iaf_ll});
+        (void)lateral_.track_heading(
+            est,
+            ctrl,
+            dt,
+            brg_iaf,
+            est.gps_valid ? HeadingReference::GROUND_TRACK : HeadingReference::HEADING,
+            max_bank);
         ctrl.bus.carb_heat = (est.alt_msl_ft > iaf_target_alt + 250.0) ? 1 : 0;
         if ((!est.flaps_inoperable) && est.bus_voltage_v >= 16.0) {
             ctrl.bus.flaps_detent_deg = 0;
         }
-        (void)tecs_.step(est, ctrl, dt, 88.0, iaf_target_alt, std::nullopt, -550.0, 600.0, -6.0, 9.5);
+        (void)tecs_.step(
+            est,
+            ctrl,
+            dt,
+            TecsTargets{
+                88.0,
+                iaf_target_alt,
+                std::nullopt,
+                TecsLimits{-550.0, 600.0, -6.0, 9.5, 0.0, 1.0},
+                EngineCondition::OPERATING,
+                TecsPriority::BALANCED,
+                GFC_VERT_NONE});
         if (d_iaf_m <= 850.0) {
             const bool need_hold =
                 (hold_at_iaf_circuits > 0 || atc_hold_active) && proc.iaf_hold.has_value();
             if (need_hold) {
-                subphase_ = "COURSE_REVERSAL_HOLD";
+                subphase_ = IfrProcedureSubphase::COURSE_REVERSAL_HOLD;
                 hold_ctrl_ = std::make_unique<HoldingPatternController>(
                     *proc.iaf_hold,
                     airport,
@@ -374,7 +443,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
                     84.0,
                     approach_mixture);
             } else {
-                subphase_ = "INTERMEDIATE_IF_FAF";
+                subphase_ = IfrProcedureSubphase::INTERMEDIATE_IF_FAF;
             }
         }
         return IfrProcedureStatus{
@@ -390,7 +459,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             false,
             false,
             "",
-            "",
+            chart::HoldingEntryType::NONE,
             false,
             false,
             cold_corr_active,
@@ -399,21 +468,26 @@ IfrProcedureStatus InstrumentProcedureController::step(
         };
     }
 
-    if (subphase_ == "COURSE_REVERSAL_HOLD") {
+    if (subphase_ == IfrProcedureSubphase::COURSE_REVERSAL_HOLD) {
         const bool want_exit =
             (hold_ctrl_->circuits_completed() + 1) >= std::max(1, hold_at_iaf_circuits) &&
             (!atc_hold_active);
-        const auto h_st = hold_ctrl_->step(est, ctrl, dt, want_exit);
+        const auto h_st = hold_ctrl_->step(
+            est,
+            ctrl,
+            dt,
+            want_exit ? HoldDirective::EXIT_AT_FIX : HoldDirective::CONTINUE);
         if (h_st.exit_ready) {
-            subphase_ = "INTERMEDIATE_IF_FAF";
+            subphase_ = IfrProcedureSubphase::INTERMEDIATE_IF_FAF;
             hold_ctrl_.reset();
         }
-        const std::string hold_fix_name = proc.iaf_hold.has_value() ? proc.iaf_hold->fix_name : proc.missed_hold.fix_name;
+        const std::string hold_fix_name =
+            proc.iaf_hold.has_value() ? proc.iaf_hold->fix_name : proc.missed_hold.fix_name;
         return IfrProcedureStatus{
             subphase_,
             active_mode,
             hold_fix_name,
-            is_vor ? "VOR" : "GPS",
+            is_vor ? chart::NavCdiSource::VOR : chart::NavCdiSource::GPS,
             cdi_dots,
             0.0,
             false,
@@ -446,7 +520,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
             false,
             false,
             proc.missed_hold.fix_name,
-            "",
+            chart::HoldingEntryType::NONE,
             false,
             false,
             cold_corr_active,
@@ -459,9 +533,11 @@ IfrProcedureStatus InstrumentProcedureController::step(
     auto [ue_f, un_f] = chart::heading_to_unit_en(crs_true);
     const double re_f = un_f;
     const double rn_f = -ue_f;
-    auto [e_map, n_map] = chart::latlon_to_enu_m(ac_lat, ac_lon, map_fix_.lat_deg, map_fix_.lon_deg);
+    auto [e_map, n_map] = chart::latlon_to_enu_m(
+        ac_ll, chart::LatLonRef{chart::LatLon{map_fix_.lat_deg, map_fix_.lon_deg}});
     const double along_map_m = e_map * ue_f + n_map * un_f;
-    auto [e_faf, n_faf] = chart::latlon_to_enu_m(ac_lat, ac_lon, faf_fix_.lat_deg, faf_fix_.lon_deg);
+    auto [e_faf, n_faf] = chart::latlon_to_enu_m(
+        ac_ll, chart::LatLonRef{chart::LatLon{faf_fix_.lat_deg, faf_fix_.lon_deg}});
     const double along_faf_m = e_faf * ue_f + n_faf * un_f;
 
     bool at_map = false;
@@ -469,23 +545,24 @@ IfrProcedureStatus InstrumentProcedureController::step(
     if (is_vor && est.vor_valid) {
         auto [vor_faf_ok, vor_step_ok, vor_at_map] = compute_vor_stepdown_progress(est);
         prev_vor_tf_ = est.vor_to_from;
-        if (subphase_ == "INTERMEDIATE_IF_FAF" && vor_faf_ok) {
-            subphase_ = "FINAL_APPROACH";
+        if (subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF && vor_faf_ok) {
+            subphase_ = IfrProcedureSubphase::FINAL_APPROACH;
             faf_passed_ = true;
             cdi_int_ = 0.0;
         }
         at_map = faf_passed_ && vor_at_map;
         step_passed = vor_step_ok;
     } else {
-        if (subphase_ == "INTERMEDIATE_IF_FAF" && along_faf_m >= -350.0) {
-            subphase_ = "FINAL_APPROACH";
+        if (subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF && along_faf_m >= -350.0) {
+            subphase_ = IfrProcedureSubphase::FINAL_APPROACH;
             faf_passed_ = true;
             cdi_int_ = 0.0;
         }
         at_map = faf_passed_ && (along_map_m >= -260.0);
         if (!stepdowns_.empty()) {
             const auto& sd = stepdowns_[0];
-            auto [e_sd, n_sd] = chart::latlon_to_enu_m(ac_lat, ac_lon, sd.lat_deg, sd.lon_deg);
+            auto [e_sd, n_sd] = chart::latlon_to_enu_m(
+                ac_ll, chart::LatLonRef{chart::LatLon{sd.lat_deg, sd.lon_deg}});
             step_passed = (e_sd * ue_f + n_sd * un_f) >= -150.0;
         }
     }
@@ -498,11 +575,12 @@ IfrProcedureStatus InstrumentProcedureController::step(
                 cdi_int_ = std::max(-9.0, std::min(9.0, cdi_int_ + 0.55 * est.vor_cdi_dots * dt));
             }
             double delta = 10.5 * est.vor_cdi_dots + 13.0 * cdi_dot_rate_ + cdi_int_;
-            const double max_icpt = (subphase_ == "INTERMEDIATE_IF_FAF") ? 32.0 : 22.0;
+            const double max_icpt = (subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF) ? 32.0 : 22.0;
             delta = std::max(-max_icpt, std::min(max_icpt, delta));
             tgt_hdg = chart::wrap_360(crs_true + delta);
         }
-        (void)lateral_.track_heading(est, ctrl, dt, tgt_hdg, false, max_bank, GFC_LAT_NAV);
+        (void)lateral_.track_heading(
+            est, ctrl, dt, tgt_hdg, HeadingReference::HEADING, max_bank, GFC_LAT_NAV);
     } else {
         if (est.gps_valid && std::abs(cdi_dots) < 4.85 && along_map_m < -300.0) {
             const double dist_scale = std::max(0.65, std::min(1.0, std::abs(along_map_m) / 5000.0));
@@ -511,15 +589,20 @@ IfrProcedureStatus InstrumentProcedureController::step(
             }
             double delta =
                 (14.0 * dist_scale) * cdi_dots + (15.5 * dist_scale) * cdi_dot_rate_ + cdi_int_;
-            const double max_icpt = (subphase_ == "INTERMEDIATE_IF_FAF") ? 32.0 : 18.0;
+            const double max_icpt = (subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF) ? 32.0 : 18.0;
             delta = std::max(-max_icpt, std::min(max_icpt, delta));
             const double tgt_trk = chart::wrap_360(crs_true + delta);
-            (void)lateral_.track_heading(est, ctrl, dt, tgt_trk, true, max_bank, GFC_LAT_NAV);
+            (void)lateral_.track_heading(
+                est, ctrl, dt, tgt_trk, HeadingReference::GROUND_TRACK, max_bank, GFC_LAT_NAV);
         } else {
-            const auto c1 = airport.latlon_to_enu(if_fix_.lat_deg, if_fix_.lon_deg);
-            const auto c2 = airport.latlon_to_enu(map_fix_.lat_deg, map_fix_.lon_deg);
+            const auto c1 = airport.latlon_to_enu(chart::LatLon{if_fix_.lat_deg, if_fix_.lon_deg});
+            const auto c2 = airport.latlon_to_enu(chart::LatLon{map_fix_.lat_deg, map_fix_.lon_deg});
             (void)lateral_.track_line(
-                est, ctrl, dt, c1.east_m, c1.north_m, c2.east_m, c2.north_m, 20.0, 0.90, 150.0, max_bank);
+                est,
+                ctrl,
+                dt,
+                chart::EnuSegment{c1, c2},
+                L1TrackParams{20.0, 0.90, 150.0, max_bank, GFC_LAT_NAV});
         }
     }
 
@@ -534,7 +617,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
     ctrl.bus.carb_heat = (est.wheel_agl_ft > 180.0) ? 1 : 0;
 
     std::string active_fix_name = faf_fix_.name;
-    if (subphase_ == "INTERMEDIATE_IF_FAF") {
+    if (subphase_ == IfrProcedureSubphase::INTERMEDIATE_IF_FAF) {
         if (can_flaps && est.ias_kt < 98.0 && std::abs(along_faf_m) < 4000.0) {
             ctrl.bus.flaps_detent_deg =
                 static_cast<std::uint8_t>(std::max<int>(ctrl.bus.flaps_detent_deg, 10));
@@ -542,11 +625,22 @@ IfrProcedureStatus InstrumentProcedureController::step(
         const double target_alt = cold_compensated_alt(faf_fix_.min_alt_msl_ft);
         const double cmd_ias =
             ((est.flaps_deg > 12.0) ? 75.0 : 80.0) + (est.airframe_icing_suspected ? 8.0 : 0.0);
-        (void)tecs_.step(est, ctrl, dt, cmd_ias, target_alt, std::nullopt, -550.0, 450.0, -6.0, 8.5);
-        if (active_mode == lpv_str && gp_valid && std::abs(cdi_dots) <= 2.2 && gp_dots <= 0.35 &&
-            along_map_m >= -13500.0) {
+        (void)tecs_.step(
+            est,
+            ctrl,
+            dt,
+            TecsTargets{
+                cmd_ias,
+                target_alt,
+                std::nullopt,
+                TecsLimits{-550.0, 450.0, -6.0, 8.5, 0.0, 1.0},
+                EngineCondition::OPERATING,
+                TecsPriority::BALANCED,
+                GFC_VERT_NONE});
+        if (active_mode == IfrActiveMode::RNAV_LPV && gp_valid && std::abs(cdi_dots) <= 2.2 &&
+            gp_dots <= 0.35 && along_map_m >= -13500.0) {
             lpv_gp_captured = true;
-            subphase_ = "FINAL_APPROACH";
+            subphase_ = IfrProcedureSubphase::FINAL_APPROACH;
             faf_passed_ = true;
         }
     } else {
@@ -578,7 +672,10 @@ IfrProcedureStatus InstrumentProcedureController::step(
         }
 
         const bool use_lpv_gp =
-            (active_mode == lpv_str) && est.gps_waas_lpv_valid && proc.da_msl_ft.has_value() && gp_valid;
+            (active_mode == IfrActiveMode::RNAV_LPV) &&
+            est.gps_waas_lpv_valid &&
+            proc.da_msl_ft.has_value() &&
+            gp_valid;
         if (use_lpv_gp && !lpv_gp_captured && gp_dots <= 0.45) {
             lpv_gp_captured = true;
         }
@@ -593,18 +690,14 @@ IfrProcedureStatus InstrumentProcedureController::step(
                 est,
                 ctrl,
                 dt,
-                cmd_ias,
-                std::nullopt,
-                vs_cmd,
-                -720.0,
-                200.0,
-                -6.5,
-                8.5,
-                0.0,
-                1.0,
-                false,
-                false,
-                GFC_VERT_GP);
+                TecsTargets{
+                    cmd_ias,
+                    std::nullopt,
+                    vs_cmd,
+                    TecsLimits{-720.0, 200.0, -6.5, 8.5, 0.0, 1.0},
+                    EngineCondition::OPERATING,
+                    TecsPriority::BALANCED,
+                    GFC_VERT_GP});
             if (est.runway_in_sight && along_m >= -1850.0 && est.alt_msl_ft <= da_ft + 260.0) {
                 enter_final_landing();
             } else if ((est.alt_msl_ft <= da_ft + 30.0 || at_map) && (!est.runway_in_sight)) {
@@ -616,12 +709,24 @@ IfrProcedureStatus InstrumentProcedureController::step(
             const double target_alt =
                 (!stepdowns_.empty() && !step_passed) ? cold_compensated_alt(stepdowns_[0].min_alt_msl_ft)
                                                       : mda_ft;
-            (void)tecs_.step(est, ctrl, dt, cmd_ias, target_alt, std::nullopt, -620.0, 350.0, -6.5, 8.5);
+            (void)tecs_.step(
+                est,
+                ctrl,
+                dt,
+                TecsTargets{
+                    cmd_ias,
+                    target_alt,
+                    std::nullopt,
+                    TecsLimits{-620.0, 350.0, -6.5, 8.5, 0.0, 1.0},
+                    EngineCondition::OPERATING,
+                    TecsPriority::BALANCED,
+                    GFC_VERT_NONE});
             const double vdp_m = std::max(
                 1350.0,
                 ((pub_mda_ft - thr.elevation_ft) * chart::M_PER_FT) /
                     std::tan(proc.glidepath_deg * chart::DEG_TO_RAD));
-            const double dist_thr_m = chart::distance_m(ac_lat, ac_lon, thr.lat_deg, thr.lon_deg);
+            const double dist_thr_m = chart::distance_m(
+                ac_ll, chart::LatLon{thr.lat_deg, thr.lon_deg});
             const bool near_vdp = (along_m >= -(vdp_m + 850.0) && along_m <= -250.0) ||
                                   (is_vor && step_passed && dist_thr_m <= vdp_m + 900.0);
             if (est.runway_in_sight && step_passed && near_vdp && est.alt_msl_ft <= mda_ft + 280.0) {
@@ -645,7 +750,7 @@ IfrProcedureStatus InstrumentProcedureController::step(
         missed_hold_complete,
         false,
         "",
-        "",
+        chart::HoldingEntryType::NONE,
         false,
         false,
         cold_corr_active,

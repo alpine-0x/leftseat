@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leftseat/chart/domain_types.hpp"
 #include "leftseat/chart/geo.hpp"
 #include "leftseat/chart/nav.hpp"
 
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -68,7 +70,7 @@ struct SurfaceFrictionProfile {
 };
 
 [[nodiscard]] SurfaceFrictionProfile resolve_surface_friction(
-    const std::string& surface,
+    SurfaceType surface,
     SurfaceContamination contam = SurfaceContamination::DRY,
     double groundspeed_kt = 0.0,
     double tire_pressure_psi = 30.0);
@@ -85,6 +87,32 @@ enum class NodeType : std::uint8_t {
 
 [[nodiscard]] const char* node_type_to_string(NodeType t) noexcept;
 [[nodiscard]] NodeType node_type_from_string(const std::string& s);
+
+enum class RunwayAccess : std::uint8_t {
+    EXCLUDE = 0,
+    INCLUDE = 1,
+};
+
+struct RunwayLocalCoord {
+    double along_m = 0.0;
+    double cross_m = 0.0;
+};
+
+struct LocalFrameQuery {
+    std::string_view runway_ident;
+    LatLon pos{};
+    std::optional<LatLonRef> ref = std::nullopt;
+};
+
+struct RouteAStarOptions {
+    std::string start_id;
+    std::string goal_id;
+    RunwayAccess runway_access = RunwayAccess::EXCLUDE;
+    double turn_penalty_m = 12.0;
+    std::vector<std::string> preferred_taxiways{};
+    std::unordered_set<std::string> blocked_taxiways{};
+    std::unordered_set<std::string> blocked_nodes{};
+};
 
 struct AirportNode {
     std::string id;
@@ -116,7 +144,7 @@ struct PapiLights {
     double lat_deg = 0.0;
     double lon_deg = 0.0;
     double glidepath_deg = 3.0;
-    std::string side = "LEFT";
+    LateralDirection side = LateralDirection::LEFT;
     double along_m = 100.0;
 
     [[nodiscard]] nlohmann::json to_json() const;
@@ -133,7 +161,7 @@ struct RunwayThreshold {
     double displaced_m = 0.0;
     std::optional<PapiLights> papi;
     std::optional<IlsApproach> ils;
-    std::string traffic_pattern = "LEFT";  // "LEFT" or "RIGHT"
+    LateralDirection traffic_pattern = LateralDirection::LEFT;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static RunwayThreshold from_json(const nlohmann::json& j);
@@ -143,7 +171,7 @@ struct Runway {
     std::string id;
     double length_ft = 0.0;
     double width_ft = 0.0;
-    std::string surface = "ASPHALT";
+    SurfaceType surface = SurfaceType::ASPHALT;
     RunwayThreshold end_a;
     RunwayThreshold end_b;
 
@@ -151,21 +179,14 @@ struct Runway {
     [[nodiscard]] double width_m() const noexcept { return width_ft * M_PER_FT; }
 
     [[nodiscard]] std::pair<const RunwayThreshold&, const RunwayThreshold&> get_end(
-        const std::string& ident) const;
+        std::string_view ident) const;
 
-    [[nodiscard]] std::pair<double, double> local_frame(
-        const std::string& ident,
-        double lat_deg,
-        double lon_deg,
-        std::optional<double> ref_lat_deg = std::nullopt,
-        std::optional<double> ref_lon_deg = std::nullopt) const;
+    [[nodiscard]] RunwayLocalCoord local_frame(const LocalFrameQuery& query) const;
 
     [[nodiscard]] EnuCoord enu_from_local(
-        const std::string& ident,
-        double along_m,
-        double cross_m,
-        double ref_lat_deg,
-        double ref_lon_deg) const;
+        std::string_view runway_ident,
+        RunwayLocalCoord local,
+        std::optional<LatLonRef> ref = std::nullopt) const;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static Runway from_json(const nlohmann::json& j);
@@ -179,7 +200,7 @@ struct ClosestRunwayProjection {
     double dist_m = 0.0;
     double length_m = 0.0;
     double width_m = 0.0;
-    std::string surface;
+    SurfaceType surface = SurfaceType::ASPHALT;
 };
 
 struct Airport {
@@ -214,17 +235,18 @@ struct Airport {
 
     [[nodiscard]] EnuCoord node_enu(const std::string& node_id) const;
     [[nodiscard]] std::vector<AdjEntry> neighbors(
-        const std::string& node_id, bool include_runway = true) const;
+        const std::string& node_id,
+        RunwayAccess runway_access = RunwayAccess::INCLUDE) const;
 
-    [[nodiscard]] EnuCoord latlon_to_enu(double lat_deg, double lon_deg) const noexcept;
-    [[nodiscard]] LatLon enu_to_latlon(double east_m, double north_m) const noexcept;
+    [[nodiscard]] EnuCoord latlon_to_enu(LatLon pos) const noexcept;
+    [[nodiscard]] LatLon enu_to_latlon(EnuCoord enu) const noexcept;
 
     struct RunwayEndRef {
         const Runway& runway;
         const RunwayThreshold& thr;
         const RunwayThreshold& opp;
     };
-    [[nodiscard]] RunwayEndRef get_runway_by_end(const std::string& ident) const;
+    [[nodiscard]] RunwayEndRef get_runway_by_end(std::string_view ident) const;
 
     [[nodiscard]] const TaxiwayEdge* edge_between(
         const std::string& u, const std::string& v) const noexcept;
@@ -233,24 +255,17 @@ struct Airport {
         const std::vector<AirportNode>& route) const;
 
     [[nodiscard]] std::string nearest_node_id(
-        double lat_deg, double lon_deg, bool exclude_runway = true) const;
+        LatLon pos, RunwayAccess runway_access = RunwayAccess::EXCLUDE) const;
 
-    [[nodiscard]] std::vector<AirportNode> route_a_star(
-        const std::string& start_id,
-        const std::string& goal_id,
-        bool allow_runway = false,
-        double turn_penalty_m = 12.0,
-        const std::vector<std::string>& preferred_taxiways = {},
-        const std::unordered_set<std::string>& blocked_taxiways = {},
-        const std::unordered_set<std::string>& blocked_nodes = {}) const;
+    [[nodiscard]] std::vector<AirportNode> route_a_star(const RouteAStarOptions& opts) const;
 
     [[nodiscard]] std::pair<double, const TaxiwayEdge*> nearest_taxiway_distance_m(
-        double lat_deg, double lon_deg, bool include_runway = false) const noexcept;
+        LatLon pos, RunwayAccess runway_access = RunwayAccess::EXCLUDE) const noexcept;
 
-    [[nodiscard]] std::string surface_at(double lat_deg, double lon_deg) const;
+    [[nodiscard]] SurfaceType surface_at(LatLon pos) const;
 
     [[nodiscard]] std::optional<ClosestRunwayProjection> closest_runway_projection(
-        double lat_deg, double lon_deg) const;
+        LatLon pos) const;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static Airport from_json(const nlohmann::json& j);
