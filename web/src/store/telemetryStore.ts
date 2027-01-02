@@ -527,7 +527,6 @@ export function createReusableTelemetryFrame(): FlightTelemetryFrame {
     airframe_ice_fraction: 0,
     orographic_vertical_fpm: 0,
     runway_surface: "ASPHALT",
-    surface_wet: false,
     precip_type: "NONE",
     precip_rate_norm: 0,
     nexrad_dbz: 0,
@@ -611,7 +610,6 @@ export class TelemetryStore {
     cloud_base_msl_ft: 0,
     cloud_top_msl_ft: 0,
     visibility_sm: 10,
-    precipitation: false,
     precip_type: "NONE",
     precip_rate_norm: 0,
     nexrad_dbz: 0,
@@ -861,7 +859,6 @@ export class TelemetryStore {
     this.liveFrame.airframe_ice_fraction = frame.airframe_ice_fraction;
     this.liveFrame.orographic_vertical_fpm = frame.orographic_vertical_fpm;
     this.liveFrame.runway_surface = frame.runway_surface;
-    this.liveFrame.surface_wet = frame.surface_wet;
     this.liveFrame.precip_type = frame.precip_type;
     this.liveFrame.precip_rate_norm = frame.precip_rate_norm;
     this.liveFrame.nexrad_dbz = frame.nexrad_dbz;
@@ -929,7 +926,6 @@ export class TelemetryStore {
       dst.cloud_base_msl_ft = src.cloud_base_msl_ft;
       dst.cloud_top_msl_ft = src.cloud_top_msl_ft;
       dst.visibility_sm = src.visibility_sm;
-      dst.precipitation = src.precipitation;
       dst.precip_type = src.precip_type;
       dst.precip_rate_norm = src.precip_rate_norm;
       dst.nexrad_dbz = src.nexrad_dbz;

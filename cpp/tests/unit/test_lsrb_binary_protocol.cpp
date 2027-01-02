@@ -169,7 +169,7 @@ LS_TEST(lsfb_header_544b_and_lscb_64b_pack_unpack_fidelity) {
     LS_CHECK_NEAR(session.time_warp(), 4.0, 1e-6);
 }
 
-LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
+LS_TEST(lswb_lsrb_v5_lsmn_and_tlv_tags_1_to_7_round_trip) {
     // 1. Pack & verify all 7 TLV tags explicitly in one LSFB frame
     LsfbHeader_t hdr{};
     lsfb_header_init(&hdr);
@@ -269,7 +269,7 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
         LS_CHECK_MSG(seen_tags.count(tag) == 1u, "Missing TLV tag 1..7");
     }
 
-    // 2. LSWB build & section directory verification (including 42 scenario catalog)
+    // 2. LSWB build & section directory verification (including 48 scenario catalog)
     auto handle = std::make_shared<leftseat::test::PilotAdapterHandle>();
     sim::SimSession session(
         "kpao_to_khaf_xc",
@@ -299,7 +299,7 @@ LS_TEST(lswb_lsrb_v4_lsmn_and_tlv_tags_1_to_7_round_trip) {
     LS_CHECK_EQ(dir[7].count, 1u);    // flight_plan
     LS_CHECK_EQ(dir[8].count, 48u);   // scenario_catalog
 
-    // 3. LSRB v4 & LSMN round-trip verification
+    // 3. LSRB v5 & LSMN round-trip verification
     chart::LsrbMeta meta{"nominal_kpao_khaf_xc", "Title", "Sub", "Desc", "Nominal",
                          "KPAO", "KHAF", "31", "30", "FLIGHT_COMPLETE"};
     std::vector<chart::LsrbHighlight> hls = {{10.5, 0u, "Engine Start"}, {120.0, 4u, "Shutdown"}};
@@ -387,7 +387,7 @@ LS_TEST(sim_session_all_48_live_scenarios_and_29_chaos_triggers_plus_clear) {
         LS_CHECK(fh.tail_bytes > 0u);
     }
 
-    // Verify all 24 chaos triggers (indices 0..23) set their respective bit & clear_faults resets all
+    // Verify all 29 chaos triggers (indices 0..28) set their respective bit & clear_faults resets all
     LS_CHECK(session.load_scenario("airborne_bay_cruise"));
     session.step_n(10, true);
     for (std::size_t idx = 0; idx < chaos_names.size(); ++idx) {

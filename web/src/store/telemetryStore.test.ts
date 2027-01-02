@@ -126,7 +126,6 @@ describe("TelemetryStore (Zero-GC)", () => {
         cloud_base_msl_ft: 4500,
         cloud_top_msl_ft: 10500,
         visibility_sm: 1.2,
-        precipitation: true,
         precip_type: "FREEZING_RAIN",
         precip_rate_norm: 0.74,
         nexrad_dbz: 38.5,

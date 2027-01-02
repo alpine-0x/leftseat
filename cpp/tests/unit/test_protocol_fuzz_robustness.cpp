@@ -201,7 +201,7 @@ LS_TEST(fuzz_binary_protocol_100k) {
             (void)session.apply_lscb(buf64);
         }
 
-        // 3. Fuzz LSRB v4, LSWB, LSMN headers
+        // 3. Fuzz LSRB v5, LSWB, LSMN headers
         rng.fill_bytes(buf48, sizeof(buf48));
         if (iter % 4U == 0U) {
             buf48[0] = LSRB_MAGIC_0;

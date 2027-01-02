@@ -58,7 +58,6 @@ function makeFrame(
     airframe_ice_fraction: 0,
     orographic_vertical_fpm: 0,
     runway_surface: "ASPHALT",
-    surface_wet: false,
     precip_type: "NONE",
     precip_rate_norm: 0,
     nexrad_dbz: 0,
@@ -277,7 +276,6 @@ function makeFrame(
         cloud_base_msl_ft: 2200,
         cloud_top_msl_ft: 28000,
         visibility_sm: 0.8,
-        precipitation: true,
         precip_type: "THUNDERSTORM_HAIL",
         precip_rate_norm: 0.8,
         nexrad_dbz: 52.0,
@@ -402,7 +400,7 @@ function buildMinimalBinaryLsrb(id: string): Uint8Array {
     wv.setUint32(LSWB_HEADER_BYTES + i * 8 + 4, 0, true);
   }
 
-  // 1 minimal 512 B LSFB frame
+  // 1 minimal 544 B LSFB v5 frame
   const lsfb = new Uint8Array(LSFB_HEADER_BYTES);
   lsfb.set(enc.encode("LSFB"), 0);
   const fv = new DataView(lsfb.buffer);
@@ -501,7 +499,6 @@ describe("replayInterpolator", () => {
           cloud_base_msl_ft: 2200,
           cloud_top_msl_ft: 28000,
           visibility_sm: 0.8,
-          precipitation: true,
           precip_type: "THUNDERSTORM_HAIL",
           precip_rate_norm: 1.0,
           nexrad_dbz: 56.0,
@@ -549,7 +546,7 @@ describe("replayInterpolator", () => {
   });
 });
 
-describe("replayLoader (LSRB v4)", () => {
+describe("replayLoader (LSRB v5)", () => {
   it("resolves asset URLs cleanly for relative, root, and GitHub Pages subpaths", () => {
     expect(resolveReplayAssetUrl("replays/manifest.bin", "./")).toBe("./replays/manifest.bin");
     expect(resolveReplayAssetUrl("/replays/manifest.bin", "/")).toBe("/replays/manifest.bin");

@@ -255,7 +255,6 @@ export interface WeatherCloudSnapshot {
   cloud_base_msl_ft: number;
   cloud_top_msl_ft: number;
   visibility_sm: number;
-  precipitation: boolean;
   precip_rate_norm: number;
   nexrad_dbz: number;
   drift_heading_deg: number;
@@ -382,7 +381,6 @@ export interface FlightTelemetryFrame {
   airframe_ice_fraction: number;
   orographic_vertical_fpm: number;
   runway_surface: string;
-  surface_wet: boolean;
   surface_contamination: SurfaceContamination;
   runway_rcc: number;
   precip_type: PrecipType;

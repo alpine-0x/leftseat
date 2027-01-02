@@ -435,7 +435,7 @@ function buildSampleLswbWorld(): Uint8Array {
 }
 
 describe("binaryCodec", () => {
-  it("decodes 512 B LSFB header + all 7 TLV tags byte-for-byte into TelemetryStore", () => {
+  it("decodes 544 B LSFB v5 header + all 7 TLV tags byte-for-byte into TelemetryStore", () => {
     const store = new TelemetryStore();
     const frameBytes = buildSampleLsfbFrame({ simTimeS: 12.5, keyframe: true, includeTlv: true });
     const consumed = decodeLsfbFrame(frameBytes, store);
@@ -476,7 +476,8 @@ describe("binaryCodec", () => {
     expect(store.liveFrame.weather_clouds[0].hail_likely).toBe(true);
     expect(store.liveFrame.precip_type).toBe("THUNDERSTORM_HAIL");
     expect(store.liveFrame.surface_contamination).toBe("COMPACTED_SNOW");
-    expect(store.liveFrame.surface_wet).toBe(true);
+    expect("surface_wet" in store.liveFrame).toBe(false);
+    expect("precipitation" in store.liveFrame.weather_clouds[0]).toBe(false);
     expect(store.liveFrame.runway_rcc).toBe(3);
     expect(store.liveFrame.isa_delta_t_c).toBe(-12);
     expect(store.liveFrame.pilot.storm_avoidance_active).toBe(true);
@@ -508,7 +509,7 @@ describe("binaryCodec", () => {
     expect(world.scenario_catalog?.[0].id).toBe("triplex_fcc_single_lane_failover");
   });
 
-  it("decodes gzipped LSRB v4 replay archive with keyframe carry-forward on delta frames", async () => {
+  it("decodes gzipped LSRB v5 replay archive with keyframe carry-forward on delta frames", async () => {
     const f0 = buildSampleLsfbFrame({ simTimeS: 0.0, keyframe: true, includeTlv: true });
     const f1 = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });
     const framesConcat = new Uint8Array(f0.length + f1.length);
@@ -798,7 +799,7 @@ describe("binaryCodec", () => {
     expect(fzChaosCmd[0x35]).toBe(28);
 
     // Out-of-range LSFB enum indices fall back safely to default strings
-    const weirdLsfb = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: false, includeTlv: false });
+    const weirdLsfb = buildSampleLsfbFrame({ simTimeS: 1.0, keyframe: true, includeTlv: true });
     weirdLsfb[0x1b0] = 99;
     weirdLsfb[0x1b1] = 99;
     weirdLsfb[0x1b4] = 99;
@@ -806,11 +807,18 @@ describe("binaryCodec", () => {
     weirdLsfb[0x1b6] = 99;
     weirdLsfb[0x1b7] = 99;
     weirdLsfb[0x1d4] = 99;
+    weirdLsfb[0x21c] = 99;
+    weirdLsfb[0x21d] = 99;
+    // TAG_CLOUDS starts after TAG_ADSB (8+48=56 B) and TAG_GLIDE_RING (8+24=32 B) -> 544 + 88 + 8 + 60
+    weirdLsfb[LSFB_HEADER_BYTES + 56 + 32 + 8 + 60] = 99;
     const wStore = new TelemetryStore();
     decodeLsfbFrame(weirdLsfb, wStore);
     expect(wStore.liveFrame.pilot.fcc?.redundancy_mode).toBe("TRIPLEX");
     expect(wStore.liveFrame.pilot.fcc?.active_lane).toBe("A");
     expect(wStore.liveFrame.pilot.active_tracon_sector).toBe("");
+    expect(wStore.liveFrame.precip_type).toBe("NONE");
+    expect(wStore.liveFrame.surface_contamination).toBe("DRY");
+    expect(wStore.liveFrame.weather_clouds[0].precip_type).toBe("NONE");
   });
 
   it("decodes LSWB worlds containing PAPI, ILS, taxiway nodes/edges, obstacles, airspace, TRACON, and IFR procedures", () => {
@@ -1034,7 +1042,7 @@ describe("binaryCodec", () => {
   });
 
   it("throws explicit bounds errors on truncated LSWB terrain maskLen and str16/str8 fields", () => {
-    // Craft a 148-byte LSWB v4 payload with 1 terrain patch claiming maskLen = 99999
+    // Craft a 148-byte LSWB v5 payload with 1 terrain patch claiming maskLen = 99999
     const makeLswbHeader = (b: BufBuilder) => {
       b.fixedAscii("LSWB", 4);
       b.u16(LSRB_PROTOCOL_VERSION);

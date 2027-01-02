@@ -591,7 +591,6 @@ export function decodeLsfbFrame(
   lf.convective_vertical_fpm = sc[S.CONVECTIVE_FPM];
   lf.lightning_intensity = sc[S.LIGHTNING_INTENSITY];
   lf.surface_contamination = SURFACE_CONTAM_NAMES[surfContamIdx] ?? "DRY";
-  lf.surface_wet = lf.surface_contamination !== "DRY";
   lf.runway_rcc = runwayRcc;
   lf.gear_static_friction = sc[S.GEAR_STATIC_MU];
   lf.density_altitude_ft = sc[S.DENSITY_ALT_FT];
@@ -809,7 +808,7 @@ export function decodeLsfbFrame(
   cr.min_airborne_traffic_sep_nm = sc[S.MIN_AIR_SEP_NM];
   cr.min_ground_traffic_sep_m = sc[S.MIN_GND_SEP_M];
 
-  // Active faults mask (24 bits)
+  // Active faults mask (29 bits)
   faults.carb_ice = (faultsMask & (1 << 0)) !== 0;
   faults.carb_ice_fraction = sc[S.CARB_ICE_FRAC];
   faults.pitot_blocked = (faultsMask & (1 << 1)) !== 0;
@@ -858,7 +857,7 @@ export function decodeLsfbFrame(
     outStore.cloudVersion++;
   }
 
-  // Parse sequence-gated TLV tail (0x200 .. 0x200 + tailBytes)
+  // Parse sequence-gated TLV tail (0x220 .. 0x220 + tailBytes)
   const isKeyframe = (hdrFlags & LSFB_FLAG_KEYFRAME_FULL_TLV) !== 0;
   const maxAvailableTail = Math.max(0, bytes.byteLength - baseOffset - LSFB_HEADER_BYTES);
   const clampedTailBytes = Math.min(tailBytes, maxAvailableTail);
@@ -935,7 +934,6 @@ export function decodeLsfbFrame(
         dst.precip_type = PRECIP_TYPE_NAMES[cPrecipIdx] ?? "NONE";
         dst.is_convective = view.getUint8(recOff + 61) !== 0;
         dst.hail_likely = view.getUint8(recOff + 62) !== 0;
-        dst.precipitation = dst.precip_rate_norm > 0.02 || dst.precip_type !== "NONE";
         lf.weather_clouds.push(dst);
       }
       outStore.cloudCount = n;
@@ -1773,7 +1771,7 @@ function cloneDecodedFrame(src: FlightTelemetryFrame, radioSnapshot: RadioLogSna
 }
 
 /**
- * Decode an `LSRB` v4 binary replay archive (gzipped or plain) with keyframe carry-forward
+ * Decode an `LSRB` v5 binary replay archive (gzipped or plain) with keyframe carry-forward
  * for `bt_active_path`, `taxi_route`, accumulated `radio_log`, `touchdowns`, and `violations`.
  */
 export async function decodeLsrbArchive(gzippedBytes: ArrayBuffer | Uint8Array): Promise<FlightReplayArchive> {

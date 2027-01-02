@@ -81,7 +81,7 @@ inline void assert_checkride_passed(
               << " t=" << std::setprecision(1) << res.sim_time_s << "s\n";
 }
 
-// Execute any of the 30 curated showcase checkrides matching cpp/apps/export/main.cpp parity
+// Execute any of the 36 curated showcase checkrides matching cpp/apps/export/main.cpp parity
 inline CheckrideOutcome run_curated_checkride(const std::string& replay_id) {
     const sim::CuratedReplaySpec* spec = sim::find_curated_replay(replay_id);
     if (!spec) {

@@ -15,7 +15,7 @@ export function resolveReplayAssetUrl(relativePath: string, baseUrl?: string): s
 }
 
 /**
- * Decompress (if gzip magic bytes `0x1f 0x8b` are present) and decode an `LSRB` v4
+ * Decompress (if gzip magic bytes `0x1f 0x8b` are present) and decode an `LSRB` v5
  * `.flightreplay.bin.gz` binary replay archive with keyframe carry-forward.
  */
 export async function decodeReplayArrayBuffer(buffer: ArrayBuffer): Promise<FlightReplayArchive> {
